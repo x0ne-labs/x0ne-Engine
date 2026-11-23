@@ -684,7 +684,8 @@ fn the_td_side_has_no_development_fallback() {
     // docs/sdk-e2e.md); on a GPU-attested session, over the GPUs' evidence too, read
     // for the e2e GPU nonce, and a document without it is never served
     // there. It passes the session quote's gate; neither e2e route
-    // serves before the model is ready.
+    // serves before the model is ready, but for the key document of a
+    // sealed session awaiting its owner's key (`awaits_model_key`).
     let e2e_key = &serve[serve.find("async fn e2e_key(").expect("e2e_key")..];
     let e2e_key = &e2e_key[..e2e_key.find("\n}\n").unwrap()];
     assert!(e2e_key.contains("None => td.e2e.report_data(&nonce),"));
@@ -1196,13 +1197,27 @@ fn the_archive_key_is_pinned_and_the_test_key_never_ships() {
     let test_branch = &production[production.find(cfgs[0]).unwrap()..];
     let test_branch = &test_branch[..test_branch.find(cfgs[1]).unwrap()];
     assert!(test_branch.contains("test_key::keyring()"), "{test_branch}");
+    // The floor of the images a key admits goes with the key: the TEST
+    // floor with the TEST key alone, the release floor in every other build.
+    assert!(
+        test_branch.contains("test_key::MIN_IMAGE_VERSION"),
+        "{test_branch}"
+    );
+    let release_branch = &production[production.find(cfgs[1]).unwrap()..];
+    assert!(
+        release_branch.contains("crate::reference::MIN_IMAGE_VERSION")
+            && !release_branch.contains("test_key"),
+        "{release_branch}"
+    );
     assert!(
         !key.contains("compile_error!"),
         "a compile_error! on the feature breaks `cargo test --release` (2026-10-17)"
     );
+    // `min_image_version` reads the floor the constructor set; it builds
+    // nothing.
     assert_eq!(
         fn_names(&inherent_impl(&key, "Anchor")),
-        ["production", "key", "verify"],
+        ["production", "key", "verify", "min_image_version"],
         "impl Anchor grew a constructor"
     );
     assert!(key.contains("pub const RELEASE: Option<Pin>"));

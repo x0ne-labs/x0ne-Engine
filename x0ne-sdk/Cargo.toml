@@ -19,10 +19,10 @@ publish.workspace = true
 crate-type = ["cdylib", "rlib"]
 # The quote and TCB verifiers are x0ne-infer's own files (src/lib.rs, #[path]).
 # Their test modules need x0ne-infer's fixtures: build.rs sets the `x0ne_sdk`
-# cfg that leaves them out, and this library has no unit tests of its own (every
-# test of this crate is under tests/). `cargo test --all-targets` builds the
-# library's test target even so, hence both.
-test = false
+# cfg that leaves them out. The library's own unit tests (fleet.rs, model_key.rs,
+# usage.rs, and the shared files that need no fixture) run with `cargo test -p
+# x0ne-sdk`, as with `--all-targets`.
+test = true
 doctest = false
 
 [features]

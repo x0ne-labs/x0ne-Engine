@@ -763,6 +763,8 @@ for c in "sig-missing:nosig:no SHA256SUMS.sig for v$version: refusing a release 
     try "$label" refused "${rest#*:}" "$url/${rest%%:*}"
     check "$label" "the archive was not downloaded, nothing ran" untouched
 done
+check sig-missing "it says to install a signed release or build from source" \
+    grep -qF "install a signed release (sh install.sh, or --version X.Y.Z), or build from source: README.md in https://github.com/" "$tmp/sig-missing.log"
 # The key and the check come from the script only: variables of the same names change nothing.
 : >"$tmp/requests"
 try sig-key-from-environment refused "$sigfail" "$url/otherkey" \

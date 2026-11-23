@@ -23,6 +23,17 @@
 //! weights, the owner's policy judges the verified TD (exit 102 if not), and
 //! the key goes wrapped to the X25519 key a fresh recipient quote names
 //! (`model_key.rs`): `GET /v2/model-key/recipient`, then `POST /v2/model-key`.
+//!
+//! With the owner's policy alone (`Env::owner_key_from_client`) the config
+//! and the judgement are the same, then the relay sends no key: it opens
+//! the local API, on the fixed port the mode needs, and its `releasing`
+//! says [`AWAITING_OWNER_KEY`](crate::relay::AWAITING_OWNER_KEY). The local
+//! API carries the owner's SDK's `GET /v2/model-key/recipient` and
+//! `POST /v2/model-key` to the TD as they came (`local_api.rs`). Once the
+//! TD took the key the relay follows its load as after its own release:
+//! `loading`, then `serving` with the TD's limits once it is ready, or
+//! `refused` with the TD's code. The events and their fields are protocol
+//! 1's.
 
 use crate::attest_v2::{b64, Document};
 use crate::cloud_config::{hex, CloudConfig, Loaded};
@@ -48,6 +59,12 @@ pub const DEFAULT_TD_PORT: u16 = 443;
 pub const EXIT_PROTOCOL: i32 = 2;
 /// The local endpoint could not be opened (key file, bind).
 pub const EXIT_LOCAL_ENDPOINT: i32 = 98;
+/// The `releasing` detail with `--owner-key-from-client`: the relay sends no
+/// key, the model owner's SDK will.
+pub const AWAITING_OWNER_KEY: &str = "awaiting the model owner's key";
+
+/// The `loading` detail once the TD took a key, the relay's or the owner's.
+const LOADING: &str = "key accepted; waiting for the TD to load the model";
 
 pub struct Args {
     pub provider: String,
@@ -83,6 +100,14 @@ pub struct Env {
     /// serves the owner's sealed weights, and the key goes to the TD only
     /// after the verdict and the policy. `None`: a catalog model, public.
     pub model_key: Option<Arc<crate::model_key::OwnerKey>>,
+    /// `--owner-key-from-client`: the model owner's release policy, without
+    /// its key. The session serves the owner's sealed weights and the policy
+    /// judges the verified TD, as with [`Self::model_key`]; then the relay
+    /// sends no key and waits for no model. The owner's own SDK releases the
+    /// key through the local API (`GET /v2/model-key/recipient`, `POST
+    /// /v2/model-key`), whose bytes the relay carries and never reads. Never
+    /// beside `model_key`.
+    pub owner_key_from_client: Option<Arc<crate::model_key::ReleasePolicy>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -262,9 +287,19 @@ where
     code
 }
 
+/// The model owner's release policy, with its key (`--model-key`) or
+/// without (`--owner-key-from-client`).
+fn owner_policy(env: &Env) -> Option<&crate::model_key::ReleasePolicy> {
+    match (&env.model_key, &env.owner_key_from_client) {
+        (Some(owner), _) => Some(&owner.policy),
+        (None, Some(policy)) => Some(policy),
+        (None, None) => None,
+    }
+}
+
 /// Judged before anything is sent anywhere.
 fn prepare(args: &Args, env: &Env) -> Result<(TlsIdentity, Loaded), (i32, String)> {
-    local_api::parse_listen(&args.listen).map_err(|e| (EXIT_PROTOCOL, e))?;
+    let listen = local_api::parse_listen(&args.listen).map_err(|e| (EXIT_PROTOCOL, e))?;
     let now = (env.clock)();
     if args.expires_at_unix <= now + local_api::EXPIRY_GUARD_SECS {
         return Err((
@@ -285,17 +320,40 @@ fn prepare(args: &Args, env: &Env) -> Result<(TlsIdentity, Loaded), (i32, String
             ),
         ));
     }
-    // The owner's release is written for a TDX quote (`model_key.rs`): an
-    // SEV-SNP guest gets no model key, refused before anything is sent.
-    if env.model_key.is_some() && matches!(env.reference, Pinned::Snp(_)) {
+    // The key is the relay's or the owner's SDK's, never both.
+    if env.model_key.is_some() && env.owner_key_from_client.is_some() {
         return Err((
-            89,
-            "--model-key: sealed weights are released to Intel TDX guests only, and the image reference is AMD SEV-SNP".into(),
+            EXIT_PROTOCOL,
+            "--owner-key-from-client and --model-key exclude each other".into(),
         ));
     }
-    let sealed = match &env.model_key {
+    // The owner's SDK reaches the local API before `serving` names it.
+    if env.owner_key_from_client.is_some() && listen.port() == 0 {
+        return Err((
+            EXIT_PROTOCOL,
+            format!(
+                "--owner-key-from-client needs a fixed --listen port, not {}: the model \
+                 owner's SDK reaches the local endpoint before serving names it",
+                args.listen
+            ),
+        ));
+    }
+    // The owner's release is written for a TDX quote (`model_key.rs`): an
+    // SEV-SNP guest gets no model key, refused before anything is sent.
+    let flag = if env.model_key.is_some() {
+        "--model-key"
+    } else {
+        "--owner-key-from-client"
+    };
+    if owner_policy(env).is_some() && matches!(env.reference, Pinned::Snp(_)) {
+        return Err((
+            89,
+            format!("{flag}: sealed weights are released to Intel TDX guests only, and the image reference is AMD SEV-SNP"),
+        ));
+    }
+    let sealed = match owner_policy(env) {
         None => None,
-        Some(owner) => Some(sealed_weights(&owner.policy, args, now)?),
+        Some(policy) => Some(sealed_weights(policy, args, now)?),
     };
     let tls = TlsIdentity::generate("x0ne-engine-proxy")
         .map_err(|e| (97, format!("TLS identity: {e:#}")))?;
@@ -578,14 +636,14 @@ async fn session<W: AsyncWrite + Unpin>(
         Err(refusal) => Err(refusal),
     };
     // The model owner's own yes, on what the verdict established.
-    let verdict = match (verdict, &env.model_key) {
-        (Ok(report), Some(owner)) => {
+    let verdict = match (verdict, owner_policy(env)) {
+        (Ok(report), Some(policy)) => {
             crate::model_key::Observed::from_verified(&doc, &report, &config.config)
                 .map_err(|e| Refusal {
                     code: 65,
                     reason: format!("verified document: {e}"),
                 })
-                .and_then(|seen| owner.policy.judge(&seen, (env.clock)()))
+                .and_then(|seen| policy.judge(&seen, (env.clock)()))
                 .map(|()| report)
         }
         (other, _) => other,
@@ -613,81 +671,35 @@ async fn session<W: AsyncWrite + Unpin>(
     .await?;
 
     // ── release the key, wait for the model ──────────────────────────────
-    out.progress(
-        "releasing",
-        if env.model_key.is_some() {
-            "verdict VERIFIED, the owner's policy agrees; sending the model key, wrapped to \
-             the key the TD's fresh quote names"
-                .into()
-        } else {
-            "verdict VERIFIED; sending the session key over the attested channel".into()
-        },
-    )
-    .await?;
-    // An ignored command is not the key's acceptance: the key is sent to its
-    // own answer, once.
-    match through_control(&mut rx, send_key(&client, env)).await {
-        Step::Got(Ok(())) => {}
-        Step::Got(Err(r)) => return Ok(out.refused(r.code, r.reason, None).await),
-        Step::Stop => return Ok(out.stopped().await),
-        Step::Eof => return Err(EXIT_PROTOCOL),
-        Step::Ignore | Step::Retry(_) => unreachable!("through_control ends on neither"),
-    }
-    out.progress(
-        "loading",
-        "key accepted; waiting for the TD to load the model".into(),
-    )
-    .await?;
-    let load_started = tokio::time::Instant::now();
-    let (mut context_tokens, mut prefill_chunk, mut prefill_chunks) = (None, None, None);
-    let mut streaming = false;
-    loop {
-        if load_started.elapsed() > env.load_timeout {
-            return Ok(out
-                .refused(
-                    72,
-                    format!(
-                        "the TD did not become ready within {} s",
-                        env.load_timeout.as_secs()
-                    ),
-                    None,
-                )
-                .await);
-        }
-        let step = tokio::select! {
-            cmd = rx.recv() => control(cmd).map(|_| unreachable!()),
-            r = client.ready() => match r {
-                Ok(s) if s.ready => {
-                    context_tokens = s.context_tokens;
-                    streaming = s.streaming;
-                    prefill_chunk = s.prefill_chunk;
-                    prefill_chunks = s.prefill_chunks;
-                    Step::Got(())
-                }
-                Ok(s) if s.state == "failed" => Step::Retry(format!(
-                    "failed:{}:{}", s.code.unwrap_or(72), s.detail.unwrap_or_default())),
-                Ok(s) => Step::Retry(format!("state {}", s.state)),
-                Err(e) => Step::Retry(e),
+    // With the owner's own release, after the local API opens, below.
+    let mut limits = None;
+    if env.owner_key_from_client.is_none() {
+        out.progress(
+            "releasing",
+            if env.model_key.is_some() {
+                "verdict VERIFIED, the owner's policy agrees; sending the model key, wrapped to \
+                 the key the TD's fresh quote names"
+                    .into()
+            } else {
+                "verdict VERIFIED; sending the session key over the attested channel".into()
             },
-        };
-        match step {
-            Step::Got(()) => break,
-            Step::Retry(e) => {
-                if let Some(rest) = e.strip_prefix("failed:") {
-                    let (code, detail) = rest.split_once(':').unwrap_or(("72", rest));
-                    return Ok(out
-                        .refused(
-                            code.parse().unwrap_or(72),
-                            format!("the TD failed to load: {detail}"),
-                            None,
-                        )
-                        .await);
-                }
-                tokio::time::sleep(env.poll_interval).await;
-            }
-            Step::Ignore => {}
+        )
+        .await?;
+        // An ignored command is not the key's acceptance: the key is sent to its
+        // own answer, once.
+        match through_control(&mut rx, send_key(&client, env)).await {
+            Step::Got(Ok(())) => {}
+            Step::Got(Err(r)) => return Ok(out.refused(r.code, r.reason, None).await),
             Step::Stop => return Ok(out.stopped().await),
             Step::Eof => return Err(EXIT_PROTOCOL),
+            Step::Ignore | Step::Retry(_) => unreachable!("through_control ends on neither"),
+        }
+        out.progress("loading", LOADING.into()).await?;
+        match follow_load(&mut rx, &client, env).await {
+            Load::Ready(l) => limits = Some(l),
+            Load::Failed(code, reason) => return Ok(out.refused(code, reason, None).await),
+            Load::Stop => return Ok(out.stopped().await),
+            Load::Eof => return Err(EXIT_PROTOCOL),
         }
     }
 
@@ -711,10 +723,8 @@ async fn session<W: AsyncWrite + Unpin>(
         machine_type: args.machine_type.clone(),
         expires_at_unix: args.expires_at_unix,
         started_at_unix,
-        context_tokens,
-        streaming,
-        prefill_chunk,
-        prefill_chunks: prefill_chunks.clone(),
+        limits: limits.map_or_else(std::sync::OnceLock::new, std::sync::OnceLock::from),
+        owner_key_from_client: env.owner_key_from_client.is_some(),
         e2e: sealed_path.then(|| {
             local_api::E2eCarrier::new(
                 http.clone(),
@@ -729,17 +739,49 @@ async fn session<W: AsyncWrite + Unpin>(
     };
     let (state, mut fatal) = LocalState::new(session, &bearer, env.clock.clone());
     drop(bearer);
-    let server = match local_api::start(state, &args.listen).await {
+    let server = match local_api::start(state.clone(), &args.listen).await {
         Ok(s) => s,
         Err(e) => return Ok(out.refused(EXIT_LOCAL_ENDPOINT, e, None).await),
     };
+    if env.owner_key_from_client.is_some() {
+        // The model owner's SDK sends the key through the local API, open
+        // from here; `serving` waits for the model it releases.
+        out.progress("releasing", AWAITING_OWNER_KEY.into()).await?;
+        let mut posts = state.owner_release();
+        let follow = follow_owner_release(&mut rx, &mut fatal, &mut posts, &state, env, out);
+        match follow.await? {
+            Load::Ready(l) => {
+                let _ = state.session.limits.set(l);
+                // Lost while it loaded: no `serving` for that session. A
+                // loss after the limits are set ends it after `serving`.
+                let lost = fatal.borrow_and_update().clone();
+                if let Some((code, reason)) = lost {
+                    server.stop().await;
+                    return Ok(out.refused(code, reason, None).await);
+                }
+            }
+            Load::Failed(code, reason) => {
+                server.stop().await;
+                return Ok(out.refused(code, reason, None).await);
+            }
+            Load::Stop => {
+                server.stop().await;
+                return Ok(out.stopped().await);
+            }
+            Load::Eof => {
+                server.stop().await;
+                return Err(EXIT_PROTOCOL);
+            }
+        }
+    }
+    let limits = state.session.limits();
     out.emit(json!({
         "event": "serving",
         "listen": server.listen.to_string(),
         "key_file": key_file,
-        "context_tokens": context_tokens,
-        "prefill_chunk": prefill_chunk,
-        "prefill_chunks": prefill_chunks,
+        "context_tokens": limits.context_tokens,
+        "prefill_chunk": limits.prefill_chunk,
+        "prefill_chunks": limits.prefill_chunks,
     }))
     .await?;
     enum End {
@@ -771,6 +813,214 @@ async fn session<W: AsyncWrite + Unpin>(
         End::Fatal(code, reason) => Ok(out.refused(code, reason, None).await),
     }
 }
+
+/// What following the TD's load came to.
+enum Load {
+    Ready(local_api::Limits),
+    Failed(i32, String),
+    Stop,
+    Eof,
+}
+
+/// A TD that says `failed`: its code (72 when it gives none) and detail.
+fn load_failed(s: remote_verify::ReadyStatus) -> Load {
+    Load::Failed(
+        s.code.unwrap_or(72),
+        format!("the TD failed to load: {}", s.detail.unwrap_or_default()),
+    )
+}
+
+/// The TD loading the model whose key it took: `/v2/ready` every
+/// `poll_interval`, within `load_timeout`, `stop` honoured.
+async fn follow_load(rx: &mut mpsc::Receiver<Cmd>, client: &TdClient, env: &Env) -> Load {
+    let load_started = tokio::time::Instant::now();
+    loop {
+        if load_started.elapsed() > env.load_timeout {
+            return Load::Failed(
+                72,
+                format!(
+                    "the TD did not become ready within {} s",
+                    env.load_timeout.as_secs()
+                ),
+            );
+        }
+        let step = tokio::select! {
+            cmd = rx.recv() => control(cmd),
+            r = client.ready() => match r {
+                Ok(s) if s.ready => return Load::Ready(local_api::Limits {
+                    context_tokens: s.context_tokens,
+                    streaming: s.streaming,
+                    prefill_chunk: s.prefill_chunk,
+                    prefill_chunks: s.prefill_chunks,
+                }),
+                Ok(s) if s.state == "failed" => return load_failed(s),
+                Ok(s) => Step::Retry(format!("state {}", s.state)),
+                Err(e) => Step::Retry(e),
+            },
+        };
+        match step {
+            Step::Retry(_) => tokio::time::sleep(env.poll_interval).await,
+            Step::Got(()) | Step::Ignore => {}
+            Step::Stop => return Load::Stop,
+            Step::Eof => return Load::Eof,
+        }
+    }
+}
+
+/// `--owner-key-from-client`, the local API open: the TD awaits the key
+/// the model owner's SDK posts through it (`posts`), with no deadline of
+/// the relay's own but the session's (the TD's own freshness rule ends a
+/// late release). `/v2/ready` every `poll_interval`, `stop` honoured; a TD
+/// that fails without taking a key, a session the local API ended
+/// (`fatal`: the TD lost on a carried exchange), a `/v2/ready` that fails
+/// for [`READY_FAILING_POLLS`] polls' time in a row, or the session
+/// expiring with no key taken ends it (the local API takes no new request
+/// from [`local_api::EXPIRY_GUARD_SECS`] before `expires_at_unix`: no
+/// release can come). Past that guard the relay closes admissions
+/// ([`LocalState::close_owner_release`], one lock with each admission),
+/// then waits for the posts admitted before the close only, each one
+/// bounded by the TD client's timeouts: a post admitted before the close
+/// is followed to its answer, one after it gets the 503 of the expiry, and
+/// once the relay has stopped the local API, a refused connection. The key
+/// taken by one of them: the load is followed; none: the end above. From
+/// the close on, that decision reads no clock: one stepped back neither
+/// reopens admissions nor keeps the relay past the posts counted.
+/// Once the TD took the key (a carried 202, or the TD loading with no post
+/// on its way back): `loading` and [`follow_load`], as after the relay's
+/// own release.
+async fn follow_owner_release<W: AsyncWrite + Unpin>(
+    rx: &mut mpsc::Receiver<Cmd>,
+    fatal: &mut tokio::sync::watch::Receiver<Option<(i32, String)>>,
+    posts: &mut tokio::sync::watch::Receiver<local_api::OwnerRelease>,
+    state: &LocalState,
+    env: &Env,
+    out: &mut Out<'_, W>,
+) -> Result<Load, i32> {
+    let client = &state.session.client;
+    let expires_at_unix = state.session.expires_at_unix;
+    let failing_for = env.poll_interval * READY_FAILING_POLLS;
+    let mut failing_since: Option<tokio::time::Instant> = None;
+    // The clock's reading when the relay closed admissions: from then on,
+    // the clock is not read again here, so a clock stepped back cannot
+    // keep the relay waiting once the posts counted ended.
+    let mut closed_at: Option<u64> = None;
+    loop {
+        // Past the guard: admissions close, and the posts admitted before
+        // are drained, each one's end a change of `posts` that brings the
+        // relay back here. Then the key taken, or the end.
+        if closed_at.is_none() {
+            let now = (env.clock)();
+            if now.saturating_add(local_api::EXPIRY_GUARD_SECS) >= expires_at_unix {
+                closed_at = Some(now);
+            }
+        }
+        if let Some(now) = closed_at {
+            let at = state.close_owner_release();
+            if at.taken {
+                break;
+            }
+            if at.in_flight == 0 {
+                return Ok(Load::Failed(
+                    local_api::LOST_BEFORE_READY,
+                    format!(
+                        "the session expired before the model owner's release: it expires at \
+                         {expires_at_unix} (unix), and the local API takes no request in its \
+                         last {} s (now {now})",
+                        local_api::EXPIRY_GUARD_SECS
+                    ),
+                ));
+            }
+            // Posts admitted before the close: drained below, none after.
+        }
+        let step = tokio::select! {
+            cmd = rx.recv() => control(cmd),
+            changed = fatal.changed() => {
+                if changed.is_err() {
+                    return Ok(Load::Eof);
+                }
+                match fatal.borrow_and_update().clone() {
+                    Some((code, reason)) => return Ok(Load::Failed(code, reason)),
+                    None => Step::Ignore,
+                }
+            }
+            changed = posts.changed() => {
+                if changed.is_err() {
+                    return Ok(Load::Eof);
+                }
+                if posts.borrow_and_update().taken {
+                    Step::Got(())
+                } else {
+                    Step::Ignore
+                }
+            }
+            r = client.ready() => {
+                if r.is_ok() {
+                    failing_since = None;
+                }
+                match r {
+                    // A post on its way back ends in a 202 or in `fatal`.
+                    Ok(s) if s.ready || s.state == "loading" => {
+                        let carried = *posts.borrow();
+                        if carried.in_flight > 0 && !carried.taken {
+                            Step::Retry("a post of the key is not answered yet".into())
+                        } else {
+                            Step::Got(())
+                        }
+                    }
+                    Ok(s) if s.state == "failed" => {
+                        // A load that failed after a 202 is reported after
+                        // `loading`; a post still on its way back may be one.
+                        let carried = *posts.borrow();
+                        if carried.taken {
+                            Step::Got(())
+                        } else if carried.in_flight > 0 {
+                            Step::Retry("a post of the key is not answered yet".into())
+                        } else {
+                            return Ok(load_failed(s));
+                        }
+                    }
+                    Ok(s) => Step::Retry(format!("state {}", s.state)),
+                    Err(e) => {
+                        let since = *failing_since.get_or_insert_with(tokio::time::Instant::now);
+                        if since.elapsed() >= failing_for {
+                            return Ok(Load::Failed(
+                                local_api::LOST_BEFORE_READY,
+                                format!(
+                                    "the TD's /v2/ready failed for {} s while it awaited the owner's key: {e}",
+                                    failing_for.as_secs()
+                                ),
+                            ));
+                        }
+                        Step::Retry(e)
+                    }
+                }
+            }
+        };
+        match step {
+            Step::Got(()) => break,
+            Step::Retry(_) => tokio::time::sleep(env.poll_interval).await,
+            Step::Ignore => {}
+            Step::Stop => return Ok(Load::Stop),
+            Step::Eof => return Ok(Load::Eof),
+        }
+    }
+    // The TD loading after a post the local API saw lost: that session
+    // ended.
+    let lost = fatal.borrow_and_update().clone();
+    if let Some((code, reason)) = lost {
+        return Ok(Load::Failed(code, reason));
+    }
+    out.progress("loading", LOADING.into()).await?;
+    Ok(follow_load(rx, client, env).await)
+}
+
+/// While the TD awaits the owner's key: `/v2/ready` failing in a row for
+/// this many polls' time (a minute at the relay's 3 s poll) ends the
+/// session. A failure is no answer, or any answer but a 2xx whose body
+/// reads as a ready status (`TdClient::ready`): a 500, a 503 `busy`, a
+/// body that does not parse. A TD that answers a state is followed until
+/// the session expires.
+const READY_FAILING_POLLS: u32 = 20;
 
 fn control_or_connect(cmd: Option<Cmd>) -> Result<(String, u64), Step<()>> {
     match cmd {

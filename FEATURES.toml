@@ -834,10 +834,10 @@ level = "local"
 order = 22
 since = "2026-10-22"
 version = "0.2.0-beta.7"
-title_en = "16 promises we never make, held by a test"
-sentence_en = "A test forbids 16 claims this project does not make, in the README, the docs, the pages and the messages."
-figure = "16 forbidden claims, 14 invariants"
-proof = "x0ne-infer/THREAT_MODEL.md (16 promises, 14 invariants); CHANGELOG 0.2.0-beta.7 (public_claims, 2026-10-22)"
+title_en = "17 promises we never make, held by a test"
+sentence_en = "A test forbids 17 claims this project does not make, in the README, the docs, the pages and the messages."
+figure = "17 forbidden claims, 15 invariants"
+proof = "x0ne-infer/THREAT_MODEL.md (17 promises, 15 invariants); CHANGELOG 0.2.0-beta.7 (public_claims, 2026-10-22)"
 limit = "The site's own pages are outside the test's reach."
 
 [[feature]]

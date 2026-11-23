@@ -40,6 +40,31 @@ pub fn hex_array<const N: usize>(s: &str) -> Result<[u8; N], String> {
     Ok(out)
 }
 
+/// Exactly `2 * N` lowercase hex characters, as x0ne-infer writes them (a
+/// session config's digests, the model key's wire). Moved from
+/// `cloud_config.rs` (2026-11-20), which re-exports it: x0ne-sdk reads the
+/// model key's wire with it (`model_key_wire.rs`).
+pub fn unhex<const N: usize>(s: &str) -> Result<[u8; N], String> {
+    if s.len() != N * 2 {
+        return Err(format!(
+            "expected {} hex characters, got {}",
+            N * 2,
+            s.len()
+        ));
+    }
+    if !s
+        .bytes()
+        .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
+    {
+        return Err("not lowercase hex".into());
+    }
+    let mut out = [0u8; N];
+    for (i, b) in out.iter_mut().enumerate() {
+        *b = u8::from_str_radix(&s[i * 2..i * 2 + 2], 16).map_err(|e| e.to_string())?;
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

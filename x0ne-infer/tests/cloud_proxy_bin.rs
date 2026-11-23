@@ -151,6 +151,124 @@ fn usage_errors_exit_2_before_anything_runs() {
     assert!(!dir.path().join("run").exists() && !dir.path().join("state").exists());
 }
 
+/// A model owner's release policy for `model`, in `dir`: images and
+/// hashes fake, valid in form.
+fn policy_file(dir: &std::path::Path, model: &str) -> std::path::PathBuf {
+    let path = dir.join(format!("policy-{}.json", model.replace(':', "-")));
+    let policy = serde_json::json!({
+        "schema": x0ne_infer::model_key::POLICY_SCHEMA,
+        "model": model,
+        "sealed_sha256": "33".repeat(32),
+        "weights_sha256": "44".repeat(32),
+        "images": [{"mrtd": "aa".repeat(48), "rtmr1": "bb".repeat(48), "rtmr2": "cc".repeat(48)}],
+        "tcb": ["UpToDate"],
+        "require_gpu": true,
+        "not_after_unix": now() + 7200,
+    });
+    std::fs::write(&path, serde_json::to_vec(&policy).unwrap()).unwrap();
+    path
+}
+
+/// `--owner-key-from-client`: the model owner's own SDK releases the key,
+/// so the relay holds none. Beside `--model-key` it is a usage error (2)
+/// before anything is read or written.
+#[test]
+fn the_flag_is_refused_with_model_key() {
+    let dir = tempfile::tempdir().unwrap();
+    let policy = policy_file(dir.path(), "qwen3:0.6b");
+    let mut args = valid_args("/nonexistent/reference.json", "127.0.0.1:0");
+    args.extend(
+        [
+            "--owner-key-from-client",
+            "--model-key",
+            "/nonexistent/model.key",
+            "--key-policy",
+            policy.to_str().unwrap(),
+        ]
+        .map(String::from),
+    );
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    let (code, out, err) = run(&args, Stdio::null(), dir.path());
+    assert_eq!(code, 2, "{err}");
+    assert!(
+        err.contains("--owner-key-from-client and --model-key exclude each other"),
+        "{err}"
+    );
+    assert!(out.is_empty(), "{out}");
+    assert!(!dir.path().join("run").exists() && !dir.path().join("state").exists());
+}
+
+/// `--owner-key-from-client` needs the owner's policy (`--key-policy`),
+/// which names the sealed weights the config asks the TD for: without it, a
+/// usage error (2) before anything runs. A file that is no policy, or a
+/// policy for another model, is the relay's 102 before its config: nothing
+/// would be created. With the policy, the config names the sealed weights.
+/// The mode's fixed `--listen` port: nothing binds it here.
+#[cfg(debug_assertions)]
+#[test]
+fn the_flag_needs_a_sealed_config() {
+    let dir = tempfile::tempdir().unwrap();
+    let reference = reference_file(dir.path());
+    let with = |extra: &[&str]| {
+        let mut args = valid_args(reference.to_str().unwrap(), "127.0.0.1:8478");
+        args.extend(extra.iter().map(|s| s.to_string()));
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        run(&args, Stdio::null(), dir.path())
+    };
+    let (code, out, err) = with(&["--owner-key-from-client"]);
+    assert_eq!(code, 2, "{err}");
+    assert!(
+        err.contains("--owner-key-from-client needs --key-policy"),
+        "{err}"
+    );
+    assert!(out.is_empty(), "{out}");
+
+    let not_a_policy = dir.path().join("not-a-policy.json");
+    std::fs::write(&not_a_policy, b"{}").unwrap();
+    let other = policy_file(dir.path(), "qwen3:1.7b");
+    for (file, says) in [
+        (&not_a_policy, "key policy: "),
+        (
+            &other,
+            "the model key policy is for base model \"qwen3:1.7b\"",
+        ),
+    ] {
+        let (code, out, err) = with(&[
+            "--owner-key-from-client",
+            "--key-policy",
+            file.to_str().unwrap(),
+        ]);
+        assert_eq!(code, 102, "{err}\n{out}");
+        let event: serde_json::Value = serde_json::from_str(out.lines().next().unwrap()).unwrap();
+        assert_eq!(event["event"], "refused", "{event}");
+        assert_eq!(event["code"], 102, "{event}");
+        assert!(event["reason"].as_str().unwrap().contains(says), "{event}");
+        assert!(!out.contains("\"config\""), "no config is announced: {out}");
+    }
+
+    let policy = policy_file(dir.path(), "qwen3:0.6b");
+    let (code, out, err) = with(&[
+        "--owner-key-from-client",
+        "--key-policy",
+        policy.to_str().unwrap(),
+    ]);
+    assert_eq!(code, 2, "stdin closed after the config: {err}");
+    let config: serde_json::Value = serde_json::from_str(out.lines().next().unwrap()).unwrap();
+    assert_eq!(config["event"], "config", "{config}");
+    let bytes = {
+        use base64::Engine as _;
+        base64::engine::general_purpose::STANDARD
+            .decode(config["config_b64"].as_str().unwrap())
+            .unwrap()
+    };
+    let loaded = x0ne_infer::cloud_config::parse(&bytes).expect("a valid config");
+    let sealed = loaded
+        .config
+        .sealed
+        .expect("the config names sealed weights");
+    assert_eq!(sealed.sealed_sha256, "33".repeat(32));
+}
+
 /// `--attest cpu` is refused by name before anything runs: the TD serves only
 /// on its attested GPU, so the relay never asks for a CPU-only proof.
 #[test]
@@ -651,7 +769,11 @@ fn a_reference_not_signed_by_the_pinned_key_is_refused_with_99() {
 
 /// SECURITY: `cargo test --release` and the release `cloud_probe` carry
 /// `test-archive-key` too (self dev-dependency). Without debug assertions
-/// the relay pins `RELEASE`: a reference signed by the TEST key gets 99.
+/// the relay pins `RELEASE`: a reference signed by the TEST key is refused,
+/// with 99 before the signing ceremony and once both pins are in, and with
+/// 100 between the two, when the archive key is pinned and the log not yet:
+/// the relay asks for both pins before it reads a signature. A release
+/// build that pinned the TEST key would pin the TEST log too and admit it.
 #[cfg(not(debug_assertions))]
 #[test]
 fn a_release_build_never_pins_the_test_key() {
@@ -660,16 +782,22 @@ fn a_release_build_never_pins_the_test_key() {
     let args = valid_args(reference.to_str().unwrap(), "127.0.0.1:0");
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     let (code, out, _) = run(&args, Stdio::null(), dir.path());
-    assert_eq!(code, 99, "{out}");
+    let (want_code, want) = match (
+        x0ne_infer::archive_key::RELEASE.is_some(),
+        x0ne_infer::transparency::RELEASE.is_some(),
+    ) {
+        (false, _) => (99, "built before the signing ceremony"),
+        (true, false) => (100, "this build pins no transparency log"),
+        (true, true) => (99, "not signed by the x0ne archive key"),
+    };
+    assert_eq!(code, want_code, "{out}");
     let mut lines = out.lines();
     let event: serde_json::Value = serde_json::from_str(lines.next().unwrap()).unwrap();
     assert_eq!(event["event"], "refused", "{event}");
+    assert_eq!(event["code"], want_code, "{event}");
     let reason = event["reason"].as_str().unwrap();
-    let want = match x0ne_infer::archive_key::RELEASE {
-        None => "built before the signing ceremony",
-        Some(_) => "not signed by the x0ne archive key",
-    };
     assert!(reason.contains(want), "{reason}");
+    assert!(!reason.contains("TEST"), "{reason}");
     assert!(lines.next().is_none(), "no config is announced: {out}");
     assert!(!dir.path().join("run").exists(), "nothing written");
 }

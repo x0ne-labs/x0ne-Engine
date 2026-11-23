@@ -676,6 +676,14 @@ fn capped<'a>(
 /// `field` decoded from base64, refused unread when its length could hold
 /// more than `cap` bytes.
 fn b64_capped(field: &str, text: &str, cap: usize) -> Result<Vec<u8>, String> {
+    b64_within(field, text, cap)?;
+    b64(text).map_err(|e| format!("{field}: {e}"))
+}
+
+/// `Ok` when the base64 `text` of `field` can hold at most `cap` bytes, by
+/// its length alone: nothing is decoded ([`crate::model_key`] checks a
+/// recipient quote with it before the shared code decodes it).
+pub(crate) fn b64_within(field: &str, text: &str, cap: usize) -> Result<(), String> {
     let most = cap.div_ceil(3).saturating_mul(4);
     if text.len() > most {
         return Err(format!(
@@ -683,14 +691,16 @@ fn b64_capped(field: &str, text: &str, cap: usize) -> Result<Vec<u8>, String> {
             text.len()
         ));
     }
-    b64(text).map_err(|e| format!("{field}: {e}"))
+    Ok(())
 }
 
 /// Why a key was refused: the step, what it found, and the relay's exit
 /// code for the same refusal (`bin/proxy.rs`): 65 evidence, 75 GPU, 76
 /// Intel's TCB, 88 schema, key, binding or session, 89 an unusable reference or a Google
 /// root other than the reference's, 99 signature, 100 log, 104 a reference
-/// that reports RTMR0 instead of pinning it.
+/// that reports RTMR0 instead of pinning it. The model key's release
+/// ([`crate::model_key`]): `recipient` 88 (65 for its quote), `policy` and
+/// `grant` 102, the model owner's policy, `wrap` 70.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Refusal {
     pub step: &'static str,
@@ -738,6 +748,10 @@ fn revocation(e: tcb::TcbRejected) -> Refusal {
 pub struct VerifiedKey {
     key_config: KeyConfig,
     session_pubkey: [u8; 32],
+    /// What the model key's release reads ([`crate::model_key`]): set by
+    /// [`verify_key`] alone, apart from the public fields below, which a
+    /// caller may edit.
+    attested: Attested,
     pub tcb_platform: String,
     pub tcb_qe: String,
     /// The TCB verdict as the relay discloses it to its caller and in every
@@ -789,6 +803,62 @@ impl VerifiedKey {
     pub fn session_pubkey(&self) -> &[u8; 32] {
         &self.session_pubkey
     }
+
+    /// The TD as its recipient quote must show it again: platform, quote up
+    /// to `report_data`, and the session the key document's quote bound.
+    pub(crate) fn accepted(&self) -> crate::model_key_wire::Accepted<'_> {
+        crate::model_key_wire::Accepted {
+            pck_sha256_hex: &self.attested.pck_sha256_hex,
+            quote_prefix: &self.attested.quote_prefix,
+            session_pubkey: self.session_pubkey,
+            tls_spki_sha256: self.attested.tls_spki_sha256,
+            config_sha256: self.attested.config_sha256,
+        }
+    }
+
+    /// What [`verify_key`] established, as the model owner's policy reads it
+    /// (x0ne-infer's `Observed::from_verified`).
+    pub(crate) fn observed(&self) -> crate::model_key_wire::Observed {
+        let a = &self.attested;
+        crate::model_key_wire::Observed {
+            mrtd: a.mrtd,
+            rtmr0: a.rtmr[0],
+            rtmr0_pinned: a.rtmr0_pinned,
+            rtmr1: a.rtmr[1],
+            rtmr2: a.rtmr[2],
+            tcb_platform: a.tcb_platform.clone(),
+            gpu_count: a.gpu_count,
+            model: a.model.clone(),
+            sealed_sha256: a.sealed_sha256.clone(),
+        }
+    }
+}
+
+/// What [`verify_key`] attested about the TD, as the model key's release
+/// reads it: the quote's registers and its bytes up to `report_data`, the
+/// PCK, the verdicts, and the session config and boot binding the quote
+/// bound.
+#[derive(Debug, Clone)]
+struct Attested {
+    quote_prefix: Vec<u8>,
+    pck_sha256_hex: String,
+    mrtd: [u8; 48],
+    rtmr: [[u8; 48]; 4],
+    rtmr0_pinned: bool,
+    tcb_platform: String,
+    gpu_count: usize,
+    tls_spki_sha256: [u8; 32],
+    config_sha256: [u8; 32],
+    model: String,
+    sealed_sha256: Option<String>,
+}
+
+/// What [`checked_quote`] read in the quote beside its verdict, for [`Attested`].
+struct QuoteFacts {
+    prefix: Vec<u8>,
+    mrtd: [u8; 48],
+    rtmr: [[u8; 48]; 4],
+    rtmr0_pinned: bool,
 }
 
 fn hex(b: &[u8]) -> String {
@@ -850,7 +920,7 @@ pub fn verify_key(
         }
     };
     let ccel = b64_capped("ccel_b64", &doc.ccel_b64, MAX_LOG_BYTES);
-    let checked = checked_quote(
+    let (checked, facts) = checked_quote(
         &quote,
         ccel.as_deref(),
         &expected,
@@ -880,9 +950,26 @@ pub fn verify_key(
             nras_revocation.join(", ")
         ));
     }
+    let attested = Attested {
+        quote_prefix: facts.prefix,
+        pck_sha256_hex: checked.pck_sha256_hex.clone(),
+        mrtd: facts.mrtd,
+        rtmr: facts.rtmr,
+        rtmr0_pinned: facts.rtmr0_pinned,
+        tcb_platform: checked.tcb_platform.clone(),
+        gpu_count: gpu_ueids.len(),
+        tls_spki_sha256: boot.tls_spki_sha256,
+        config_sha256: boot.config_sha256,
+        model: session_config.model.clone(),
+        sealed_sha256: session_config
+            .sealed
+            .as_ref()
+            .map(|s| s.sealed_sha256.clone()),
+    };
     Ok(VerifiedKey {
         key_config,
         session_pubkey,
+        attested,
         tcb_platform: checked.tcb_platform,
         tcb_qe: checked.tcb_qe,
         tcb: checked.tcb,
@@ -1209,6 +1296,7 @@ pub fn verify_quote(
         policy,
         now,
     )
+    .map(|(verified, _)| verified)
 }
 
 fn checked_quote(
@@ -1219,7 +1307,7 @@ fn checked_quote(
     collateral: &Collateral,
     policy: &Policy,
     now: u64,
-) -> Result<VerifiedQuote, Refusal> {
+) -> Result<(VerifiedQuote, QuoteFacts), Refusal> {
     if quote.len() > MAX_COLLATERAL_BYTES {
         return Err(refuse(
             "quote",
@@ -1234,6 +1322,12 @@ fn checked_quote(
 
     let claims = x0ne_confidential::tdx_quote::parse(quote)
         .map_err(|e| refuse("quote", format!("{e:?}")))?;
+    // The header and the TD report up to `report_data`: the TD and its TCB,
+    // which a recipient quote must repeat byte for byte (`model_key.rs`).
+    let prefix = quote
+        .get(..crate::model_key_wire::TDX_QUOTE_REPORT_DATA_AT)
+        .ok_or_else(|| refuse("quote", "TDX quote too short"))?
+        .to_vec();
 
     // The relay's policy (2026-10-28): its mode, TCB evaluation 22 on
     // `early`, 20 on `standard`, collateral at most a day old. The caller may
@@ -1348,8 +1442,14 @@ fn checked_quote(
         ));
     }
     debug_assert!(image.rtmr0_pinned);
+    let facts = QuoteFacts {
+        prefix,
+        mrtd: claims.mr_td,
+        rtmr: claims.rtmr,
+        rtmr0_pinned: image.rtmr0_pinned,
+    };
 
-    Ok(VerifiedQuote {
+    let verified = VerifiedQuote {
         tcb_platform: platform.as_str().to_string(),
         tcb_qe: qe.as_str().to_string(),
         tcb: disclosure,
@@ -1362,7 +1462,8 @@ fn checked_quote(
             policy.reference.reference.image.name, policy.reference.reference.image.version
         ),
         warnings: image.warnings,
-    })
+    };
+    Ok((verified, facts))
 }
 
 /// One of Intel's two answers, its four fields under the cap: `None` when

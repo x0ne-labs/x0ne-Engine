@@ -321,6 +321,17 @@ no network once the modules were fetched), one with the `go.mod` before the
 move and one after, each gave the twelve files kept here byte for byte but
 for the witness cosignature line of `checkpoint-301`, `tlog/checkpoint` and
 `reference-300.json.tlog-proof`.
+On 2026-11-22 its `go.mod` moved to the latest minor and patch versions of
+its modules (`go get -u ./...`, then `go mod tidy`): golang.org/x/mod
+v0.43.0, and filippo.io/mldsa v1.0.0, indirect through formats, in place of
+a pseudo-version of 2026-02-15, both more than 7 days old; formats, merkle
+and x/crypto were already the latest. govulncheck found nothing. The files
+were not made again. Two runs that day with the same image and no network,
+one with the `go.mod` before the move and one after, gave the twelve files
+byte for byte but for the same three lines, each a witness cosignature
+(cosignature/v1) that verifies under the witness key of `vkeys` over the
+same checkpoint, at the time of the run; the runs of 2026-11-23 gave the
+same.
 
 ```sh
 cd x0ne-infer/tests/tlog/go-src
@@ -370,6 +381,20 @@ GO-2026-6355), and two against x/mod v0.33.0, in `sumdb` and `sumdb/tlog`
 `sumdb/note` of x/mod. Nothing else moved in `go.mod`. Runs with the same
 image and no network, before and after each move, gave the same result: the
 three cosignature lines differ, no other byte.
+On 2026-11-23 its `go.mod` moved to the latest minor and patch versions of
+its modules that are at least 7 days old, the rule of
+`.github/dependabot.yml` (`go get -u ./...`, the younger ones back, then
+`go mod tidy`): golang.org/x/mod v0.43.0, golang.org/x/sync v0.25.0,
+golang.org/x/exp of 2026-11-13 and k8s.io/klog/v2 v2.140.0.
+github.com/transparency-dev/formats stays at the version Tessera pins, the
+combination Tessera is tested with, and go.opentelemetry.io/auto/sdk at
+v1.2.1 (v1.2.2 was two days old). Tessera, otel and x/crypto were already
+the latest. govulncheck found nothing. The files were not made again. Two
+runs that day with the same image and no network, one with the `go.mod`
+before the move and one after, gave the same result: the three
+cosignature lines differ, each a cosignature/v1 that verifies under the
+witness key of `vkeys` over the same checkpoint, at the time of the run;
+no other byte.
 
 ```sh
 cd x0ne-infer/tests/tlog/tessera-src

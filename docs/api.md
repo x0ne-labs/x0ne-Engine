@@ -17,7 +17,9 @@ or up to 4, each at most 256 bytes: the answer ends before the first one met,
 `finish_reason: "stop"`), `response_format` (`text` or `json_schema`, below)
 and `x0ne` (`conversation` and `end_conversation`,
 [below](#x0neconversation-a-conversations-keys-and-values-kept-between-turns);
-x0ne Core, the engine served, refuses `conversation` with a 400). Greedy decoding
+x0ne Core, the engine served, refuses `conversation` with a 400; `reference`,
+64 lowercase hex digits the receipt signs as `reference_hex`, since
+2026-11-18, which ties a receipt to a usage record, `docs/sdk-e2e.md`). Greedy decoding
 draws nothing, so without a `temperature` above 0 a `top_p` below 1 or any
 `seed` gets a 400 that names it. `n` is accepted only at `1`. `stream: true`
 answers OpenAI's `chat.completion.chunk` events, the receipt on the final

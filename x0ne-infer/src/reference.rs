@@ -42,13 +42,16 @@ pub const RTMR0_GCE_ENDORSED: &str = "gce-endorsed";
 pub const FIRMWARE_CFV_SLOT: &str = "firmware:cfv";
 /// The schema before the RTMR1 GPT pin: refused with what to use instead.
 pub const SCHEMA_V1: &str = "x0ne-engine/reference/v1";
-/// The oldest image a reference may name. Raise it when an image is retired
-/// for a flaw: every build carrying the new floor then refuses a reference
-/// for the old image, signed or not, so it cannot be handed back to the
-/// relay. 0.1: nothing is retired yet; the images measured on GCE are 0.2
-/// (2026-10-17) and 0.2.3 (2026-10-18), 0.1.0 is the name the test fixtures
-/// carry.
-pub const MIN_IMAGE_VERSION: &str = "0.1";
+/// The oldest image a reference signed by the release archive key may name.
+/// Raise it when an image is retired: every build carrying the new floor then
+/// refuses a reference for the old image, however it is signed and logged, so
+/// it cannot be handed back to the relay or to x0ne-sdk. 0.2.10 since
+/// 2026-11-19: every image before it is retired, 0.2.4 to 0.2.9 among them.
+/// The loaders hold a reference to the floor of the key that signed it
+/// (`require_not_retired`, `archive_key::Anchor::min_image_version`): the
+/// TEST key, pinned by test builds alone, keeps the floor of the test
+/// fixtures. [`parse`] reads the format and judges no version.
+pub const MIN_IMAGE_VERSION: &str = "0.2.10";
 pub const DEFAULT_DIR: &str = "/usr/share/x0ne-engine/reference";
 pub const MAX_BYTES: u64 = 1024 * 1024;
 /// The relay's exit when the reference is not signed by the pinned archive
@@ -282,6 +285,24 @@ fn require_rtmr0_pinned(reference: &Reference) -> Result<(), LoadError> {
     )))
 }
 
+/// A retired image is refused by both loaders ([`load`], [`admit_offline`])
+/// and by the SEV-SNP one, once its reference is signed, logged and parsed:
+/// `version` is below `floor`, the oldest image the key that signed the
+/// reference admits (`archive_key::Anchor::min_image_version`). A reference
+/// signed before an image was retired cannot be handed back to a build made
+/// after (Trail of Bits, Meta Private Processing 2025, finding 21).
+pub(crate) fn require_not_retired(version: &str, floor: &str) -> Result<(), String> {
+    let oldest =
+        dotted_version(floor).ok_or_else(|| format!("floor {floor:?}: not a dotted version"))?;
+    match dotted_version(version) {
+        Some(v) if v >= oldest => Ok(()),
+        Some(_) => Err(format!(
+            "image.version {version:?}: below {floor}, the oldest image this build accepts"
+        )),
+        None => Err(format!("image.version {version:?}: not a dotted version")),
+    }
+}
+
 /// `<reference>.sig`: the detached signature, next to the file.
 pub fn signature_path(path: &Path) -> PathBuf {
     let mut p = path.as_os_str().to_owned();
@@ -348,22 +369,11 @@ impl Reference {
                 self.provider, self.tee
             ));
         }
-        let floor =
-            dotted_version(MIN_IMAGE_VERSION).expect("MIN_IMAGE_VERSION is digits and dots");
-        match dotted_version(&self.image.version) {
-            Some(v) if v >= floor => {}
-            Some(_) => {
-                return Err(format!(
-                    "image.version {:?}: below {MIN_IMAGE_VERSION}, the oldest image this build accepts",
-                    self.image.version
-                ))
-            }
-            None => {
-                return Err(format!(
-                    "image.version {:?}: not a dotted version",
-                    self.image.version
-                ))
-            }
+        if dotted_version(&self.image.version).is_none() {
+            return Err(format!(
+                "image.version {:?}: not a dotted version",
+                self.image.version
+            ));
         }
         let policies = [
             ("mrtd", self.mrtd.policy.as_str(), "gce-launch-endorsement"),
@@ -448,6 +458,8 @@ pub(crate) fn from_signed(
 ) -> Result<Loaded, LoadError> {
     let reference =
         parse(&s.bytes).map_err(|e| LoadError::Unusable(format!("{}: {e}", path.display())))?;
+    require_not_retired(&reference.image.version, s.min_image_version)
+        .map_err(|e| LoadError::Unusable(format!("{}: {e}", path.display())))?;
     require_rtmr0_pinned(&reference)
         .map_err(|e| LoadError::Rtmr0Unpinned(format!("{}: {e}", path.display())))?;
     Ok(Loaded {
@@ -467,6 +479,8 @@ pub(crate) fn from_signed(
 pub(crate) struct SignedBytes {
     pub(crate) bytes: Vec<u8>,
     pub(crate) sha256_hex: String,
+    /// The floor of the key that signed them (`Anchor::min_image_version`).
+    pub(crate) min_image_version: &'static str,
     pub(crate) signed_by: crate::openpgp::Signer,
     pub(crate) logged: crate::transparency::Logged,
 }
@@ -498,6 +512,7 @@ pub(crate) fn load_signed(
         bytes,
         signed_by,
         logged,
+        min_image_version: key.min_image_version(),
     })
 }
 
@@ -571,6 +586,8 @@ pub fn admit_offline(
         crate::transparency::check_offline(bytes, proof, policy, now_unix)
     })?;
     let reference = parse(bytes).map_err(LoadError::Unusable)?;
+    require_not_retired(&reference.image.version, key.min_image_version())
+        .map_err(LoadError::Unusable)?;
     require_rtmr0_pinned(&reference)?;
     use sha2::Digest as _;
     Ok(Admitted {
@@ -1090,35 +1107,64 @@ pub(crate) mod tests {
     use super::*;
     use crate::ccel::{utf16le_nul, EV_EFI_BOOT_SERVICES_APPLICATION, EV_IPL, EV_SEPARATOR};
 
-    /// SECURITY: a reference for an image older than the floor this build
-    /// carries is refused, signature or not: an image retired for a flaw
-    /// cannot be handed back to a newer relay (Trail of Bits, Meta Private
-    /// Processing 2025, finding 21). A version that is not one is refused too.
+    /// `parse` reads the format: a version that is not digits and dots is
+    /// refused, and no floor is judged there. The loaders judge it, with the
+    /// floor of the key that signed the reference (below).
     #[test]
-    fn a_reference_for_an_image_below_the_version_floor_is_refused() {
-        for old in ["0.0.1", "0.0.9", "0.0"] {
+    fn parse_refuses_a_version_that_is_not_one_and_judges_no_floor() {
+        for not_one in ["latest", "", "0..2", "0.2.", ".2", "0.2.10-rc1", "v0.2.10"] {
             let mut r = reference(&"0".repeat(64), MACHINE);
-            r.image.version = old.into();
+            r.image.version = not_one.into();
             let err = parse(&serde_json::to_vec(&r).unwrap()).unwrap_err();
-            assert!(
-                err.contains("image.version") && err.contains(old),
-                "{old}: {err}"
-            );
+            assert!(err.contains("image.version"), "{not_one:?}: {err}");
         }
-        let mut r = reference(&"0".repeat(64), MACHINE);
-        r.image.version = "latest".into();
-        let err = parse(&serde_json::to_vec(&r).unwrap()).unwrap_err();
-        assert!(err.contains("image.version"), "{err}");
-    }
-
-    /// The control: the images shipped so far, and newer ones, pass.
-    #[test]
-    fn the_shipped_image_versions_pass_the_floor() {
-        for v in [MIN_IMAGE_VERSION, "0.1.0", "0.2", "0.2.3", "0.3", "1.0.0"] {
+        for v in [
+            "0.0.1",
+            "0.1.0",
+            "0.2",
+            "0.2.3",
+            "0.2.9",
+            MIN_IMAGE_VERSION,
+            "0.3",
+            "1.0.0",
+        ] {
             let mut r = reference(&"0".repeat(64), MACHINE);
             r.image.version = v.into();
             parse(&serde_json::to_vec(&r).unwrap()).unwrap_or_else(|e| panic!("{v}: {e}"));
         }
+    }
+
+    /// Every image before 0.2.10: the 0.1.0 of the test fixtures and the
+    /// images measured on GCE with a TEST-key reference among them.
+    const RETIRED: [&str; 14] = [
+        "0.0.1", "0.1", "0.1.0", "0.2", "0.2.0", "0.2.3", "0.2.4", "0.2.5", "0.2.6", "0.2.7",
+        "0.2.8", "0.2.9", "0.2.9.9", "0.2.09",
+    ];
+    /// 0.2.10 and what comes after it. The parts compare as numbers: as
+    /// text, "0.2.10" would sort below "0.2.9".
+    const NOT_RETIRED: [&str; 8] = [
+        "0.2.10", "0.2.10.0", "0.2.11", "0.2.100", "0.3", "0.10", "1.0.0", "00.2.10",
+    ];
+
+    /// SECURITY: the floor a release build carries is 0.2.10 (2026-11-19).
+    /// A failure means a build made after an image was retired would take
+    /// its reference again, or would refuse the image that replaced it.
+    #[test]
+    fn the_floor_of_the_release_key_retires_every_image_before_0_2_10() {
+        assert_eq!(MIN_IMAGE_VERSION, "0.2.10");
+        for old in RETIRED {
+            let err = require_not_retired(old, MIN_IMAGE_VERSION).unwrap_err();
+            assert_eq!(
+                err,
+                format!("image.version {old:?}: below 0.2.10, the oldest image this build accepts")
+            );
+        }
+        for v in NOT_RETIRED {
+            require_not_retired(v, MIN_IMAGE_VERSION).unwrap_or_else(|e| panic!("{v}: {e}"));
+        }
+        // Neither a version nor a floor that is not one passes.
+        assert!(require_not_retired("latest", MIN_IMAGE_VERSION).is_err());
+        assert!(require_not_retired("0.2.10", "latest").is_err());
     }
 
     pub(crate) const UKI: [u8; 48] = [0xaa; 48];
@@ -1646,6 +1692,99 @@ pub(crate) mod tests {
         let p = dir.join("x0ne-cvm-0.1.0.json");
         std::fs::write(&p, serde_json::to_vec(r).unwrap()).unwrap();
         p
+    }
+
+    /// The TEST key held to the floor a release build carries: the path a
+    /// release relay takes with a reference, short of the key that signs it.
+    fn release_floor_anchor() -> crate::archive_key::Anchor {
+        crate::archive_key::Anchor::with_release_floor(crate::openpgp::Cert::parse(
+            &crate::archive_key::test_key::keyring(),
+        ))
+    }
+
+    /// The test reference naming image `version`, signed and logged, with
+    /// its signature and its proof for the offline admission.
+    fn signed_as(dir: &Path, version: &str) -> (PathBuf, Vec<u8>, Vec<u8>, String) {
+        let mut r = endorsed_reference(&"0".repeat(64), MACHINE, rtmr0_pins());
+        r.image.version = version.into();
+        let p = written_as(dir, &r);
+        sign_file(&p);
+        let bytes = std::fs::read(&p).unwrap();
+        let sig = std::fs::read(signature_path(&p)).unwrap();
+        let proof = crate::transparency::test_log::proof_of_one(&bytes, NOW);
+        (p, bytes, sig, proof)
+    }
+
+    /// SECURITY: a reference for a retired image, validly signed, shown in
+    /// the log and well formed, is refused by both loaders under the floor a
+    /// release build carries: unusable (89), and the refusal names the
+    /// version and the floor. The same files load under the floor of the
+    /// TEST key: the floor refused them, nothing else. A failure means an
+    /// image retired for a flaw can be handed back to a relay or to x0ne-sdk
+    /// built after its retirement (Trail of Bits, Meta Private Processing
+    /// 2025, finding 21).
+    #[test]
+    fn a_signed_and_logged_reference_for_a_retired_image_is_refused_by_both_loaders() {
+        for old in [
+            "0.1.0", "0.2", "0.2.3", "0.2.4", "0.2.5", "0.2.6", "0.2.7", "0.2.8", "0.2.9",
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let (p, bytes, sig, proof) = signed_as(dir.path(), old);
+            let below =
+                format!("image.version {old:?}: below 0.2.10, the oldest image this build accepts");
+            let release = release_floor_anchor();
+            let err = load(&p, true, &release, NOW).map(|_| ()).unwrap_err();
+            assert!(matches!(err, LoadError::Unusable(_)), "{old}: {err}");
+            assert_eq!(err.exit_code(), EXIT_UNUSABLE, "{old}: {err}");
+            assert!(err.to_string().ends_with(&below), "{old}: {err}");
+            let err = admit_offline(&bytes, &sig, &proof, &release, &test_log(), NOW)
+                .map(|_| ())
+                .unwrap_err();
+            assert_eq!(err.exit_code(), EXIT_UNUSABLE, "{old}: {err}");
+            assert_eq!(err.to_string(), below, "{old}");
+            // The control: the floor alone refused them.
+            load(&p, true, &test_anchor(), NOW).unwrap_or_else(|e| panic!("{old}: {e}"));
+            admit_offline(&bytes, &sig, &proof, &test_anchor(), &test_log(), NOW)
+                .unwrap_or_else(|e| panic!("{old}: {e}"));
+        }
+    }
+
+    /// The control: 0.2.10 and later images pass the floor of a release
+    /// build, in both loaders. The floor refuses no more than it says.
+    #[test]
+    fn a_reference_for_0_2_10_or_later_passes_the_floor_of_a_release_build() {
+        for v in ["0.2.10", "0.2.11", "0.3", "1.0.0"] {
+            let dir = tempfile::tempdir().unwrap();
+            let (p, bytes, sig, proof) = signed_as(dir.path(), v);
+            let release = release_floor_anchor();
+            let loaded = load(&p, true, &release, NOW).unwrap_or_else(|e| panic!("{v}: {e}"));
+            assert_eq!(loaded.reference.image.version, v);
+            let admitted = admit_offline(&bytes, &sig, &proof, &release, &test_log(), NOW)
+                .unwrap_or_else(|e| panic!("{v}: {e}"));
+            assert_eq!(admitted.reference.image.version, v);
+        }
+    }
+
+    /// The TEST key has a floor too, 0.1, the one every build carried before
+    /// 2026-11-19: an image below it is refused under it.
+    #[test]
+    fn the_test_key_refuses_an_image_below_the_floor_of_the_fixtures() {
+        assert_eq!(test_anchor().min_image_version(), "0.1");
+        for old in ["0.0.1", "0.0.9", "0.0"] {
+            let dir = tempfile::tempdir().unwrap();
+            let (p, bytes, sig, proof) = signed_as(dir.path(), old);
+            let err = load(&p, true, &test_anchor(), NOW).map(|_| ()).unwrap_err();
+            assert_eq!(err.exit_code(), EXIT_UNUSABLE, "{old}: {err}");
+            let text = err.to_string();
+            assert!(
+                text.contains("image.version") && text.contains(old),
+                "{old}: {text}"
+            );
+            let err = admit_offline(&bytes, &sig, &proof, &test_anchor(), &test_log(), NOW)
+                .map(|_| ())
+                .unwrap_err();
+            assert_eq!(err.exit_code(), EXIT_UNUSABLE, "{old}: {err}");
+        }
     }
 
     #[test]

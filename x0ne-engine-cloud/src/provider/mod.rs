@@ -43,6 +43,8 @@ pub struct SessionRequest {
     pub project: String,
     /// None: the provider picks the first zone with quota.
     pub zone: Option<String>,
+    /// Zones the provider must not pick: out of capacity earlier in this run.
+    pub skip_zones: Vec<String>,
     pub machine_type: String,
     pub model: String,
     pub max_run_secs: u64,

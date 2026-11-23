@@ -250,6 +250,11 @@ confidential VM and ships in no release asset. Installing the client
 changes nothing in [Status](#status): x0ne Engine is not end-to-end
 confidential yet.
 
+It needs curl, and `ssh-keygen` from OpenSSH 8.1 or later (Debian, Ubuntu:
+`apt-get install curl openssh-client`; Fedora: `dnf install openssh`). The
+slim Debian 13 and Ubuntu 24.04 images have neither, Fedora 43's has no
+`ssh-keygen` (measured on 2026-11-19).
+
 ```sh
 curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/x0ne-labs/x0ne-Engine/main/install.sh | sh
 ```
@@ -286,8 +291,15 @@ Fedora 43 and Alpine 3 containers. What the script does, and nothing else:
 - copies the three binaries to `~/.local/bin` (`X0NE_ENGINE_INSTALL_DIR` to
   change it). No `sudo`; no shell file is edited.
 
-`sh install.sh --uninstall` removes the three binaries and keeps the model
-cache. A pipe into `sh` runs whatever the server sends: to read the script
+To uninstall, the same pipe with `--uninstall` removes the three binaries
+and keeps the model cache (`sh install.sh --uninstall` if you downloaded the
+script):
+
+```sh
+curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/x0ne-labs/x0ne-Engine/main/install.sh | sh -s -- --uninstall
+```
+
+A pipe into `sh` runs whatever the server sends: to read the script
 first, download it with `curl -fsSLO`, read it, then run `sh install.sh`.
 
 ### Debian and Ubuntu package
@@ -359,24 +371,43 @@ verify.
 )
 ```
 
-With gh 2.56 or later, the build provenance too, in that directory: the
-release workflow attests every file `SHA256SUMS` lists.
+With gh 2.56 or later, logged in (`gh auth login`), the build provenance
+too, in that directory: the release workflow attests every file
+`SHA256SUMS` lists.
 
 ```sh
 gh attestation verify x0ne-engine-x86_64-unknown-linux-gnu.tar.gz --repo x0ne-labs/x0ne-Engine \
   --signer-workflow x0ne-labs/x0ne-Engine/.github/workflows/release.yml
 ```
 
+Without a GitHub account, gh stops there (exit 4, "gh auth login"). Fetch
+the attestation from GitHub's public API first, which needs no token, then
+hand it to gh with `--bundle`. It needs curl and jq; the API answers 60
+requests an hour to an address without a token.
+
+```sh
+d=$(sha256sum x0ne-engine-x86_64-unknown-linux-gnu.tar.gz | cut -d' ' -f1)
+curl --proto '=https' --tlsv1.2 -fsSL "https://api.github.com/repos/x0ne-labs/x0ne-Engine/attestations/sha256:$d" \
+  | jq -c '.attestations[].bundle' > bundle.jsonl
+gh attestation verify x0ne-engine-x86_64-unknown-linux-gnu.tar.gz --bundle bundle.jsonl \
+  --repo x0ne-labs/x0ne-Engine --signer-workflow x0ne-labs/x0ne-Engine/.github/workflows/release.yml
+```
+
+For v0.2.0-beta.7, with gh 2.104.0 and no GitHub login (2026-11-20), it
+exits 0. On a terminal it prints `Verification succeeded!` and the build
+workflow, `.github/workflows/release.yml@refs/tags/v0.2.0-beta.7`; piped,
+it prints nothing, and the exit code is the verdict.
+
 Other platforms build from source, below.
 
 ## Quick start
 
 Replayed on Debian 13 (trixie) in a fresh `debian:trixie-slim` container, as
-an ordinary user (the image has no `sudo`: the `apt-get` line ran as root):
-the first block with the network, the second without.
+an ordinary user: the first block with the network, the second without. The
+image has no `sudo`: as root, drop `sudo` from the first line.
 
 ```sh
-sudo apt-get update && sudo apt-get install build-essential pkg-config git curl ca-certificates perl
+sudo apt-get update && sudo apt-get install -y build-essential pkg-config git curl ca-certificates perl
 curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain none
 . "$HOME/.cargo/env"
 # in the source tree:
@@ -398,15 +429,17 @@ target/release/x0ne-engine catalog
 
 What to expect:
 
-- `cargo test` passes 1374 tests and ignores 32 (they need model files, a
-  CUDA device or a wasm build, or print timings), measured on 2026-11-07 in
-  that container on Linux 6.12.115. No TEE, GPU, CUDA toolkit
-  or network is needed: x0ne Core builds with the `cuda` feature only.
+- `cargo test` passes 1525 tests and ignores 36 (they need model files, a
+  CUDA device or a wasm build, or print timings), measured on 2026-11-20 on
+  the commit that wrote these two numbers, offline in the CI image (Debian
+  12) on Linux 6.12.115; `make ci` counted the same for `x0ne-infer` that
+  day. No TEE, GPU, CUDA toolkit or network is needed: x0ne Core builds with
+  the `cuda` feature only.
   `perl` with its `Digest::SHA` is needed (`scripts/pin-archive-key.sh` and
   `scripts/pin-transparency-log.sh` run in the tests). The two blocks fill
-  about 19 GiB of `target/` with Cargo's defaults (2026-11-07, same
-  container), 15.6 GiB in the CI image (2026-11-04, Debian 12, which sets
-  `CARGO_INCREMENTAL=0`).
+  about 19 GiB of `target/` with Cargo's defaults (2026-11-07, in the
+  `debian:trixie-slim` container above), 15.6 GiB in the CI image
+  (2026-11-04, Debian 12, which sets `CARGO_INCREMENTAL=0`).
 - `x0ne-infer` refuses to start outside a verified TEE and exits 87: this
   version's measurements file has TEST provenance, which a release build
   refuses first ([docs/running.md](docs/running.md)).
@@ -419,11 +452,15 @@ What to expect:
   `x0ne-engine-cloud`, which the release archive and the `.deb` carry. From
   source: `cargo build --locked --release -p x0ne-engine-cloud --bin
   x0ne-engine-cloud`. Without it, the command exits 91 and says where it
-  looked.
+  looked. The `cloud` commands also need `$XDG_RUNTIME_DIR`, a 0700
+  per-user tmpfs that a login session sets: in a container, under ssh
+  without logind or from cron, they exit 91 without it
+  ([docs/cloud.md](docs/cloud.md#files)).
 - The binaries keep their symbols and line tables: `x0ne-infer` is about
-  89.6 MB, measured in the CI image (Debian 12).
+  90 MB (89.6 MB in the CI image, Debian 12; 88.6 MB in
+  `debian:trixie-slim` on 2026-11-19).
   `ci/strip-release.sh <debug dir> <binary>...` moves them to debug files
-  (`x0ne-infer` 9.9 MB), as the packages do; or keep the size
+  (`x0ne-infer` about 10 MB: 9.9 MB and 9.7 MB), as the packages do; or keep the size
   ([docs/ci-local.md](docs/ci-local.md#built-from-source)).
 
 On a TDX guest, [docs/running.md](docs/running.md) gives the server's

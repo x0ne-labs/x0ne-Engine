@@ -51,7 +51,9 @@ with `// SPDX-License-Identifier: Apache-2.0`.
 - `x0ne-infer/src/decoding.rs`
 - `x0ne-infer/src/gce_endorsement.rs`
 - `x0ne-infer/src/hex.rs`
+- `x0ne-infer/src/hpke.rs`
 - `x0ne-infer/src/json_schema.rs`
+- `x0ne-infer/src/model_key_wire.rs`
 - `x0ne-infer/src/nras.rs`
 - `x0ne-infer/src/nras_ocsp.rs`
 - `x0ne-infer/src/openpgp.rs`

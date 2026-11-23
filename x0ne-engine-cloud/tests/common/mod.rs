@@ -234,6 +234,8 @@ pub struct Cloud {
     pub hold_image_insert: bool,
     /// (code, message) of a failed VM insert operation.
     pub insert_error: Option<(String, String)>,
+    /// The zones `insert_error` falls in; empty: every zone.
+    pub insert_error_zones: Vec<String>,
     pub fail_vm_delete: bool,
     /// This many VM deletes answer 503 before one is served.
     pub vm_delete_faults: u32,
@@ -376,6 +378,7 @@ impl Default for Cloud {
             hold_vm_insert: false,
             hold_image_insert: false,
             insert_error: None,
+            insert_error_zones: Vec::new(),
             fail_vm_delete: false,
             vm_delete_faults: 0,
             serial:
@@ -1154,7 +1157,8 @@ fn compute(c: &mut Cloud, r: &Req, rest: &[&str]) -> Response {
             let body = r.json();
             let name = body["name"].as_str().unwrap_or("").to_string();
             let zone = z.to_string();
-            if let Some((code, msg)) = c.insert_error.clone() {
+            let failing = c.insert_error_zones.is_empty() || c.insert_error_zones.contains(&zone);
+            if let Some((code, msg)) = c.insert_error.clone().filter(|_| failing) {
                 // Google quotes a value it refuses: `{metadata:<key>}` is that value.
                 let mut msg = msg;
                 for item in body["metadata"]["items"].as_array().into_iter().flatten() {

@@ -110,7 +110,7 @@ x0ne-engine cloud login gcp            gcloud auth login --no-launch-browser
 |---|---|
 | `--provider gcp\|azure` | `gcp`; `azure` is refused, see [Azure](#azure) |
 | `--project <id>` | `$GOOGLE_CLOUD_PROJECT`; with `--auth gcloud`, gcloud's default project |
-| `--zone <zone>` | the first of `europe-west4-c`, `us-central1-a`, `us-east5-a` with free H100 spot quota; with `--auth gcloud`, gcloud's default zone if it is one of these |
+| `--zone <zone>` | the first of `europe-west4-c`, `us-central1-a`, `us-east5-a` with free H100 spot quota; with `--auth gcloud`, gcloud's default zone if it is one of these. Without a zone asked for, `up` and `run` move to the next of these with quota when the zone picked has no spot capacity: after the VM is confirmed absent there, and only if the new zone's maximum cost is within `--max-cost` (without it, within the quote confirmed) |
 | `--region <region>` | `image import` only; `us-central1` |
 | `--model <family:tag>` | `up` only; `qwen3:0.6b`. `run` takes the model as its argument. Both refuse a model that is not in this build's catalog or has no served-model digest pinned there (exit 2, nothing created) |
 | `--max-run <30m\|2h>` | `60m`; from 10 min to 8 h. The VM deletes itself after this. `up` and `run` refuse a value under the boot timeout plus 5 min (exit 2). With `--auth paste` or `stdin`, the session ends 5 min before the token expires, and a token that leaves too little is refused (exit 91): see [Expiry](#the-token) |
@@ -136,14 +136,15 @@ signed by the archive key's subkey (x0ne OS's archive key document, not public y
 is not signed by that key, and the relay refuses it (99). No such release
 tree is published yet (Status, above): the `image import`, `up` and `run`
 lines below need files that cannot be obtained today, and they are given as
-what a first session will take. Keep the `.sig` next to the reference, then,
-for 0.2.1:
+what a first session will take. A release build refuses a reference for an
+image before 0.2.10 (89). Keep the `.sig` next to the reference, then, for
+0.2.10:
 
 ```sh
-x0ne-engine cloud image import x0ne-cvm-0.2.1.tar.gz --reference x0ne-cvm-0.2.1.json   # once per project
+x0ne-engine cloud image import x0ne-cvm-0.2.10.tar.gz --reference x0ne-cvm-0.2.10.json   # once per project
 x0ne-engine cloud quote
-x0ne-engine cloud up --reference x0ne-cvm-0.2.1.json            # then use http://127.0.0.1:8478/v1
-x0ne-engine cloud run qwen3:0.6b --reference x0ne-cvm-0.2.1.json  # or: the same, with a chat here
+x0ne-engine cloud up --reference x0ne-cvm-0.2.10.json            # then use http://127.0.0.1:8478/v1
+x0ne-engine cloud run qwen3:0.6b --reference x0ne-cvm-0.2.10.json  # or: the same, with a chat here
 ```
 
 To drop `--reference`, install those two files, owned by root and writable
@@ -525,7 +526,7 @@ cannot: the VM then stays until `--max-run`, or until `down`.
 | spot preemption | 93 | nothing |
 | no boot within the boot timeout of the creation, or no verdict 30 s after that | 93 | the VM's serial console, saved (see [Files](#files)) |
 | no `serving` within the boot timeout of the verdict, or before the end of the session | 93 | nothing |
-| the API refuses the creation (e.g. no spot capacity) | 92 | nothing; an insert that failed is still checked absent three times |
+| the API refuses the creation (e.g. no spot capacity in the zone asked for, or in every zone with quota within the accepted cost) | 92 | nothing; an insert that failed is still checked absent three times |
 | **the deletion cannot be confirmed** | **94** | **possibly the VM**: the message gives the `gcloud` commands to run |
 
 Rules that hold on every path:
@@ -624,9 +625,12 @@ Rules that hold on every path:
   quote prints it on its own line with the page and the date. A machine type
   without an embedded surcharge is refused before the quote.
 - **Fallback.** If the catalog cannot be read, the VM price comes from an
-  embedded table dated 2026-10-16 (spot prices read 20:14 UTC): us-central1
-  6.60 USD/h, europe-west4 6.26 USD/h, us-east5 3.16 USD/h, one row per
-  region `up` may pick. The quote says so, with the date.
+  embedded table, one row per region `up` may pick, each with the day it was
+  read: us-central1 6.60 USD/h and europe-west4 6.26 USD/h (2026-10-16, spot
+  prices read 20:14 UTC), us-east5 4.70 USD/h (2026-11-18, Cloud Billing
+  catalog read 11:05 UTC; it was 3.16 on 2026-10-16). The quote says so,
+  with the row's date. Spot prices move: a row is what Google asked that
+  day, and `--max-cost` is compared to it.
 - **Maximum cost** = (VM + confidential surcharge + 0.01) per hour × `--max-run`,
   rounded up to the cent; `--max-cost` is compared to that total. The
   ceiling is held by time: the VM deletes itself at the end of its run,

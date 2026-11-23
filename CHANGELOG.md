@@ -7,6 +7,92 @@ the first non-beta tag will freeze the receipt protocol below.
 
 ### Security
 
+- THREAT_MODEL: a client who exploits a flaw in the engine is an adversary
+  (2026-11-23). It runs code inside the TD with the engine's rights and
+  reads what the engine holds, other clients' requests included. The
+  image's sandbox bounds what such code can do to the rest of the TD,
+  not what it reads or sends: it can return what it reads in the
+  answers to its own requests and, the TD's outbound network being
+  open in this version, send it to any host. Not countered yet.
+- docs/sdk-e2e.md no longer says that the usage record tells the carrier
+  nothing of the outcome (2026-11-23). Every record has one size, but the
+  carrier reads it: the zero record tells it that the TD refused the chat
+  or did not seal its answer whole. "What the record costs" says so.
+- docs/fleet-directory.md says when a late 2xx is a failure (2026-11-23):
+  only once a `Selector::next` at or past the deadline has failed the
+  request. A 2xx reported before that call is `Next::Done`, whatever the
+  time of the report, as `fleet::tests` pin
+  (`a_2xx_is_judged_at_sealing_time`).
+- The Go program that made the Tessera test data
+  (`x0ne-infer/tests/tlog/tessera-src`) moves to the latest minor and patch
+  versions of its modules that are at least 7 days old (2026-11-23):
+  golang.org/x/mod v0.43.0, x/sync v0.25.0, x/exp of 2026-11-13 and
+  k8s.io/klog/v2 v2.140.0. github.com/transparency-dev/formats stays at the
+  version Tessera v1.0.4 pins, the combination Tessera is tested with, and
+  go.opentelemetry.io/auto/sdk at v1.2.1 (v1.2.2 is two days old).
+  govulncheck finds nothing against the program. The test data is
+  unchanged, measured as for the move below.
+- The Go program that made the other transparency-log test data
+  (`x0ne-infer/tests/tlog/go-src`) moves to the latest minor and patch
+  versions of its modules (2026-11-22): golang.org/x/mod v0.43.0, and
+  filippo.io/mldsa v1.0.0, indirect, in place of a pseudo-version of
+  2026-02-15; both are more than 7 days old. govulncheck finds nothing
+  against the program. Nothing builds or ships it, and the test data is
+  unchanged: made again before and after the move, it differs from the
+  files kept only by the witness cosignature lines, which carry their time
+  (`x0ne-infer/tests/VENDORED.md`).
+- The two Rust locks, the root's and x0ne Core's, move to the latest versions
+  their manifests allow that are at least 7 days old, the rule of
+  `.github/dependabot.yml`, and that move no dependency edge (a crate's use of
+  another) across a semver-incompatible version (2026-11-23). Each lock starts
+  again from main's and takes these
+  moves one by one, `cargo update -p <crate>@<old> --precise <new>`. Two
+  versions are exempt from the 7-day rule: `url` 2.5.9, two days old, which
+  fixes RUSTSEC-2026-0592, a stack overflow in `Url::origin()` on nested
+  `blob:` URLs, and `form_urlencoded` 1.2.3, published with it, which `url`
+  2.5.9 requires (^1.2.3). `url` 2.5.8 sat in the root's lock (x0ne Core's
+  has no `url`), and `x0ne-engine-cloud` calls
+  `Url::origin()` (`src/http.rs`) on the URLs of its API calls and of their
+  errors; `make ci` refused it in its step deny once the RustSec
+  database listed it (commit 8b75c83 of 2026-11-22). 57 crates move in the
+  root's lock and 8 in x0ne Core's (`libc`, `syn` and
+  `zerocopy` among them). Fourteen newer versions wait for their seventh day:
+  five stop at the newest version old enough (`cc` 1.11.2, `smallvec` 1.16.5,
+  `zerocopy` and `zerocopy-derive` 0.8.63, `zeroize` 1.9.1) and nine stay at
+  main's (`bytes`, `hashbrown`, `nix`, `pin-project-lite`, `rand_pcg`,
+  `regex`, `regex-automata`, `regex-syntax`, `walkdir`). Updates that fix
+  nothing stay at main's when they would move an edge to a semver-incompatible
+  version: `zip` 9.5.1 (9.6.0 takes `nix` 0.32), `wasip2` 1.0.2 (1.0.4 takes
+  `wit-bindgen` 0.57), `hyper-util` 0.1.20 (0.1.21 takes `base64` 0.23),
+  `wasm-bindgen` and its macro crates 0.2.117, with `js-sys` and `web-sys`
+  0.3.94 and `wasm-bindgen-futures` 0.4.67 (0.2.130 takes `syn` 3), and the
+  `toml` of `ohttp` 0.8.0's build script, 0.8.23 (0.9.12 would add `toml` 0.9
+  and five crates of its own). `tempfile`'s `getrandom` (0.4) and the
+  `windows-sys` of `errno`, `quinn-udp`, `rustix`, `tempfile` and
+  `winapi-util` (0.61) stay main's. One crate is added, with no build script
+  and no proc-macro: `utf_types` 1.0.0, which `utf8_iter` 1.1.0 now uses. No
+  crate left the locks and none changed source. Not taken: the
+  semver-incompatible versions (`base64` 0.23, `hpke` 0.15, `rand` 0.10 where
+  0.9 is asked, `reqwest` 0.13, `toml` 1), the versions x0ne Core's manifest
+  pins exactly (`memmap2` 0.9.11, `serde_json` 1.0.151, `sha2` 0.10.9) and two
+  a dependency pins (`generic-array` 0.14.7, `matchit` 0.8.4). `cargo deny
+  check`, online against the same database (crates.io index read, yanked
+  versions included), passes on the root's workspace with no
+  new ignore; `THIRD_PARTY_LICENSES.html` is regenerated.
+- SECURITY: the oldest image a release build accepts is 0.2.10
+  (2026-11-19): `reference::MIN_IMAGE_VERSION` moves from 0.1 to 0.2.10. A
+  reference for an image before it, 0.2.4 to 0.2.9 among them, is refused
+  with 89 by the relay and by x0ne-sdk, however it is signed and logged:
+  `image.version "0.2.9": below 0.2.10, the oldest image this build
+  accepts`. A reference for 0.2.10 or a later image passes this check. The
+  loaders hold the floor (`reference::load`, `reference::admit_offline`,
+  `snp_reference::load`), after the signature and the log, and take it from
+  the key that signed the reference; `reference::parse` reads the format
+  and judges no version. A test build that pins the TEST key keeps the
+  floor 0.1: the test fixtures name 0.1.0, and the references kept from GCE
+  boots (`x0ne-infer/tests/reference/`) name 0.2, 0.2.3 and 0.2.4, which a
+  release build refuses. A relay built before the signing ceremony pins no
+  archive key and refuses every reference with 99 before it reads a version.
 - The Go program that made the other transparency-log test data
   (`x0ne-infer/tests/tlog/go-src`) moves to golang.org/x/mod v0.40.0 and
   golang.org/x/crypto v0.59.0 (2026-11-17), the first versions the Go
@@ -209,6 +295,13 @@ the first non-beta tag will freeze the receipt protocol below.
 
 ### Changed
 
+- The phrases of `x0ne-infer/tests/public_claims.rs` move to a data file,
+  `x0ne-infer/tests/public_claims/rules.tsv` (2026-11-20): one line per
+  phrase, the rule then the phrase, which the test reads at its start. A
+  check outside this repository, the site's, can read the same list. The 17
+  rules, their 165 phrases, the patterns and what the test catches do not
+  change; a new test holds the file to the rules and phrase counts of the
+  array it replaces, and the file's lines to the form the matching expects.
 - docs/benchmarks.md and bench/results/README.md say, for the H100 rows
   before x0ne Core, what docs/hardware-runs.md said of the same runs: from
   2026-10-18 on, the relay pinned the TEST archive key, which signed each
@@ -226,6 +319,18 @@ the first non-beta tag will freeze the receipt protocol below.
   gave (`draws_are_pinned`, `softmax_is_pinned`), each case one that
   `draws_are_candles` had held equal to candle 0.11.0. A seed signed in a
   receipt gives the tokens it gave before, whatever the CPU's vector units.
+- `x0ne-engine cloud up` and `run` move to the next zone when the one
+  picked has no spot H100 capacity (2026-11-19). Google answers the insert
+  with `ZONE_RESOURCE_POOL_EXHAUSTED` or a stockout; the session ended there
+  (exit 92) although another of `europe-west4-c`, `us-central1-a`,
+  `us-east5-a` might have had a GPU. Now the VM is confirmed absent in the
+  first zone, the preflight and the quote are read again without it, and the
+  session is created in the next zone with quota, under the same name. It
+  does not move when `--zone` (or gcloud's default zone) named the zone, nor
+  when the new zone's maximum cost is above `--max-cost` or, without it,
+  above the quote confirmed: the message then names that cost. A stop asked
+  for during the failed creation ends the run (exit 130)
+  ([docs/cloud.md](docs/cloud.md)).
 - The collateral of a verdict is fetched together, not one GET after the
   other (2026-11-10). The relay's verdict asks Intel and Google eight
   things in three round trips: the QE identity alone, whose `Date` header
@@ -286,6 +391,30 @@ the first non-beta tag will freeze the receipt protocol below.
 
 ### Fixed
 
+- `install.sh` still refuses a release without `SHA256SUMS.sig`, and now
+  says what to do: install a signed release (`sh install.sh`, or
+  `--version X.Y.Z`), or build from source; and where to report privately
+  a release that should be signed. It sent every case to the security
+  page. `ci/tests/installer.sh` checks the new advice.
+- FEATURES.md counted 16 forbidden promises and 14 invariants; the threat
+  model and `public_claims/rules.tsv` hold 17 rules, and the threat model
+  15 invariants.
+- README, "Verify a release by hand" (2026-11-20): `gh attestation verify`
+  exits 4 and asks for `gh auth login` on a machine with no GitHub login.
+  The README now also gives the way without an account: the attestation
+  fetched from GitHub's public API, then `gh attestation verify --bundle`,
+  run as written for v0.2.0-beta.7 with gh 2.104.0 and no login (exit 0).
+  The Install section says what `curl | sh` needs (curl, `ssh-keygen` from
+  OpenSSH 8.1 or later) and how to uninstall after a pipe
+  (`sh -s -- --uninstall`); the quick start's `apt-get` line takes `-y`; the
+  `cloud` commands' need of `$XDG_RUNTIME_DIR` (exit 91 without it) is said
+  in the README; the binary sizes say where they were measured; the test
+  count is the one of `make ci`, with its date.
+- docs/ci-local.md gains "Rebuild a release yourself" (2026-11-20): the
+  recipe of `release.yml` at the tag, run outside GitHub, which gave the
+  sha256 of the three binaries and the three SBOMs of v0.2.0-beta.7 on
+  2026-11-19 and again on 2026-11-20. It replaces "not measured" for the
+  release workflow's registry path with a count.
 - SECURITY.md and `deny.toml` said `paste` (RUSTSEC-2024-0436, unmaintained)
   came only through candle's `gemm`, so into the tests alone (2026-11-14). It
   also comes through `tokenizers`, a normal dependency of `x0ne-infer`: every
@@ -297,6 +426,13 @@ the first non-beta tag will freeze the receipt protocol below.
   pinned. `tests/doc_claims.rs` holds those texts to the release `install.sh`
   names. The CHANGELOG and the comments cite no document that is absent from
   this tree.
+- The fallback price of us-east5 is the Cloud Billing catalog of 2026-11-18,
+  4.70 USD/h, not the 3.16 of 2026-10-16 (2026-11-19). The embedded table
+  prices the VM when the catalog cannot be read, and `--max-cost` is then
+  compared to it: at 3.16 it let through a session Google bills about
+  40 % more. Each row now carries its own date and source, printed in
+  the quote; us-central1 and europe-west4 keep their rows of 2026-10-16
+  ([docs/cloud.md](docs/cloud.md)).
 - An answer stops when its caller leaves (2026-11-10). A whole answer was
   generated to its end after its caller hung up; on candle and x0ne Core it
   now stops at the next step (`server::Caller`, set when hyper drops the
@@ -347,6 +483,58 @@ the first non-beta tag will freeze the receipt protocol below.
 
 ### Added
 
+- A fleet seen from the client (2026-11-20): x0ne-sdk chooses one of
+  several TDs behind an untrusted gateway and verifies each one itself.
+  `x0ne_sdk::fleet::Directory` reads the gateway's directory,
+  `x0ne-fleet/directory/v1`: TD ids, states and loads, hints that nothing
+  authenticates. `Selector` draws a TD by load, has the caller verify it
+  under a nonce of its own, seals only to a TD whose key passed, serves the
+  caller's model and is live, and reads the gateway's 409, 404, 429 and 503
+  `td_starting` (`classify`), each path to one TD being
+  `/v2/fleet/td/<id>/<rest>`. A request sealed to a TD stays on it; it goes
+  out again once at most, after a 429 or `td_starting`, to the same TD, or
+  a 409, to one other verified TD, and a 404, any other failure once sent,
+  or one of those three answering its second send ends it; its 2xx is
+  judged on the session as it stood when it was sealed; it lasts 600 s and
+  waits 8 times at most by default (`Limits`, kept from the request's
+  start), and its deadline ends it with its send unreported
+  (`Selector::deadline`, `Selector::abandon`). The gateway sees the model,
+  the TD chosen, the sizes and the timing. A gateway that lies about
+  states or loads steers clients, which costs availability. A hostile
+  gateway can make a request run at most twice, each time sealed to a
+  verified TD; besides billing, the host sees the timing of both runs.
+  Tested against simulated TDs behind a simulated gateway
+  (`docs/fleet-directory.md`).
+- The model owner's own release (2026-11-20). `x0ne_sdk::model_key` checks
+  a TD's recipient quote against the key document the owner verified
+  (`verify_recipient`), judges the owner's release policy on what was
+  verified, and wraps the model key to that TD (`release`), with the
+  relay's wire and HPKE code compiled in (`model_key_wire.rs`, `hpke.rs`,
+  now under Apache-2.0). `x0ne-engine-proxy --owner-key-from-client
+  --key-policy <file>` holds the policy and no key, carries the owner's two
+  requests (`/v2/model-key/recipient`, `/v2/model-key`) to the TD on its
+  checked connection, from a fixed `--listen` port, and reports `serving`
+  only once the TD has loaded the model; its local status says `releasing`
+  until then. A session that expires before the release ends with
+  `refused` 72 and the relay exits 72. The mode needs a TD image with this
+  change: an older one answers the key document with 503 `not serving:
+  state is attested`. Tested against the simulated TD only
+  (`docs/model-key.md`, `docs/fleet-directory.md`).
+- A signed usage record next to a sealed answer, and a caller reference in
+  the receipt (2026-11-18). On `POST /v2/e2e/chat` the receipt is inside the
+  sealed answer, so a carrier that holds no key could not bill on it. A
+  carrier that sends `x0ne-usage-reference` (64 lowercase hex digits) with a
+  whole sealed request gets `x0ne-usage-record` on the answer: 200 bytes,
+  the token counts, the model's digest, the session key, the reference and
+  the SHA-256 of the receipt's signed payload, signed by the session key
+  under its own domain, `x0ne-infer/usage/v1`. The receipt signs the same
+  reference as `reference_hex`; a request may also name one itself as
+  `x0ne.reference`, on every chat route. A receipt without a reference has
+  the signed bytes it had. `x0ne_sdk::usage` checks a record
+  (`check`, `matches_answer`); the relay carries both headers. The carrier
+  learns the two token counts of that answer, nothing of its text. No
+  record for a sealed stream yet. Tests on simulated evidence only
+  (`docs/sdk-e2e.md`, "The usage record").
 - `x0ne-core/oracle`: a CPU reference of x0ne Core's kernels and forward
   pass, and tests of the copy against it (2026-11-10). The tests that need
   no GPU run in `make ci` (step `core`, also under AddressSanitizer); the

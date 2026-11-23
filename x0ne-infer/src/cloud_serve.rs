@@ -567,6 +567,27 @@ impl CloudState {
         }
     }
 
+    /// A sealed session before its model key: attested, its recipient key
+    /// held, no key taken. Its key document is served then, so that the
+    /// model owner's SDK verifies this TD before its release
+    /// (`--owner-key-from-client`); the sealed chat still waits for the model.
+    fn awaits_model_key(&self) -> bool {
+        if !self.config.config.is_sealed() {
+            return false;
+        }
+        let attested = matches!(
+            *self.phase.read().unwrap_or_else(|e| e.into_inner()),
+            Phase::Attested
+        );
+        let taken = *self.key_taken.lock().unwrap_or_else(|e| e.into_inner());
+        let held = self
+            .recipient
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some();
+        attested && !taken && held
+    }
+
     fn set_phase(&self, phase: Phase) {
         *self.phase.write().unwrap_or_else(|e| e.into_inner()) = phase;
     }
@@ -1219,8 +1240,10 @@ async fn chat(
     crate::server::chat_as(server, slot, Ok(Json(body)), &st.model.name).await
 }
 
-/// `GET /v2/e2e/key?nonce=N`, once `Ready`: one quote over this boot's
-/// OHTTP key, `N` and this boot's binding (the receipt key, the boot nonce,
+/// `GET /v2/e2e/key?nonce=N`, once `Ready`, or before while a sealed
+/// session awaits its owner's key (`awaits_model_key`: the owner's SDK
+/// verifies this document before it releases the key): one quote over this
+/// boot's OHTTP key, `N` and this boot's binding (the receipt key, the boot nonce,
 /// the TLS key, the session config), hashed under the e2e label
 /// (`e2e_gateway::E2e::report_data`), never as chosen bytes; the document
 /// carries the session config's bytes, and the event log of the
@@ -1257,11 +1280,14 @@ async fn e2e_key(
         Ok(n) => n,
         Err(e) => return error(StatusCode::BAD_REQUEST, e),
     };
+    // Ready first, but for a sealed session awaiting its owner's key.
     if let Err(phase) = st.serving_state() {
-        return error(
-            StatusCode::SERVICE_UNAVAILABLE,
-            format!("not serving: state is {phase}"),
-        );
+        if !st.awaits_model_key() {
+            return error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                format!("not serving: state is {phase}"),
+            );
+        }
     }
     let slot = match st.e2e_quotes.admit(&taken).await {
         Ok(p) => p,
@@ -1388,6 +1414,15 @@ async fn e2e_chat(
         Ok(b) if (whole || chunked) && b.len() <= largest => b,
         _ => return crate::e2e_gateway::refused(asked, server.lease.tick()).await,
     };
+    // The carrier's reference: a usage record is signed for a whole answer
+    // only, so a malformed one, or one on a chunked request, is refused.
+    let reference = match headers.get(x0ne_sdk::usage::REFERENCE_HEADER) {
+        None => None,
+        Some(v) => match v.to_str().map(x0ne_sdk::usage::parse_reference) {
+            Ok(Ok(r)) if whole => Some(r),
+            _ => return crate::e2e_gateway::refused(asked, server.lease.tick()).await,
+        },
+    };
     let mut nonce = [0u8; x0ne_sdk::ohttp::RESPONSE_NONCE_LEN];
     nonce.copy_from_slice(&(st.salt_source)()[..x0ne_sdk::ohttp::RESPONSE_NONCE_LEN]);
     if chunked {
@@ -1418,6 +1453,7 @@ async fn e2e_chat(
         nonce,
         (st.clock)(),
         asked,
+        reference,
     )
     .await
 }

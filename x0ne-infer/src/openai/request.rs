@@ -96,6 +96,10 @@ pub struct ChatRequestOptions {
     /// model is served.
     #[serde(default)]
     pub adapter: Option<String>,
+    /// The caller's reference, 64 lowercase hex digits: signed in the
+    /// receipt as `reference_hex`, read by nothing else.
+    #[serde(default)]
+    pub reference: Option<String>,
     /// `conversation` and `end_conversation`, read by hand
     /// ([`crate::context::AskedConversation::from_x0ne`]). The TD server only.
     #[serde(skip)]
@@ -348,14 +352,18 @@ pub fn parse_chat_request(body: serde_json::Value) -> Result<ChatRequest, (Statu
         }
     }
     if let Some(options) = fields.get("x0ne").and_then(Value::as_object) {
-        if let Some(name) = options
-            .keys()
-            .find(|k| !["adapter", "conversation", "end_conversation"].contains(&k.as_str()))
-        {
+        if let Some(name) = options.keys().find(|k| {
+            !["adapter", "conversation", "end_conversation", "reference"].contains(&k.as_str())
+        }) {
             return refuse(
                 format!("x0ne.{}", quoted(name)),
-                "not supported (x0ne takes adapter, conversation and end_conversation)",
+                "not supported (x0ne takes adapter, conversation, end_conversation and reference)",
             );
+        }
+        match options.get("reference") {
+            None => {}
+            Some(Value::String(r)) if x0ne_sdk::usage::parse_reference(r).is_ok() => {}
+            Some(_) => return refuse("x0ne.reference".into(), "must be 64 lowercase hex digits"),
         }
     }
     let conversation = crate::context::AskedConversation::from_x0ne(fields.get("x0ne"))

@@ -332,11 +332,17 @@ LOCKF=$CI_CACHE/build.lock; mkdir -p "${LOCKF%/*}"
 EXTRA="FAKE_PGREP=0 CI_WAIT_MAX=0" ci run
 if [ "$RC" = 0 ] && grep -q 'bash /ci/inside.sh' "$T/podman.log"; then pass "run does not wait for a cargo that holds no lock"
 else fail "run does not wait for a cargo that holds no lock" "exit $RC, $(tail -n 2 <<<"$OUT" | tr '\n' ' ')"; fi
-hold() { flock "$LOCKF" sleep "$1" & holder=$!; sleep 0.5; }
+# Returns once the lock is held (10 s at most). A fixed 0.5 s let `ci run` take the lock
+# first under load: no wait, the case went red then green on one tree (2026-10-27).
+hold() {
+  local i=0
+  flock "$LOCKF" sleep "$1" & holder=$!
+  while flock -n "$LOCKF" true && [ "$i" -lt 200 ]; do sleep 0.05; i=$((i + 1)); done
+}
 hold 4; EXTRA="CI_WAIT_MAX=1" ci run; wait "$holder" || true
 if [ "$RC" = 2 ] && grep -q "build lock" <<<"$OUT" && ! ran_podman_run; then pass "run gives up on a lock held past CI_WAIT_MAX"
 else fail "run gives up on a lock held past CI_WAIT_MAX" "exit $RC, $(tail -n 2 <<<"$OUT" | tr '\n' ' ')"; fi
-hold 2; EXTRA="CI_WAIT_MAX=30" ci run; wait "$holder" || true
+hold 3; EXTRA="CI_WAIT_MAX=30" ci run; wait "$holder" || true
 if [ "$RC" = 0 ] && grep -Eq "lock: waited [1-9][0-9]* s" <<<"$OUT"; then pass "run waits for the lock and says how long"
 else fail "run waits for the lock and says how long" "exit $RC, $(tail -n 2 <<<"$OUT" | tr '\n' ' ')"; fi
 # A clone elsewhere takes the same lock, not one next to the clone (2026-10-18).
@@ -415,6 +421,19 @@ git -C "$REPO" config --unset status.showUntrackedFiles; rm "$T/wt-c/forgotten.r
 AT=$T/wt-c EXTRA="CI_WORKTREE=1" ci run
 if [ "$RC" = 0 ] && [ "$(verdict "$T/wt-c")" = "$PROBE.json" ]; then pass "the same worktree back at its commit gets the commit's verdict"
 else fail "the same worktree back at its commit gets the commit's verdict" "exit $RC, latest $(verdict "$T/wt-c")"; fi
+
+# ---- two runs that overlap test each its own tree: the shared source copy is written under
+# the lock. Written before it, the run of one branch tested the code of the other (2026-10-20).
+# The red worktree stages and waits behind a held lock; the green one comes second.
+hold 3
+( AT=$T/wt-b EXTRA="CI_WORKTREE=1" ci run; echo "$RC" > "$T/first.rc" ) &
+first=$!
+sleep 1
+EXTRA="CI_WORKTREE=1" ci run
+wait "$first" || true; wait "$holder" || true
+if [ "$(cat "$T/first.rc")" = 1 ] && [ "$RC" = 0 ]; then pass "two overlapping runs test each its own tree"
+else fail "two overlapping runs test each its own tree" "red worktree: exit $(cat "$T/first.rc"), green worktree: exit $RC"; fi
+AT=$T/wt-c EXTRA="CI_WORKTREE=1" ci run
 
 # ---- the one target is emptied under the lock once past CI_TARGET_MAX_GB.
 tgt=$(sed -n 's/^inside.sh .* target=\([^ ]*\) .*/\1/p' "$T/runs.log")

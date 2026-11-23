@@ -24,11 +24,81 @@ path.
 | the host, the cloud, x0ne | the sealed file, its URL and size, the public config and tokenizer of the base model, the HPKE ciphertext | the model key, the plaintext weights |
 
 The relay and the model owner are the same machine. The owner who serves
-their own model runs the relay with their key. Serving a third party's private
-model on that third party's behalf, with a key the third party keeps, would
-need the relay or a key service on the third party's side; that is not built.
+their own model runs the relay with their key.
 
-## The protocol (`x0ne-infer/src/model_key.rs`)
+**The owner's own release** (`x0ne-engine-proxy --owner-key-from-client
+--key-policy <file>`, since 2026-11-20). The relay holds the owner's policy
+and no key. The config names the sealed weights and the policy judges the
+verified TD as above (102 if not); then the relay sends nothing: it opens
+its local endpoint, and its `releasing` progress says `awaiting the model
+owner's key`. The endpoint is open from that line on, before `serving`, so
+the mode needs a fixed `--listen` port (port 0 is refused, 2); its bearer is
+in the key file at its usual path (`x0ne-engine/local.key` under the
+runtime directory, `x0ne-engine-proxy --help`). The owner's own code, with
+x0ne-sdk, does the rest through that endpoint: it verifies the TD's key
+document under its own nonce (`attest::verify_key`; the TD serves that
+document before it is ready only for this, [sdk-e2e.md](sdk-e2e.md)), gets
+the recipient document (`GET /v2/model-key/recipient?nonce=`), checks it
+(`model_key::verify_recipient`), judges its policy and wraps the key
+(`model_key::release`), and posts it (`POST /v2/model-key`). The relay
+carries both requests to the TD on a checked connection, and both answers
+back, as they came: a request body at most 16 KiB (413 before the TD for a
+larger one), an answer at most 256 KiB (502 for a larger one,
+`remote_verify::MAX_CARRIED_ANSWER_BYTES`; the recipient document of the
+quote a GCE H100 TD served on 2026-10-18 is 10959 bytes). It writes no byte
+of them to its standard error, its events or its error texts, and both
+routes answer 404 outside this mode
+(`cloud_e2e_tests::a_client_release_crosses_the_relay`,
+`the_routes_exist_only_in_that_mode`). Once the TD took the key, the relay
+follows its load as after its own release: `loading`, then `serving` with
+the TD's limits once it is ready. A failed load is `refused` with the TD's
+code and no `serving`, as without the mode, and a TD that fails before it
+takes a key ends the session the same way
+(`in_that_mode_serving_waits_for_the_model`,
+`in_that_mode_a_failed_load_is_refused_as_without_it`). A TD lost before
+it is ready ends the session with `refused` 72 and no `serving`, as a load
+that does not complete in time would: a carried exchange that fails (the
+connection cut, no answer within 60 s, an answer over the bound; the
+caller gets 502), a post of the key whose 202 is lost on the way back
+while the TD loads, or a `/v2/ready` that keeps failing for 20 polls' time
+(a minute at the relay's 3 s poll) while it awaits the key
+(`a_carried_answer_over_the_bound_is_not_carried`,
+`in_that_mode_a_lost_202_is_never_served`,
+`in_that_mode_a_td_that_stops_answering_ends_the_wait`). A session that
+reaches the local API's last 60 s before its `expires_at_unix` with no key
+taken ends with `refused` 72, the reason `the session expired before the
+model owner's release`, and the relay exits 72. At that point the relay
+closes admissions, in one step with each admission: a post admitted before
+the close is followed to its answer, one after it gets 503 `the session
+expires at ...: no new requests`, and once the relay has stopped its local
+API server, a later post gets a refused connection, not a 503. The relay
+waits for the posts admitted before the close only, each one bounded by its
+timeouts towards the TD (10 s to connect, 10 s for TLS, 60 s per exchange):
+a key one of them got taken is followed as any release, none ends the
+session as above, and posts that keep coming after the close do not keep it
+(`local_api::tests::streams::a_key_post_and_the_relays_end_never_cross`,
+`a_relays_end_inside_a_posts_admission_waits_for_it`,
+`in_that_mode_a_session_that_expires_before_the_release_ends`,
+`in_that_mode_a_post_on_its_way_at_expiry_is_followed_to_its_answer`,
+`in_that_mode_a_flood_of_posts_at_expiry_does_not_keep_the_relay`). Until the
+TD is ready, the local API's `GET /x0ne/v1/status` says `releasing`, never
+`serving`. The TD must get the key within 300 s of its last evidence
+([fleet-directory.md](fleet-directory.md#a-late-release)). The mode needs a
+TD image with this change or a later one: an older image answers the key
+document with 503 `not serving: state is attested` until the model is
+loaded, so the owner's SDK can never verify the TD and never releases the
+key. What a gateway in front of such relays must do (what to route while
+`releasing`, a TD left waiting, one runtime directory per relay):
+[fleet-directory.md](fleet-directory.md#a-gateway-in-front-of-relays-in-that-mode).
+Tested against the simulated TD only. A key service on the owner's side is
+not built.
+
+## The protocol (`x0ne-infer/src/model_key_wire.rs`)
+
+The wire (the binding, the recipient document, the wrapped key, the grant,
+the owner's policy) is `model_key_wire.rs`, which x0ne-sdk compiles too;
+what only the TD or the relay does (opening the key, checking the sealed
+file, the owner's key file) is `model_key.rs`, which re-exports the wire.
 
 ```text
 relay (the owner's machine)                              TD
@@ -253,6 +323,26 @@ Simulated TD, real relay, real TLS, quotes under a test root
 - plaintext weights other than the policy names: not served (77);
 - the two key routes do not cross (a public session takes no model key, a
   sealed one no random key) and recipient quotes are bounded (4 per boot).
+- the owner's own release (`--owner-key-from-client`): the relay sends no
+  key; the owner's SDK verifies the waiting TD, wraps the key and posts it
+  through the relay, both bodies carried as they came, and the relay serves
+  once the TD loaded the owner's digest; the relay's standard error and
+  events hold no 24 bytes in a row of the wrapped key; both routes answer
+  404 without the mode, 401 without the bearer, 413 over 16 KiB, and an
+  answer over 256 KiB is not carried; a load that fails after the release
+  is refused as without the mode; a TD lost before it is ready (a failed
+  carried exchange, a lost 202, `/v2/ready` failing) is refused (72),
+  never `serving`; a session that expires before the release is refused
+  (72) and the relay exits; the local status says `releasing` until the TD
+  is ready; a release 301 s after the TD's last evidence is refused
+  (403, code 70) and spends that TD
+  (`a_client_release_crosses_the_relay`, `the_routes_exist_only_in_that_mode`,
+  `in_that_mode_serving_waits_for_the_model`,
+  `in_that_mode_a_failed_load_is_refused_as_without_it`,
+  `in_that_mode_a_lost_202_is_never_served`,
+  `in_that_mode_a_td_that_stops_answering_ends_the_wait`,
+  `in_that_mode_a_session_that_expires_before_the_release_ends`,
+  `a_late_release`).
 
 Units: `hpke.rs` (RFC and CFRG vectors, wrong key, info, aad, enc or
 ciphertext, low-order points), `model_key.rs` (binding, grant, policy

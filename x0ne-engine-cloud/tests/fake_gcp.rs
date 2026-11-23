@@ -1245,6 +1245,142 @@ fn no_spot_capacity_is_exit_92_and_the_rule_is_deleted() {
     assert!(gets >= 3, "absence checked {gets} times");
 }
 
+/// us-central1-a is out of spot H100; `east` says whether us-east5 has quota.
+fn stockout_in_us_central1(east: bool) -> Cloud {
+    let mut cloud = Cloud {
+        insert_error: Some((
+            "ZONE_RESOURCE_POOL_EXHAUSTED".into(),
+            "The zone does not have enough resources".into(),
+        )),
+        insert_error_zones: vec!["us-central1-a".into()],
+        ..Cloud::default()
+    };
+    if east {
+        cloud.quotas.insert("us-east5".into(), (1.0, 0.0));
+        cloud.region_quotas.insert(
+            "us-east5".into(),
+            vec![
+                ("PREEMPTIBLE_CPUS", 26.0, 0.0),
+                ("PREEMPTIBLE_LOCAL_SSD_GB", 750.0, 0.0),
+            ],
+        );
+    }
+    cloud
+}
+
+#[test]
+fn a_stockout_moves_the_session_to_the_next_zone_with_quota() {
+    let gcp = FakeGcp::start(stockout_in_us_central1(true));
+    let env = Env::new(Some(Relay::Ok));
+    let mut cmd = env.command(&gcp.base, &up_args(&[]));
+    let mut run = spawn(&env, &mut cmd, Some(TOKEN), "up", None);
+    run.wait_stderr("[5/5] OpenAI API on ");
+    let first = vm_name(&gcp);
+    let err = run.stderr();
+    assert!(
+        err.contains("no spot H100 capacity in us-central1-a"),
+        "{err}"
+    );
+    assert!(err.contains("Trying us-east5-a"), "{err}");
+    // The first zone is confirmed empty before the second insert is sent.
+    let reqs = gcp.requests();
+    let second = reqs
+        .iter()
+        .position(|r| r.method == "POST" && r.path.ends_with("/zones/us-east5-a/instances"))
+        .expect("an insert in us-east5-a");
+    let absent = reqs[..second]
+        .iter()
+        .filter(|r| {
+            r.method == "GET"
+                && r.path
+                    .ends_with(&format!("/zones/us-central1-a/instances/{first}"))
+        })
+        .count();
+    assert!(
+        absent >= 3,
+        "absence checked {absent} times before the move"
+    );
+    assert_eq!(
+        env.session_state().unwrap()["instance"]["zone"],
+        "us-east5-a"
+    );
+    run.signal(libc::SIGINT);
+    let d = run.finish();
+    assert_eq!(d.code, 0, "{}", d.err);
+    assert_eq!(gcp.count_containing("POST", "/instances"), 2);
+    gcp.with(|c| {
+        assert!(c.vms.is_empty(), "a VM is left: {:?}", c.vms.keys());
+        assert!(c.firewalls.is_empty(), "a rule is left");
+    });
+}
+
+#[test]
+fn a_stockout_in_the_zone_asked_for_is_not_moved() {
+    let gcp = FakeGcp::start(stockout_in_us_central1(true));
+    let env = Env::new(Some(Relay::Ok));
+    let mut cmd = env.command(&gcp.base, &up_args(&["--zone", "us-central1-a"]));
+    let d = spawn(&env, &mut cmd, Some(TOKEN), "up", None).finish();
+    assert_eq!(d.code, 92, "{}", d.err);
+    assert!(
+        d.err.contains("no spot H100 capacity in us-central1-a"),
+        "{}",
+        d.err
+    );
+    assert_eq!(gcp.count_containing("POST", "/instances"), 1);
+    assert_cleaned(&gcp, &vm_name(&gcp));
+}
+
+#[test]
+fn a_stockout_does_not_move_to_a_zone_above_the_accepted_cost() {
+    let mut cloud = stockout_in_us_central1(true);
+    let mut skus = catalog();
+    for (desc, unit, units) in [
+        (
+            "Spot Preemptible Nvidia H100 80GB GPU running in Columbus",
+            "h",
+            "50",
+        ),
+        (
+            "Spot Preemptible A3 Instance Core running in Columbus",
+            "h",
+            "0",
+        ),
+        (
+            "Spot Preemptible A3 Instance Ram running in Columbus",
+            "GiBy.h",
+            "0",
+        ),
+    ] {
+        skus.push(sku(
+            desc,
+            "Preemptible",
+            "us-east5",
+            unit,
+            units,
+            10_000_000,
+        ));
+    }
+    cloud.catalog = Some(skus);
+    let gcp = FakeGcp::start(cloud);
+    let env = Env::new(Some(Relay::Ok));
+    let mut cmd = env.command(&gcp.base, &up_args(&[]));
+    let d = spawn(&env, &mut cmd, Some(TOKEN), "up", None).finish();
+    assert_eq!(d.code, 92, "{}", d.err);
+    assert!(
+        d.err.contains("no spot H100 capacity in us-central1-a"),
+        "{}",
+        d.err
+    );
+    assert!(
+        d.err.contains("us-east5-a would cost up to")
+            && d.err.contains("above the 10.00 USD accepted"),
+        "{}",
+        d.err
+    );
+    assert_eq!(gcp.count_containing("POST", "/instances"), 1);
+    assert_cleaned(&gcp, &vm_name(&gcp));
+}
+
 #[test]
 fn ctrl_c_while_the_vm_is_created_deletes_it_once_the_creation_returns() {
     let gcp = FakeGcp::start(Cloud {
@@ -1842,6 +1978,45 @@ fn without_the_catalog_the_dated_table_is_used_and_said() {
     assert!(
         d.out.contains("  7.05 USD"),
         "6.60 + 0.4391592 + 0.01: {}",
+        d.out
+    );
+}
+
+/// us-east5's row is the catalog of 2026-11-18, not the first table's 3.16.
+#[test]
+fn without_the_catalog_us_east5_is_quoted_from_its_own_dated_row() {
+    let mut cloud = Cloud {
+        catalog: None,
+        ..Cloud::default()
+    };
+    cloud.quotas.insert("us-east5".into(), (1.0, 0.0));
+    cloud.region_quotas.insert(
+        "us-east5".into(),
+        vec![
+            ("PREEMPTIBLE_CPUS", 26.0, 0.0),
+            ("PREEMPTIBLE_LOCAL_SSD_GB", 750.0, 0.0),
+        ],
+    );
+    let gcp = FakeGcp::start(cloud);
+    let env = Env::new(None);
+    let mut cmd = env.command(
+        &gcp.base,
+        &["quote", "--auth", "stdin", "--zone", "us-east5-a"],
+    );
+    let d = spawn(&env, &mut cmd, Some(TOKEN), "quote", None).finish();
+    assert_eq!(d.code, 0, "{}", d.err);
+    assert!(
+        d.out.contains(
+            "embedded table dated 2026-11-18 (Cloud Billing catalog read 11:05 UTC); \
+             the catalog could not be read"
+        ),
+        "{}",
+        d.out
+    );
+    assert!(d.out.contains("  4.70 USD/h"), "{}", d.out);
+    assert!(
+        d.out.contains("  5.15 USD"),
+        "4.70 + 0.4391592 + 0.01: {}",
         d.out
     );
 }

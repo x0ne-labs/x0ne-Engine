@@ -344,13 +344,66 @@ Three pipelines build the Engine, from the same `Cargo.lock` and the same profil
 
 Panic messages carry the path of the crate that raised them: 519 strings under
 `/vendor/crates/` in the `x0ne-infer` of the CI image, 523 under the x0ne OS cargo
-home in the `x0ne-infer` of a CVM image (measured on 2026-10-25; the release
-workflow path is the image's `CARGO_HOME`, not measured). The path of the workspace itself changes nothing (measured: the same
+home in the `x0ne-infer` of a CVM image (measured on 2026-10-25). The release
+workflow's path is the image's `CARGO_HOME`, `/usr/local/cargo/registry/`: 258
+lines of `strings` name it in the `x0ne-engine` of v0.2.0-beta.7, 277 in
+`x0ne-engine-cloud`, 371 in `x0ne-engine-proxy` (measured on 2026-11-20; no release
+ships `x0ne-infer`). The path of the workspace itself changes nothing (measured: the same
 sha256 from `/src` and from `/tmp/comment-invariance/src`). So one commit gives three
 sets of hashes: each pipeline reproduces its own binaries (`make deb-repro`, the
 two builds of the release workflow, two `make pkg-infer-cuda` in x0ne OS), and no
 pipeline reproduces another's. Rebuild with the pipeline that made the binary you
-check. One registry path for the three pipelines is planned, not done.
+check: for a release, [Rebuild a release yourself](#rebuild-a-release-yourself). One
+registry path for the three pipelines is planned, not done.
+
+## Rebuild a release yourself
+
+The three binaries of a release archive rebuild outside GitHub with the recipe of
+`.github/workflows/release.yml` at the tag: the build image pinned by digest,
+`SOURCE_DATE_EPOCH` set to the time of the tagged commit, the tree mounted at `/build`,
+`cargo-cyclonedx` 0.5.9 and `cargo-auditable` 0.7.7, then `scripts/sbom.sh`. Measured
+on 2026-11-19 for v0.2.0-beta.7, outside the release, on Debian 13 (Linux 6.12) with
+rootless Podman: `x0ne-engine`, `x0ne-engine-cloud`, `x0ne-engine-proxy` and the three
+SBOMs (`x0ne-infer.cdx.json`, `x0ne-confidential.cdx.json`,
+`x0ne-engine-cloud.cdx.json`) had the sha256 of the published files, after 113 s of
+build. On 2026-11-20 the block below, run as written but for `archive`, ended with
+`identical` after 76 s (clone and build), and the three rebuilt SBOMs had the
+sha256 that the signed `SHA256SUMS` of the release lists for them.
+
+The block below needs git, Podman, tar, the network (the clone, `cargo install` and
+the crates of `Cargo.lock`, from crates.io) and about 2 GB of disk. First verify the
+release archive as the README says ("Verify a release by hand"), then set `archive`
+to it. The block stops at the first command that fails, and ends with `identical`
+only when the three rebuilt binaries have the sha256 of the archive's:
+
+```sh
+(
+  set -eu
+  tag=v0.2.0-beta.7
+  archive=$HOME/x0ne-engine-x86_64-unknown-linux-gnu.tar.gz
+  image=docker.io/library/rust:1.98.1-bookworm@sha256:93ce27a88655056a51dbdd8f5f2d7ddc071c7b0070fb288a37b5a285fc83971e
+  dir=$(mktemp -d)
+  cd "$dir"
+  tar -xzf "$archive"
+  (cd x0ne-engine-x86_64-unknown-linux-gnu && sha256sum x0ne-engine x0ne-engine-cloud x0ne-engine-proxy) > published.sha256
+  git clone --quiet --branch "$tag" https://github.com/x0ne-labs/x0ne-Engine.git build
+  epoch=$(git -C build log -1 --format=%ct)
+  podman run --rm -v "$dir/build:/build" -w /build -e SOURCE_DATE_EPOCH="$epoch" \
+    -e CARGO_TARGET_DIR=/build/target -e CARGO_INCREMENTAL=0 "$image" \
+    bash -euo pipefail -c '
+      cargo install --locked cargo-cyclonedx@0.5.9 cargo-auditable@0.7.7
+      scripts/sbom.sh /build/out'
+  podman unshare sh -c 'cd build/out && sha256sum x0ne-engine x0ne-engine-cloud x0ne-engine-proxy' > rebuilt.sha256
+  diff published.sha256 rebuilt.sha256
+  echo "identical: the three binaries of $tag, rebuilt in $dir"
+)
+```
+
+Rootless Podman maps the container's root to another uid of the host: the files of
+`build/out/` belong to it, and are read through `podman unshare`. The SBOMs are
+release assets of their own, next to the archive: `build/out/*.cdx.json` compares
+with them the same way. Another tag needs the image and tool versions of its own
+`release.yml`.
 
 ## Two environments: `make repro-compare`
 

@@ -801,8 +801,9 @@ mod tests {
         const FINAL: usize = sealed_stream::FINAL_CHUNK_BYTES;
         let (widest, real) = (margin(&"m".repeat(256)), margin("qwen3:0.6b"));
         // Measured 2026-10-30: 10025 B, margins -3236 and -2498 B; on
-        // 2026-10-31, a conversation's context and handle counted: 10747 B.
-        assert_eq!((block, widest, real), (10_747, -3958, -3220));
+        // 2026-10-31, a conversation's context and handle counted: 10747 B;
+        // on 2026-11-18, the caller's reference too: 10938 B.
+        assert_eq!((block, widest, real), (10_938, -4149, -3411));
     }
 
     /// A finale whose `x0ne` block is `bytes` long.
@@ -817,7 +818,7 @@ mod tests {
     }
 
     /// At L = 4096, texts of 16, 31 and 62 events of L bytes, the model
-    /// faster than a tick: the largest real receipt (10747 bytes) does not
+    /// faster than a tick: the largest real receipt (10938 bytes) does not
     /// fit behind the queue left at 16, 32 and 64 chunks, and the stream
     /// ends a size later, its text, receipt and `[DONE]` whole; the H100's
     /// block (7322 bytes) and a small one fit. A failure is a receipt lost,

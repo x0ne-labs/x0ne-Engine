@@ -35,49 +35,17 @@ use crate::binding::BindingV2;
 use crate::cloud_config::{hex, unhex32, CloudConfig};
 use crate::harden::SecretBytes;
 use crate::hpke;
-use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha512};
 use zeroize::Zeroizing;
 
-/// The domain of the recipient quote's `report_data`.
-pub const CONTEXT: &[u8] = b"x0ne-infer/model-key/v1";
-/// The domain of the HPKE `info`: never equal to [`CONTEXT`]'s input.
-pub const INFO_DOMAIN: &[u8] = b"x0ne-infer/model-key/v1/hpke\0";
-/// `GET /v2/model-key/recipient`.
-pub const RECIPIENT_SCHEMA: &str = "x0ne-infer/model-key-recipient/v1";
-/// `POST /v2/model-key`.
-pub const WRAPPED_SCHEMA: &str = "x0ne-infer/model-key/v1";
-/// The grant: what the key is released for, authenticated by the HPKE.
-pub const GRANT_SCHEMA: &str = "x0ne-infer/model-key-grant/v1";
-/// The owner's release policy file.
-pub const POLICY_SCHEMA: &str = "x0ne-engine/model-key-policy/v1";
+// The wire moved to model_key_wire.rs (2026-11-20): x0ne-sdk compiles that file.
+pub use crate::model_key_wire::*;
+
 /// The key id `keys::release` gives the model key.
 pub const KEY_ID: &str = "model-key";
-/// The relay's exit when the OWNER's policy refuses a TD the verdict accepted.
-/// Neither `x0ne-infer` nor the lifecycle uses it; 100 is the relay's refusal
-/// of an unlogged reference (`transparency.rs`), 101 a Rust panic.
-pub const EXIT_POLICY: i32 = 102;
 /// What the sealed weights are called in the document's file list.
 pub const SEALED_FILE: &str = "model.sealed";
-/// A wrapped key, its grant included, is a few hundred bytes.
-pub const MAX_BODY_BYTES: usize = 16 * 1024;
-/// TDX platform statuses a policy may accept: the verifier refuses the others.
-pub const TCB_VALUES: &[&str] = &["UpToDate", "SWHardeningNeeded"];
 
 // ── The binding ──────────────────────────────────────────────────────────────
-
-/// What the recipient quote's `report_data` covers, and the HPKE `info`.
-/// Every field is 32 bytes: no framing to get wrong.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct RecipientBinding {
-    /// The relay's, fresh for this release.
-    pub release_nonce: [u8; 32],
-    /// The TD's X25519 key for this boot.
-    pub kem_pk: [u8; 32],
-    pub session_pubkey: [u8; 32],
-    pub tls_spki_sha256: [u8; 32],
-    pub config_sha256: [u8; 32],
-}
 
 impl RecipientBinding {
     /// The session's binding (the document's), for one release and one key.
@@ -90,65 +58,9 @@ impl RecipientBinding {
             config_sha256: session.config_sha256,
         }
     }
-
-    fn fields(&self) -> [&[u8; 32]; 5] {
-        [
-            &self.release_nonce,
-            &self.kem_pk,
-            &self.session_pubkey,
-            &self.tls_spki_sha256,
-            &self.config_sha256,
-        ]
-    }
-
-    /// `SHA-512("x0ne-infer/model-key/v1" ‖ N ‖ kem_pk ‖ session key ‖ SHA-256(SPKI) ‖ SHA-256(config))`.
-    pub fn tdx_report_data(&self) -> [u8; 64] {
-        let mut h = Sha512::new();
-        h.update(CONTEXT);
-        for f in self.fields() {
-            h.update(f);
-        }
-        h.finalize().into()
-    }
-
-    pub fn matches(&self, report_data: &[u8; 64]) -> bool {
-        &self.tdx_report_data() == report_data
-    }
-
-    /// `INFO_DOMAIN ‖` the same fields.
-    pub fn hpke_info(&self) -> Vec<u8> {
-        let mut info = INFO_DOMAIN.to_vec();
-        for f in self.fields() {
-            info.extend_from_slice(f);
-        }
-        info
-    }
 }
 
 // ── The wire ─────────────────────────────────────────────────────────────────
-
-/// `GET /v2/model-key/recipient?nonce=<64 hex>`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct RecipientDoc {
-    pub schema: String,
-    pub suite: String,
-    pub release_nonce_hex: String,
-    pub kem_pk_hex: String,
-    pub quote_b64: String,
-}
-
-/// `POST /v2/model-key`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Wrapped {
-    pub schema: String,
-    pub release_nonce_hex: String,
-    pub enc_hex: String,
-    /// The grant's exact bytes: the HPKE's `aad`.
-    pub grant_b64: String,
-    pub ct_hex: String,
-}
 
 /// A [`Wrapped`] body, parsed and shaped.
 pub struct WrappedParts {
@@ -165,12 +77,6 @@ fn unhex(s: &str) -> Result<Vec<u8>, String> {
     (0..s.len() / 2)
         .map(|i| u8::from_str_radix(&s[i * 2..i * 2 + 2], 16).map_err(|e| e.to_string()))
         .collect()
-}
-
-fn is_hex(s: &str, len: usize) -> bool {
-    s.len() == len
-        && s.bytes()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
 impl Wrapped {
@@ -198,37 +104,7 @@ impl Wrapped {
     }
 }
 
-/// What the key is released for. Its bytes are the HPKE `aad`: changed in
-/// transit, the key does not open.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Grant {
-    pub schema: String,
-    /// The catalog model whose config.json and tokenizer.json the weights use.
-    pub model: String,
-    /// SHA-256 of the sealed file the TD holds.
-    pub sealed_sha256: String,
-    /// The served digest (v2) the unsealed model must have: every receipt carries it.
-    pub digest_hex: String,
-    /// The TD serves no request once its own wall clock, which the host
-    /// sets, passes this instant.
-    pub not_after_unix: u64,
-    /// SHA-256 of the owner's policy file that released the key.
-    pub policy_sha256: String,
-}
-
 impl Grant {
-    pub fn parse(bytes: &[u8]) -> Result<Self, String> {
-        let g: Grant = serde_json::from_slice(bytes).map_err(|e| format!("grant: {e}"))?;
-        if g.schema != GRANT_SCHEMA {
-            return Err(format!(
-                "grant schema {:?}, expected {GRANT_SCHEMA:?}",
-                g.schema
-            ));
-        }
-        Ok(g)
-    }
-
     /// The TD's judgement: the grant is for THIS session's sealed file, and live.
     pub fn check(&self, config: &CloudConfig, now_unix: u64) -> Result<(), String> {
         if self.schema != GRANT_SCHEMA {
@@ -326,72 +202,6 @@ impl Recipient {
 
 // ── The owner's half ─────────────────────────────────────────────────────────
 
-/// What `rtmr0` of an [`ImagePin`] says to require the RTMR0 the verdict
-/// pinned to Google's endorsed firmware (the reference's `gce-endorsed`).
-pub const RTMR0_GCE_ENDORSED: &str = crate::reference::RTMR0_GCE_ENDORSED;
-
-/// One image the key may go to: MRTD, RTMR1 and RTMR2, 96 hex each, and
-/// RTMR0 if the owner pins it.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ImagePin {
-    pub mrtd: String,
-    pub rtmr1: String,
-    pub rtmr2: String,
-    /// Absent: RTMR0 is the reference's business (the relay admits a
-    /// reference that pins it, `gce-endorsed`, and no other). 96 hex: this
-    /// value exactly. [`RTMR0_GCE_ENDORSED`]: the verdict must have pinned
-    /// RTMR0 to the firmware Google endorsed, whatever its value.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub rtmr0: Option<String>,
-}
-
-/// The owner's release policy (`x0ne-engine/model-key-policy/v1`). It pins
-/// the image itself, beside the x0ne reference the verdict already checks:
-/// whoever holds the x0ne archive key cannot have the model key released to
-/// an image the owner did not name.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ReleasePolicy {
-    pub schema: String,
-    /// The catalog model whose config.json and tokenizer.json the weights use.
-    pub model: String,
-    /// SHA-256 of the sealed file.
-    pub sealed_sha256: String,
-    /// SHA-256 of the plaintext `model.safetensors`.
-    pub weights_sha256: String,
-    /// The key goes to a TD running one of these, and no other.
-    pub images: Vec<ImagePin>,
-    /// The platform TCB statuses accepted (a subset of [`TCB_VALUES`]).
-    pub tcb: Vec<String>,
-    /// The key goes only to a TD whose GPU is attested in CC mode.
-    pub require_gpu: bool,
-    /// No release after this instant by the relay's clock; the TD stops
-    /// serving once its own clock, which the host sets, passes it.
-    pub not_after_unix: u64,
-    /// Where the TD fetches the sealed file (`cloud_config::SealedSource`):
-    /// copied into the session config, so it is in the quote. Absent: the
-    /// file must reach the VM by other means (`--sealed-weights`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub sealed_source: Option<crate::cloud_config::SealedSource>,
-}
-
-/// What the verdict established, as the policy reads it.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Observed {
-    pub mrtd: [u8; 48],
-    pub rtmr0: [u8; 48],
-    /// The verdict pinned RTMR0 to Google's endorsed firmware
-    /// (`Report::rtmr0_pinned`), not merely reported it.
-    pub rtmr0_pinned: bool,
-    pub rtmr1: [u8; 48],
-    pub rtmr2: [u8; 48],
-    pub tcb_platform: String,
-    pub gpu_count: usize,
-    pub model: String,
-    pub sealed_sha256: Option<String>,
-}
-
 impl Observed {
     /// From a document that passed `remote_verify::verify_document` and its report.
     pub fn from_verified(
@@ -417,74 +227,6 @@ impl Observed {
 }
 
 impl ReleasePolicy {
-    pub fn parse(bytes: &[u8]) -> Result<Self, String> {
-        if bytes.len() > MAX_BODY_BYTES * 4 {
-            return Err("policy file too large".into());
-        }
-        let p: ReleasePolicy =
-            serde_json::from_slice(bytes).map_err(|e| format!("model key policy: {e}"))?;
-        if p.schema != POLICY_SCHEMA {
-            return Err(format!("schema {:?}, expected {POLICY_SCHEMA:?}", p.schema));
-        }
-        crate::registry::Catalog::embedded()
-            .get(&p.model)
-            .map_err(|e| format!("model: {e}"))?;
-        for (name, v) in [
-            ("sealed_sha256", &p.sealed_sha256),
-            ("weights_sha256", &p.weights_sha256),
-        ] {
-            if !is_hex(v, 64) {
-                return Err(format!("{name}: 64 lowercase hex characters expected"));
-            }
-        }
-        if p.images.is_empty() {
-            return Err("images: empty; the key would go to no image".into());
-        }
-        for (i, img) in p.images.iter().enumerate() {
-            for (name, v) in [
-                ("mrtd", &img.mrtd),
-                ("rtmr1", &img.rtmr1),
-                ("rtmr2", &img.rtmr2),
-            ] {
-                if !is_hex(v, 96) {
-                    return Err(format!(
-                        "images[{i}].{name}: 96 lowercase hex characters expected"
-                    ));
-                }
-            }
-            if let Some(r) = &img.rtmr0 {
-                if r != RTMR0_GCE_ENDORSED && !is_hex(r, 96) {
-                    return Err(format!(
-                        "images[{i}].rtmr0: 96 lowercase hex characters or {RTMR0_GCE_ENDORSED:?} expected"
-                    ));
-                }
-            }
-        }
-        if p.tcb.is_empty() {
-            return Err("tcb: empty; the key would go to no platform".into());
-        }
-        if let Some(t) = p.tcb.iter().find(|t| !TCB_VALUES.contains(&t.as_str())) {
-            return Err(format!(
-                "tcb: {t:?} is not one of {TCB_VALUES:?}, the statuses the verdict accepts"
-            ));
-        }
-        if p.not_after_unix == 0 {
-            return Err("not_after_unix is 0: a release policy always ends".into());
-        }
-        if let Some(src) = &p.sealed_source {
-            crate::registry::check_source_url(&src.url)
-                .map_err(|e| format!("sealed_source.url: {e}"))?;
-            if src.size == 0 || src.size > crate::fsread::WEIGHTS_CAP {
-                return Err(format!(
-                    "sealed_source.size {} outside 1..={}",
-                    src.size,
-                    crate::fsread::WEIGHTS_CAP
-                ));
-            }
-        }
-        Ok(p)
-    }
-
     /// The served digest (v2) of the unsealed model: the catalog's
     /// config.json and tokenizer.json, and the plaintext weights.
     pub fn served_digest(&self) -> Result<String, String> {
@@ -505,65 +247,15 @@ impl ReleasePolicy {
         ])
     }
 
-    /// The owner's yes or no, after the verdict's yes. Every no is [`EXIT_POLICY`].
+    /// The owner's yes or no, after the verdict's yes. Every no is [`EXIT_POLICY`]
+    /// (`model_key_wire::judge`, as a refusal of the relay's).
     pub fn judge(
         &self,
         seen: &Observed,
         now_unix: u64,
     ) -> Result<(), crate::remote_verify::Refusal> {
-        let no = |reason: String| crate::remote_verify::Refusal {
-            code: EXIT_POLICY,
-            reason: format!("the model owner's key policy: {reason}"),
-        };
-        if now_unix >= self.not_after_unix {
-            return Err(no(format!("expired at {} (unix)", self.not_after_unix)));
-        }
-        if seen.model != self.model {
-            return Err(no(format!(
-                "the session's base model is {:?}, the policy's is {:?}",
-                seen.model, self.model
-            )));
-        }
-        if seen.sealed_sha256.as_deref() != Some(self.sealed_sha256.as_str()) {
-            return Err(no(format!(
-                "the session's sealed file is {:?}, the policy's is {}",
-                seen.sealed_sha256, self.sealed_sha256
-            )));
-        }
-        let (mrtd, rtmr1, rtmr2) = (hex(&seen.mrtd), hex(&seen.rtmr1), hex(&seen.rtmr2));
-        let rtmr0 = hex(&seen.rtmr0);
-        let rtmr0_as_pinned = |i: &ImagePin| match i.rtmr0.as_deref() {
-            None => true,
-            Some(RTMR0_GCE_ENDORSED) => seen.rtmr0_pinned,
-            Some(value) => value == rtmr0,
-        };
-        if !self
-            .images
-            .iter()
-            .any(|i| i.mrtd == mrtd && i.rtmr1 == rtmr1 && i.rtmr2 == rtmr2 && rtmr0_as_pinned(i))
-        {
-            return Err(no(format!(
-                "the TD's image (MRTD {mrtd}, RTMR1 {rtmr1}, RTMR2 {rtmr2}, RTMR0 {rtmr0}{}) is \
-                 not one the policy names",
-                if seen.rtmr0_pinned {
-                    " pinned to the endorsed firmware"
-                } else {
-                    " not pinned"
-                }
-            )));
-        }
-        if !self.tcb.contains(&seen.tcb_platform) {
-            return Err(no(format!(
-                "platform TCB {:?} is not one of {:?}",
-                seen.tcb_platform, self.tcb
-            )));
-        }
-        if self.require_gpu && seen.gpu_count == 0 {
-            return Err(no(
-                "no GPU attested in CC mode, and the policy requires one".into(),
-            ));
-        }
-        Ok(())
+        crate::model_key_wire::judge(self, seen, now_unix)
+            .map_err(|(code, reason)| crate::remote_verify::Refusal { code, reason })
     }
 }
 
@@ -583,6 +275,19 @@ impl std::fmt::Debug for OwnerKey {
     }
 }
 
+/// A policy file's exact bytes, at most `4 * MAX_BODY_BYTES`.
+fn read_policy_bytes(policy_file: &std::path::Path) -> Result<Vec<u8>, String> {
+    crate::fsread::read_capped(policy_file, (MAX_BODY_BYTES * 4) as u64)
+        .map_err(|e| format!("{}: {e}", policy_file.display()))
+}
+
+/// The release policy alone, without its key (`--owner-key-from-client`):
+/// read and judged as [`OwnerKey::load`] reads the one beside a key.
+pub fn load_policy(policy_file: &std::path::Path) -> Result<ReleasePolicy, String> {
+    let bytes = read_policy_bytes(policy_file)?;
+    ReleasePolicy::parse(&bytes).map_err(|e| format!("{}: {e}", policy_file.display()))
+}
+
 impl OwnerKey {
     /// `policy_bytes`: the file's exact bytes (their SHA-256 goes in the grant).
     pub fn new(key: Zeroizing<[u8; 32]>, policy_bytes: &[u8]) -> Result<Self, String> {
@@ -590,7 +295,7 @@ impl OwnerKey {
         Ok(Self {
             key,
             policy,
-            policy_sha256: crate::cloud_config::sha256(policy_bytes),
+            policy_sha256: policy_sha256(policy_bytes),
         })
     }
 
@@ -626,46 +331,29 @@ impl OwnerKey {
         let key = unhex32(text.strip_suffix('\n').unwrap_or(&text))
             .map(Zeroizing::new)
             .map_err(|e| format!("{shown}: a model key file is 64 hex characters ({e})"))?;
-        let policy = crate::fsread::read_capped(policy_file, (MAX_BODY_BYTES * 4) as u64)
-            .map_err(|e| format!("{}: {e}", policy_file.display()))?;
+        let policy = read_policy_bytes(policy_file)?;
         Self::new(key, &policy).map_err(|e| format!("{}: {e}", policy_file.display()))
     }
 
-    /// The grant this policy gives.
+    /// The grant this policy gives, for the served digest x0ne-infer's
+    /// catalog gives (`Grant::of`, as the model owner's SDK builds it).
     pub fn grant(&self) -> Result<Grant, String> {
-        Ok(Grant {
-            schema: GRANT_SCHEMA.into(),
-            model: self.policy.model.clone(),
-            sealed_sha256: self.policy.sealed_sha256.clone(),
-            digest_hex: self.policy.served_digest()?,
-            not_after_unix: self.policy.not_after_unix,
-            policy_sha256: hex(&self.policy_sha256),
-        })
+        Grant::of(
+            &self.policy,
+            &self.policy_sha256,
+            &self.policy.served_digest()?,
+        )
     }
 
-    /// Wrap the key for the TD `binding` names; `ikm_e`: 32 fresh random bytes.
+    /// Wrap the key for the TD `binding` names; `ikm_e`: 32 fresh random
+    /// bytes (`model_key_wire::wrap_key`, the model owner's SDK's code too).
     pub fn wrap(
         &self,
         binding: &RecipientBinding,
         grant: &Grant,
         ikm_e: &[u8; 32],
     ) -> Result<Wrapped, String> {
-        let grant_bytes = serde_json::to_vec(grant).map_err(|e| e.to_string())?;
-        let (enc, ct) = hpke::seal(
-            &binding.kem_pk,
-            &binding.hpke_info(),
-            &grant_bytes,
-            &self.key[..],
-            ikm_e,
-        )
-        .map_err(|e| e.to_string())?;
-        Ok(Wrapped {
-            schema: WRAPPED_SCHEMA.into(),
-            release_nonce_hex: hex(&binding.release_nonce),
-            enc_hex: hex(&enc),
-            grant_b64: crate::attest_v2::b64(&grant_bytes),
-            ct_hex: hex(&ct),
-        })
+        wrap_key(&self.key, binding, grant, ikm_e)
     }
 }
 
@@ -1231,6 +919,33 @@ pub(crate) mod tests {
         assert!(OwnerKey::load(&key, &policy)
             .unwrap_err()
             .contains("64 hex"));
+    }
+
+    /// The policy alone (`--owner-key-from-client`) is read as
+    /// `OwnerKey::load` reads the one beside a key: the same cap, the same
+    /// parse, the file named in each refusal.
+    #[test]
+    fn the_policy_alone_is_read_as_beside_a_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let policy = dir.path().join("policy.json");
+        let text = policy_json(MODEL, &h(0x33, 64), &h(0x44, 64), 2_000);
+        std::fs::write(&policy, &text).unwrap();
+        let key = dir.path().join("model.key");
+        std::fs::write(&key, format!("{}\n", h(0x5a, 64))).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        let alone = load_policy(&policy).unwrap();
+        assert_eq!(alone, OwnerKey::load(&key, &policy).unwrap().policy);
+        let shown = policy.display().to_string();
+        for bytes in [vec![b' '; MAX_BODY_BYTES * 4 + 1], b"{}".to_vec()] {
+            std::fs::write(&policy, &bytes).unwrap();
+            let e = load_policy(&policy).unwrap_err();
+            assert!(e.starts_with(&shown), "{e}");
+            assert_eq!(e, OwnerKey::load(&key, &policy).unwrap_err());
+        }
     }
 
     /// The grant's expiry ends the serving lease when it comes first, and

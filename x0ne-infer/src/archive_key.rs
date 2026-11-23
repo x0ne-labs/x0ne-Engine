@@ -9,6 +9,11 @@
 //! build with `test-archive-key` pins a TEST key instead, and the verdict
 //! names it TEST. Without debug assertions the feature pins nothing: the
 //! release test build and the release `cloud_probe` keep `RELEASE`.
+//!
+//! The key carries the floor of the images it admits
+//! (`Anchor::min_image_version`): `reference::MIN_IMAGE_VERSION` for the
+//! release key, and for the TEST key the floor of the test fixtures, which
+//! name images a release build refuses.
 
 use crate::openpgp::{Cert, Signer};
 
@@ -28,8 +33,9 @@ const NO_KEY: &str = "this build pins no x0ne archive key: it was built before t
      ceremony, so it verifies no image reference; a build made after the ceremony pins the \
      key, and no flag replaces it";
 
-/// The key every reference must be signed by, or why there is none.
-pub struct Anchor(Result<Cert, String>);
+/// The key every reference must be signed by, or why there is none, and the
+/// oldest image a reference signed by it may name.
+pub struct Anchor(Result<Cert, String>, &'static str);
 
 impl Anchor {
     pub fn production() -> Self {
@@ -37,14 +43,20 @@ impl Anchor {
         // (self dev-dependency): only a debug build may pin the TEST key.
         #[cfg(all(feature = "test-archive-key", debug_assertions))]
         {
-            Anchor(Cert::parse(&test_key::keyring()))
+            Anchor(
+                Cert::parse(&test_key::keyring()),
+                test_key::MIN_IMAGE_VERSION,
+            )
         }
         #[cfg(not(all(feature = "test-archive-key", debug_assertions)))]
         {
-            Anchor(match &RELEASE {
-                Some(pin) => pinned(pin),
-                None => Err(NO_KEY.into()),
-            })
+            Anchor(
+                match &RELEASE {
+                    Some(pin) => pinned(pin),
+                    None => Err(NO_KEY.into()),
+                },
+                crate::reference::MIN_IMAGE_VERSION,
+            )
         }
     }
 
@@ -59,6 +71,15 @@ impl Anchor {
         let cert = self.key()?;
         cert.verify_detached(data, signature, now_unix)
             .map_err(|e| format!("{e} (pinned archive key {})", cert.primary_fingerprint()))
+    }
+
+    /// The oldest image a reference signed by this key may name: the loaders
+    /// refuse an older one once it is signed, logged and parsed
+    /// (`reference::require_not_retired`). The release key retires every
+    /// image below `reference::MIN_IMAGE_VERSION`. The TEST key, which anyone
+    /// can sign with, retires none of the images its fixtures name.
+    pub fn min_image_version(&self) -> &'static str {
+        self.1
     }
 }
 
@@ -81,11 +102,17 @@ pub fn pinned(pin: &Pin) -> Result<Cert, String> {
 
 #[cfg(test)]
 impl Anchor {
+    /// A test key, with the floor of the TEST key.
     pub(crate) fn of(cert: Result<Cert, String>) -> Self {
-        Anchor(cert)
+        Anchor(cert, test_key::MIN_IMAGE_VERSION)
+    }
+    /// A test key held to the floor of the release key: what a release build
+    /// does with a reference, short of the key that signs it.
+    pub(crate) fn with_release_floor(cert: Result<Cert, String>) -> Self {
+        Anchor(cert, crate::reference::MIN_IMAGE_VERSION)
     }
     pub(crate) fn none() -> Self {
-        Anchor(Err(NO_KEY.into()))
+        Anchor(Err(NO_KEY.into()), crate::reference::MIN_IMAGE_VERSION)
     }
 }
 
@@ -94,7 +121,10 @@ impl Anchor {
 #[cfg(x0ne_sdk_test_anchor)]
 impl Anchor {
     pub(crate) fn test() -> Self {
-        Anchor(Cert::parse(&test_key::keyring()))
+        Anchor(
+            Cert::parse(&test_key::keyring()),
+            test_key::MIN_IMAGE_VERSION,
+        )
     }
 }
 
@@ -107,6 +137,12 @@ pub mod test_key {
     use sha2::{Digest, Sha256};
 
     pub const USER_ID: &str = "x0ne Engine TEST archive key, not for release <test@invalid>";
+    /// The oldest image a reference signed by the TEST key may name: 0.1.0 is
+    /// the name the test fixtures carry, and the references kept from GCE
+    /// boots (`tests/reference/`) name 0.2 (2026-10-17), 0.2.3 (2026-10-18)
+    /// and 0.2.4 (2026-10-25). A release build refuses them all
+    /// (`reference::MIN_IMAGE_VERSION`).
+    pub const MIN_IMAGE_VERSION: &str = "0.1";
     /// 2026-10-16T00:00:00Z. No expiry: the tests run on the real clock.
     pub const CREATED: u32 = 1_792_108_800;
 
@@ -171,6 +207,32 @@ mod tests {
         })
         .unwrap_err();
         assert!(err.starts_with("pinned archive key:"), "{err}");
+    }
+
+    /// SECURITY: the key a build pins carries the floor of the images it
+    /// admits. A build that pins no TEST key (release, or without the
+    /// feature) carries `reference::MIN_IMAGE_VERSION`, with or without a
+    /// release pin; a debug build with `test-archive-key` carries the floor
+    /// of the TEST key, below it. A failure means a release build would
+    /// admit a retired image, or that the two floors are one again and the
+    /// fixtures of the tests are refused.
+    #[test]
+    fn the_key_of_a_build_carries_its_floor() {
+        let release = crate::reference::MIN_IMAGE_VERSION;
+        assert_eq!(Anchor::none().min_image_version(), release);
+        let of_test = Anchor::of(Cert::parse(&test_key::keyring()));
+        assert_eq!(of_test.min_image_version(), test_key::MIN_IMAGE_VERSION);
+        let held = Anchor::with_release_floor(Cert::parse(&test_key::keyring()));
+        assert_eq!(held.min_image_version(), release);
+        let floor = |v: &str| crate::reference::dotted_version(v).expect("a dotted version");
+        assert!(floor(test_key::MIN_IMAGE_VERSION) < floor(release));
+        #[cfg(all(feature = "test-archive-key", debug_assertions))]
+        assert_eq!(
+            Anchor::production().min_image_version(),
+            test_key::MIN_IMAGE_VERSION
+        );
+        #[cfg(not(all(feature = "test-archive-key", debug_assertions)))]
+        assert_eq!(Anchor::production().min_image_version(), release);
     }
 
     #[test]

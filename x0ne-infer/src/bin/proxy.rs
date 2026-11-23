@@ -6,11 +6,17 @@
 //! `--model-key` and `--key-policy` the session serves the model owner's
 //! sealed weights: the owner's key goes to the TD, wrapped to its attested
 //! X25519 key, after the verdict and the owner's policy (`model_key.rs`).
+//! With `--owner-key-from-client` and `--key-policy` the relay holds the
+//! policy and no key: after the verdict and the policy it opens the local
+//! API, the model owner's own SDK releases the key through it, whose bytes
+//! the relay carries to the TD and reads none of, and the relay serves once
+//! the TD has loaded the model.
 //!
 //! Exit codes: 0 stopped on request; 2 control-stream or usage error;
 //! 65-77 the verdict's refusals, as `x0ne-infer` numbers them (65
 //! measurement or verdict, 66 not cryptographic, 70 key refused, 72 the TD
-//! failed to load, 75 NRAS, 76 Intel or Google unreachable, 77 model);
+//! failed to load, or was lost before it was ready, 75 NRAS, 76 Intel or
+//! Google unreachable, 77 model);
 //! 73 the process could not be made non-dumpable (`harden::process`);
 //! 87 this machine's clock is wrong; 88 the attested channel was not
 //! established or not bound; 89 the image reference is unusable; 96 the
@@ -52,7 +58,8 @@ USAGE:
                     [--attest cpu+gpu] [--td-port 443] [--max-completion-tokens N]
                     [--tcb-policy transparent|strict] [--min-tcb-evaluation N]
                     [--max-collateral-age secs]
-                    [--model-key FILE --key-policy FILE] [--quiet]
+                    [--model-key FILE --key-policy FILE]
+                    [--owner-key-from-client --key-policy FILE] [--quiet]
 
   --protocol <N>               the control protocol; this build speaks 1
   --provider <name>            the cloud provider the reference must name (gcp)
@@ -93,6 +100,15 @@ USAGE:
                                key may go to; any other TD is refused (exit 102).
                                Its sealed_source (URL, size) tells the TD where
                                to fetch the sealed file after its attestation
+  --owner-key-from-client      with --key-policy, instead of --model-key: the
+                               session serves the owner's sealed weights, but this
+                               relay holds no key. After the verdict and the policy
+                               it opens the local endpoint, which needs a fixed
+                               --listen port, and the model owner's own SDK sends
+                               the key, wrapped to the TD it verified, through it
+                               (GET /v2/model-key/recipient, POST /v2/model-key);
+                               the relay carries those bytes to the TD and reads
+                               none of them. It serves once the TD is ready
   --quiet                      the progress, the verdict and the refusals go to the
                                control stream only: the caller prints them, as
                                `x0ne-engine cloud` does; other messages stay on stderr
@@ -127,6 +143,8 @@ struct Parsed {
     tcb_policy: x0ne_infer::tcb::TcbPolicy,
     /// `--model-key` and `--key-policy`, both or neither.
     model_key: Option<(PathBuf, PathBuf)>,
+    /// `--owner-key-from-client`: its `--key-policy` file. Never beside `model_key`.
+    owner_key_from_client: Option<PathBuf>,
 }
 
 fn parse(argv: Vec<String>) -> Result<Option<Parsed>, String> {
@@ -145,6 +163,7 @@ fn parse(argv: Vec<String>) -> Result<Option<Parsed>, String> {
     let mut tcb_mode = None;
     let mut model_key = None;
     let mut key_policy = None;
+    let mut from_client = false;
     let mut it = argv.into_iter();
     while let Some(a) = it.next() {
         let mut value = |flag: &str| it.next().ok_or_else(|| format!("{flag} needs a value"));
@@ -187,6 +206,7 @@ fn parse(argv: Vec<String>) -> Result<Option<Parsed>, String> {
             "--quiet" => quiet = true,
             "--model-key" => model_key = Some(PathBuf::from(value("--model-key")?)),
             "--key-policy" => key_policy = Some(PathBuf::from(value("--key-policy")?)),
+            "--owner-key-from-client" => from_client = true,
             "--td-port" => {
                 td_port = value("--td-port")?
                     .parse()
@@ -248,9 +268,24 @@ fn parse(argv: Vec<String>) -> Result<Option<Parsed>, String> {
     };
     let tcb_policy = x0ne_infer::tcb::TcbPolicy::tightened(min_tcb_evaluation, max_collateral_age)?
         .with_mode(tcb_mode);
-    let model_key = match (model_key, key_policy) {
-        (Some(k), Some(p)) => Some((k, p)),
-        (None, None) => None,
+    // The key comes from the relay's file or from the owner's SDK, never
+    // both; either way the policy names the sealed weights the config asks for.
+    let (model_key, owner_key_from_client) = match (model_key, key_policy, from_client) {
+        (Some(_), _, true) => {
+            return Err(
+                "--owner-key-from-client and --model-key exclude each other: the model owner's SDK sends the key, this relay holds none"
+                    .into(),
+            )
+        }
+        (None, Some(p), true) => (None, Some(p)),
+        (None, None, true) => {
+            return Err(
+                "--owner-key-from-client needs --key-policy: the owner's policy names the sealed weights the TD serves"
+                    .into(),
+            )
+        }
+        (Some(k), Some(p), false) => (Some((k, p)), None),
+        (None, None, false) => (None, None),
         _ => return Err("--model-key and --key-policy go together".into()),
     };
     let need = |what: &str, v: Option<String>| v.ok_or_else(|| format!("{what} is required"));
@@ -269,6 +304,7 @@ fn parse(argv: Vec<String>) -> Result<Option<Parsed>, String> {
         quiet,
         tcb_policy,
         model_key,
+        owner_key_from_client,
     }))
 }
 
@@ -521,6 +557,17 @@ fn main() {
             )),
         },
     };
+    let owner_key_from_client = match &parsed.owner_key_from_client {
+        None => None,
+        Some(policy) => match x0ne_infer::model_key::load_policy(policy) {
+            Ok(p) => Some(std::sync::Arc::new(p)),
+            Err(e) => std::process::exit(refuse_early(
+                x0ne_infer::model_key::EXIT_POLICY,
+                &format!("key policy: {e}"),
+                parsed.quiet,
+            )),
+        },
+    };
     let runtime = match tokio::runtime::Runtime::new() {
         Ok(r) => r,
         Err(e) => std::process::exit(refuse_early(
@@ -544,6 +591,7 @@ fn main() {
         color: term_color::stderr_on(),
         quiet: parsed.quiet,
         model_key,
+        owner_key_from_client,
     };
     let code = runtime.block_on(async move {
         let stdin = tokio::io::BufReader::new(tokio::io::stdin());

@@ -366,6 +366,7 @@ impl Lab {
             color: false,
             quiet: false,
             model_key: None,
+            owner_key_from_client: None,
         }
     }
 
@@ -508,7 +509,12 @@ struct TdOpts {
     /// Layers over the TD's routes: what a host between the TD's HTTP and its
     /// answers could do, or a recorder.
     wrap_app: Option<Box<dyn FnOnce(axum::Router) -> axum::Router + Send>>,
+    /// The TD's wall clock after its boot evidence, instead of the real one:
+    /// what its key lease and its grant check are judged on.
+    clock: Option<Clock>,
 }
+
+type Clock = Arc<dyn Fn() -> u64 + Send + Sync>;
 
 /// `/v2/ready` with its `streaming` field removed, the rest as the TD answers.
 async fn without_streaming(
@@ -637,7 +643,7 @@ async fn start_td(
             ..crate::server::Serving::default()
         },
         salt_source: Arc::new(test_random),
-        clock: Arc::new(now),
+        clock: opts.clock.unwrap_or_else(|| Arc::new(now)),
         quote_limits: opts
             .quote_limits
             .unwrap_or_else(|| cloud_serve::QuoteLimits::for_queue(2)),
@@ -2364,6 +2370,7 @@ async fn every_new_connection_is_checked_and_a_replayed_quote_stops_the_session(
             own_runtime: false,
             sealed: None,
             wrap_app: None,
+            clock: None,
         },
     )
     .await;
@@ -2612,6 +2619,7 @@ async fn quoting_td_for(
             own_runtime: false,
             sealed: None,
             wrap_app: None,
+            clock: None,
         },
     )
     .await
@@ -9423,6 +9431,1525 @@ async fn a_second_wrapped_key_after_the_release_is_refused() {
     assert_eq!(s, 202, "{answer}");
     let (s, answer) = call_td(st, "POST", "/v2/model-key", bodies[1].clone()).await;
     assert_eq!(s, 409, "{answer}");
+}
+
+// ── The model owner's own release, carried (`--owner-key-from-client`) ───────
+
+/// The SDK's policy for the lab's GPU-attested TD: `attest=cpu+gpu`, NRAS
+/// judged under the lab's NVIDIA intermediate.
+fn gpu_sdk_policy(lab: &Lab) -> x0ne_sdk::attest::Policy {
+    let mut policy = sdk_policy(lab);
+    policy.attest = x0ne_sdk::attest::Attest::CpuGpu;
+    policy.nras_pins = vec![x0ne_sdk::nras_test_pin(&lab.nvidia.intermediate_der()).unwrap()];
+    policy
+}
+
+/// A clock `offset` seconds ahead of the real one, as the test moves it.
+fn shifted(offset: &Arc<std::sync::atomic::AtomicU64>) -> Clock {
+    let offset = offset.clone();
+    Arc::new(move || now() + offset.load(SeqCst))
+}
+
+/// Whether `listen` refuses a connection within `bound`, tried every 10 ms.
+/// An endpoint just closed can still take one for a moment: a child process
+/// that another test of this process forks holds a copy of every descriptor
+/// until it execs. The whole wait, each connect included, is under `bound`:
+/// a connect that hangs is no refusal.
+async fn closed_within(listen: &str, bound: Duration) -> bool {
+    let refused = async {
+        loop {
+            if tokio::net::TcpStream::connect(listen).await.is_err() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    };
+    tokio::time::timeout(bound, refused).await.is_ok()
+}
+
+/// A loopback address nothing listens on, for `--listen`: the client's
+/// mode needs its port before `serving` would name it, so the probe closes
+/// before the relay binds. Three things keep another process from taking
+/// the port in between:
+/// - the ports are below Linux's ephemeral range (32768 and up): no port 0,
+///   bound by any test of any process, lands there;
+/// - each test process holds an exclusive lock on a file named after each
+///   port it takes (`x0ne-test-port-<port>.lock` in the temporary
+///   directory), until it exits, and skips a port another one holds: the
+///   lanes of `make ci` (test, test-all, test-release) and the child of
+///   [`a_client_release_crosses_the_relay`] share one loopback and one
+///   temporary directory, so no two of them take one port, however close
+///   in time;
+/// - each process starts at its own place in the range, from its pid: the
+///   locks are seldom contended.
+///
+/// Each port is tried once per process.
+fn free_listen() -> String {
+    const LOW: u32 = 20_000;
+    const SPAN: u32 = 12_000;
+    static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    static HELD: std::sync::Mutex<Vec<std::fs::File>> = std::sync::Mutex::new(Vec::new());
+    // Knuth's multiplicative hash: neighbouring pids start far apart.
+    let start = std::process::id().wrapping_mul(2_654_435_761) % SPAN;
+    loop {
+        let n = NEXT.fetch_add(1, SeqCst);
+        assert!(n < SPAN, "no free port left in the range");
+        let port = u16::try_from(LOW + (start + n) % SPAN).unwrap();
+        let path = std::env::temp_dir().join(format!("x0ne-test-port-{port}.lock"));
+        let Ok(lock) = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(&path)
+        else {
+            continue;
+        };
+        if lock.try_lock().is_err() {
+            continue;
+        }
+        if let Ok(probe) = std::net::TcpListener::bind(("127.0.0.1", port)) {
+            HELD.lock().unwrap().push(lock);
+            return probe.local_addr().unwrap().to_string();
+        }
+    }
+}
+
+/// A relay started with `--owner-key-from-client` on `o`'s policy, on a
+/// fixed loopback port, its clock `relay_clock` (else the real one), before
+/// a TD holding `o`'s sealed file, built with `opts`, reached through a
+/// [`Wire`]: every event from `connect` to the `releasing` that awaits the
+/// owner's key, or to the first that is neither `progress` nor `verified`;
+/// and the relay's `--listen`.
+async fn owner_release_session(
+    lab: &Lab,
+    o: &Owned,
+    mut opts: TdOpts,
+    relay_clock: Option<Clock>,
+) -> (Relay, Td, Wire, Vec<Value>, String) {
+    let mut env = lab.env();
+    env.owner_key_from_client = Some(Arc::new(
+        crate::model_key::ReleasePolicy::parse(&o.policy).unwrap(),
+    ));
+    if let Some(clock) = relay_clock {
+        env.clock = clock;
+    }
+    let mut args = lab.args("cpu+gpu");
+    args.listen = free_listen();
+    let listen = args.listen.clone();
+    let mut relay = start_relay(args, env);
+    let config = relay_config(&mut relay).await;
+    let sealed = config
+        .config
+        .sealed
+        .clone()
+        .expect("the relay asks for sealed weights");
+    assert_eq!(sealed.digest_hex, o.digest());
+    assert_eq!(sealed.sealed_sha256, hex(&cloud_config::sha256(&o.sealed)));
+    let model = sealed_report(&config);
+    opts.sealed.get_or_insert_with(|| o.sealed.clone());
+    let td = start_td(
+        lab,
+        config,
+        honest_td(lab),
+        model,
+        None,
+        Box::new(|_, _| {}),
+        None,
+        opts,
+    )
+    .await;
+    let wire = Wire::to(td.endpoint.clone()).await;
+    relay
+        .send(json!({ "v": 1, "cmd": "connect", "endpoint": wire.endpoint, "boot_deadline_unix": now() + 600 }))
+        .await;
+    let mut events = Vec::new();
+    loop {
+        let event = relay.next().await;
+        events.push(event.clone());
+        let awaiting = event["event"] == "progress" && event["detail"] == relay::AWAITING_OWNER_KEY;
+        if awaiting || !matches!(event["event"].as_str(), Some("progress" | "verified")) {
+            break;
+        }
+    }
+    (relay, td, wire, events, listen)
+}
+
+/// [`owner_release_session`], awaiting the owner's key: the local endpoint
+/// open on its fixed port, its bearer in the key file at its usual path,
+/// no `serving` yet.
+async fn owner_release_up(
+    lab: &Lab,
+    o: &Owned,
+    opts: TdOpts,
+    relay_clock: Option<Clock>,
+) -> (Up, Vec<Value>) {
+    let (relay, td, wire, events, listen) = owner_release_session(lab, o, opts, relay_clock).await;
+    let awaiting = events.last().cloned().unwrap_or_default();
+    assert_eq!(awaiting["event"], "progress", "{events:?}");
+    assert_eq!(awaiting["stage"], "releasing", "{events:?}");
+    let verified = events
+        .iter()
+        .find(|e| e["event"] == "verified")
+        .cloned()
+        .expect("verified before releasing");
+    let key_file = lab
+        .env()
+        .runtime_dir
+        .join(crate::local_api::SUBDIR)
+        .join(crate::local_api::KEY_FILE_NAME)
+        .display()
+        .to_string();
+    let bearer = std::fs::read_to_string(&key_file)
+        .unwrap()
+        .trim()
+        .to_string();
+    let up = Up {
+        relay,
+        td,
+        listen,
+        bearer,
+        key_file,
+        wire: Some(wire),
+        verified,
+    };
+    (up, events)
+}
+
+/// The events after the owner's release was taken, to the first that is
+/// not `progress`.
+async fn after_release(relay: &mut Relay) -> Vec<Value> {
+    let mut events = Vec::new();
+    loop {
+        let event = relay.next().await;
+        events.push(event.clone());
+        if event["event"] != "progress" {
+            return events;
+        }
+    }
+}
+
+/// The `loading` line the relay says once the TD took a key, with or
+/// without the client's mode.
+const LOADING: &str = "key accepted; waiting for the TD to load the model";
+
+/// A request to the relay's local endpoint, with the bearer when given:
+/// status and body.
+async fn local_call(
+    up: &Up,
+    method: reqwest::Method,
+    path: &str,
+    bearer: Option<&str>,
+    body: Vec<u8>,
+) -> (u16, Vec<u8>) {
+    let mut req = http()
+        .request(method, format!("http://{}{path}", up.listen))
+        .header("content-type", "application/json")
+        .body(body);
+    if let Some(b) = bearer {
+        req = req.bearer_auth(b);
+    }
+    let resp = req.send().await.unwrap();
+    (resp.status().as_u16(), resp.bytes().await.unwrap().to_vec())
+}
+
+/// `POST /v2/model-key` on the relay's local endpoint, with its bearer.
+async fn post_model_key(up: &Up, body: Vec<u8>) -> (u16, Vec<u8>) {
+    let bearer = up.bearer.clone();
+    local_call(
+        up,
+        reqwest::Method::POST,
+        "/v2/model-key",
+        Some(&bearer),
+        body,
+    )
+    .await
+}
+
+/// The model owner's SDK through the relay: the TD's key document verified
+/// under the owner's nonce, the recipient quote under a release nonce, the
+/// owner's policy judged on what was verified, the key wrapped there. The
+/// recipient document's bytes as the relay gave them, the release nonce,
+/// and the wrapped key. The SDK's clock is the real one.
+async fn owner_wraps(
+    up: &Up,
+    lab: &Lab,
+    o: &Owned,
+) -> (Vec<u8>, [u8; 32], x0ne_sdk::model_key::Wrapped) {
+    let caller = SealedCaller::of(up, Exchanges::default());
+    let policy = gpu_sdk_policy(lab);
+    let client = caller
+        .verified(&policy)
+        .await
+        .expect("the TD's key document, verified while it awaits the owner's key");
+    let release_nonce = test_random();
+    let (status, doc) = caller
+        .get(&format!(
+            "/v2/model-key/recipient?nonce={}",
+            hex(&release_nonce)
+        ))
+        .await;
+    assert_eq!(status, 200, "{}", String::from_utf8_lossy(&doc));
+    let parsed: x0ne_sdk::model_key::RecipientDoc = serde_json::from_slice(&doc).unwrap();
+    let binding = x0ne_sdk::model_key::verify_recipient(
+        client.key(),
+        &parsed,
+        &release_nonce,
+        &policy,
+        now(),
+    )
+    .expect("the verified TD's recipient");
+    let wrapped = x0ne_sdk::model_key::release(
+        client.key(),
+        &binding,
+        &OWNER_KEY,
+        &o.policy,
+        &o.digest(),
+        now(),
+        &test_random(),
+    )
+    .expect("the owner's policy says yes");
+    (doc, release_nonce, wrapped)
+}
+
+/// Records every exchange on the model-key routes, both ways, the query
+/// with the request: `asked` the request (query, body) as the TD got it,
+/// `answered` its answer (path, body) as the TD sent it.
+fn recording_model_key(asked: Recorded, answered: Recorded) -> TdOpts {
+    TdOpts {
+        wrap_app: Some(Box::new(move |app: axum::Router| {
+            app.layer(axum::middleware::from_fn(
+                move |req: axum::extract::Request, next: axum::middleware::Next| {
+                    let (asked, answered) = (asked.clone(), answered.clone());
+                    async move {
+                        let path = req.uri().path().to_string();
+                        if !path.starts_with("/v2/model-key") {
+                            return next.run(req).await;
+                        }
+                        let query = req.uri().query().unwrap_or("").to_string();
+                        let (parts, body) = req.into_parts();
+                        let bytes = axum::body::to_bytes(body, 1 << 20).await.unwrap();
+                        asked
+                            .lock()
+                            .unwrap()
+                            .push((format!("{path}?{query}"), bytes.to_vec()));
+                        let resp = next
+                            .run(axum::extract::Request::from_parts(parts, bytes.into()))
+                            .await;
+                        let (parts, body) = resp.into_parts();
+                        let bytes = axum::body::to_bytes(body, 1 << 20).await.unwrap();
+                        answered.lock().unwrap().push((path, bytes.to_vec()));
+                        axum::response::Response::from_parts(parts, bytes.into())
+                    }
+                },
+            ))
+        })),
+        ..TdOpts::default()
+    }
+}
+
+/// Every window of `width` bytes of `needle` that occurs in `haystack`.
+fn windows_in(haystack: &str, needle: &str, width: usize) -> Vec<String> {
+    needle
+        .as_bytes()
+        .windows(width)
+        .filter(|w| haystack.as_bytes().windows(width).any(|h| h == *w))
+        .map(|w| String::from_utf8_lossy(w).into_owned())
+        .collect()
+}
+
+/// Set in the child of the test below: it runs the session, the parent
+/// reads its standard error.
+const CLIENT_RELEASE_CHILD: &str = "X0NE_CLIENT_RELEASE_CHILD";
+
+/// SECURITY (the owner's own release): a sealed config, the relay holding
+/// the owner's policy and no key. After `verified` it says `releasing`,
+/// "awaiting the model owner's key", with its local endpoint open: no
+/// recipient quote, no key, no `serving` yet. The owner's SDK, through the
+/// relay's endpoint, verifies the TD's key document while the TD waits,
+/// gets the recipient document, wraps and posts: the TD got the bytes the
+/// SDK sent and the SDK got the bytes the TD answered, both ways. The
+/// largest body (`model_key::MAX_BODY_BYTES`) passes. The TD unseals and
+/// loads; the relay says `loading`, then `serving` once the TD is ready,
+/// and the TD serves the owner's digest. With the TD
+/// unreachable, the post is a 502 that quotes nothing of it. In a process
+/// of its own: the relay's standard error, all of it, and its events never
+/// hold `ct_hex`, `enc_hex` or `grant_b64`, nor 24 bytes of them in a row.
+#[test]
+fn a_client_release_crosses_the_relay() {
+    if std::env::var_os(CLIENT_RELEASE_CHILD).is_some() {
+        return client_release_child();
+    }
+    let out = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "cloud_e2e_tests::a_client_release_crosses_the_relay",
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .env(CLIENT_RELEASE_CHILD, "1")
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+    let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert!(
+        out.status.success(),
+        "the child failed:\n{stderr}\n{stdout}"
+    );
+    assert!(
+        stderr.contains("x0ne-engine-proxy: releasing: awaiting the model owner's key"),
+        "the relay's stderr was read:\n{stderr}"
+    );
+    let line = stdout
+        .lines()
+        .find_map(|l| l.split_once("WRAPPED ").map(|(_, rest)| rest))
+        .unwrap_or_else(|| panic!("no wrapped key on the child's stdout:\n{stdout}"));
+    let wrapped: Value = serde_json::from_str(line).unwrap();
+    let doc_bytes = stdout
+        .lines()
+        .find_map(|l| l.split_once("RECIPIENT_DOC_BYTES ").map(|(_, rest)| rest))
+        .expect("the child printed the recipient document's size");
+    println!("recipient document carried: {doc_bytes} bytes");
+    for field in ["ct_hex", "enc_hex", "grant_b64"] {
+        let needle = wrapped[field].as_str().unwrap();
+        assert!(needle.len() >= 64, "{field}: {needle}");
+        let seen = windows_in(&stderr, needle, 24);
+        assert!(seen.is_empty(), "{field} on the relay's stderr: {seen:?}");
+    }
+}
+
+fn client_release_child() {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(4)
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let lab = Lab::new().await.short_tick();
+        let o = Owned::honest();
+        let (asked, answered) = (Recorded::default(), Recorded::default());
+        let opts = recording_model_key(asked.clone(), answered.clone());
+        let (mut up, mut events) = owner_release_up(&lab, &o, opts, None).await;
+        let progress: Vec<(&str, &str)> = events
+            .iter()
+            .filter(|e| e["event"] == "progress")
+            .map(|e| (e["stage"].as_str().unwrap(), e["detail"].as_str().unwrap()))
+            .collect();
+        let stages: Vec<&str> = progress.iter().map(|(s, _)| *s).collect();
+        assert_eq!(
+            stages,
+            ["connecting", "verifying", "releasing"],
+            "{events:?}"
+        );
+        assert_eq!(progress[2].1, "awaiting the model owner's key");
+        let order: Vec<&str> = events
+            .iter()
+            .map(|e| e["event"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            &order[order.len() - 2..],
+            ["verified", "progress"],
+            "{events:?}"
+        );
+        assert_eq!(
+            model_key_counts(&up.td),
+            (0, 0, 0, 0),
+            "the relay asked no recipient and sent no key"
+        );
+        assert_eq!(up.td.state.phase_name(), "attested");
+
+        let (doc, release_nonce, wrapped) = owner_wraps(&up, &lab, &o).await;
+        println!("WRAPPED {}", serde_json::to_string(&wrapped).unwrap());
+        println!("RECIPIENT_DOC_BYTES {}", doc.len());
+        let mut body = serde_json::to_vec(&wrapped).unwrap();
+        body.resize(crate::model_key::MAX_BODY_BYTES, b' ');
+        let (status, answer) = post_model_key(&up, body.clone()).await;
+        assert_eq!(status, 202, "{}", String::from_utf8_lossy(&answer));
+
+        // Byte for byte, both ways, on both routes.
+        let asked = asked.lock().unwrap().clone();
+        let answered = answered.lock().unwrap().clone();
+        assert_eq!(asked.len(), 2, "one recipient, one key");
+        assert_eq!(
+            asked[0],
+            (
+                format!("/v2/model-key/recipient?nonce={}", hex(&release_nonce)),
+                vec![]
+            )
+        );
+        assert_eq!(answered[0], ("/v2/model-key/recipient".to_string(), doc));
+        assert_eq!(asked[1], ("/v2/model-key?".to_string(), body.clone()));
+        assert_eq!(answered[1], ("/v2/model-key".to_string(), answer));
+
+        // The TD took the key: `loading`, then `serving` once it is ready.
+        let after = after_release(&mut up.relay).await;
+        assert_eq!(after.len(), 2, "{after:?}");
+        assert_eq!(after[0]["stage"], "loading", "{after:?}");
+        assert_eq!(after[0]["detail"], LOADING, "{after:?}");
+        assert_eq!(after[1]["event"], "serving", "{after:?}");
+        assert_eq!(up.td.state.phase_name(), "ready");
+        events.extend(after);
+        let (status, answer) = ask_whole(&up, 4).await;
+        assert_eq!(status, 200, "{answer}");
+        assert_eq!(answer["x0ne"]["receipt_verified"], true, "{answer}");
+        assert_eq!(answer["x0ne"]["receipt"]["model_digest_hex"], o.digest());
+
+        // The TD gone: the post fails short of an answer, and says so
+        // without a byte of it.
+        drop(up.wire.take());
+        let (status, answer) = post_model_key(&up, body).await;
+        assert_eq!(status, 502, "{}", String::from_utf8_lossy(&answer));
+        let answer = String::from_utf8_lossy(&answer).into_owned();
+        assert!(answer.contains("attested VM unreachable"), "{answer}");
+
+        up.relay.send(json!({ "v": 1, "cmd": "stop" })).await;
+        loop {
+            let event = up.relay.next().await;
+            events.push(event.clone());
+            if event["event"] != "progress" {
+                break;
+            }
+        }
+        assert_eq!(events.last().unwrap()["event"], "stopped", "{events:?}");
+        assert_eq!(up.relay.exit().await, 0);
+        let said = format!("{answer}{events:?}");
+        for field in [&wrapped.ct_hex, &wrapped.enc_hex, &wrapped.grant_b64] {
+            let seen = windows_in(&said, field, 24);
+            assert!(seen.is_empty(), "in an event or the error: {seen:?}");
+        }
+    });
+}
+
+/// The two routes with the bearer: `GET recipient`, then `POST /v2/model-key` of `wrapped`.
+async fn both_routes(up: &Up, recipient: &str, wrapped: &[u8]) -> [(u16, Vec<u8>); 2] {
+    let bearer = up.bearer.clone();
+    [
+        local_call(up, reqwest::Method::GET, recipient, Some(&bearer), vec![]).await,
+        local_call(
+            up,
+            reqwest::Method::POST,
+            "/v2/model-key",
+            Some(&bearer),
+            wrapped.to_vec(),
+        )
+        .await,
+    ]
+}
+
+/// SECURITY: the two routes exist in the client's mode only. Public, and
+/// with `--model-key` (the relay released the key itself), both answer 404
+/// before the TD. In the mode they sit behind the bearer (401) and the Host
+/// pin (403); a nonce that is not 64 hex digits is a 400, and a body over
+/// `model_key::MAX_BODY_BYTES` a 413, each before the TD, and none of these
+/// answers quotes the body.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_routes_exist_only_in_that_mode() {
+    use reqwest::Method;
+    let lab = Lab::new().await.short_tick();
+    let o = Owned::honest();
+    let recipient = format!("/v2/model-key/recipient?nonce={}", "11".repeat(32));
+    let wrapped = br#"{"schema":"x0ne-model-key/wrapped/v1","ct_hex":"c0ffee"}"#.to_vec();
+    let up = bring_up(&lab, "cpu+gpu").await;
+    for (status, body) in both_routes(&up, &recipient, &wrapped).await {
+        assert_eq!(status, 404, "public: {}", String::from_utf8_lossy(&body));
+    }
+    assert_eq!(model_key_counts(&up.td).0 + model_key_counts(&up.td).1, 0);
+    stop(up).await;
+
+    let (relay, td, verified) = sealed_session(&lab, &o, TdOpts::default()).await;
+    assert_eq!(verified["event"], "verified", "{verified}");
+    let mut relay = relay;
+    let serving = relay.next_outcome().await;
+    assert_eq!(serving["event"], "serving", "{serving}");
+    let key_file = serving["key_file"].as_str().unwrap().to_string();
+    let up = Up {
+        relay,
+        td,
+        listen: serving["listen"].as_str().unwrap().to_string(),
+        bearer: std::fs::read_to_string(&key_file)
+            .unwrap()
+            .trim()
+            .to_string(),
+        key_file,
+        wire: None,
+        verified,
+    };
+    for (status, body) in both_routes(&up, &recipient, &wrapped).await {
+        assert_eq!(
+            status,
+            404,
+            "--model-key: {}",
+            String::from_utf8_lossy(&body)
+        );
+    }
+    assert_eq!(
+        model_key_counts(&up.td),
+        (1, 1, 0, 0),
+        "the relay's own release only"
+    );
+    stop(up).await;
+
+    let (up, _) = owner_release_up(&lab, &o, TdOpts::default(), None).await;
+    for bearer in [None, Some("00".repeat(32))] {
+        for (method, path, body) in [
+            (Method::GET, recipient.as_str(), vec![]),
+            (Method::POST, "/v2/model-key", wrapped.clone()),
+        ] {
+            let (status, answer) = local_call(&up, method, path, bearer.as_deref(), body).await;
+            assert_eq!(status, 401, "{path}: {}", String::from_utf8_lossy(&answer));
+        }
+    }
+    // A foreign Host header (DNS rebinding): 403, even with the bearer.
+    let mut raw = tokio::net::TcpStream::connect(&up.listen).await.unwrap();
+    raw.write_all(
+        format!(
+            "GET {recipient} HTTP/1.1\r\nHost: evil.example:80\r\nAuthorization: Bearer {}\r\nConnection: close\r\n\r\n",
+            up.bearer
+        )
+        .as_bytes(),
+    )
+    .await
+    .unwrap();
+    let mut reply = Vec::new();
+    raw.read_to_end(&mut reply).await.unwrap();
+    let reply = String::from_utf8_lossy(&reply);
+    assert!(reply.starts_with("HTTP/1.1 403"), "{reply}");
+    let bearer = up.bearer.clone();
+    for bad in ["", "nonce=11", "nonce=zz", "nonce="] {
+        let path = format!("/v2/model-key/recipient?{bad}");
+        let (status, answer) = local_call(&up, Method::GET, &path, Some(&bearer), vec![]).await;
+        assert_eq!(status, 400, "{bad}: {}", String::from_utf8_lossy(&answer));
+    }
+    let mut over = wrapped.clone();
+    over.resize(crate::model_key::MAX_BODY_BYTES + 1, b' ');
+    let (status, answer) = post_model_key(&up, over).await;
+    assert_eq!(status, 413, "{}", String::from_utf8_lossy(&answer));
+    let answer = String::from_utf8_lossy(&answer).into_owned();
+    assert!(
+        !answer.contains("c0ffee") && !answer.contains("schema"),
+        "{answer}"
+    );
+    assert_eq!(
+        model_key_counts(&up.td),
+        (0, 0, 0, 0),
+        "nothing refused here reached the TD"
+    );
+    stop(up).await;
+}
+
+/// SECURITY (wrong measurement, the owner's own release): the owner's
+/// policy is judged on the verified TD as with `--model-key`. An image it
+/// does not name: exit 102, no `serving`, no local endpoint for the owner's
+/// SDK, and the TD never quoted for a recipient.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn in_that_mode_the_owners_policy_still_refuses_an_image_it_does_not_name() {
+    let lab = Lab::new().await;
+    let o = Owned::with(PRIVATE_WEIGHTS, PRIVATE_WEIGHTS, |p| {
+        p["images"][0]["mrtd"] = json!("ab".repeat(48));
+    });
+    let (relay, td, _wire, events, _) =
+        owner_release_session(&lab, &o, TdOpts::default(), None).await;
+    let refused = events.last().unwrap();
+    assert_eq!(refused["event"], "refused", "{events:?}");
+    assert_eq!(refused["code"], crate::model_key::EXIT_POLICY, "{refused}");
+    assert!(
+        refused["reason"]
+            .as_str()
+            .unwrap()
+            .contains("not one the policy names"),
+        "{refused}"
+    );
+    assert!(events.iter().all(|e| e["event"] != "serving"), "{events:?}");
+    assert_eq!(relay.exit().await, crate::model_key::EXIT_POLICY);
+    assert_eq!(model_key_counts(&td), (0, 0, 0, 0));
+    assert_eq!(td.state.phase_name(), "attested");
+}
+
+/// The relay started with the owner's key and the client's mode at once (a
+/// caller other than the binary, which refuses the two flags together):
+/// refused before its config (2), nothing asked of anyone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn both_keys_are_refused_before_the_config() {
+    let lab = Lab::new().await;
+    let o = Owned::honest();
+    let mut env = lab.env();
+    env.model_key = Some(o.key());
+    env.owner_key_from_client = Some(Arc::new(
+        crate::model_key::ReleasePolicy::parse(&o.policy).unwrap(),
+    ));
+    let mut relay = start_relay(lab.args("cpu+gpu"), env);
+    let refused = relay.next().await;
+    assert_eq!(refused["event"], "refused", "{refused}");
+    assert_eq!(refused["code"], relay::EXIT_PROTOCOL, "{refused}");
+    assert!(
+        refused["reason"]
+            .as_str()
+            .unwrap()
+            .contains("--owner-key-from-client and --model-key exclude each other"),
+        "{refused}"
+    );
+    assert_eq!(relay.exit().await, relay::EXIT_PROTOCOL);
+}
+
+/// [`call_td`] for a GET on a route that counts its connection's quotes,
+/// as on a connection of its own.
+async fn get_td_on_its_own_connection(state: &Arc<CloudState>, uri: &str) -> (u16, Value) {
+    use hyper::service::Service as _;
+    let svc = hyper_util::service::TowerToHyperService::new(cloud_serve::router(state.clone()));
+    let req = axum::http::Request::builder()
+        .uri(uri)
+        .extension(cloud_serve::ConnectionQuotes(Arc::default()))
+        .body(axum::body::Body::empty())
+        .unwrap();
+    let resp = svc.call(req).await.unwrap();
+    let status = resp.status().as_u16();
+    let bytes = axum::body::to_bytes(resp.into_body(), 1 << 20)
+        .await
+        .unwrap();
+    (
+        status,
+        serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+    )
+}
+
+/// The client's mode needs `--listen` on a port of its own: the owner's SDK
+/// reaches the local endpoint before `serving` would name it. Port 0 is
+/// refused before the config (2), nothing asked of anyone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn in_that_mode_the_local_port_is_fixed() {
+    let lab = Lab::new().await;
+    let o = Owned::honest();
+    let mut env = lab.env();
+    env.owner_key_from_client = Some(Arc::new(
+        crate::model_key::ReleasePolicy::parse(&o.policy).unwrap(),
+    ));
+    let args = lab.args("cpu+gpu");
+    assert_eq!(args.listen, "127.0.0.1:0");
+    let mut relay = start_relay(args, env);
+    let refused = relay.next().await;
+    assert_eq!(refused["event"], "refused", "{refused}");
+    assert_eq!(refused["code"], relay::EXIT_PROTOCOL, "{refused}");
+    assert!(
+        refused["reason"]
+            .as_str()
+            .unwrap()
+            .contains("--owner-key-from-client needs a fixed --listen port"),
+        "{refused}"
+    );
+    assert_eq!(relay.exit().await, relay::EXIT_PROTOCOL);
+}
+
+/// SECURITY (the owner's own release): `serving` waits for the model. While
+/// the TD awaits the owner's key the relay says nothing past `releasing`,
+/// its local endpoint already open, and its local status says `releasing`
+/// too. Once the TD took the key: `loading`, then `serving` with the limits
+/// the TD's `/v2/ready` gives, as without the mode, and the TD is ready
+/// when `serving` comes; the local status says `serving` then, with the
+/// same limits.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn in_that_mode_serving_waits_for_the_model() {
+    let lab = Lab::new().await.short_tick();
+    let o = Owned::honest();
+    let (mut up, _) = owner_release_up(&lab, &o, TdOpts::default(), None).await;
+    let early = tokio::time::timeout(Duration::from_millis(500), up.relay.next()).await;
+    assert!(early.is_err(), "an event before the release: {early:?}");
+    assert_eq!(up.td.state.phase_name(), "attested");
+    // Nor does the local status say `serving` before the TD is ready.
+    let bearer = up.bearer.clone();
+    let (status, local) = local_call(
+        &up,
+        reqwest::Method::GET,
+        "/x0ne/v1/status",
+        Some(&bearer),
+        vec![],
+    )
+    .await;
+    assert_eq!(status, 200);
+    let local: Value = serde_json::from_slice(&local).unwrap();
+    assert_eq!(local["state"], "releasing", "{local}");
+    let (_, _, wrapped) = owner_wraps(&up, &lab, &o).await;
+    let (status, answer) = post_model_key(&up, serde_json::to_vec(&wrapped).unwrap()).await;
+    assert_eq!(status, 202, "{}", String::from_utf8_lossy(&answer));
+    let after = after_release(&mut up.relay).await;
+    assert_eq!(after.len(), 2, "{after:?}");
+    assert_eq!(after[0]["stage"], "loading", "{after:?}");
+    assert_eq!(after[0]["detail"], LOADING, "{after:?}");
+    let serving = &after[1];
+    assert_eq!(serving["event"], "serving", "{after:?}");
+    assert_eq!(
+        up.td.state.phase_name(),
+        "ready",
+        "serving before the TD was ready"
+    );
+    assert_eq!(serving["listen"], up.listen.as_str(), "{serving}");
+    assert_eq!(serving["key_file"], up.key_file.as_str(), "{serving}");
+    let (_, ready) = call_td(&up.td.state, "GET", "/v2/ready", vec![]).await;
+    assert!(ready["context_tokens"].is_u64(), "{ready}");
+    let (status, local) = local_call(
+        &up,
+        reqwest::Method::GET,
+        "/x0ne/v1/status",
+        Some(&bearer),
+        vec![],
+    )
+    .await;
+    assert_eq!(status, 200);
+    let local: Value = serde_json::from_slice(&local).unwrap();
+    assert_eq!(local["state"], "serving", "{local}");
+    for limit in ["context_tokens", "prefill_chunk", "prefill_chunks"] {
+        assert_eq!(serving[limit], ready[limit], "{limit}: {serving} {ready}");
+        assert_eq!(local["model"][limit], ready[limit], "{limit}: {local}");
+    }
+    stop(up).await;
+}
+
+/// SECURITY (the owner's own release): a load that fails after the TD took
+/// the owner's key (its warm-up generation fails) ends the session as it
+/// does when the relay released the key itself (`--model-key`): `loading`,
+/// then the same `refused`, the same exit, never `serving`, and the local
+/// endpoint closed with the session.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn in_that_mode_a_failed_load_is_refused_as_without_it() {
+    let lab = Lab::new().await.short_tick();
+    let o = Owned::honest();
+    let failing = || TdOpts {
+        generate_fails: true,
+        ..TdOpts::default()
+    };
+    let (relay, td, own) = sealed_after_verdict(&lab, &o, failing()).await;
+    assert_eq!(own["event"], "refused", "{own}");
+    assert_eq!(own["code"], 72, "{own}");
+    let own_exit = relay.exit().await;
+    assert_eq!(td.state.phase_name(), "failed");
+
+    let (mut up, _) = owner_release_up(&lab, &o, failing(), None).await;
+    let (_, _, wrapped) = owner_wraps(&up, &lab, &o).await;
+    let (status, answer) = post_model_key(&up, serde_json::to_vec(&wrapped).unwrap()).await;
+    assert_eq!(status, 202, "{}", String::from_utf8_lossy(&answer));
+    let after = after_release(&mut up.relay).await;
+    assert!(after.iter().all(|e| e["event"] != "serving"), "{after:?}");
+    assert_eq!(after[0]["stage"], "loading", "{after:?}");
+    assert_eq!(after[0]["detail"], LOADING, "{after:?}");
+    let refused = after.last().unwrap();
+    for field in ["event", "code", "reason", "evidence_file"] {
+        assert_eq!(refused[field], own[field], "{field}: {refused} {own}");
+    }
+    assert_eq!(up.relay.exit().await, own_exit);
+    assert_eq!(up.td.state.phase_name(), "failed");
+    assert!(
+        closed_within(&up.listen, Duration::from_secs(2)).await,
+        "the local endpoint outlived the session"
+    );
+}
+
+/// The release 301 s after `verified`, the gateway's question: what does
+/// the TD's lease say? The relay's clock alone moved: the relay keeps no
+/// deadline of its own, the TD takes the key and loads, and the relay
+/// serves. Both clocks moved, as they do: the TD judges its release on the
+/// evidence of its last attestation, which nothing refreshes while it
+/// waits; past 300 s (`x0ne_confidential::model::MAX_EVIDENCE_AGE_SECS`) its
+/// lease refuses: 403, the TD fails with 70, its recipient key gone, its key
+/// document no longer served; the relay ends as on a failed load, `refused`
+/// 70 and no `serving`. That TD is spent (`docs/fleet-directory.md`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_late_release() {
+    let lab = Lab::new().await.short_tick();
+    let o = Owned::honest();
+
+    let offset = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let (mut up, _) = owner_release_up(&lab, &o, TdOpts::default(), Some(shifted(&offset))).await;
+    offset.store(301, SeqCst);
+    let (_, _, wrapped) = owner_wraps(&up, &lab, &o).await;
+    let (status, answer) = post_model_key(&up, serde_json::to_vec(&wrapped).unwrap()).await;
+    assert_eq!(
+        status,
+        202,
+        "relay clock only: {}",
+        String::from_utf8_lossy(&answer)
+    );
+    let after = after_release(&mut up.relay).await;
+    assert_eq!(after.last().unwrap()["event"], "serving", "{after:?}");
+    assert_eq!(up.td.state.phase_name(), "ready");
+    stop(up).await;
+
+    let offset = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let opts = TdOpts {
+        clock: Some(shifted(&offset)),
+        ..TdOpts::default()
+    };
+    let (mut up, _) = owner_release_up(&lab, &o, opts, Some(shifted(&offset))).await;
+    offset.store(301, SeqCst);
+    let (_, _, wrapped) = owner_wraps(&up, &lab, &o).await;
+    let (status, answer) = post_model_key(&up, serde_json::to_vec(&wrapped).unwrap()).await;
+    let answer: Value = serde_json::from_slice(&answer).unwrap();
+    assert_eq!(status, 403, "{answer}");
+    let error = answer["error"].as_str().unwrap();
+    assert!(
+        error.starts_with("model key refused: key model-key refused: evidence collected at ")
+            && error.contains("is outside the freshness window (300s) at "),
+        "{error}"
+    );
+    assert_eq!(up.td.state.phase_name(), "failed");
+    let (_, ready) = call_td(&up.td.state, "GET", "/v2/ready", vec![]).await;
+    assert_eq!(ready["code"], 70, "{ready}");
+    // Asked of the TD itself: the relay ends with it.
+    let path = format!("/v2/model-key/recipient?nonce={}", hex(&test_random()));
+    let (status, _) = call_td(&up.td.state, "GET", &path, vec![]).await;
+    assert_eq!(status, 409, "no recipient key left");
+    let path = format!("/v2/e2e/key?nonce={}", hex(&test_random()));
+    let (status, body) = get_td_on_its_own_connection(&up.td.state, &path).await;
+    assert_eq!(status, 503, "{body}");
+    assert!(
+        body["error"].as_str().unwrap().contains("state is failed"),
+        "{body}"
+    );
+    let after = after_release(&mut up.relay).await;
+    assert_eq!(
+        after.len(),
+        1,
+        "the key was not taken: no loading, {after:?}"
+    );
+    let refused = after.last().unwrap();
+    assert_eq!(refused["event"], "refused", "{after:?}");
+    assert_eq!(refused["code"], 70, "{refused}");
+    assert!(
+        refused["reason"]
+            .as_str()
+            .unwrap()
+            .starts_with("the TD failed to load: model key refused: "),
+        "{refused}"
+    );
+    assert_eq!(up.relay.exit().await, 70);
+}
+
+/// SECURITY: the TD's answer on a carried route is bounded
+/// (`remote_verify::MAX_CARRIED_ANSWER_BYTES`). At the bound
+/// it comes back whole, byte for byte; one byte more and the caller gets a
+/// 502 that quotes none of it, and the session, its TD not ready, ends:
+/// `refused` 72, which quotes none of it either.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_carried_answer_over_the_bound_is_not_carried() {
+    let lab = Lab::new().await.short_tick();
+    let o = Owned::honest();
+    let answer_of = |len: usize| {
+        let mut body = br#"{"marker":"c0ffee"#.to_vec();
+        body.resize(len, b'e');
+        body
+    };
+    let opts = TdOpts {
+        wrap_app: Some(Box::new(move |app: axum::Router| {
+            app.layer(axum::middleware::from_fn(
+                move |req: axum::extract::Request, next: axum::middleware::Next| async move {
+                    let len = match req.uri().query() {
+                        Some(q) if q == format!("nonce={}", "11".repeat(32)) => {
+                            crate::remote_verify::MAX_CARRIED_ANSWER_BYTES
+                        }
+                        Some(q) if q == format!("nonce={}", "22".repeat(32)) => {
+                            crate::remote_verify::MAX_CARRIED_ANSWER_BYTES + 1
+                        }
+                        _ => return next.run(req).await,
+                    };
+                    axum::response::Response::new(axum::body::Body::from(answer_of(len)))
+                },
+            ))
+        })),
+        ..TdOpts::default()
+    };
+    let (up, _) = owner_release_up(&lab, &o, opts, None).await;
+    let bearer = up.bearer.clone();
+    let path = |n: &str| format!("/v2/model-key/recipient?nonce={}", n.repeat(32));
+    let (status, body) = local_call(
+        &up,
+        reqwest::Method::GET,
+        &path("11"),
+        Some(&bearer),
+        vec![],
+    )
+    .await;
+    assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
+    assert!(
+        body == answer_of(crate::remote_verify::MAX_CARRIED_ANSWER_BYTES),
+        "at the bound, byte for byte"
+    );
+    let (status, body) = local_call(
+        &up,
+        reqwest::Method::GET,
+        &path("22"),
+        Some(&bearer),
+        vec![],
+    )
+    .await;
+    let body = String::from_utf8_lossy(&body).into_owned();
+    assert_eq!(status, 502, "{body}");
+    assert!(!body.contains("c0ffee") && !body.contains("eeee"), "{body}");
+    let mut up = up;
+    let after = ends_within(&mut up.relay, Duration::from_secs(10)).await;
+    assert_lost_before_ready(&after);
+    let said = format!("{after:?}");
+    assert!(!said.contains("c0ffee") && !said.contains("eeee"), "{said}");
+    assert_eq!(up.relay.exit().await, 72);
+    assert!(
+        closed_within(&up.listen, Duration::from_secs(2)).await,
+        "the local endpoint outlived the session"
+    );
+}
+
+/// [`after_release`] within `bound`: the relay does not wait forever.
+async fn ends_within(relay: &mut Relay, bound: Duration) -> Vec<Value> {
+    tokio::time::timeout(bound, after_release(relay))
+        .await
+        .unwrap_or_else(|_| panic!("no terminal event within {bound:?}"))
+}
+
+/// The end of a session whose TD was lost before it was ready: no
+/// `serving`, then `refused` 72.
+fn assert_lost_before_ready(after: &[Value]) {
+    assert!(after.iter().all(|e| e["event"] != "serving"), "{after:?}");
+    let refused = after.last().unwrap();
+    assert_eq!(refused["event"], "refused", "{after:?}");
+    assert_eq!(refused["code"], 72, "{refused}");
+}
+
+/// A body that sends one chunk, then fails: the TD's connection cut in the
+/// middle of an answer.
+struct Cut(bool);
+
+impl hyper::body::Body for Cut {
+    type Data = hyper::body::Bytes;
+    type Error = std::io::Error;
+    fn poll_frame(
+        mut self: std::pin::Pin<&mut Self>,
+        _: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Result<hyper::body::Frame<Self::Data>, Self::Error>>> {
+        if self.0 {
+            return std::task::Poll::Ready(Some(Err(std::io::Error::other("cut"))));
+        }
+        self.0 = true;
+        let chunk = hyper::body::Bytes::from_static(b"{\"accepted\"");
+        std::task::Poll::Ready(Some(Ok(hyper::body::Frame::data(chunk))))
+    }
+}
+
+/// SECURITY (the owner's own release): the TD takes the owner's key, but
+/// its 202 never reaches the relay: the connection is cut in the middle of
+/// the answer. The SDK gets a 502; the TD loads; the relay, which cannot
+/// tell the owner what was released, never says `serving` and ends the
+/// session (`refused` 72).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn in_that_mode_a_lost_202_is_never_served() {
+    let lab = Lab::new().await.short_tick();
+    let o = Owned::honest();
+    let opts = TdOpts {
+        wrap_app: Some(Box::new(move |app: axum::Router| {
+            app.layer(axum::middleware::from_fn(
+                |req: axum::extract::Request, next: axum::middleware::Next| async move {
+                    if req.uri().path() != "/v2/model-key" {
+                        return next.run(req).await;
+                    }
+                    let taken = next.run(req).await;
+                    assert_eq!(taken.status(), 202, "the TD took the key");
+                    axum::response::Response::builder()
+                        .status(202)
+                        .body(axum::body::Body::new(Cut(false)))
+                        .unwrap()
+                },
+            ))
+        })),
+        ..TdOpts::default()
+    };
+    let (mut up, _) = owner_release_up(&lab, &o, opts, None).await;
+    let (_, _, wrapped) = owner_wraps(&up, &lab, &o).await;
+    let (status, answer) = post_model_key(&up, serde_json::to_vec(&wrapped).unwrap()).await;
+    assert_eq!(status, 502, "{}", String::from_utf8_lossy(&answer));
+    let after = ends_within(&mut up.relay, Duration::from_secs(10)).await;
+    assert_lost_before_ready(&after);
+    assert_eq!(up.relay.exit().await, 72);
+    assert_eq!(model_key_counts(&up.td).1, 1, "the TD took the key");
+    assert_ne!(up.td.state.phase_name(), "attested");
+}
+
+/// While the TD awaits the owner's key the relay keeps no deadline, but a
+/// TD that stops answering ends the wait: `/v2/ready` failing, or the TD
+/// unreachable, gives `refused` 72 within a bound, no `serving`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn in_that_mode_a_td_that_stops_answering_ends_the_wait() {
+    let lab = Lab::new().await.short_tick();
+    let o = Owned::honest();
+    let opts = TdOpts {
+        wrap_app: Some(Box::new(move |app: axum::Router| {
+            app.layer(axum::middleware::from_fn(
+                |req: axum::extract::Request, next: axum::middleware::Next| async move {
+                    if req.uri().path() == "/v2/ready" {
+                        return axum::response::IntoResponse::into_response(
+                            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                        );
+                    }
+                    next.run(req).await
+                },
+            ))
+        })),
+        ..TdOpts::default()
+    };
+    let (mut up, _) = owner_release_up(&lab, &o, opts, None).await;
+    let after = ends_within(&mut up.relay, Duration::from_secs(10)).await;
+    assert_lost_before_ready(&after);
+    let reason = after.last().unwrap()["reason"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(reason.contains("/v2/ready"), "{reason}");
+    assert_eq!(up.relay.exit().await, 72);
+
+    let (mut up, _) = owner_release_up(&lab, &o, TdOpts::default(), None).await;
+    drop(up.wire.take());
+    let after = ends_within(&mut up.relay, Duration::from_secs(10)).await;
+    assert_lost_before_ready(&after);
+    assert_eq!(up.relay.exit().await, 72);
+    assert_eq!(up.td.state.phase_name(), "attested");
+}
+
+/// SECURITY (the owner's own release): no release before the session
+/// expires. Once the local endpoint takes no new request
+/// (`local_api::EXPIRY_GUARD_SECS` before `expires_at_unix`), no release
+/// can come through it: the relay ends the wait with `refused` 72, a
+/// reason that names the expiry, no `serving`, and exits; the TD, still
+/// answering, never took a key. The relay's clock alone moves.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn in_that_mode_a_session_that_expires_before_the_release_ends() {
+    let lab = Lab::new().await.short_tick();
+    let o = Owned::honest();
+    let offset = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let (mut up, _) = owner_release_up(&lab, &o, TdOpts::default(), Some(shifted(&offset))).await;
+    let early = tokio::time::timeout(Duration::from_millis(500), up.relay.next()).await;
+    assert!(early.is_err(), "an event before the expiry: {early:?}");
+    // `Lab::args`: the session expires an hour after it is asked for.
+    offset.store(3600 - crate::local_api::EXPIRY_GUARD_SECS, SeqCst);
+    let after = ends_within(&mut up.relay, Duration::from_secs(10)).await;
+    assert_lost_before_ready(&after);
+    let reason = after.last().unwrap()["reason"].as_str().unwrap();
+    assert!(
+        reason.starts_with("the session expired before the model owner's release"),
+        "{reason}"
+    );
+    assert_eq!(up.relay.exit().await, 72);
+    assert!(
+        closed_within(&up.listen, Duration::from_secs(2)).await,
+        "the local endpoint outlived the session"
+    );
+    assert_eq!(up.td.state.phase_name(), "attested");
+    assert_eq!(model_key_counts(&up.td).1, 0, "no key was posted");
+}
+
+/// The relay's clock in the expiry's race: a read in the relay's own task
+/// (`relay`, set once the relay runs) and one in any other task (the local
+/// API's handlers) go their own ways, as the test arms it. Past the guard
+/// is an hour less the guard after the session was asked for (`Lab::args`).
+#[derive(Default)]
+struct RaceClock {
+    relay: std::sync::OnceLock<tokio::task::Id>,
+    state: std::sync::Mutex<Race>,
+    turn: std::sync::Condvar,
+    /// The relay's read held, for the test to see.
+    relay_held: tokio::sync::watch::Sender<bool>,
+    /// The relay read a time past the guard: it closed admissions in the
+    /// same step, with no await between.
+    relay_past: tokio::sync::watch::Sender<bool>,
+}
+
+#[derive(Default)]
+struct Race {
+    /// The relay's next read waits until `past`.
+    hold_relay: bool,
+    /// Every read is past the guard.
+    past: bool,
+    /// Each read outside the relay waits for the next one, 2 s at most,
+    /// and the relay's waits for the first.
+    flood: bool,
+    entries: u64,
+}
+
+impl RaceClock {
+    /// Every wait here is bounded: a test that goes wrong fails, it does
+    /// not hang.
+    const BOUND: Duration = Duration::from_secs(10);
+    const FLOOD_HOLD: Duration = Duration::from_secs(2);
+
+    fn clock(self: &Arc<Self>) -> Clock {
+        let race = self.clone();
+        Arc::new(move || race.read())
+    }
+
+    fn in_relay(&self) -> bool {
+        matches!(
+            (self.relay.get(), tokio::task::try_id()),
+            (Some(r), Some(t)) if *r == t
+        )
+    }
+
+    fn read(&self) -> u64 {
+        let base = now();
+        let in_relay = self.in_relay();
+        let mut s = self.state.lock().unwrap();
+        if in_relay && s.hold_relay {
+            s.hold_relay = false;
+            self.relay_held.send_replace(true);
+            s = self.wait(s, Self::BOUND, |s| !s.past);
+        } else if in_relay && s.flood {
+            s = self.wait(s, Self::BOUND, |s| s.entries == 0);
+        } else if !in_relay && s.flood {
+            let ticket = s.entries;
+            s.entries += 1;
+            self.turn.notify_all();
+            s = self.wait(s, Self::FLOOD_HOLD, |s| s.entries <= ticket + 1);
+        }
+        if s.past {
+            if in_relay {
+                self.relay_past.send_replace(true);
+            }
+            base + 3600 - crate::local_api::EXPIRY_GUARD_SECS
+        } else {
+            base
+        }
+    }
+
+    /// A wait of this clock, off the runtime's worker: `block_in_place`
+    /// hands the worker's other tasks to another thread first. A task this
+    /// one woke sits in the worker's LIFO slot, which no other worker steals
+    /// (tokio 1.53, `runtime/scheduler/multi_thread/worker.rs`): blocked
+    /// here with it, a post the race waits for could wait as long.
+    fn wait<'a>(
+        &self,
+        s: std::sync::MutexGuard<'a, Race>,
+        bound: Duration,
+        pending: impl FnMut(&mut Race) -> bool,
+    ) -> std::sync::MutexGuard<'a, Race> {
+        tokio::task::block_in_place(|| self.turn.wait_timeout_while(s, bound, pending).unwrap().0)
+    }
+
+    fn update(&self, f: impl FnOnce(&mut Race)) {
+        f(&mut self.state.lock().unwrap());
+        self.turn.notify_all();
+    }
+}
+
+/// A TD that holds the owner's key post until the test says how it ends,
+/// and counts the relay's `/v2/ready` polls. Its arrival puts the relay's
+/// clock past the guard.
+struct HeldPost {
+    race: Arc<RaceClock>,
+    arrived: tokio::sync::watch::Sender<bool>,
+    /// `Some(true)`: the TD takes the key; `Some(false)`: it refuses it.
+    end: tokio::sync::watch::Sender<Option<bool>>,
+    ready_polls: tokio::sync::watch::Sender<usize>,
+}
+
+impl HeldPost {
+    fn opts(self: &Arc<Self>) -> TdOpts {
+        let held = self.clone();
+        TdOpts {
+            wrap_app: Some(Box::new(move |app: axum::Router| {
+                app.layer(axum::middleware::from_fn(
+                    move |req: axum::extract::Request, next: axum::middleware::Next| {
+                        let held = held.clone();
+                        async move {
+                            match req.uri().path() {
+                                "/v2/ready" => held.ready_polls.send_modify(|n| *n += 1),
+                                "/v2/model-key" => {
+                                    held.race.update(|r| r.past = true);
+                                    held.arrived.send_replace(true);
+                                    let mut end = held.end.subscribe();
+                                    let said = tokio::time::timeout(
+                                        RaceClock::BOUND * 3,
+                                        end.wait_for(Option::is_some),
+                                    )
+                                    .await
+                                    .map(|e| *e.unwrap());
+                                    if said != Ok(Some(true)) {
+                                        return axum::response::IntoResponse::into_response((
+                                            axum::http::StatusCode::FORBIDDEN,
+                                            "{\"error\":\"model key refused: held by the test\"}",
+                                        ));
+                                    }
+                                }
+                                _ => {}
+                            }
+                            next.run(req).await
+                        }
+                    },
+                ))
+            })),
+            ..TdOpts::default()
+        }
+    }
+}
+
+/// SECURITY (the owner's own release, the expiry's race through the relay
+/// itself): the relay's clock read that first finds the guard passed is
+/// held until a post, admitted after the relay looked at the release, is
+/// on its way to the TD. The relay does not end before that post's answer:
+/// it keeps polling the TD. The TD's refusal then ends the session with
+/// `refused` 72, the reason naming the expiry; the TD's 202 takes the
+/// success path, `loading` then `serving`. A clock that steps back an hour
+/// once the relay closed admissions changes nothing: the refusal still
+/// ends the session.
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+async fn in_that_mode_a_post_on_its_way_at_expiry_is_followed_to_its_answer() {
+    for (takes, steps_back) in [(false, false), (true, false), (false, true)] {
+        let lab = Lab::new().await.short_tick();
+        let o = Owned::honest();
+        let race = Arc::new(RaceClock::default());
+        let held = Arc::new(HeldPost {
+            race: race.clone(),
+            arrived: tokio::sync::watch::channel(false).0,
+            end: tokio::sync::watch::channel(None).0,
+            ready_polls: tokio::sync::watch::channel(0).0,
+        });
+        let (mut up, _) = owner_release_up(&lab, &o, held.opts(), Some(race.clock())).await;
+        let (_, _, wrapped) = owner_wraps(&up, &lab, &o).await;
+        race.relay.set(up.relay.task.id()).unwrap();
+        race.update(|r| r.hold_relay = true);
+        let mut relay_held = race.relay_held.subscribe();
+        tokio::time::timeout(RaceClock::BOUND, relay_held.wait_for(|h| *h))
+            .await
+            .expect("the relay reads its clock")
+            .unwrap();
+        let body = serde_json::to_vec(&wrapped).unwrap();
+        let post = tokio::spawn({
+            let (listen, bearer) = (up.listen.clone(), up.bearer.clone());
+            async move {
+                let resp = http()
+                    .post(format!("http://{listen}/v2/model-key"))
+                    .header("content-type", "application/json")
+                    .bearer_auth(bearer)
+                    .body(body)
+                    .send()
+                    .await
+                    .unwrap();
+                resp.status().as_u16()
+            }
+        });
+        let mut arrived = held.arrived.subscribe();
+        tokio::time::timeout(RaceClock::BOUND, arrived.wait_for(|a| *a))
+            .await
+            .expect("the post reaches the TD")
+            .unwrap();
+        let mut polls = held.ready_polls.subscribe();
+        let at_arrival = *polls.borrow_and_update();
+        tokio::time::timeout(RaceClock::BOUND, async {
+            tokio::select! {
+                event = up.relay.next() => {
+                    panic!("the relay ended before the post's answer: {event}")
+                }
+                polled = polls.wait_for(|n| *n >= at_arrival + 3) => { polled.unwrap(); }
+            }
+        })
+        .await
+        .expect("the relay keeps polling the TD past the guard");
+        if steps_back {
+            let mut closed = race.relay_past.subscribe();
+            tokio::time::timeout(RaceClock::BOUND, closed.wait_for(|p| *p))
+                .await
+                .expect("the relay closed admissions")
+                .unwrap();
+            // An hour back, below the guard: the clock as `Lab::args` asked
+            // for the session.
+            race.update(|r| r.past = false);
+            let at_step = *polls.borrow_and_update();
+            tokio::time::timeout(RaceClock::BOUND, async {
+                tokio::select! {
+                    event = up.relay.next() => {
+                        panic!("the relay ended before the post's answer: {event}")
+                    }
+                    polled = polls.wait_for(|n| *n >= at_step + 3) => { polled.unwrap(); }
+                }
+            })
+            .await
+            .expect("the relay keeps polling the TD, the clock stepped back");
+        }
+        held.end.send_replace(Some(takes));
+        let status = tokio::time::timeout(RaceClock::BOUND, post)
+            .await
+            .expect("the post is answered")
+            .unwrap();
+        if takes {
+            assert_eq!(status, 202);
+            let loading = tokio::time::timeout(RaceClock::BOUND, up.relay.next())
+                .await
+                .expect("an event");
+            assert_eq!(loading["detail"], LOADING, "{loading}");
+            let serving = tokio::time::timeout(RaceClock::BOUND, up.relay.next_outcome())
+                .await
+                .expect("an outcome");
+            assert_eq!(serving["event"], "serving", "{serving}");
+            assert_eq!(model_key_counts(&up.td).1, 1, "the TD took the key");
+        } else {
+            assert_eq!(status, 403, "the TD's refusal, carried as it came");
+            let after = ends_within(&mut up.relay, RaceClock::BOUND).await;
+            assert_lost_before_ready(&after);
+            let reason = after.last().unwrap()["reason"].as_str().unwrap();
+            assert!(
+                reason.starts_with("the session expired before the model owner's release"),
+                "{reason}"
+            );
+            assert_eq!(up.relay.exit().await, 72);
+            assert_eq!(model_key_counts(&up.td).1, 0, "no key was taken");
+        }
+    }
+}
+
+/// SECURITY (the owner's own release): a flood of key posts at the
+/// session's expiry does not keep the relay waiting. Two clients post
+/// without pause; each post, counted, waits in the expiry's guard until the
+/// next one is counted, so one is always counted. The relay still ends
+/// within a bound, `refused` 72, and exits.
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+async fn in_that_mode_a_flood_of_posts_at_expiry_does_not_keep_the_relay() {
+    let lab = Lab::new().await.short_tick();
+    let o = Owned::honest();
+    let race = Arc::new(RaceClock::default());
+    let (mut up, _) = owner_release_up(&lab, &o, TdOpts::default(), Some(race.clock())).await;
+    race.relay.set(up.relay.task.id()).unwrap();
+    race.update(|r| {
+        r.past = true;
+        r.flood = true;
+    });
+    let flooders: Vec<_> = (0..2)
+        .map(|_| {
+            let (listen, bearer) = (up.listen.clone(), up.bearer.clone());
+            tokio::spawn(async move {
+                let http = http();
+                // Until the endpoint closes; each post bounded.
+                loop {
+                    let sent = tokio::time::timeout(
+                        RaceClock::BOUND,
+                        http.post(format!("http://{listen}/v2/model-key"))
+                            .header("content-type", "application/json")
+                            .bearer_auth(&bearer)
+                            .body("{}")
+                            .send(),
+                    )
+                    .await
+                    .expect("each post is answered or refused within the bound");
+                    match sent {
+                        Ok(resp) => assert_eq!(resp.status(), 503),
+                        // The endpoint closed: the flood ends.
+                        Err(_) => return,
+                    }
+                }
+            })
+        })
+        .collect();
+    let after = ends_within(&mut up.relay, Duration::from_secs(10)).await;
+    assert_lost_before_ready(&after);
+    let reason = after.last().unwrap()["reason"].as_str().unwrap();
+    assert!(
+        reason.starts_with("the session expired before the model owner's release"),
+        "{reason}"
+    );
+    assert_eq!(up.relay.exit().await, 72);
+    for f in flooders {
+        tokio::time::timeout(RaceClock::BOUND, f)
+            .await
+            .expect("the flood ends with the endpoint")
+            .unwrap();
+    }
+    assert!(
+        race.state.lock().unwrap().entries >= 1,
+        "the flood was counted"
+    );
+    assert_eq!(model_key_counts(&up.td).1, 0, "no key was taken");
+}
+
+/// The bound on a carried answer against a real TD's. The
+/// largest is the recipient document: the TD's whole quote in base64 and
+/// four short fields. The quote of the 2026-10-18 GCE a3-highgpu-1g (H100)
+/// boot as its TD served it (8000 bytes, 4935 of them the quote with its
+/// PCK chain, then zeros) makes a document of 10959 bytes; the longest
+/// quote Linux 6.12.111 returns (its 8 KiB buffer less a 24-byte header,
+/// `drivers/virt/coco/tdx-guest/tdx-guest.c`) one of 11183. The bound
+/// holds both with a wide margin, and the test above takes it to the byte.
+#[test]
+fn the_bound_on_carried_answers_holds_a_real_recipient_document() {
+    const RUN_QUOTE: &[u8] = include_bytes!("../tests/run_fixtures/gce-a3-tdx-2026-10-18.quote");
+    let doc = |quote: &[u8]| {
+        serde_json::to_vec(&crate::model_key::RecipientDoc {
+            schema: crate::model_key::RECIPIENT_SCHEMA.into(),
+            suite: crate::hpke::SUITE.into(),
+            release_nonce_hex: "ab".repeat(32),
+            kem_pk_hex: "cd".repeat(32),
+            quote_b64: crate::attest_v2::b64(quote),
+        })
+        .unwrap()
+        .len()
+    };
+    assert_eq!(RUN_QUOTE.len(), 8000);
+    assert_eq!(doc(RUN_QUOTE), 10_959);
+    let largest = doc(&vec![0; 8 * 1024 - 24]);
+    assert_eq!(largest, 11_183);
+    assert!(largest * 16 <= crate::remote_verify::MAX_CARRIED_ANSWER_BYTES);
+}
+
+/// Before the model is ready, a TD shows its key document only while a
+/// sealed session awaits its owner's key (`--owner-key-from-client`: the
+/// owner's SDK verifies it before the release). A public session's TD
+/// still answers 503 until it is ready.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn before_ready_only_a_td_awaiting_its_owners_key_shows_its_key_document() {
+    let lab = Lab::new().await.short_tick();
+    let o = Owned::honest();
+    let relay_tls = TlsIdentity::generate("relay").unwrap();
+    let config = || {
+        CloudConfig::new(
+            MODEL,
+            relay_tls.spki_sha256(),
+            test_random(),
+            now() + 3600,
+            "cpu",
+            443,
+            64,
+        )
+    };
+    let public = config().to_loaded().unwrap();
+    let sealed = config()
+        .with_sealed(crate::cloud_config::SealedWeights {
+            sealed_sha256: hex(&cloud_config::sha256(&o.sealed)),
+            digest_hex: o.digest(),
+            source: None,
+        })
+        .to_loaded()
+        .unwrap();
+    let sealed_model = sealed_report(&sealed);
+    for (config, model, status) in [(public, model_report(), 503), (sealed, sealed_model, 200)] {
+        let td = start_td(
+            &lab,
+            config,
+            honest_td(&lab),
+            model,
+            None,
+            Box::new(|_, _| {}),
+            None,
+            TdOpts {
+                sealed: Some(o.sealed.clone()),
+                ..TdOpts::default()
+            },
+        )
+        .await;
+        assert_eq!(td.state.phase_name(), "attested");
+        let mut c = raw_conn(&td, &relay_tls).await;
+        let (got, _, body, _) =
+            get(&mut c, &format!("/v2/e2e/key?nonce={}", "ab".repeat(32))).await;
+        assert_eq!(got, status, "{body}");
+        if status == 503 {
+            assert!(
+                body["error"]
+                    .as_str()
+                    .unwrap()
+                    .contains("state is attested"),
+                "{body}"
+            );
+        } else {
+            assert!(body["schema"].is_string(), "{body}");
+        }
+    }
 }
 
 /// Whole-system scenarios: the platform, the TD and the relay as three

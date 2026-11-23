@@ -14,6 +14,17 @@
 //! sizes, which the SDK pads to buckets; the timing; the caller's requests
 //! and the TD's statuses. The model is the session's, named by the caller.
 //!
+//! With `--owner-key-from-client` the model owner's own release rides on it
+//! too (`GET /v2/model-key/recipient`, `POST /v2/model-key`, behind the same
+//! guard): the owner's wrapped key, at most `model_key::MAX_BODY_BYTES`, and
+//! the TD's recipient document, at most
+//! `remote_verify::MAX_CARRIED_ANSWER_BYTES`, carried as they came on a
+//! checked connection. No byte of either body goes to a log, an event or an
+//! error text. Without that mode both routes answer 404. In that mode the
+//! endpoint opens before the TD has the key, so that the SDK can send it,
+//! and the TD's limits are known once it is ready
+//! ([`Session::limits`](crate::local_api::Session::limits)).
+//!
 //! No log macro in this file: it handles the text of the answer.
 
 use crate::attest_v2::Document;
@@ -74,16 +85,43 @@ pub struct Session {
     pub machine_type: String,
     pub expires_at_unix: u64,
     pub started_at_unix: u64,
-    /// The TD's context bound from /v2/ready; None from a TD before 0.2.0-beta.6.
+    /// What the TD's `/v2/ready` said once ready. Set when the session is
+    /// built after the TD is ready; with `--owner-key-from-client` the
+    /// endpoint opens before, and the relay sets it once the TD is ready.
+    pub limits: std::sync::OnceLock<Limits>,
+    /// `--owner-key-from-client`: the model owner's SDK sends the key, and the
+    /// model-key routes are carried to the TD; false: they answer 404.
+    pub owner_key_from_client: bool,
+    /// The SDK's sealed path, carried; None: its routes answer 404.
+    pub e2e: Option<E2eCarrier>,
+}
+
+impl Session {
+    /// The TD's limits; none known before it said ready.
+    pub fn limits(&self) -> &Limits {
+        self.limits.get().unwrap_or(&NO_LIMITS)
+    }
+}
+
+/// What the TD's `/v2/ready` said of the model it loaded.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Limits {
+    /// The TD's context bound; None from a TD before 0.2.0-beta.6.
     pub context_tokens: Option<u64>,
     /// /v2/ready says the TD streams; false, a stream is answered whole and emulated here.
     pub streaming: bool,
     /// The TD's prefill chunk at the full context, and by prompt length.
     pub prefill_chunk: Option<u64>,
     pub prefill_chunks: Option<Vec<(u64, u64)>>,
-    /// The SDK's sealed path, carried; None: its routes answer 404.
-    pub e2e: Option<E2eCarrier>,
 }
+
+/// [`Session::limits`] before the TD said ready.
+static NO_LIMITS: Limits = Limits {
+    context_tokens: None,
+    streaming: false,
+    prefill_chunk: None,
+    prefill_chunks: None,
+};
 
 /// What the relay needs to carry an SDK's sealed path: where Intel's and
 /// Google's signed collateral comes from, the last one fetched, and the
@@ -212,6 +250,36 @@ pub struct LocalState {
     last_receipt_tcb: std::sync::Mutex<Option<crate::tcb_disclosure::TcbDisclosure>>,
     /// The sealed streams carried and cut, for `/x0ne/v1/status`.
     pub sealed: SealedCounts,
+    /// `--owner-key-from-client`: the owner's key on its way to the TD, and
+    /// whether the TD took it ([`Self::owner_release`]).
+    owner_release: watch::Sender<OwnerRelease>,
+}
+
+/// The posts of the model owner's key this endpoint carried
+/// (`--owner-key-from-client`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct OwnerRelease {
+    /// Posts admitted and not ended: each one is counted from its
+    /// admission, before any other check, until its handler returns,
+    /// whatever its answer, or is dropped.
+    pub in_flight: usize,
+    /// The TD answered one 202: it took the key.
+    pub taken: bool,
+    /// The relay closed admissions at the session's expiry
+    /// ([`LocalState::close_owner_release`]): no post is admitted any more,
+    /// and the relay waits for the ones counted only.
+    pub closed: bool,
+}
+
+/// One post of the owner's key, counted in flight until it ends, answered
+/// or dropped.
+struct ReleaseInFlight<'a>(&'a watch::Sender<OwnerRelease>);
+
+impl Drop for ReleaseInFlight<'_> {
+    fn drop(&mut self) {
+        self.0
+            .send_modify(|r| r.in_flight = r.in_flight.saturating_sub(1));
+    }
 }
 
 impl LocalState {
@@ -232,9 +300,47 @@ impl LocalState {
                 clock,
                 last_receipt_tcb: std::sync::Mutex::new(None),
                 sealed: SealedCounts::default(),
+                owner_release: watch::channel(OwnerRelease::default()).0,
             }),
             rx,
         )
+    }
+
+    /// The owner's key posts as they go and come back: the relay follows
+    /// the TD's load once one was taken.
+    pub fn owner_release(&self) -> watch::Receiver<OwnerRelease> {
+        self.owner_release.subscribe()
+    }
+
+    /// The relay's close of the owner's key posts, the session's expiry
+    /// reached: admissions close, whatever is in flight or taken, in
+    /// one step under the lock each admission takes (`admit_owner_post`),
+    /// whatever the clocks say. Returns the posts as that step left them:
+    /// the ones admitted before it, still counted until each one ends, and
+    /// whether the key was taken. Receivers see the first close only.
+    pub fn close_owner_release(&self) -> OwnerRelease {
+        let mut at = OwnerRelease::default();
+        self.owner_release.send_if_modified(|r| {
+            let first = !std::mem::replace(&mut r.closed, true);
+            at = *r;
+            first
+        });
+        at
+    }
+
+    /// One post of the owner's key, counted in flight under the lock that
+    /// [`Self::close_owner_release`] takes, before any other check; counted
+    /// back when the guard drops. None once the relay closed admissions.
+    fn admit_owner_post(&self) -> Option<ReleaseInFlight<'_>> {
+        self.owner_release
+            .send_if_modified(|r| {
+                if r.closed {
+                    return false;
+                }
+                r.in_flight += 1;
+                true
+            })
+            .then(|| ReleaseInFlight(&self.owner_release))
     }
 
     pub fn mark_lost(&self) {
@@ -431,6 +537,11 @@ async fn models(State(st): State<Arc<LocalState>>) -> Json<Value> {
     }]))
 }
 
+/// `GET /x0ne/v1/status`. `state`: `lost`, `expiring` (no new request from
+/// [`EXPIRY_GUARD_SECS`] before `expires_at_unix`), `releasing` (the TD has
+/// not said ready yet: with `--owner-key-from-client`, it awaits the model
+/// owner's key or loads the model it released; the relay's `serving` event
+/// has not come), else `serving`.
 async fn status(State(st): State<Arc<LocalState>>) -> Json<Value> {
     let now = (st.clock)();
     let s = &st.session;
@@ -438,6 +549,8 @@ async fn status(State(st): State<Arc<LocalState>>) -> Json<Value> {
         "lost"
     } else if now + EXPIRY_GUARD_SECS >= s.expires_at_unix {
         "expiring"
+    } else if s.limits.get().is_none() {
+        "releasing"
     } else {
         "serving"
     };
@@ -449,9 +562,9 @@ async fn status(State(st): State<Arc<LocalState>>) -> Json<Value> {
         "model": {
             "name": s.report.model_name,
             "digest_hex": s.report.model_digest_hex,
-            "context_tokens": s.context_tokens,
-            "prefill_chunk": s.prefill_chunk,
-            "prefill_chunks": s.prefill_chunks,
+            "context_tokens": s.limits().context_tokens,
+            "prefill_chunk": s.limits().prefill_chunk,
+            "prefill_chunks": s.limits().prefill_chunks,
         },
         "session_public_key_hex": s.report.session_pubkey_hex,
         "started_at_unix": s.started_at_unix,
@@ -486,15 +599,20 @@ fn not_serving(st: &LocalState) -> Option<Response> {
     }
     let now = (st.clock)();
     if now + EXPIRY_GUARD_SECS >= st.session.expires_at_unix {
-        return Some(error(
-            StatusCode::SERVICE_UNAVAILABLE,
-            format!(
-                "the session expires at {}: no new requests",
-                st.session.expires_at_unix
-            ),
-        ));
+        return Some(expiring(st));
     }
     None
+}
+
+/// The session's expiry is near: no new request.
+fn expiring(st: &LocalState) -> Response {
+    error(
+        StatusCode::SERVICE_UNAVAILABLE,
+        format!(
+            "the session expires at {}: no new requests",
+            st.session.expires_at_unix
+        ),
+    )
 }
 
 fn no_sealed_path() -> Response {
@@ -534,6 +652,98 @@ async fn e2e_key(
             .into_response(),
         Err(e) => unreachable_td(&st, e),
     }
+}
+
+fn no_owner_release() -> Response {
+    error(
+        StatusCode::NOT_FOUND,
+        "this session takes no model key from its client",
+    )
+}
+
+/// The TD's answer to a request carried for the model owner's SDK: its
+/// status and its bytes, unread.
+fn carried(status: StatusCode, bytes: Bytes) -> Response {
+    (
+        status,
+        [(axum::http::header::CONTENT_TYPE, "application/json")],
+        bytes,
+    )
+        .into_response()
+}
+
+/// `GET /v2/model-key/recipient?nonce=<64 hex>` (`--owner-key-from-client`):
+/// the TD's recipient document for the owner's release nonce, on a checked
+/// connection, as the TD sent it. Not verified here: the owner's SDK
+/// verifies it, for its own nonce (`x0ne_sdk::model_key::verify_recipient`).
+async fn owner_recipient(
+    State(st): State<Arc<LocalState>>,
+    axum::extract::RawQuery(query): axum::extract::RawQuery,
+) -> Response {
+    if !st.session.owner_key_from_client {
+        return no_owner_release();
+    }
+    if let Some(refused) = not_serving(&st) {
+        return refused;
+    }
+    let nonce = match query
+        .as_deref()
+        .and_then(|q| q.strip_prefix("nonce="))
+        .map(crate::cloud_config::unhex32)
+    {
+        Some(Ok(n)) => n,
+        _ => return error(StatusCode::BAD_REQUEST, "expected ?nonce=<64 hex>"),
+    };
+    match st.session.client.carry_model_key_recipient(&nonce).await {
+        Ok((status, bytes)) => carried(status, bytes),
+        Err(e) => unreachable_td(&st, e),
+    }
+}
+
+/// `POST /v2/model-key` (`--owner-key-from-client`): the owner's wrapped key,
+/// at most `model_key::MAX_BODY_BYTES`, carried to the TD as it came on a
+/// checked connection; the TD's answer as it came. Over the bound: 413,
+/// before the TD. The relay holds no key that opens it.
+async fn owner_model_key(
+    State(st): State<Arc<LocalState>>,
+    body: Result<Bytes, axum::extract::rejection::BytesRejection>,
+) -> Response {
+    if !st.session.owner_key_from_client {
+        return no_owner_release();
+    }
+    // Counted before the guard, under the lock the relay's close takes: a
+    // post admitted here is followed to its answer, and none is admitted
+    // once the relay closed admissions. A refusal below counts it back.
+    let Some(in_flight) = st.admit_owner_post() else {
+        return expiring(&st);
+    };
+    if let Some(refused) = not_serving(&st) {
+        return refused;
+    }
+    let body = match body {
+        Ok(b) if b.len() <= crate::model_key::MAX_BODY_BYTES => b,
+        _ => {
+            return error(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                format!(
+                    "a wrapped model key is at most {} bytes",
+                    crate::model_key::MAX_BODY_BYTES
+                ),
+            )
+        }
+    };
+    let answer = st.session.client.carry_model_key(body.to_vec()).await;
+    if matches!(&answer, Ok((status, _)) if *status == StatusCode::ACCEPTED) {
+        st.owner_release.send_modify(|r| r.taken = true);
+    }
+    // The answer, and a lost session's end, before the post is counted
+    // back: the relay never sees it answered with neither.
+    let response = match answer {
+        Ok((status, bytes)) => carried(status, bytes),
+        Err(e) => unreachable_td(&st, e),
+    };
+    drop(in_flight);
+    response
 }
 
 /// `POST /v2/e2e/chat`: the SDK's sealed request, carried to the TD as it
@@ -589,11 +799,43 @@ async fn e2e_chat(
     if let Some(refused) = not_serving(&st) {
         return refused;
     }
+    // The carrier's reference, for a signed usage record next to the sealed
+    // answer (`x0ne_sdk::usage`): whole answers only.
+    let reference = match headers.get(x0ne_sdk::usage::REFERENCE_HEADER) {
+        None => None,
+        Some(v) => match v.to_str() {
+            Ok(r) if !chunked && x0ne_sdk::usage::parse_reference(r).is_ok() => Some(r.to_string()),
+            _ => {
+                return error(
+                    StatusCode::BAD_REQUEST,
+                    format!(
+                        "{} is 64 lowercase hex digits, on a whole sealed request ({})",
+                        x0ne_sdk::usage::REFERENCE_HEADER,
+                        x0ne_sdk::ohttp::MEDIA_TYPE_REQUEST
+                    ),
+                )
+            }
+        },
+    };
     if chunked {
         return e2e_chat_streamed(st, body).await;
     }
-    match st.session.client.e2e_chat(body.to_vec()).await {
-        Ok((status, retry_after, bytes)) => {
+    let answered = match &reference {
+        None => st
+            .session
+            .client
+            .e2e_chat(body.to_vec())
+            .await
+            .map(|(status, retry_after, bytes)| (status, retry_after, bytes, None)),
+        Some(reference) => {
+            st.session
+                .client
+                .e2e_chat_referenced(body.to_vec(), reference)
+                .await
+        }
+    };
+    match answered {
+        Ok((status, retry_after, bytes, record)) => {
             let media = if status.is_success() {
                 x0ne_sdk::ohttp::MEDIA_TYPE_RESPONSE
             } else {
@@ -604,6 +846,12 @@ async fn e2e_chat(
             if let Some(secs) = retry_after {
                 r.headers_mut()
                     .insert(axum::http::header::RETRY_AFTER, secs.into());
+            }
+            if let Some(record) = record.filter(|_| status.is_success()) {
+                r.headers_mut().insert(
+                    axum::http::HeaderName::from_static(x0ne_sdk::usage::RECORD_HEADER),
+                    record,
+                );
             }
             r
         }
@@ -953,11 +1201,28 @@ fn unreachable_td(st: &LocalState, e: TdError) -> Response {
         return r;
     }
     st.mark_lost();
+    // With `--owner-key-from-client`, before the TD is ready, the relay
+    // has not said `serving`: the session ends as a load that did not
+    // complete would, 72, and the relay says it.
+    if st.session.owner_key_from_client && st.session.limits.get().is_none() {
+        st.fail(
+            LOST_BEFORE_READY,
+            format!("the attested VM was lost before it was ready: {e}"),
+        );
+        return error(
+            StatusCode::BAD_GATEWAY,
+            format!("attested VM unreachable: {e}; the session is being stopped"),
+        );
+    }
     error(
         StatusCode::BAD_GATEWAY,
         format!("attested VM unreachable: {e}"),
     )
 }
+
+/// The relay's exit when the TD is lost before it was ready, as when it
+/// does not become ready in time.
+pub const LOST_BEFORE_READY: i32 = 72;
 
 /// The TD's own refusal, with its status, its `code` and `param`, and its
 /// `Retry-After`: a full queue says when to come back. Read in OpenAI's shape
@@ -1035,7 +1300,7 @@ async fn chat(
         obj.remove("stream");
         obj.remove("stream_options");
     }
-    if stream && st.session.streaming {
+    if stream && st.session.limits().streaming {
         return chat_streamed(st, body, include_usage, asked).await;
     }
     let td_answer = match st.session.client.chat(&body).await {
@@ -1907,6 +2172,13 @@ pub fn router(state: Arc<LocalState>) -> Router {
             )),
         )
         .route("/v2/e2e/collateral", get(e2e_collateral))
+        .route("/v2/model-key/recipient", get(owner_recipient))
+        .route(
+            "/v2/model-key",
+            post(owner_model_key).layer(axum::extract::DefaultBodyLimit::max(
+                crate::model_key::MAX_BODY_BYTES,
+            )),
+        )
         .layer(axum::middleware::from_fn_with_state(state.clone(), guard))
         .with_state(state)
         .layer(axum::middleware::from_fn(crate::server::isolate_panics))
@@ -2211,6 +2483,27 @@ mod tests {
 
         /// [`state`], the session carrying the sealed path as `e2e` says.
         fn state_with(id: &SessionIdentity, e2e: Option<E2eCarrier>) -> (Arc<LocalState>, Fatal) {
+            build(
+                id,
+                e2e,
+                "127.0.0.1:9",
+                u64::MAX / 2,
+                false,
+                Arc::new(|| 1_000u64),
+            )
+        }
+
+        /// A verified session over the TD at `td`, expiring at
+        /// `expires_at_unix`, taking the owner's key from its client or not,
+        /// on `clock`.
+        fn build(
+            id: &SessionIdentity,
+            e2e: Option<E2eCarrier>,
+            td: &str,
+            expires_at_unix: u64,
+            owner_key_from_client: bool,
+            clock: Arc<dyn Fn() -> u64 + Send + Sync>,
+        ) -> (Arc<LocalState>, Fatal) {
             let report: Report = serde_json::from_value(json!({
                 "verdict": {}, "environment": "test",
                 "session_pubkey_hex": crate::cloud_config::hex(id.public_key().as_bytes()),
@@ -2237,20 +2530,23 @@ mod tests {
             .unwrap();
             let tls = crate::tls::TlsIdentity::generate("td.test").unwrap();
             let session = Session {
-                client: TdClient::new(&tls, "127.0.0.1:9", [0u8; 32]).unwrap(),
+                client: TdClient::new(&tls, td, [0u8; 32]).unwrap(),
                 document: Arc::new(document),
                 report,
                 provider: "test".into(),
                 machine_type: "test".into(),
-                expires_at_unix: u64::MAX / 2,
+                expires_at_unix,
                 started_at_unix: 0,
-                context_tokens: None,
-                streaming: true,
-                prefill_chunk: None,
-                prefill_chunks: None,
+                limits: std::sync::OnceLock::from(Limits {
+                    context_tokens: None,
+                    streaming: true,
+                    prefill_chunk: None,
+                    prefill_chunks: None,
+                }),
+                owner_key_from_client,
                 e2e,
             };
-            LocalState::new(session, &[1u8; 32], Arc::new(|| 1_000u64))
+            LocalState::new(session, &[1u8; 32], clock)
         }
 
         fn proof() -> crate::gate::Attested {
@@ -2814,6 +3110,7 @@ mod tests {
                 sampling: None,
                 json_schema_sha256_hex: Some(digest.clone()),
                 context: None,
+                reference_hex: None,
             };
             let answer = |text: &str, claims: DecodingClaims| -> Value {
                 let block: Value =
@@ -2837,6 +3134,7 @@ mod tests {
                         sampling: None,
                         json_schema_sha256_hex: Some("00".repeat(32)),
                         context: None,
+                        reference_hex: None,
                     },
                     "another schema",
                 ),
@@ -2846,6 +3144,7 @@ mod tests {
                         sampling: Some(draws),
                         json_schema_sha256_hex: Some(digest.clone()),
                         context: None,
+                        reference_hex: None,
                     },
                     "greedy",
                 ),
@@ -4057,6 +4356,150 @@ mod tests {
             let resp = http.get(&status).bearer_auth(&bearer).send().await.unwrap();
             assert_eq!(resp.status(), StatusCode::OK);
             server.stop().await;
+        }
+
+        // ── the owner's key posts and the relay's end ────────────────────
+
+        /// A session that takes the owner's key from its client
+        /// (`--owner-key-from-client`), over the TD at `td`.
+        fn owner_state(
+            td: &str,
+            expires_at_unix: u64,
+            clock: Arc<dyn Fn() -> u64 + Send + Sync>,
+        ) -> (Arc<LocalState>, Fatal) {
+            build(&identity(), None, td, expires_at_unix, true, clock)
+        }
+
+        async fn post_key(st: &Arc<LocalState>) -> (StatusCode, String) {
+            let resp = owner_model_key(State(st.clone()), Ok(Bytes::from_static(b"{}"))).await;
+            let status = resp.status();
+            let body = axum::body::to_bytes(resp.into_body(), 1 << 20)
+                .await
+                .unwrap();
+            (status, String::from_utf8_lossy(&body).into_owned())
+        }
+
+        /// SECURITY (the owner's release, no key taken behind the relay's
+        /// back, and an end at expiry): the relay's close at the session's
+        /// expiry and the admission of a key post take one lock. The close
+        /// is unconditional: a post admitted before it is still counted (the
+        /// relay drains it), none is admitted after it, though posts were in
+        /// flight; a key taken is reported. Receivers see the first close
+        /// only.
+        #[test]
+        fn a_key_post_and_the_relays_end_never_cross() {
+            let (st, _fatal) = owner_state("127.0.0.1:9", u64::MAX / 2, Arc::new(|| 1_000));
+            let mut seen = st.owner_release();
+            let post = st.admit_owner_post().expect("admissions are open");
+            assert!(seen.has_changed().unwrap(), "an admission is seen");
+            seen.mark_unchanged();
+            let draining = OwnerRelease {
+                in_flight: 1,
+                taken: false,
+                closed: true,
+            };
+            assert_eq!(
+                st.close_owner_release(),
+                draining,
+                "a post admitted before the close: counted, and drained"
+            );
+            assert!(seen.has_changed().unwrap(), "the first close is seen");
+            seen.mark_unchanged();
+            assert!(
+                st.admit_owner_post().is_none(),
+                "no post after the close, though one is in flight"
+            );
+            assert_eq!(st.close_owner_release(), draining, "the same, again");
+            assert!(!seen.has_changed().unwrap(), "a second close is not seen");
+            drop(post);
+            let closed = OwnerRelease {
+                in_flight: 0,
+                taken: false,
+                closed: true,
+            };
+            assert_eq!(*st.owner_release().borrow(), closed);
+            assert_eq!(st.close_owner_release(), closed, "drained: the relay ends");
+
+            let (st, _fatal) = owner_state("127.0.0.1:9", u64::MAX / 2, Arc::new(|| 1_000));
+            st.owner_release.send_modify(|r| r.taken = true);
+            assert_eq!(
+                st.close_owner_release(),
+                OwnerRelease {
+                    in_flight: 0,
+                    taken: true,
+                    closed: true,
+                },
+                "a key taken: the load is followed"
+            );
+            assert!(st.admit_owner_post().is_none());
+        }
+
+        /// The same at the handler, at the race's own moment: the relay
+        /// closes while a post is between its admission and the expiry's
+        /// guard (the guard's clock read is the hook), the clock past the
+        /// guard. The close counts that post, so the relay waits for it; the
+        /// guard refuses it with the expiry's 503 and counts it back; then
+        /// the relay ends. After the close, a post is refused before the
+        /// guard and the TD, though the clock steps back. Every wait is
+        /// bounded.
+        #[tokio::test]
+        async fn a_relays_end_inside_a_posts_admission_waits_for_it() {
+            type Seen = Vec<(OwnerRelease, OwnerRelease)>;
+            let expires = 1_000 + EXPIRY_GUARD_SECS + 100;
+            let target: Arc<std::sync::OnceLock<std::sync::Weak<LocalState>>> = Arc::default();
+            let now = Arc::new(std::sync::atomic::AtomicU64::new(expires));
+            let seen: Arc<std::sync::Mutex<Seen>> = Arc::default();
+            let clock: Arc<dyn Fn() -> u64 + Send + Sync> = {
+                let (target, now, seen) = (target.clone(), now.clone(), seen.clone());
+                Arc::new(move || {
+                    if let Some(st) = target.get().and_then(std::sync::Weak::upgrade) {
+                        let at = *st.owner_release.borrow();
+                        let closed = st.close_owner_release();
+                        seen.lock().unwrap().push((at, closed));
+                    }
+                    now.load(SeqCst)
+                })
+            };
+            let (st, _fatal) = owner_state("127.0.0.1:9", expires, clock);
+            target.set(Arc::downgrade(&st)).unwrap();
+            let bound = Duration::from_secs(5);
+
+            let (status, body) = tokio::time::timeout(bound, post_key(&st))
+                .await
+                .expect("answered at once");
+            assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+            assert!(body.contains("no new requests"), "{body}");
+            let admitted = OwnerRelease {
+                in_flight: 1,
+                taken: false,
+                closed: false,
+            };
+            let draining = OwnerRelease {
+                closed: true,
+                ..admitted
+            };
+            assert_eq!(
+                *seen.lock().unwrap(),
+                [(admitted, draining)],
+                "the post was counted before the guard, and the close counts it"
+            );
+            let drained = OwnerRelease {
+                in_flight: 0,
+                ..draining
+            };
+            assert_eq!(*st.owner_release().borrow(), drained, "counted back");
+            assert_eq!(st.close_owner_release(), drained, "then the relay ends");
+
+            seen.lock().unwrap().clear();
+            now.store(1_000, SeqCst);
+            let (status, body) = tokio::time::timeout(bound, post_key(&st))
+                .await
+                .expect("refused at once");
+            assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+            assert!(body.contains("no new requests"), "{body}");
+            assert!(seen.lock().unwrap().is_empty(), "refused before the guard");
+            assert_eq!(st.owner_release().borrow().in_flight, 0);
+            assert!(!st.lost.load(SeqCst), "the TD was not asked");
         }
 
         // ── The sealed stream, carried frame by frame ─────────────────────

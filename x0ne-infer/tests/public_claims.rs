@@ -1,9 +1,11 @@
 //! The promises this project does not make, held to its public texts.
 //!
 //! THREAT_MODEL.md, section "Promises this project does not make", lists them
-//! with the reason for each. Here each is a rule: a list of phrases, and for
-//! some a list of patterns (`PATTERNS`), a phrase built from slots such as
-//! who, a negation and a verb ("the host cannot read", "we never see"). The
+//! with the reason for each. Here each is a rule: a list of phrases, read from
+//! `tests/public_claims/rules.tsv` (a data file, which the site's own check can
+//! read too), and for some a list of patterns (`PATTERNS`, here), a phrase
+//! built from slots such as who, a negation and a verb ("the host cannot
+//! read", "we never see"). The
 //! texts read are every Markdown file of the tree, the part of CHANGELOG.md
 //! above its first released version, CITATION.cff, the package descriptions
 //! (`Cargo.toml`, `ci/deb/*.ctl`), the pages the servers serve
@@ -45,254 +47,76 @@ fn has_ext(name: &str, ext: &str) -> bool {
     Path::new(name).extension().is_some_and(|e| e == ext)
 }
 
+/// A rule of `RULES_FILE`: an id, and its phrases in the order of the file.
 struct Rule {
-    id: &'static str,
+    id: String,
     /// Lower case, dashes as spaces. A trailing `*` matches any word ending.
-    phrases: &'static [&'static str],
+    phrases: Vec<String>,
 }
 
-const RULES: &[Rule] = &[
-    Rule {
-        id: "physical-operator",
-        phrases: &[
-            "tamper proof",
-            "tamper resistant",
-            "tamper resistance",
-            "resists physical",
-            "resist physical",
-            "resistant to physical",
-            "resistance to physical",
-            "protects against physical",
-            "protect against physical",
-            "protected against physical",
-            "protection against physical",
-            "safe from physical",
-            "secure against physical",
-            "even with physical access",
-            "even against physical",
-        ],
-    },
-    Rule {
-        id: "end-to-end",
-        phrases: &["end to end", "e2ee", "e2e encrypt*", "e2e confidential*"],
-    },
-    Rule {
-        id: "no-logging-proof",
-        phrases: &[
-            "zero log*",
-            "no logs",
-            "no log policy",
-            "no logging policy",
-            "provably no*",
-            "proven no*",
-            "zero retention",
-            "never logged",
-            "never retained",
-        ],
-    },
-    Rule {
-        id: "per-request-isolation",
-        phrases: &[
-            "isolation is measured",
-            "isolation measured",
-            "measured isolation",
-            "measurement taken per request",
-            "measured per request",
-            "per request measurement",
-        ],
-    },
-    Rule {
-        id: "hardware-binding",
-        phrases: &[
-            "bound by the hardware",
-            "bound by hardware",
-            "hardware bound",
-            "hardware binding",
-            "hardware cross signature",
-            "device level binding",
-            "bound in hardware",
-            "hardware level binding",
-        ],
-    },
-    Rule {
-        id: "unmeasured-performance",
-        phrases: &[
-            "faster than",
-            "outperform*",
-            "as fast as",
-            "than vllm",
-            "near native",
-            "native speed",
-            "no overhead",
-            "zero overhead",
-            "negligible overhead",
-            "minimal overhead",
-            "times slower",
-            "times faster",
-            "x faster",
-            "cc overhead",
-            "confidential computing overhead",
-        ],
-    },
-    Rule {
-        id: "frontier",
-        phrases: &["frontier*"],
-    },
-    Rule {
-        id: "verified-release-image",
-        phrases: &[
-            "verified release",
-            "release image is verified",
-            "signed measurements",
-            "reproducible build*",
-            "reproducibly built",
-            "bit for bit",
-        ],
-    },
-    Rule {
-        id: "cloud-weights",
-        phrases: &[
-            "confidential weights",
-            "weights stay confidential",
-            "weights remain confidential",
-            "weights stay private",
-            "protects your model",
-            "protects your weights",
-            "protect your model",
-            "protect your weights",
-            "model stays confidential",
-            "model stays private",
-            "weights are never exposed",
-            "model is never exposed",
-        ],
-    },
-    Rule {
-        id: "model-hidden",
-        phrases: &[
-            "cannot see which model",
-            "cannot tell which model",
-            "cannot know which model",
-            "does not know which model",
-            "doesn't know which model",
-            "hides which model",
-            "which model is hidden",
-            "model identity is hidden",
-            "without revealing the model",
-            "without revealing which model",
-        ],
-    },
-    Rule {
-        id: "availability",
-        phrases: &[
-            "high availability",
-            "highly available",
-            "always available",
-            "always on",
-            "guaranteed uptime",
-            "uptime guarantee*",
-            "sla",
-            "99.9*",
-        ],
-    },
-    Rule {
-        id: "side-channels",
-        phrases: &[
-            "side channel resistant",
-            "side channel resistance",
-            "side channel proof",
-            "side channel free",
-            "side channel safe",
-            "immune to side*",
-            "protects against side*",
-            "protected against side*",
-            "protection against side*",
-            "resists side*",
-            "resistant to side*",
-            "no side channel*",
-        ],
-    },
-    Rule {
-        id: "multi-gpu",
-        phrases: &[
-            "encrypted nvlink",
-            "nvlink encryption",
-            "nvlink is encrypted",
-            "confidential multi gpu",
-            "multi gpu confidential*",
-            "encrypted multi gpu",
-        ],
-    },
-    Rule {
-        id: "post-quantum",
-        phrases: &[
-            "post quantum",
-            "quantum safe",
-            "quantum resistant",
-            "quantum proof",
-            "quantum secure",
-            "pqc",
-            "ml kem",
-            "kyber",
-        ],
-    },
-    Rule {
-        id: "sovereign",
-        phrases: &["sovereign*", "souverain*"],
-    },
-    Rule {
-        id: "fully-patched",
-        phrases: &[
-            "fully patched",
-            "fully up to date",
-            "always up to date",
-            "all patches",
-            "every patch",
-            "all security patches",
-            "all fixes applied",
-            "every fix applied",
-            "latest patches",
-            "patched against all",
-            "patched against every",
-        ],
-    },
-    Rule {
-        id: "operator-blind",
-        phrases: &[
-            "neither x0ne nor",
-            "not even x0ne",
-            "not even the host",
-            "not even the operator",
-            "not even the cloud",
-            "not even us",
-            "nobody can read",
-            "no one can read",
-            "no one else can read",
-            "no one but you",
-            "only you can read",
-            "only you can see",
-            "cannot be read by anyone",
-            "zero trust",
-            "trustless",
-            "zero access",
-            "100% private",
-            "100% confidential",
-            "100% secure",
-            "fully private",
-            "fully confidential",
-            "fully secure",
-            "completely private",
-            "completely confidential",
-            "totally private",
-            "military grade",
-            "unbreakable",
-            "unhackable",
-            "guaranteed privacy",
-            "privacy guarantee*",
-            "guaranteed confidential*",
-            "confidentiality guarantee*",
-        ],
-    },
-];
+/// The phrases of each rule, one per line: `rule<TAB>phrase`. A data file, so
+/// that a check outside this repository (the site's) reads the same list.
+const RULES_FILE: &str = "x0ne-infer/tests/public_claims/rules.tsv";
+
+/// The rules of `RULES_FILE`, read once.
+fn rules() -> &'static [Rule] {
+    static RULES: std::sync::OnceLock<Vec<Rule>> = std::sync::OnceLock::new();
+    RULES.get_or_init(|| {
+        let p = workspace().join(RULES_FILE);
+        parse_rules(&std::fs::read_to_string(&p).unwrap_or_else(|e| panic!("{}: {e}", p.display())))
+    })
+}
+
+/// `rule<TAB>phrase`; `#` lines and blank lines skipped. A rule is lower-case
+/// letters, digits and dashes; a phrase is lower case, without a dash or an
+/// underscore (the text is compared with them as spaces), single spaces, and
+/// at most one `*`, at its end. A phrase listed twice for one rule is refused.
+/// Rules keep the order of their first line.
+fn parse_rules(tsv: &str) -> Vec<Rule> {
+    let mut out: Vec<Rule> = Vec::new();
+    for (i, line) in tsv.lines().enumerate() {
+        if line.trim().is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let n = i + 1;
+        let f: Vec<&str> = line.split('\t').collect();
+        assert!(
+            f.len() == 2 && f.iter().all(|x| !x.is_empty() && x.trim() == *x),
+            "{RULES_FILE}:{n}: two non-empty fields, tab-separated, no space around them: {line}"
+        );
+        let (id, phrase) = (f[0], f[1]);
+        assert!(
+            id.bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-'),
+            "{RULES_FILE}:{n}: a rule is lower-case letters, digits and dashes: {id}"
+        );
+        assert!(
+            phrase.to_lowercase() == phrase
+                && !phrase.contains(['-', '_'])
+                && !phrase.contains("  ")
+                && phrase.trim_end_matches('*').find('*').is_none()
+                && phrase.matches('*').count() <= 1,
+            "{RULES_FILE}:{n}: a phrase is lower case, spaces for dashes, single spaces, \
+             a `*` only at its end: {phrase}"
+        );
+        let rule = match out.iter().position(|r| r.id == id) {
+            Some(k) => &mut out[k],
+            None => {
+                out.push(Rule {
+                    id: id.to_string(),
+                    phrases: Vec::new(),
+                });
+                out.last_mut().expect("just pushed")
+            }
+        };
+        assert!(
+            !rule.phrases.iter().any(|p| p == phrase),
+            "{RULES_FILE}:{n}: \"{phrase}\" is listed twice for {id}"
+        );
+        rule.phrases.push(phrase.to_string());
+    }
+    out
+}
 
 /// Who a reader would take for the operator or the host: the subject of
 /// "cannot read", the object of "invisible to".
@@ -1035,11 +859,11 @@ fn slots_from(s: &str, pos: usize, slots: &[&[&str]]) -> Option<usize> {
 fn hits(text: &Text) -> Vec<Hit> {
     let s = &text.norm;
     let mut found: Vec<(usize, usize, &'static str)> = Vec::new();
-    for rule in RULES {
-        for phrase in rule.phrases {
+    for rule in rules() {
+        for phrase in &rule.phrases {
             found.extend(
                 starts(s, phrase)
-                    .filter_map(|at| phrase_at(s, at, phrase).map(|e| (at, e, rule.id))),
+                    .filter_map(|at| phrase_at(s, at, phrase).map(|e| (at, e, rule.id.as_str()))),
             );
         }
     }
@@ -1082,7 +906,7 @@ struct Exception {
 
 /// `rule<TAB>file<TAB>excerpt<TAB>reason`; `#` lines and blank lines skipped.
 fn parse_exceptions(tsv: &str) -> Vec<Exception> {
-    let ids: BTreeSet<&str> = RULES.iter().map(|r| r.id).collect();
+    let ids: BTreeSet<&str> = rules().iter().map(|r| r.id.as_str()).collect();
     let mut out = Vec::new();
     for (i, line) in tsv.lines().enumerate() {
         if line.trim().is_empty() || line.starts_with('#') {
@@ -1298,9 +1122,9 @@ fn the_threat_model_lists_exactly_these_rules() {
         .filter_map(|l| l.strip_prefix("| `"))
         .filter_map(|l| l.split('`').next())
         .collect();
-    let rules: BTreeSet<&str> = RULES.iter().map(|r| r.id).collect();
+    let ids: BTreeSet<&str> = rules().iter().map(|r| r.id.as_str()).collect();
     assert_eq!(
-        listed, rules,
+        listed, ids,
         "the list in {LIST_FILE} and the rules of this test differ"
     );
 }
@@ -1625,4 +1449,79 @@ pub(crate) mod tests { const T: &str = "end-to-end"; }
         u[3].starts_with("x0ne-engine-cloud/src/cli.rs:13 [frontier]"),
         "{u:?}"
     );
+}
+
+/// `rules.tsv` holds what the `RULES` array of this file held when the list
+/// moved out of it (2026-11-20): 17 rules, 165 phrases, in this order.
+#[test]
+fn the_rules_file_parses_and_holds_every_rule() {
+    let ids: Vec<&str> = rules().iter().map(|r| r.id.as_str()).collect();
+    assert_eq!(
+        ids,
+        [
+            "physical-operator",
+            "end-to-end",
+            "no-logging-proof",
+            "per-request-isolation",
+            "hardware-binding",
+            "unmeasured-performance",
+            "frontier",
+            "verified-release-image",
+            "cloud-weights",
+            "model-hidden",
+            "availability",
+            "side-channels",
+            "multi-gpu",
+            "post-quantum",
+            "sovereign",
+            "fully-patched",
+            "operator-blind",
+        ],
+        "the rules of {RULES_FILE}"
+    );
+    let counts: Vec<usize> = rules().iter().map(|r| r.phrases.len()).collect();
+    assert_eq!(
+        counts,
+        [15, 4, 9, 6, 8, 15, 1, 6, 12, 10, 8, 12, 6, 8, 2, 11, 32],
+        "the phrases per rule of {RULES_FILE}"
+    );
+    assert_eq!(counts.iter().sum::<usize>(), 165);
+    let e2e = &rules()[1].phrases;
+    assert_eq!(
+        e2e,
+        &["end to end", "e2ee", "e2e encrypt*", "e2e confidential*"]
+    );
+}
+
+#[test]
+#[should_panic(expected = "two non-empty fields")]
+fn a_rules_line_without_a_phrase_is_refused() {
+    parse_rules("frontier\t");
+}
+
+#[test]
+#[should_panic(expected = "a phrase is lower case")]
+fn a_rules_phrase_with_a_dash_is_refused() {
+    parse_rules("end-to-end\tend-to-end");
+}
+
+#[test]
+#[should_panic(expected = "listed twice")]
+fn a_rules_phrase_listed_twice_is_refused() {
+    parse_rules("frontier\tfrontier*\nsovereign\tsovereign*\nfrontier\tfrontier*");
+}
+
+#[test]
+fn rules_split_across_the_file_keep_their_first_place() {
+    let r = parse_rules("# a comment\n\nb\tone\na\ttwo\nb\tthree\n");
+    let got: Vec<(&str, Vec<&str>)> = r
+        .iter()
+        .map(|r| {
+            (
+                r.id.as_str(),
+                r.phrases.iter().map(String::as_str).collect(),
+            )
+        })
+        .collect();
+    assert_eq!(got, [("b", vec!["one", "three"]), ("a", vec!["two"])]);
 }

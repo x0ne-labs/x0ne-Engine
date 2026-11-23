@@ -1,5 +1,5 @@
-# Reviewed occurrences of a phrase of tests/public_claims.rs that are not the
-# promise its rule names. One per line, four fields separated by one tab:
+# Reviewed occurrences of a phrase of tests/public_claims/rules.tsv that are
+# not the promise its rule names. One per line, four fields separated by one tab:
 # rule, file (relative to the workspace), an excerpt of the text around the
 # occurrence, and why it is not that promise. The excerpt holds at least
 # three words beside the phrase and is found once in its file; case, dashes,
@@ -31,3 +31,4 @@ end-to-end	docs/model-key.md	This document does not make the cloud session > end
 end-to-end	README.md	x0ne Engine is not end-to-end confidential yet, and the cloud	a negation
 end-to-end	bench/results/2026-11-04-h100-tdx-cc-core-e2e/README.md	x0ne Engine is not end-to-end confidential yet.	a negation, the README's
 end-to-end	README.md	Installing the client changes nothing in [Status](#status): x0ne Engine is not end-to-end confidential yet.	a negation, in the Install section, that points to Status
+end-to-end	docs/fleet-directory.md	the README says: the product is not end-to-end confidential today	a negation

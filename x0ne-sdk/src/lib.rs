@@ -37,8 +37,8 @@
 //!
 //! `pcs.rs`, `tcb.rs`, `tcb_disclosure.rs`, `gce_endorsement.rs`, `ccel.rs`,
 //! `reference.rs`, `openpgp.rs`, `archive_key.rs`, `tlog.rs`,
-//! `transparency.rs`, `tdvf.rs`, `nras.rs` and `cloud_config_types.rs` are
-//! x0ne-infer's files,
+//! `transparency.rs`, `tdvf.rs`, `nras.rs`, `cloud_config_types.rs`,
+//! `model_key_wire.rs` and `hpke.rs` are x0ne-infer's files,
 //! compiled here as they are (`#[path]`):
 //! one verifier, two builds. Nothing in this crate opens a
 //! socket, reads a clock or keeps a file: the caller passes `now` and the
@@ -57,10 +57,13 @@ pub mod abi;
 pub mod attest;
 pub mod bhttp;
 pub mod e2e;
+pub mod fleet;
 pub mod hpke;
+pub mod model_key;
 pub mod ohttp;
 pub mod receipt;
 pub mod sealed_stream;
+pub mod usage;
 
 /// x0ne's archive key, pinned: the signer of every image reference
 /// (x0ne-infer's file).
@@ -85,6 +88,18 @@ mod cloud_config_types;
 #[path = "../../x0ne-infer/src/gce_endorsement.rs"]
 #[allow(dead_code)]
 mod gce_endorsement;
+/// HPKE (RFC 9180) with AES-256-GCM, the model key's suite: the relay and
+/// the model owner's SDK wrap the key with this one code (x0ne-infer's
+/// `hpke.rs`; this crate's own [`hpke`] is OHTTP's AES-128-GCM).
+#[path = "../../x0ne-infer/src/hpke.rs"]
+#[allow(dead_code)]
+mod model_key_hpke;
+/// The model key's wire, `x0ne-infer/model-key/v1`: the recipient binding,
+/// the documents, the grant, the owner's release policy and its judgement
+/// (x0ne-infer's file).
+#[path = "../../x0ne-infer/src/model_key_wire.rs"]
+#[allow(dead_code)]
+mod model_key_wire;
 /// NVIDIA's NRAS token: signature under the pinned intermediates, claims,
 /// per-GPU verdicts and identity (x0ne-infer's file).
 #[path = "../../x0ne-infer/src/nras.rs"]

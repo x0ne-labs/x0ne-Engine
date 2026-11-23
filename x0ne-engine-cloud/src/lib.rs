@@ -111,6 +111,8 @@ pub enum Failure {
     Preflight(String),
     /// 92: the provider's API refused or failed.
     Api(String),
+    /// 92: the zone has no capacity for the VM right now; nothing was created.
+    NoCapacity(String),
     /// 93: the VM was lost (spot preemption) or never became reachable.
     VmLost(String),
     /// 94: deletion could not be confirmed. Critical: money may be running.
@@ -134,7 +136,7 @@ impl Failure {
             Failure::Usage(_) => 2,
             Failure::QuoteRefused(_) => 90,
             Failure::Preflight(_) => 91,
-            Failure::Api(_) => 92,
+            Failure::Api(_) | Failure::NoCapacity(_) => 92,
             Failure::VmLost(_) => 93,
             Failure::DeleteUnconfirmed(_) => 94,
             Failure::Relay(c, _) => *c,
@@ -153,6 +155,7 @@ impl Failure {
             Failure::QuoteRefused(m) => Failure::QuoteRefused(f(&m)),
             Failure::Preflight(m) => Failure::Preflight(f(&m)),
             Failure::Api(m) => Failure::Api(f(&m)),
+            Failure::NoCapacity(m) => Failure::NoCapacity(f(&m)),
             Failure::VmLost(m) => Failure::VmLost(f(&m)),
             Failure::DeleteUnconfirmed(m) => Failure::DeleteUnconfirmed(f(&m)),
             Failure::Relay(c, m) => Failure::Relay(c, f(&m)),
@@ -169,6 +172,7 @@ impl Failure {
             | Failure::QuoteRefused(m)
             | Failure::Preflight(m)
             | Failure::Api(m)
+            | Failure::NoCapacity(m)
             | Failure::VmLost(m)
             | Failure::DeleteUnconfirmed(m)
             | Failure::Relay(_, m)

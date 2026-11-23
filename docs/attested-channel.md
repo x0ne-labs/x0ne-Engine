@@ -124,7 +124,8 @@ in this order (`remote_verify::verify_document`):
    initrd and command line of the signed image reference loaded at start-up
    (`reference.rs`, schema `x0ne-engine/reference/v2`: the proxy refuses
    a v1 one at start, and one naming an image below `MIN_IMAGE_VERSION`,
-   89); RTMR3 is zero; every RTMR0 event is the reference's
+   0.2.10 since 2026-11-19, 89); RTMR3 is zero; every RTMR0 event is the
+   reference's
    (`rtmr0.events_sha384`), the firmware's configuration volume the endorsed
    binary's (65). The reference must pin RTMR0: the proxy refuses one whose
    `rtmr0.policy` is `report` at start (104), since 2026-10-31; until then

@@ -201,6 +201,7 @@ fn request(o: &Opts, ctx: &Ctx<'_>, session_id: String) -> SessionRequest {
     SessionRequest {
         project: ctx.project.clone(),
         zone: o.zone.clone(),
+        skip_zones: Vec::new(),
         machine_type: MACHINE_TYPE.into(),
         model: o.model.clone(),
         max_run_secs: o.max_run_secs,
@@ -711,25 +712,97 @@ pub async fn up(o: &Opts, ctx: &Ctx<'_>, front: &Front) -> Result<(), Failure> {
         sayln!("{}", paint(color::stderr_on(), Style::Warn, &l));
     }
 
+    // What the user agreed to pay at most: --max-cost, else the quote confirmed.
+    let accepted = o.max_cost.unwrap_or_else(|| q.max_cost());
     let mut stops = Stops::install(ctx.paths, &req.session_id)?;
-    let result = Box::pin(session(
-        o,
-        ctx,
-        front,
-        &req,
-        &pf,
-        q,
-        &proxy_path,
-        &mut stops,
-        &run,
-    ))
-    .await;
+    let (mut pf, mut q, mut run) = (pf, q, run);
+    let result = loop {
+        let r = Box::pin(session(
+            o,
+            ctx,
+            front,
+            &req,
+            &pf,
+            q.clone(),
+            &proxy_path,
+            &mut stops,
+            &run,
+        ))
+        .await;
+        // Out of capacity, the VM confirmed absent, and no zone asked for: the next one.
+        let Err(Failure::NoCapacity(full)) = &r else {
+            break r;
+        };
+        if req.zone.is_some() {
+            break r;
+        }
+        req.skip_zones.push(pf.zone.clone());
+        let next = match next_zone(ctx, &req, accepted).await {
+            Ok(n) => limit(now_unix())
+                .map(|l| (n, l))
+                .map_err(|e| e.message().to_string()),
+            Err(why) => Err(why),
+        };
+        match next {
+            Ok(((p2, q2), l)) => {
+                sayln!("{}", paint(color::stderr_on(), Style::Dim, full));
+                sayln!(
+                    "{}",
+                    paint(
+                        color::stderr_on(),
+                        Style::Warn,
+                        &format!(
+                            "Trying {}: {:.2} USD/h, at most {:.2} USD ({}).",
+                            p2.zone,
+                            q2.hourly(),
+                            q2.max_cost(),
+                            q2.source_line()
+                        )
+                    )
+                );
+                (pf, q, run) = (p2, q2, l);
+            }
+            Err(why) => break Err(Failure::NoCapacity(format!("{full}; {why}"))),
+        }
+    };
     let _ = std::fs::remove_file(ctx.paths.socket());
     match &result {
         Ok(()) => stops.finish(0, "session ended; VM deleted").await,
         Err(f) => stops.finish(f.code(), f.message()).await,
     }
     result
+}
+
+/// The next zone with quota after a stockout, if a session there costs no
+/// more than `accepted`; else why the session does not move.
+async fn next_zone(
+    ctx: &Ctx<'_>,
+    req: &SessionRequest,
+    accepted: f64,
+) -> Result<(Preflight, Quote), String> {
+    let pf = ctx
+        .provider
+        .preflight(req)
+        .await
+        .map_err(|e| format!("no other zone: {}", e.message()))?;
+    if !pf.live.is_empty() {
+        return Err(format!("{} not tried: a session is running", pf.zone));
+    }
+    let q = ctx
+        .provider
+        .quote(req, &pf)
+        .await
+        .map_err(|e| format!("{} not tried: {}", pf.zone, e.message()))?;
+    if q.max_cost() > accepted + 1e-9 {
+        return Err(format!(
+            "{} would cost up to {:.2} USD, above the {accepted:.2} USD accepted \
+             (--zone {} with a higher --max-cost takes it)",
+            pf.zone,
+            q.max_cost(),
+            pf.zone
+        ));
+    }
+    Ok((pf, q))
 }
 
 async fn session(
@@ -935,6 +1008,7 @@ async fn drive(live: &mut Live<'_>, config: &[u8], stops: &mut Stops) -> Result<
     let req = SessionRequest {
         project: live.inst.project.clone(),
         zone: Some(live.inst.zone.clone()),
+        skip_zones: Vec::new(),
         machine_type: live.st.machine_type.clone(),
         model: req_model,
         max_run_secs: live
@@ -983,6 +1057,10 @@ async fn drive(live: &mut Live<'_>, config: &[u8], stops: &mut Stops) -> Result<
         }
         Err(e) => {
             sayln!("{}", paint(on, Style::Fail, "failed"));
+            // A stop asked for during a creation that found no capacity: no other zone is tried.
+            if let (Failure::NoCapacity(_), Some(r)) = (&e, &stop_seen) {
+                return Err(Failure::Interrupted(stop_text(r)));
+            }
             return Err(e);
         }
     }

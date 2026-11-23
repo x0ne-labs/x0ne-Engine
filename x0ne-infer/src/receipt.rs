@@ -65,6 +65,12 @@ pub struct InferenceReceipt {
     /// unconstrained.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub json_schema_sha256_hex: Option<String>,
+    /// The caller's reference, 64 hex digits (`x0ne.reference`, or the
+    /// carrier's `x0ne-usage-reference` on the sealed path), since
+    /// 2026-11-18: it ties this receipt to the usage record that names it.
+    /// Absent: none was given; such a receipt's signed bytes are unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reference_hex: Option<String>,
     /// Hex of the session public key the hardware attested (report_data
     /// binding, `binding` module) — what the signature verifies under.
     pub session_public_key_hex: String,
@@ -152,6 +158,8 @@ pub struct DecodingClaims {
     pub sampling: Option<crate::decoding::SignedSampling>,
     pub json_schema_sha256_hex: Option<String>,
     pub context: Option<crate::context::SignedContext>,
+    /// The caller's reference, signed as `reference_hex`.
+    pub reference_hex: Option<String>,
 }
 
 impl DecodingClaims {
@@ -169,6 +177,7 @@ impl DecodingClaims {
                 .as_ref()
                 .map(|s| s.sha256_hex().to_string()),
             context: None,
+            reference_hex: None,
         }
     }
 }
@@ -276,6 +285,7 @@ pub fn build_signed_decoding(
         tcb,
         sampling: claims.sampling,
         json_schema_sha256_hex: claims.json_schema_sha256_hex,
+        reference_hex: claims.reference_hex,
         session_public_key_hex: identity
             .public_key()
             .as_bytes()
@@ -403,6 +413,45 @@ mod tests {
         tampered[last] ^= 0x20;
         assert!(!verify_signed_payload(&tampered, &receipt));
     }
+    /// SECURITY: the caller's reference is signed with the rest: a failure
+    /// means a receipt can be shown under another reference than the one its
+    /// usage record names. Without one, the signed bytes are the old ones.
+    #[test]
+    fn a_reference_is_signed_and_its_absence_changes_no_byte() {
+        let id = SessionIdentity::generate([11u8; 32], [13u8; 32]);
+        let build = |reference_hex: Option<String>| {
+            build_signed_decoding(
+                &proof(),
+                &id,
+                [5u8; 32],
+                "abcd",
+                "a prompt",
+                "an output",
+                (2, 2),
+                "cpu",
+                crate::backend::Isolation::NONE_OF_IT,
+                1_000,
+                1_001,
+                None,
+                DecodingClaims {
+                    reference_hex,
+                    ..DecodingClaims::default()
+                },
+            )
+            .unwrap()
+        };
+        let plain = build(None);
+        assert!(!String::from_utf8_lossy(&plain.payload).contains("reference_hex"));
+        let named = build(Some("3c".repeat(32)));
+        let signed: serde_json::Value = serde_json::from_slice(&named.payload).unwrap();
+        assert_eq!(signed["reference_hex"], "3c".repeat(32));
+        assert!(verify_signed_payload(&named.payload, &named.receipt));
+        let mut other = named.receipt.clone();
+        other.reference_hex = Some("3d".repeat(32));
+        assert!(!verify_signed_payload(&named.payload, &other));
+        assert!(!verify_signed(&other));
+    }
+
     /// SECURITY: a failure means anyone forges a receipt offline: the identity
     /// point as its key, (R = identity, s = 0) as its signature, any content.
     #[test]

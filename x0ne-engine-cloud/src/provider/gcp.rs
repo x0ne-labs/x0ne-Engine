@@ -892,8 +892,12 @@ impl Provider for Gcp {
                 None => crate::TDX_H100_ZONES
                     .iter()
                     .map(|z| z.to_string())
+                    .filter(|z| !r.skip_zones.contains(z))
                     .collect(),
             };
+            if candidates.is_empty() {
+                return Err(Failure::Preflight("every zone was tried".into()));
+            }
             let mut chosen = None;
             let mut seen = Vec::new();
             let mut short_of_other = false;
@@ -1019,7 +1023,7 @@ impl Provider for Gcp {
                     Some(b),
                 ),
                 _ => {
-                    let p = quote::table_price(&r.machine_type, &region).ok_or_else(|| {
+                    let row = quote::table_row(&r.machine_type, &region).ok_or_else(|| {
                         Failure::QuoteRefused(format!(
                             "no price for {} in {region}: the Cloud Billing catalog could not \
                              be read and the embedded table has no entry",
@@ -1027,10 +1031,10 @@ impl Provider for Gcp {
                         ))
                     })?;
                     let source = PriceSource::Table {
-                        date: quote::TABLE_DATE,
-                        origin: quote::TABLE_ORIGIN,
+                        date: row.date,
+                        origin: row.origin,
                     };
-                    (p, source, None)
+                    (row.usd_per_hour, source, None)
                 }
             };
             Ok(Quote {
@@ -1097,7 +1101,7 @@ impl Provider for Gcp {
                 .map_err(|e| {
                     if e.reason.contains("RESOURCE_POOL_EXHAUSTED") || e.reason.contains("STOCKOUT")
                     {
-                        Failure::Api(format!(
+                        Failure::NoCapacity(format!(
                             "no spot H100 capacity in {} right now ({e}); nothing is billed, try later",
                             i.zone
                         ))

@@ -146,6 +146,8 @@ pub mod ministral3;
 pub mod model_digest;
 /// The model owner's key, released by the owner's relay to one attested TD.
 pub mod model_key;
+/// Its wire, compiled into x0ne-sdk too; re-exported by `model_key`.
+mod model_key_wire;
 /// A model's metadata read without candle: artifacts, Qwen3 config, spec, served digest.
 pub mod model_spec;
 pub mod nras;

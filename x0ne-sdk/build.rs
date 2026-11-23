@@ -1,8 +1,8 @@
 // `pcs.rs`, `tcb.rs`, `gce_endorsement.rs`, `ccel.rs`, `reference.rs`,
 // `tdvf.rs` and `nras.rs` are x0ne-infer's files, compiled into this crate by `#[path]`
 // (src/lib.rs). Their `#[cfg(test)]` modules need x0ne-infer's fixtures and
-// dev-dependencies, which this crate does not have, and `cargo test
-// --all-targets` builds a library's test target even with `test = false`.
+// dev-dependencies, which this crate does not have, and the library's test
+// target is built and run (`test = true`, Cargo.toml).
 // The `x0ne_sdk` cfg lets those files leave out their test modules, and what
 // opens a socket or reads a disk (the fetches, the reference's loading), when
 // built here, and nowhere else. `x0ne_sdk_test_anchor`, with the `test-anchor`

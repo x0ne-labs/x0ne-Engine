@@ -148,23 +148,11 @@ impl SnpReference {
                 self.provider
             ));
         }
-        let floor = crate::reference::dotted_version(crate::reference::MIN_IMAGE_VERSION)
-            .ok_or("MIN_IMAGE_VERSION is not a dotted version")?;
-        match crate::reference::dotted_version(&self.image.version) {
-            Some(v) if v >= floor => {}
-            Some(_) => {
-                return Err(format!(
-                    "image version {} is below {}, the oldest this build accepts",
-                    self.image.version,
-                    crate::reference::MIN_IMAGE_VERSION
-                ))
-            }
-            None => {
-                return Err(format!(
-                    "image version {:?}: digits and dots",
-                    self.image.version
-                ))
-            }
+        if crate::reference::dotted_version(&self.image.version).is_none() {
+            return Err(format!(
+                "image version {:?}: digits and dots",
+                self.image.version
+            ));
         }
         let m = &self.launch.measurements_sha384;
         if m.is_empty() {
@@ -342,6 +330,8 @@ pub(crate) fn from_signed(
 ) -> Result<Loaded, crate::reference::LoadError> {
     let reference = parse(&s.bytes)
         .map_err(|e| crate::reference::LoadError::Unusable(format!("{}: {e}", path.display())))?;
+    crate::reference::require_not_retired(&reference.image.version, s.min_image_version)
+        .map_err(|e| crate::reference::LoadError::Unusable(format!("{}: {e}", path.display())))?;
     Ok(Loaded {
         reference,
         path: path.to_path_buf(),
@@ -485,7 +475,7 @@ pub(crate) mod tests {
         assert!(bad(|r| r.schema = crate::reference::SCHEMA.into()).contains("schema"));
         assert!(bad(|r| r.tee = "intel-tdx".into()).contains("tee"));
         assert!(bad(|r| r.provider = "Scaleway EM".into()).contains("provider"));
-        assert!(bad(|r| r.image.version = "0.0.9".into()).contains("below"));
+        assert!(bad(|r| r.image.version = "latest".into()).contains("digits and dots"));
         assert!(bad(|r| r.launch.measurements_sha384.clear()).contains("empty"));
         assert!(bad(|r| r.launch.measurements_sha384[0] = "4C".repeat(48)).contains("lowercase"));
         assert!(bad(|r| r.launch.measurements_sha384[0] = "4c".repeat(47)).contains("96"));
@@ -565,6 +555,33 @@ pub(crate) mod tests {
         let loaded = load(&p, true, &anchor, &log, &state, NOW).expect("signed and logged");
         assert_eq!(loaded.reference, reference());
         assert_eq!(loaded.sha256_hex.len(), 64);
+        // SECURITY: under the floor a release build carries, the same files,
+        // signed and logged, are refused: 0.1.0 is a retired image. `parse`
+        // judges no floor, the loader does.
+        assert_eq!(reference().image.version, "0.1.0");
+        let release = crate::archive_key::Anchor::with_release_floor(crate::openpgp::Cert::parse(
+            &crate::archive_key::test_key::keyring(),
+        ));
+        let e = load(&p, true, &release, &log, &state, NOW).unwrap_err();
+        assert_eq!(e.exit_code(), crate::reference::EXIT_UNUSABLE, "{e}");
+        assert!(
+            e.to_string().ends_with(
+                "image.version \"0.1.0\": below 0.2.10, the oldest image this build accepts"
+            ),
+            "{e}"
+        );
+        // The control: the image that replaces them passes that floor.
+        let current = dir.path().join("x0ne-cvm-snp-0.2.10.json");
+        let mut r = reference();
+        r.image.version = crate::reference::MIN_IMAGE_VERSION.into();
+        std::fs::write(&current, json(&r)).unwrap();
+        let bytes = std::fs::read(&current).unwrap();
+        let sig =
+            crate::archive_key::test_key::sign(&bytes, crate::archive_key::test_key::CREATED + 1);
+        std::fs::write(crate::reference::signature_path(&current), sig).unwrap();
+        crate::transparency::test_log::log_reference(&current, NOW).unwrap();
+        let loaded = load(&current, true, &release, &log, &state, NOW).expect("0.2.10 passes");
+        assert_eq!(loaded.reference.image.version, "0.2.10");
         // A TDX reference is not an SNP one, signed or not.
         let tdx = dir.path().join("x0ne-cvm-0.1.0.json");
         std::fs::write(

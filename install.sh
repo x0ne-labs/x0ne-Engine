@@ -135,7 +135,7 @@ download_sums() {
     fi
     if ! status=$(fetch "$(release_url SHA256SUMS.sig)" "${TMP}/SHA256SUMS.sig"); then
         if [ "$status" = 404 ]; then
-            die "no SHA256SUMS.sig for ${TAG}: refusing a release without the maintainer's signature. Nothing was installed. Please report it: https://github.com/${REPO}/security"
+            die "no SHA256SUMS.sig for ${TAG}: refusing a release without the maintainer's signature. Nothing was installed. Releases before the first signed one are not signed: install a signed release (sh install.sh, or --version X.Y.Z), or build from source: README.md in https://github.com/${REPO}. If ${TAG} should be signed, report it privately: https://github.com/${REPO}/security/advisories/new"
         fi
         die "download of SHA256SUMS.sig failed (HTTP status ${status:-000})"
     fi

@@ -17,6 +17,7 @@
 use crate::attest_v2::{unb64, Document};
 use crate::binding::BindingV2;
 use crate::cloud_config::{hex, unhex32, Loaded};
+use crate::model_key_wire::TDX_QUOTE_REPORT_DATA_AT;
 use crate::pcs::TrustAnchor;
 use crate::tls::{ServerPin, TlsIdentity};
 use serde::{Deserialize, Serialize};
@@ -1143,9 +1144,6 @@ fn check_model(
 
 // ── Per-connection binding (v3) ──────────────────────────────────────────────
 
-/// Offset of `report_data` in a TDX v4 quote: header (48) + body up to it (520).
-const QUOTE_REPORT_DATA_AT: usize = 568;
-
 fn clone_anchor(a: &TrustAnchor) -> TrustAnchor {
     match a {
         TrustAnchor::SpkiSha256Hex(s) => TrustAnchor::SpkiSha256Hex(s.clone()),
@@ -1246,7 +1244,7 @@ impl TdxSessionCheck {
         let chain = crate::pcs::verify_tdx_chain(&quote, &anchors.tdx, clock())
             .map_err(|e| refuse(65, format!("TDX quote: {e}")))?;
         let prefix = quote
-            .get(..QUOTE_REPORT_DATA_AT)
+            .get(..TDX_QUOTE_REPORT_DATA_AT)
             .ok_or_else(|| refuse(65, "TDX quote too short"))?
             .to_vec();
         let session_pubkey = unhex32(&doc.binding.session_pubkey_hex)
@@ -1323,7 +1321,7 @@ impl TdxSessionCheck {
                 "the session quote comes from another platform than the document's",
             ));
         }
-        if quote.get(..QUOTE_REPORT_DATA_AT) != Some(&self.doc_quote_prefix[..]) {
+        if quote.get(..TDX_QUOTE_REPORT_DATA_AT) != Some(&self.doc_quote_prefix[..]) {
             return Err(refuse(
                 88,
                 "the session quote reports another TD or TCB than the document's",
@@ -1352,51 +1350,22 @@ impl TdxSessionCheck {
         doc: &crate::model_key::RecipientDoc,
         release_nonce: &[u8; 32],
     ) -> Result<crate::model_key::RecipientBinding, Refusal> {
-        if doc.schema != crate::model_key::RECIPIENT_SCHEMA {
-            return Err(refuse(
-                88,
-                format!(
-                    "recipient schema {:?}, expected {:?}",
-                    doc.schema,
-                    crate::model_key::RECIPIENT_SCHEMA
-                ),
-            ));
-        }
-        if doc.suite != crate::hpke::SUITE {
-            return Err(refuse(88, format!("recipient suite {:?}", doc.suite)));
-        }
-        if doc.release_nonce_hex != hex(release_nonce) {
-            return Err(refuse(
-                88,
-                "the recipient quote answers another release nonce: a replay",
-            ));
-        }
-        let kem_pk = unhex32(&doc.kem_pk_hex)
-            .map_err(|e| refuse(88, format!("recipient kem_pk_hex: {e}")))?;
-        let quote =
-            unb64(&doc.quote_b64).map_err(|e| refuse(65, format!("recipient quote_b64: {e}")))?;
-        let chain = crate::pcs::verify_tdx_chain(&quote, &self.anchor, (self.clock)())
-            .map_err(|e| refuse(65, format!("recipient TDX quote: {e}")))?;
-        if chain.pck_sha256_hex != self.doc_pck_sha256_hex {
-            return Err(refuse(
-                88,
-                "the recipient quote comes from another platform than the document's",
-            ));
-        }
-        if quote.get(..QUOTE_REPORT_DATA_AT) != Some(&self.doc_quote_prefix[..]) {
-            return Err(refuse(
-                88,
-                "the recipient quote reports another TD or TCB than the document's",
-            ));
-        }
-        let binding = crate::model_key::RecipientBinding::of(&self.binding, *release_nonce, kem_pk);
-        if !binding.matches(&chain.report_data) {
-            return Err(refuse(
-                88,
-                "the recipient quote does not bind this release, this session and the key it names: replayed or substituted",
-            ));
-        }
-        Ok(binding)
+        // The model owner's SDK checks a recipient with this same code.
+        let accepted = crate::model_key_wire::Accepted {
+            pck_sha256_hex: &self.doc_pck_sha256_hex,
+            quote_prefix: &self.doc_quote_prefix,
+            session_pubkey: self.binding.session_pubkey,
+            tls_spki_sha256: self.binding.tls_spki_sha256,
+            config_sha256: self.binding.config_sha256,
+        };
+        crate::model_key_wire::verify_recipient(
+            &accepted,
+            doc,
+            release_nonce,
+            &self.anchor,
+            (self.clock)(),
+        )
+        .map_err(|(code, reason)| refuse(code, reason))
     }
 }
 
@@ -2104,6 +2073,18 @@ pub struct ReadyStatus {
     pub prefill_chunks: Option<Vec<(u64, u64)>>,
 }
 
+/// The largest answer the relay carries for the model owner's SDK
+/// (`--owner-key-from-client`). The largest such answer is the recipient
+/// document: the TD's whole quote in base64 and four short fields.
+/// Measured: the 8000-byte quote a GCE a3-highgpu-1g (H100) TD served on
+/// 2026-10-18 (`tests/run_fixtures/gce-a3-tdx-2026-10-18.quote`, its PCK
+/// chain inside) makes a document of 10959 bytes. Linux 6.12.111 returns
+/// no quote longer than its 8 KiB buffer less a 24-byte header
+/// (`drivers/virt/coco/tdx-guest/tdx-guest.c`): a document of 11183 bytes
+/// at most. The bound is chosen with a wide margin over both, 16 times at
+/// least (`cloud_e2e_tests::the_bound_on_carried_answers_holds_a_real_recipient_document`).
+pub const MAX_CARRIED_ANSWER_BYTES: usize = 256 * 1024;
+
 const CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 const REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
 /// One chat, headers and body, whole or streamed.
@@ -2402,6 +2383,22 @@ impl TdClient {
         body: Option<(&'static str, Vec<u8>)>,
         timeout: std::time::Duration,
     ) -> Result<(axum::http::StatusCode, Option<u32>, hyper::body::Bytes), String> {
+        self.exchange_capped(conn, method, path, body, timeout, MAX_BODY_BYTES)
+            .await
+    }
+
+    /// [`Self::exchange_raw`], the answer refused past `cap` bytes. An error
+    /// names the method, the path and the transport's reason, never a byte
+    /// of either body.
+    async fn exchange_capped(
+        &self,
+        conn: &mut Conn,
+        method: axum::http::Method,
+        path: &str,
+        body: Option<(&'static str, Vec<u8>)>,
+        timeout: std::time::Duration,
+        cap: usize,
+    ) -> Result<(axum::http::StatusCode, Option<u32>, hyper::body::Bytes), String> {
         let what = format!("{method} {path}");
         let mut req = axum::http::Request::builder()
             .method(method)
@@ -2429,10 +2426,9 @@ impl TdClient {
                 .map_err(|e| format!("{what}: {e}"))?;
             let status = resp.status();
             let retry_after = retry_after_secs(resp.headers());
-            let bytes =
-                axum::body::to_bytes(axum::body::Body::new(resp.into_body()), MAX_BODY_BYTES)
-                    .await
-                    .map_err(|e| format!("{what}: {e}"))?;
+            let bytes = axum::body::to_bytes(axum::body::Body::new(resp.into_body()), cap)
+                .await
+                .map_err(|e| format!("{what}: {e}"))?;
             Ok::<_, String>((status, retry_after, bytes))
         };
         tokio::time::timeout(timeout, exchange)
@@ -2483,6 +2479,72 @@ impl TdClient {
                 CHAT_TIMEOUT,
             )
             .await;
+        if out.is_ok() {
+            self.idle
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(conn);
+        }
+        out.map_err(TdError::Failed)
+    }
+
+    /// [`Self::e2e_chat`] with the carrier's `reference`
+    /// (`x0ne-usage-reference`, 64 lowercase hex digits): the TD's answer and,
+    /// next to it, its `x0ne-usage-record` as it came, when it is one header
+    /// of that record's size. Verified by whoever bills on it, not here.
+    pub async fn e2e_chat_referenced(
+        &self,
+        sealed: Vec<u8>,
+        reference: &str,
+    ) -> Result<
+        (
+            axum::http::StatusCode,
+            Option<u32>,
+            hyper::body::Bytes,
+            Option<axum::http::HeaderValue>,
+        ),
+        TdError,
+    > {
+        let what = "POST /v2/e2e/chat";
+        let mut conn = self.checked().await?;
+        let req = axum::http::Request::builder()
+            .method(axum::http::Method::POST)
+            .uri("/v2/e2e/chat")
+            .header(axum::http::header::HOST, &self.endpoint)
+            .header(
+                axum::http::header::CONTENT_TYPE,
+                x0ne_sdk::ohttp::MEDIA_TYPE_REQUEST,
+            )
+            .header(x0ne_sdk::usage::REFERENCE_HEADER, reference)
+            .body(axum::body::Body::from(sealed))
+            .map_err(|e| TdError::Failed(format!("{what}: {e}")))?;
+        let exchange = async {
+            conn.send
+                .ready()
+                .await
+                .map_err(|e| format!("{what}: {e}"))?;
+            let resp = conn
+                .send
+                .send_request(req)
+                .await
+                .map_err(|e| format!("{what}: {e}"))?;
+            let status = resp.status();
+            let retry_after = retry_after_secs(resp.headers());
+            let record = resp
+                .headers()
+                .get(x0ne_sdk::usage::RECORD_HEADER)
+                .filter(|v| v.len() == x0ne_sdk::usage::HEADER_VALUE_LEN)
+                .cloned();
+            let bytes =
+                axum::body::to_bytes(axum::body::Body::new(resp.into_body()), MAX_BODY_BYTES)
+                    .await
+                    .map_err(|e| format!("{what}: {e}"))?;
+            Ok::<_, String>((status, retry_after, bytes, record))
+        };
+        let out = tokio::time::timeout(CHAT_TIMEOUT, exchange)
+            .await
+            .map_err(|_| format!("{what}: timed out"))
+            .and_then(|r| r);
         if out.is_ok() {
             self.idle
                 .lock()
@@ -2756,6 +2818,60 @@ impl TdClient {
         let doc: crate::model_key::RecipientDoc = serde_json::from_value(value)
             .map_err(|e| refuse(88, format!("recipient document: {e}")))?;
         check.verify_recipient(&doc, release_nonce)
+    }
+
+    /// `GET /v2/model-key/recipient?nonce=` for the model owner's SDK
+    /// (`--owner-key-from-client`), on a checked connection: the TD's status
+    /// and bytes as they came, at most [`MAX_CARRIED_ANSWER_BYTES`]. The SDK
+    /// verifies the document; this relay neither reads nor vouches for it.
+    pub async fn carry_model_key_recipient(
+        &self,
+        release_nonce: &[u8; 32],
+    ) -> Result<(axum::http::StatusCode, hyper::body::Bytes), TdError> {
+        let path = format!("/v2/model-key/recipient?nonce={}", hex(release_nonce));
+        self.carry(axum::http::Method::GET, &path, None).await
+    }
+
+    /// `POST /v2/model-key` for the model owner's SDK: its wrapped key as it
+    /// came, on a checked connection; the TD's status and bytes as they came,
+    /// at most [`MAX_CARRIED_ANSWER_BYTES`].
+    pub async fn carry_model_key(
+        &self,
+        wrapped: Vec<u8>,
+    ) -> Result<(axum::http::StatusCode, hyper::body::Bytes), TdError> {
+        self.carry(
+            axum::http::Method::POST,
+            "/v2/model-key",
+            Some(("application/json", wrapped)),
+        )
+        .await
+    }
+
+    /// One exchange carried for the model owner's SDK, on a checked
+    /// connection, which goes back to the pool after a whole answer only.
+    async fn carry(
+        &self,
+        method: axum::http::Method,
+        path: &str,
+        body: Option<(&'static str, Vec<u8>)>,
+    ) -> Result<(axum::http::StatusCode, hyper::body::Bytes), TdError> {
+        let mut conn = self.checked().await?;
+        let (status, _, bytes) = self
+            .exchange_capped(
+                &mut conn,
+                method,
+                path,
+                body,
+                REQUEST_TIMEOUT,
+                MAX_CARRIED_ANSWER_BYTES,
+            )
+            .await
+            .map_err(TdError::Failed)?;
+        self.idle
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(conn);
+        Ok((status, bytes))
     }
 
     /// `POST /v2/model-key`: the owner's key, wrapped.

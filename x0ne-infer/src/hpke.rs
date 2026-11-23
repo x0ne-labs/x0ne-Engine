@@ -1,7 +1,11 @@
+// SPDX-License-Identifier: Apache-2.0
 //! HPKE (RFC 9180), base mode, one message: DHKEM(X25519, HKDF-SHA256),
 //! HKDF-SHA256, AES-256-GCM. The model key travels to a TD under it
 //! (`model_key.rs`): sealed to the X25519 key the TD's quote names, it opens
-//! only where that private key is.
+//! only where that private key is. x0ne-sdk compiles this file too
+//! (`#[path]`, as `model_key_hpke`; its own `hpke` is OHTTP's AES-128-GCM
+//! suite), so that a model owner's SDK and the relay wrap the key with one
+//! code (`model_key_wire::wrap_key`).
 //!
 //! Built from primitives already in the lock: X25519 from `curve25519-dalek`,
 //! HKDF from `hmac` and `sha2`, the AEAD from `aes-gcm`. Checked against the
@@ -35,7 +39,7 @@ const MODE_BASE: u8 = 0x00;
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum HpkeError {
-    /// RFC 9180 §7.1.4: an all-zero X25519 output (a low-order point).
+    /// RFC 9180 section 7.1.4: an all-zero X25519 output (a low-order point).
     #[error("X25519 shared secret is all zero: the public key is of low order")]
     ZeroSharedSecret,
     /// The AEAD refused: another key, another `info`, another `aad`, or a
@@ -84,7 +88,7 @@ pub fn public_key(sk: &[u8; 32]) -> [u8; 32] {
     MontgomeryPoint::mul_base_clamped(*sk).to_bytes()
 }
 
-/// RFC 9180 §7.1.3 `DeriveKeyPair` for X25519: the private key from 32
+/// RFC 9180 section 7.1.3 `DeriveKeyPair` for X25519: the private key from 32
 /// bytes or more of input keying material, and its public key.
 pub fn derive_key_pair(ikm: &[u8]) -> (Zeroizing<[u8; 32]>, [u8; 32]) {
     let suite = kem_suite_id();
@@ -98,7 +102,7 @@ pub fn derive_key_pair(ikm: &[u8]) -> (Zeroizing<[u8; 32]>, [u8; 32]) {
     (sk, pk)
 }
 
-// ── HKDF-SHA256 (RFC 5869) and the labeled forms of RFC 9180 §4 ──────────────
+// -- HKDF-SHA256 (RFC 5869) and the labeled forms of RFC 9180 section 4 --------------
 
 fn hmac(key: &[u8], parts: &[&[u8]]) -> Zeroizing<[u8; 32]> {
     let mut m = <Hmac<Sha256> as hmac::KeyInit>::new_from_slice(key)
@@ -113,7 +117,7 @@ fn extract(salt: &[u8], ikm: &[u8]) -> Zeroizing<[u8; 32]> {
     hmac(salt, &[ikm])
 }
 
-/// `L` is at most 255 × 32 by RFC 5869; this module asks for 32 at most.
+/// `L` is at most 255 * 32 by RFC 5869; this module asks for 32 at most.
 fn expand(prk: &[u8], info: &[u8], len: usize) -> Zeroizing<Vec<u8>> {
     assert!(len <= 255 * 32, "HKDF-Expand: L too large");
     let mut out = Zeroizing::new(Vec::with_capacity(len));
@@ -156,14 +160,14 @@ fn labeled_expand(
     expand(prk, &labeled, len)
 }
 
-/// `"KEM" ‖ I2OSP(kem_id, 2)`.
+/// `"KEM" || I2OSP(kem_id, 2)`.
 fn kem_suite_id() -> Vec<u8> {
     let mut s = b"KEM".to_vec();
     s.extend_from_slice(&KEM_ID.to_be_bytes());
     s
 }
 
-/// `"HPKE" ‖ kem_id ‖ kdf_id ‖ aead_id`.
+/// `"HPKE" || kem_id || kdf_id || aead_id`.
 fn hpke_suite_id(aead: Aead) -> Vec<u8> {
     let mut s = b"HPKE".to_vec();
     s.extend_from_slice(&KEM_ID.to_be_bytes());
@@ -172,7 +176,7 @@ fn hpke_suite_id(aead: Aead) -> Vec<u8> {
     s
 }
 
-/// DHKEM `ExtractAndExpand(dh, enc ‖ pkRm)`.
+/// DHKEM `ExtractAndExpand(dh, enc || pkRm)`.
 fn shared_secret(dh: &[u8; 32], enc: &[u8; 32], pk_r: &[u8; 32]) -> Zeroizing<Vec<u8>> {
     let suite = kem_suite_id();
     let prk = labeled_extract(&suite, b"", b"eae_prk", dh);
@@ -239,7 +243,7 @@ fn aead_open(
 
 /// Seal `pt` to `pk_r` under `info` and `aad`. `ikm_e`: 32 fresh random
 /// bytes, the ephemeral key's seed (the caller owns randomness, so the
-/// vectors can pin the output). Returns `(enc, ciphertext ‖ tag)`.
+/// vectors can pin the output). Returns `(enc, ciphertext || tag)`.
 pub fn seal(
     pk_r: &[u8; 32],
     info: &[u8],
@@ -348,7 +352,7 @@ mod tests {
 
     /// The suite this module serves, AES-256-GCM (aead_id 2), from the CFRG
     /// test vectors the RFC cites ([TestVectors], commit 5f503c5,
-    /// test-vectors.json sha256 61fc662f…), mode 0, kem 32, kdf 1, aead 2,
+    /// test-vectors.json sha256 61fc662f...), mode 0, kem 32, kdf 1, aead 2,
     /// first encryption.
     #[test]
     fn cfrg_vector_x25519_sha256_aes256gcm_byte_for_byte() {
@@ -415,12 +419,12 @@ mod tests {
         assert!(open(&sk_r, &enc, b"info", b"aad", &[]).is_err());
     }
 
-    /// SECURITY (RFC 9180 §7.1.4): a low-order public key gives an all-zero
+    /// SECURITY (RFC 9180 section 7.1.4): a low-order public key gives an all-zero
     /// shared secret, whoever holds what; both ends refuse it.
     #[test]
     fn a_low_order_public_key_is_refused_at_both_ends() {
         let (sk_r, _) = derive_key_pair(&[1u8; 32]);
-        // u = 0, and a point of order 8 (RFC 7748 §6.1 asks for the check;
+        // u = 0, and a point of order 8 (RFC 7748 section 6.1 asks for the check;
         // the value is the one libsodium's blocklist starts with).
         for low in [
             [0u8; 32],

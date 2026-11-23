@@ -22,11 +22,24 @@ ships.
 ## Known advisories
 
 `cargo audit` is the first command many readers run, so here is what it said
-and why. Last recorded run: 2026-11-17 (cargo-audit 0.22.2, 1509 advisories,
-380 crates; RustSec database at its commit 02e2517 of 2026-11-15, the copy
-the local CI judges against, no fetch during the run), on the lock with
+and why. Last recorded run: 2026-11-26 (cargo-audit 0.22.2, 1568 advisories,
+381 crates; RustSec database at its commit c9f6c91 of 2026-11-26, cloned
+that day, no fetch and no network during the run), on the root's lock and
+with nothing ignored (`.cargo/audit.toml` ignores nothing): no
+vulnerability, one warning (`paste`, below). The same run on x0ne Core's
+lock (46 crates): no vulnerability, no warning. Without the network the run
+could not read the crates.io index, so it says nothing about yanked crates.
+`cargo deny check` (cargo-deny 0.20.2, same database, offline against the
+vendored crates as `make ci` runs it; policy in `deny.toml`: advisories,
+licenses, bans, sources, with the one ignore described below, `paste`)
+passed the same day on the root's workspace: advisories, bans, licenses and
+sources ok, 17 duplicate-version warnings; offline, it could not read the
+crates.io index either, so that run says nothing about yanked crates (365
+`index-failure` warnings). The run before this one was of 2026-11-17
+(cargo-audit 0.22.2, 1509 advisories, 380 crates; database at its commit
+02e2517 of 2026-11-15, no fetch during the run), on the lock with
 `rsa` 0.10.0 and with nothing ignored: no vulnerability, one warning
-(`paste`, below). Before the move to `rsa` 0.10.0 the lock held 391 crates
+(`paste`). Before the move to `rsa` 0.10.0 the lock held 391 crates
 and the same run gave the same result with RUSTSEC-2023-0071 ignored (below).
 A first run that day reported three,
 RUSTSEC-2026-0523 and RUSTSEC-2026-0524 (`quinn-proto` 0.11.18) and
@@ -55,7 +68,19 @@ same online check then passed. On 2026-11-14 the lock moved to candle
 0.11.1, which requires `zip` ^9.1.3, and to `zip` 9.5.1, where the four are
 fixed: their ignores were removed. `cargo deny check`, offline against the
 vendored crates and the database fetched that day, then passed: advisories,
-bans, licenses and sources ok. `cargo deny` runs in CI (the `Security` workflow, on
+bans, licenses and sources ok. On 2026-11-22 the database at its commit
+8b75c83 reported RUSTSEC-2026-0592 (`url` 2.5.8, a stack overflow in
+`Url::origin()` on nested `blob:` URLs). On 2026-11-23 the root's lock,
+the one that holds `url`, moved to `url` 2.5.9, which fixes it, and to
+`form_urlencoded` 1.2.3, which 2.5.9 requires; both were two days old, the
+only exemptions from the 7-day rule of `.github/dependabot.yml`. Otherwise
+the root's and x0ne Core's locks moved to the latest versions their
+manifests allow that are at least 7 days old and move no dependency edge
+across a semver-incompatible version. `cargo deny check` (cargo-deny
+0.20.2, the database fetched again that day, still at 8b75c83, online:
+crates.io index read) then passed on the root's workspace: advisories,
+bans, licenses and sources ok.
+`cargo deny` runs in CI (the `Security` workflow, on
 pushes and pull requests to `main` and weekly, and the local `make ci`); no
 CI job runs `cargo audit`. Run them yourself rather than trust this date.
 

@@ -83,6 +83,12 @@ impl SessionIdentity {
     pub fn sign_receipt(&self, body: &[u8]) -> ed25519_dalek::Signature {
         self.signing.sign(&receipt_message(body))
     }
+
+    /// Sign a usage record's body under the usage domain
+    /// (`x0ne_sdk::usage`), never the receipt's.
+    pub fn sign_usage(&self, body: &[u8; x0ne_sdk::usage::BODY_LEN]) -> ed25519_dalek::Signature {
+        self.signing.sign(&x0ne_sdk::usage::message(body))
+    }
 }
 
 /// What the TD report must carry for (`session_nonce`, `public_key`) — the
@@ -492,6 +498,28 @@ mod tests {
         assert!(!verify_receipt_signature(&id.public_key(), body, &bare));
         // And the domain is what was agreed with the browser verifier.
         assert_eq!(RECEIPT_DOMAIN, b"x0ne-infer/receipt/v1\0");
+    }
+
+    /// SECURITY: a failure means a usage record's signature verifies as a
+    /// receipt's, or a receipt's as a usage record's: one key, two domains.
+    #[test]
+    fn a_usage_signature_is_not_a_receipt_signature_nor_the_reverse() {
+        let id = identity();
+        let body = [0x5au8; x0ne_sdk::usage::BODY_LEN];
+        let usage = id.sign_usage(&body);
+        assert!(!verify_receipt_signature(&id.public_key(), &body, &usage));
+        let header =
+            |sig: &ed25519_dalek::Signature| x0ne_sdk::usage::header_value(&body, &sig.to_bytes());
+        let key = id.public_key().to_bytes();
+        let checked = |h: &str| x0ne_sdk::usage::check(h, &key, &[0x5a; 32], None);
+        // The body names 0x5a.. as its session key, not this one: past the signature.
+        assert!(checked(&header(&usage))
+            .unwrap_err()
+            .starts_with("session key"));
+        assert!(checked(&header(&id.sign_receipt(&body)))
+            .unwrap_err()
+            .starts_with("signature"));
+        assert_eq!(x0ne_sdk::usage::USAGE_DOMAIN, b"x0ne-infer/usage/v1\0");
     }
 
     /// SECURITY: a failure means a small-order key verifies one signature

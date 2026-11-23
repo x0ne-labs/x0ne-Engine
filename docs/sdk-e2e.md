@@ -128,7 +128,12 @@ caller                                 carrier(s)                          TD
   `gce_endorsement.rs`, `ccel.rs`, `reference.rs`, `openpgp.rs`,
   `archive_key.rs`, `tlog.rs`, `transparency.rs`, `tdvf.rs` and `nras.rs`,
   compiled into the SDK by `#[path]`: one verifier, two builds. The session
-  config's types are `cloud_config_types.rs`, compiled in the same way.
+  config's types are `cloud_config_types.rs`, compiled in the same way, and
+  so are the model key's wire and its HPKE suite, `model_key_wire.rs` and
+  `hpke.rs` (`x0ne_sdk::model_key`, [model-key.md](model-key.md)), so that
+  the owner's SDK and the relay wrap a key with one code. Every file of
+  x0ne-infer the SDK compiles is under Apache-2.0, as the SDK is (its SPDX
+  line, `LICENSING.md`).
   Their test modules need x0ne-infer's fixtures, and their fetches and the
   reference's loading from disk open sockets and files: those are left out
   under the `x0ne_sdk` cfg that `x0ne-sdk/build.rs` sets, and nowhere else.
@@ -417,7 +422,14 @@ routes (`cloud_serve.rs`); the gateway is `e2e_gateway.rs`, which the bench
 (`e2e_sdk_tests.rs`) runs too, its lies told around it. Choices the sections
 above left open, each the stricter of two and each reversible:
 
-- **Ready first.** Both routes answer 503 until the model is loaded.
+- **Ready first.** Both routes answer 503 until the model is loaded, with
+  one exception since 2026-11-20: the TD of a sealed session that awaits its
+  model owner's key (attested, its recipient key held, no key taken) serves
+  its key document, so that the owner's SDK can verify that TD before it
+  releases the key (`x0ne-engine-proxy --owner-key-from-client`,
+  [model-key.md](model-key.md)). `/v2/e2e/chat` still waits for the model,
+  and a public session's TD still answers 503
+  (`cloud_e2e_tests::before_ready_only_a_td_awaiting_its_owners_key_shows_its_key_document`).
 - **GPU sessions** (since 2026-10-27). A `cpu+gpu` session's key document
   carries each GPU's report and certificate chain (`gpu_evidence_list`), read
   through NVML for the document's `gpu_nonce` before the quote. NVML is read
@@ -701,9 +713,9 @@ on the same route (`e2e_gateway::answer_stream`, `e2e_stream.rs`).
   3.2 s instead of 1.8 s, one of 6.5 s, 12.8 s instead of 7.2 s. Past the
   stream's cap the turn ends with the generation.
 - **The final chunk's room.** It holds the queue left and the receipt; at
-  L = 4096, the fullest queue and the largest real `x0ne` block (10747
+  L = 4096, the fullest queue and the largest real `x0ne` block (10938
   bytes: an H100's, a strict TCB view, the decoding's claims, a
-  conversation's context and handle) do not fit, by 3958 bytes. The stream then ends at the next power of two, whole: a
+  conversation's context and handle, the caller's reference) do not fit, by 4149 bytes. The stream then ends at the next power of two, whole: a
   text of 16 events of L bytes ends at 32 chunks with that block, at 16
   with the H100's 7322 bytes (`e2e_stream::tests`, 2026-10-30).
 - **Cost**, measured on 2026-10-30 through the recording carrier on
@@ -762,6 +774,64 @@ op 4 frees a stream whose end never came), and `wasm_in_node_through_the_carrier
 runs `smoke.mjs` streamed when the wasm32 build is at hand. Not done: a
 test against another implementation of the draft.
 
+## The usage record, for a carrier that bills
+
+Since 2026-11-18 (`x0ne-sdk/src/usage.rs`, `e2e_gateway.rs`). On the sealed
+path the receipt travels inside the sealed answer: a carrier that holds no
+key cannot read the token counts it would bill. A carrier that sends
+
+```
+x0ne-usage-reference: <64 lowercase hex digits>
+```
+
+with a whole sealed request (`message/ohttp-req`) gets, on the 200 that
+carries the sealed answer,
+
+```
+x0ne-usage-record: <268 characters: base64 of 200 bytes>
+```
+
+The 200 bytes are a body of 136 and an Ed25519 signature of 64, by the
+session key the quote bound, over `"x0ne-infer/usage/v1\0"` ‖ body: its own
+domain, so a record never verifies as a receipt nor a receipt as a record
+(`binding::tests`). The body, big-endian: `prompt_tokens` (u32),
+`completion_tokens` (u32), the model's digest (32), the session public key
+(32), the reference (32), SHA-256 of the receipt's signed payload (32).
+
+- The receipt of that answer signs the same reference as `reference_hex`.
+  The caller, who opens the answer, checks the record against it
+  (`usage::matches_answer`): same receipt, same counts, same reference. The
+  carrier checks the record under the attested key, for the reference it
+  sent and the model it pinned (`usage::check`).
+- The caller may name the reference it expects inside the envelope
+  (`x0ne.reference`). A carrier that sends another one is answered the
+  refusal of a request that does not open (400), and nothing runs.
+- An answer that is not a 200 with a receipt (a chat the TD refuses inside
+  the envelope, an answer it could not seal whole) leaves with the zero
+  record: no tokens, an all-zero receipt digest, signed. Every record has
+  one size, but the carrier reads what it says: the zero record tells it
+  that the TD refused the chat or did not seal its answer whole, so that
+  there is nothing to bill.
+- A chunked request (`message/ohttp-chunked-req`) with a reference is
+  refused: no record is signed for a sealed stream yet.
+- Without the header nothing changes: no record, and a receipt whose signed
+  bytes are the ones of before.
+
+What the record costs: the carrier, and whoever reads its connection to the
+TD in clear, learn the two token counts of that answer, which the padding
+of the sealed answer otherwise hides within a size bucket, and whether the
+TD served the chat at all (the zero record). The relay's
+connection to the TD is the attested TLS one; the host sees neither. Nothing
+of the text is in a record: the receipt's commitments are salted and the
+salt stays inside the envelope.
+
+Tests: `x0ne-sdk` `usage::tests` (7), `e2e_sdk_tests`
+(`a_referenced_question_leaves_with_a_usage_record_that_names_its_receipt`,
+`a_sealed_reference_binds_the_carrier_and_a_refused_chat_gets_the_zero_record`),
+`receipt::tests::a_reference_is_signed_and_its_absence_changes_no_byte`, and
+the four-process session of `system_e2e_tests`, where the relay carries the
+reference and the record. Not run on TDX hardware.
+
 ## Through the relay
 
 Since 2026-10-28 the relay (`x0ne-engine cloud`) carries the sealed path for
@@ -771,7 +841,10 @@ bearer, loopback only. It forwards the key document and the sealed messages
 over its attested TLS connection to the TD, as they came, and serves the
 collateral from its own fetches of Intel's PCS, Intel's root CA CRL and
 Google's bucket. It verifies none of it for the caller: x0ne-sdk does, for
-its own nonce.
+its own nonce. It carries `x0ne-usage-reference` to the TD and the TD's
+`x0ne-usage-record` back as it came, on a whole request only (a reference
+that is not 64 lowercase hex digits, or on a chunked request: 400); it does
+not verify the record.
 
 ```
 application + x0ne-sdk ──HTTP, loopback, bearer──▶ relay ──mutual TLS 1.3──▶ TD

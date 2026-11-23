@@ -46,6 +46,9 @@ The cloud path:
 - [model-key.md](model-key.md): the model key, released after the proof to
   the attested TD only.
 - [sdk-e2e.md](sdk-e2e.md): the caller's side, prototype.
+- [fleet-directory.md](fleet-directory.md): several TDs behind an untrusted
+  gateway, the directory it serves, how x0ne-sdk chooses and verifies a TD,
+  and what a gateway must do. Tested against simulated TDs only.
 
 Running and using it:
 

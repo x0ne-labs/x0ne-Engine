@@ -11,6 +11,7 @@ const SHARED: &[(&str, &str)] = &[
         include_str!("../../x0ne-infer/src/cloud_config_types.rs"),
     ),
     ("hex.rs", include_str!("../../x0ne-infer/src/hex.rs")),
+    ("hpke.rs", include_str!("../../x0ne-infer/src/hpke.rs")),
     (
         "gce_endorsement.rs",
         include_str!("../../x0ne-infer/src/gce_endorsement.rs"),
@@ -22,6 +23,10 @@ const SHARED: &[(&str, &str)] = &[
     (
         "json_schema.rs",
         include_str!("../../x0ne-infer/src/json_schema.rs"),
+    ),
+    (
+        "model_key_wire.rs",
+        include_str!("../../x0ne-infer/src/model_key_wire.rs"),
     ),
     ("nras.rs", include_str!("../../x0ne-infer/src/nras.rs")),
     ("pcs.rs", include_str!("../../x0ne-infer/src/pcs.rs")),

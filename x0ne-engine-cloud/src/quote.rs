@@ -8,15 +8,54 @@ use crate::provider::Shape;
 /// Compute Engine in the Cloud Billing catalog, read at `v1/services/<id>/skus` (provider/gcp.rs).
 pub const COMPUTE_SERVICE_ID: &str = "6F81-5844-456A";
 
-/// Used when the catalog cannot be read; printed with its date.
-pub const TABLE_DATE: &str = "2026-10-16";
-pub const TABLE_ORIGIN: &str = "spot prices read 20:14 UTC";
-/// (machine type, region, spot USD per hour for the whole VM, without the
-/// confidential surcharge). One row per region of `TDX_H100_ZONES`.
-pub const TABLE: &[(&str, &str, f64)] = &[
-    ("a3-highgpu-1g", "us-central1", 6.60),
-    ("a3-highgpu-1g", "europe-west4", 6.26),
-    ("a3-highgpu-1g", "us-east5", 3.16),
+/// One spot price of the table: the whole VM per hour, without the
+/// confidential surcharge, with the day and the source it was read from.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TableRow {
+    pub machine_type: &'static str,
+    pub region: &'static str,
+    pub usd_per_hour: f64,
+    pub date: &'static str,
+    pub origin: &'static str,
+}
+
+const fn row(
+    region: &'static str,
+    usd_per_hour: f64,
+    date: &'static str,
+    origin: &'static str,
+) -> TableRow {
+    TableRow {
+        machine_type: "a3-highgpu-1g",
+        region,
+        usd_per_hour,
+        date,
+        origin,
+    }
+}
+
+/// Used when the catalog cannot be read; a row is printed with its own date.
+/// One row per region of `TDX_H100_ZONES`. us-east5 was 3.16 on 2026-10-16;
+/// the catalog of 2026-11-18 gives H100 4.1948 + 26 vCPU 0.2839 + 234 GiB 0.2223.
+pub const TABLE: &[TableRow] = &[
+    row(
+        "us-central1",
+        6.60,
+        "2026-10-16",
+        "spot prices read 20:14 UTC",
+    ),
+    row(
+        "europe-west4",
+        6.26,
+        "2026-10-16",
+        "spot prices read 20:14 UTC",
+    ),
+    row(
+        "us-east5",
+        4.70,
+        "2026-11-18",
+        "Cloud Billing catalog read 11:05 UTC",
+    ),
 ];
 /// Confidential Computing on an A3 VM, billed per VM hour on top of the VM.
 /// Spot 0.4391592 USD/h in every region of the page on 2026-10-16 (DWS
@@ -192,11 +231,14 @@ pub fn ceil_cents(usd: f64) -> f64 {
     (usd * 100.0 - 1e-9).ceil().max(0.0) / 100.0
 }
 
-pub fn table_price(machine_type: &str, region: &str) -> Option<f64> {
+pub fn table_row(machine_type: &str, region: &str) -> Option<&'static TableRow> {
     TABLE
         .iter()
-        .find(|(m, r, _)| *m == machine_type && *r == region)
-        .map(|(_, _, p)| *p)
+        .find(|r| r.machine_type == machine_type && r.region == region)
+}
+
+pub fn table_price(machine_type: &str, region: &str) -> Option<f64> {
+    table_row(machine_type, region).map(|r| r.usd_per_hour)
 }
 
 /// USD of the last tier of a SKU's first pricing expression.
@@ -370,8 +412,8 @@ mod tests {
             extras_usd_per_hour: EXTRAS_USD_PER_HOUR,
             max_run_secs: 3600,
             source: PriceSource::Table {
-                date: TABLE_DATE,
-                origin: TABLE_ORIGIN,
+                date: "2026-10-16",
+                origin: "spot prices read 20:14 UTC",
             },
             breakdown: None,
         };
@@ -416,8 +458,8 @@ mod tests {
             extras_usd_per_hour: EXTRAS_USD_PER_HOUR,
             max_run_secs: 3311,
             source: PriceSource::Table {
-                date: TABLE_DATE,
-                origin: TABLE_ORIGIN,
+                date: "2026-10-16",
+                origin: "spot prices read 20:14 UTC",
             },
             breakdown: None,
         };
@@ -451,13 +493,20 @@ mod tests {
         assert!(CC_SURCHARGE_SOURCE.starts_with("https://cloud.google.com/"));
     }
 
-    /// Spot a3-highgpu-1g read 2026-10-16 20:14 UTC; every zone `up` may pick has a price.
+    /// Spot a3-highgpu-1g; every zone `up` may pick has a price, each row its own date.
     #[test]
     fn the_table_is_dated_and_regional() {
-        assert_eq!(TABLE_DATE, "2026-10-16");
+        let dated = |region| table_row("a3-highgpu-1g", region).map(|r| (r.date, r.origin));
+        let first = Some(("2026-10-16", "spot prices read 20:14 UTC"));
+        assert_eq!(dated("us-central1"), first);
+        assert_eq!(dated("europe-west4"), first);
+        assert_eq!(
+            dated("us-east5"),
+            Some(("2026-11-18", "Cloud Billing catalog read 11:05 UTC"))
+        );
         assert_eq!(table_price("a3-highgpu-1g", "us-central1"), Some(6.60));
         assert_eq!(table_price("a3-highgpu-1g", "europe-west4"), Some(6.26));
-        assert_eq!(table_price("a3-highgpu-1g", "us-east5"), Some(3.16));
+        assert_eq!(table_price("a3-highgpu-1g", "us-east5"), Some(4.70));
         for zone in crate::TDX_H100_ZONES {
             let region = crate::region_of(zone);
             assert!(table_price(crate::MACHINE_TYPE, region).is_some(), "{zone}");

@@ -328,28 +328,70 @@ fn unsealed_error() -> Vec<u8> {
     )
 }
 
+/// Who signs the usage record of a referenced request, and for what: the
+/// session identity, the served model's digest, the carrier's reference.
+struct Usage {
+    server: Arc<crate::server::ServerState>,
+    reference: [u8; 32],
+}
+
+impl Usage {
+    /// The value of `x0ne-usage-record` for an answer sealed as `status`:
+    /// the receipt's counts for a 200 that carries one, else the zero
+    /// record. One size either way. `None` only if the model's digest is not
+    /// 32 bytes of hex: no record is better than one that names another model.
+    fn record(&self, status: u16, answer: &[u8]) -> Option<axum::http::HeaderValue> {
+        use x0ne_sdk::usage::UsageRecord;
+        let key = self.server.identity.public_key().to_bytes();
+        let digest =
+            crate::cloud_config::hex_array::<32>(&self.server.model.model_digest_hex()).ok()?;
+        let record = (status == 200)
+            .then(|| UsageRecord::of_answer(answer, key, self.reference))
+            .flatten()
+            .filter(|r| r.model_digest == digest)
+            .unwrap_or_else(|| UsageRecord::zero(digest, key, self.reference));
+        let body = record.body();
+        let signature = self.server.identity.sign_usage(&body).to_bytes();
+        axum::http::HeaderValue::from_str(&x0ne_sdk::usage::header_value(&body, &signature)).ok()
+    }
+}
+
 /// `answer` sealed for `responder`: 200, `message/ohttp-res`. An answer the
 /// SDK cannot pad (past 4 MiB) is sealed as a padded 500; if even that
-/// fails, a clear 500 [`UNSEALED`], never the answer.
+/// fails, a clear 500 [`UNSEALED`], never the answer. With `usage`, the
+/// sealed answer leaves with its usage record (`x0ne_sdk::usage`).
 fn seal(
     counts: &Counts,
     responder: &Responder,
     status: u16,
     answer: &[u8],
     nonce: &[u8; RESPONSE_NONCE_LEN],
+    usage: Option<&Usage>,
 ) -> Response {
     let sealed = responder
         .seal(status, answer, nonce)
-        .or_else(|_| responder.seal(500, &unsealed_error(), nonce));
+        .map(|bytes| (bytes, usage.and_then(|u| u.record(status, answer))))
+        .or_else(|_| {
+            responder
+                .seal(500, &unsealed_error(), nonce)
+                .map(|bytes| (bytes, usage.and_then(|u| u.record(500, &[]))))
+        });
     match sealed {
-        Ok(bytes) => {
+        Ok((bytes, record)) => {
             counts.sealed.fetch_add(1, Ordering::SeqCst);
-            (
+            let mut response = (
                 StatusCode::OK,
                 [(axum::http::header::CONTENT_TYPE, MEDIA_TYPE_RESPONSE)],
                 bytes,
             )
-                .into_response()
+                .into_response();
+            if let Some(record) = record {
+                response.headers_mut().insert(
+                    axum::http::HeaderName::from_static(x0ne_sdk::usage::RECORD_HEADER),
+                    record,
+                );
+            }
+            response
         }
         Err(_) => {
             counts.unsealed.fetch_add(1, Ordering::SeqCst);
@@ -369,6 +411,12 @@ fn seal(
 /// the backend's into a padded error at its cadence, and one anywhere else
 /// in the answer is sealed as [`UNSEALED`]'s padded 500, a size of ticks
 /// after `asked`.
+///
+/// `reference`, the carrier's (`x0ne-usage-reference`): the receipt signs it
+/// as `reference_hex` and the sealed answer leaves with a usage record that
+/// names it. A sealed body that names another `x0ne.reference` is refused
+/// as a request that does not open.
+#[allow(clippy::too_many_arguments)]
 pub async fn answer(
     e2e: &E2e,
     server: Arc<crate::server::ServerState>,
@@ -378,16 +426,28 @@ pub async fn answer(
     nonce: [u8; RESPONSE_NONCE_LEN],
     now: u64,
     asked: tokio::time::Instant,
+    reference: Option<[u8; 32]>,
 ) -> Response {
     let Ok((opened, responder)) = e2e.admit(sealed, now) else {
         return refused(asked, server.lease.tick()).await;
     };
     // `Gateway::open` parsed it as one JSON object of text already.
-    let Ok(body) = serde_json::from_slice::<serde_json::Value>(&opened.body) else {
+    let Ok(mut body) = serde_json::from_slice::<serde_json::Value>(&opened.body) else {
         e2e.counts.refused_open.fetch_add(1, Ordering::SeqCst);
         return refused(asked, server.lease.tick()).await;
     };
     drop(opened);
+    if let Some(reference) = &reference {
+        if !referenced(&mut body, reference) {
+            e2e.counts.refused_open.fetch_add(1, Ordering::SeqCst);
+            return refused(asked, server.lease.tick()).await;
+        }
+    }
+    let usage = reference.map(|reference| Usage {
+        server: server.clone(),
+        reference,
+    });
+    let usage = usage.as_ref();
     let served = served.to_string();
     let tick = server.lease.tick();
     let answered = tokio::spawn(async move {
@@ -398,14 +458,52 @@ pub async fn answer(
     })
     .await;
     match answered {
-        Ok((status, Ok(answer))) => seal(&e2e.counts, &responder, status, &answer, &nonce),
-        Ok((_, Err(_))) => seal(&e2e.counts, &responder, 500, &unsealed_error(), &nonce),
+        Ok((status, Ok(answer))) => seal(&e2e.counts, &responder, status, &answer, &nonce, usage),
+        Ok((_, Err(_))) => seal(
+            &e2e.counts,
+            &responder,
+            500,
+            &unsealed_error(),
+            &nonce,
+            usage,
+        ),
         // The payload is dropped unread: it may quote the question.
         Err(_) => {
             let after = crate::padding::release_after(asked.elapsed(), tick.period());
             tokio::time::sleep_until(asked + after).await;
-            seal(&e2e.counts, &responder, 500, &unsealed_error(), &nonce)
+            seal(
+                &e2e.counts,
+                &responder,
+                500,
+                &unsealed_error(),
+                &nonce,
+                usage,
+            )
         }
+    }
+}
+
+/// Writes the carrier's `reference` into the opened `body` as
+/// `x0ne.reference`, which the receipt signs. False when the sealed body
+/// names another one: the caller and its carrier disagree, nothing is answered.
+fn referenced(body: &mut serde_json::Value, reference: &[u8; 32]) -> bool {
+    let hex = crate::cloud_config::hex(reference);
+    let Some(fields) = body.as_object_mut() else {
+        return true;
+    };
+    let options = fields
+        .entry("x0ne")
+        .or_insert_with(|| serde_json::json!({}));
+    // Not an object: the chat validator refuses it, sealed, as it would unreferenced.
+    let Some(options) = options.as_object_mut() else {
+        return true;
+    };
+    match options.get("reference") {
+        None => {
+            options.insert("reference".into(), hex.into());
+            true
+        }
+        Some(named) => named.as_str() == Some(hex.as_str()),
     }
 }
 

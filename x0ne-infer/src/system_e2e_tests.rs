@@ -299,10 +299,38 @@ async fn world() -> i32 {
             "pcs_base_url": lab.pcs.base_url,
             "root_crl_url": lab.pcs.root_crl_url,
             "gce_bucket_base_url": lab.bucket,
+            // What a caller of the SDK needs besides the root: the image
+            // reference the simulated TD runs, and the simulated Google's root.
+            "reference_json_b64": crate::attest_v2::b64(
+                &serde_json::to_vec(&lab.reference().reference).unwrap()
+            ),
+            "gce_root_der_b64": crate::attest_v2::b64(&lab.anchors().gce_root_der),
+            "machine_type": MACHINE,
         })
     );
     until_input_ends(|_| {});
     0
+}
+
+/// The catalogue model a role serves: `model_name` of its spec, else [`MODEL`].
+fn model_of(spec: &Value) -> String {
+    spec["model_name"].as_str().unwrap_or(MODEL).to_string()
+}
+
+/// [`model_report`] for the catalogue model `name`.
+fn model_report_of(name: &str) -> ModelReport {
+    let catalog = crate::registry::Catalog::embedded();
+    let entry = catalog
+        .get(name)
+        .unwrap_or_else(|_| panic!("no model {name} in the catalogue"));
+    ModelReport {
+        name: name.into(),
+        digest_hex: entry
+            .digest_sha256
+            .clone()
+            .expect("the catalogue pins the served digest"),
+        files: catalog_files(entry),
+    }
 }
 
 fn text_of(v: &Value, key: &str) -> String {
@@ -405,7 +433,8 @@ async fn td(spec: &Value) -> i32 {
     };
     let oracle = PathBuf::from(text_of(spec, "oracle"));
     let held = spec["model"] == "held";
-    let served = Arc::new(Mutex::new(model_report().digest_hex));
+    let model = model_report_of(&model_of(spec));
+    let served = Arc::new(Mutex::new(model.digest_hex.clone()));
     let loader: cloud_serve::Loader = Box::new(move |key: &ReleasedKey| {
         key.with_material(|m| std::fs::write(&oracle, hex(m)))?;
         let inner: Box<dyn LoadedModel> = if held {
@@ -438,7 +467,7 @@ async fn td(spec: &Value) -> i32 {
         identity,
         binding,
         config,
-        model: model_report(),
+        model,
         version: "test".into(),
         max_completion_tokens: 64,
         attestation,
@@ -503,8 +532,10 @@ async fn relay_process(spec: &Value) -> i32 {
     env.runtime_dir = PathBuf::from(text_of(spec, "runtime_dir"));
     env.state_dir = PathBuf::from(text_of(spec, "state_dir"));
     env.random = Arc::new(urandom32);
+    let mut args = lab.args("cpu");
+    args.model = model_of(spec);
     relay::run(
-        lab.args("cpu"),
+        args,
         env,
         BufReader::new(tokio::io::stdin()),
         &mut tokio::io::stdout(),
@@ -810,6 +841,55 @@ async fn golden_path() {
         .expect("the sealed answer opens and its receipt checks");
     let sealed_text = checked.expect("a receipt").text;
     assert!(sealed_text.contains(SEALED), "{sealed_text}");
+
+    // Sealed and referenced: the relay carries the carrier's reference to
+    // the TD and the TD's usage record back, next to the sealed answer.
+    let reference = test_random();
+    let (request, pending) = sealed_question(&client, &format!("say {SEALED}"));
+    let resp = http()
+        .post(format!("{}/v2/e2e/chat", caller.base))
+        .bearer_auth(&caller.bearer)
+        .header("content-type", x0ne_sdk::ohttp::MEDIA_TYPE_REQUEST)
+        .header(x0ne_sdk::usage::REFERENCE_HEADER, hex(&reference))
+        .body(request)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let record = resp
+        .headers()
+        .get(x0ne_sdk::usage::RECORD_HEADER)
+        .expect("the relay hands the TD's usage record back")
+        .to_str()
+        .unwrap()
+        .to_string();
+    let response = resp.bytes().await.unwrap();
+    let billed = x0ne_sdk::usage::check(&record, &key, &reference, Some(&digest()))
+        .expect("the usage record checks under the attested key");
+    let (answer, checked) = pending
+        .open_verified(&response, &digest(), now())
+        .expect("the referenced answer opens and its receipt checks");
+    assert_eq!(
+        checked.expect("a receipt").signed["reference_hex"],
+        hex(&reference).as_str()
+    );
+    assert_eq!(
+        x0ne_sdk::usage::matches_answer(&billed, &answer.body),
+        Ok(())
+    );
+    // A reference that is not one is the relay's 400, before the TD.
+    let (request, _) = sealed_question(&client, &format!("say {SEALED}"));
+    let resp = http()
+        .post(format!("{}/v2/e2e/chat", caller.base))
+        .bearer_auth(&caller.bearer)
+        .header("content-type", x0ne_sdk::ohttp::MEDIA_TYPE_REQUEST)
+        .header(x0ne_sdk::usage::REFERENCE_HEADER, "not-a-reference")
+        .body(request)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 400);
+
     let body = json!({
         "stream": true,
         "messages": [{ "role": "user", "content": format!("say {SEALED_STREAM}") }],
@@ -825,7 +905,7 @@ async fn golden_path() {
     let stats = sys.td.after(TD_STATS);
     assert_eq!(stats["key_posts"], 1, "{stats}");
     assert_eq!(stats["chat_posts"], 2, "{stats}");
-    assert_eq!(stats["e2e_chat_posts"], 2, "{stats}");
+    assert_eq!(stats["e2e_chat_posts"], 3, "{stats}");
 
     sys.stop();
     sys.td.hang_up();

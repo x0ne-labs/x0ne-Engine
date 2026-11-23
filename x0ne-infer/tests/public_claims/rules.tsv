@@ -1,0 +1,196 @@
+# The promises this project does not make, as phrases: the rules of
+# x0ne-infer/tests/public_claims.rs, which reads this file. THREAT_MODEL.md,
+# section "Promises this project does not make", gives the reason for each
+# rule. Other checks may read this file, read-only: a change goes through
+# this repository, where the test holds every public text to it.
+#
+# One phrase per line, two fields separated by one tab: the rule, then the
+# phrase. Lines starting with "#" and blank lines are skipped. A phrase is
+# lower case, with spaces where the text may have dashes or underscores; a
+# trailing "*" matches any word ending ("e2e encrypt*": "e2e encrypted").
+# Phrases match on word boundaries, in the text as a reader sees it: case,
+# dashes, line breaks, Markdown emphasis and escapes, HTML tags and entities
+# do not matter (normalize in the test). Some rules have patterns too, kept
+# in the test (PATTERNS); they are not here.
+
+physical-operator	tamper proof
+physical-operator	tamper resistant
+physical-operator	tamper resistance
+physical-operator	resists physical
+physical-operator	resist physical
+physical-operator	resistant to physical
+physical-operator	resistance to physical
+physical-operator	protects against physical
+physical-operator	protect against physical
+physical-operator	protected against physical
+physical-operator	protection against physical
+physical-operator	safe from physical
+physical-operator	secure against physical
+physical-operator	even with physical access
+physical-operator	even against physical
+
+end-to-end	end to end
+end-to-end	e2ee
+end-to-end	e2e encrypt*
+end-to-end	e2e confidential*
+
+no-logging-proof	zero log*
+no-logging-proof	no logs
+no-logging-proof	no log policy
+no-logging-proof	no logging policy
+no-logging-proof	provably no*
+no-logging-proof	proven no*
+no-logging-proof	zero retention
+no-logging-proof	never logged
+no-logging-proof	never retained
+
+per-request-isolation	isolation is measured
+per-request-isolation	isolation measured
+per-request-isolation	measured isolation
+per-request-isolation	measurement taken per request
+per-request-isolation	measured per request
+per-request-isolation	per request measurement
+
+hardware-binding	bound by the hardware
+hardware-binding	bound by hardware
+hardware-binding	hardware bound
+hardware-binding	hardware binding
+hardware-binding	hardware cross signature
+hardware-binding	device level binding
+hardware-binding	bound in hardware
+hardware-binding	hardware level binding
+
+unmeasured-performance	faster than
+unmeasured-performance	outperform*
+unmeasured-performance	as fast as
+unmeasured-performance	than vllm
+unmeasured-performance	near native
+unmeasured-performance	native speed
+unmeasured-performance	no overhead
+unmeasured-performance	zero overhead
+unmeasured-performance	negligible overhead
+unmeasured-performance	minimal overhead
+unmeasured-performance	times slower
+unmeasured-performance	times faster
+unmeasured-performance	x faster
+unmeasured-performance	cc overhead
+unmeasured-performance	confidential computing overhead
+
+frontier	frontier*
+
+verified-release-image	verified release
+verified-release-image	release image is verified
+verified-release-image	signed measurements
+verified-release-image	reproducible build*
+verified-release-image	reproducibly built
+verified-release-image	bit for bit
+
+cloud-weights	confidential weights
+cloud-weights	weights stay confidential
+cloud-weights	weights remain confidential
+cloud-weights	weights stay private
+cloud-weights	protects your model
+cloud-weights	protects your weights
+cloud-weights	protect your model
+cloud-weights	protect your weights
+cloud-weights	model stays confidential
+cloud-weights	model stays private
+cloud-weights	weights are never exposed
+cloud-weights	model is never exposed
+
+model-hidden	cannot see which model
+model-hidden	cannot tell which model
+model-hidden	cannot know which model
+model-hidden	does not know which model
+model-hidden	doesn't know which model
+model-hidden	hides which model
+model-hidden	which model is hidden
+model-hidden	model identity is hidden
+model-hidden	without revealing the model
+model-hidden	without revealing which model
+
+availability	high availability
+availability	highly available
+availability	always available
+availability	always on
+availability	guaranteed uptime
+availability	uptime guarantee*
+availability	sla
+availability	99.9*
+
+side-channels	side channel resistant
+side-channels	side channel resistance
+side-channels	side channel proof
+side-channels	side channel free
+side-channels	side channel safe
+side-channels	immune to side*
+side-channels	protects against side*
+side-channels	protected against side*
+side-channels	protection against side*
+side-channels	resists side*
+side-channels	resistant to side*
+side-channels	no side channel*
+
+multi-gpu	encrypted nvlink
+multi-gpu	nvlink encryption
+multi-gpu	nvlink is encrypted
+multi-gpu	confidential multi gpu
+multi-gpu	multi gpu confidential*
+multi-gpu	encrypted multi gpu
+
+post-quantum	post quantum
+post-quantum	quantum safe
+post-quantum	quantum resistant
+post-quantum	quantum proof
+post-quantum	quantum secure
+post-quantum	pqc
+post-quantum	ml kem
+post-quantum	kyber
+
+sovereign	sovereign*
+sovereign	souverain*
+
+fully-patched	fully patched
+fully-patched	fully up to date
+fully-patched	always up to date
+fully-patched	all patches
+fully-patched	every patch
+fully-patched	all security patches
+fully-patched	all fixes applied
+fully-patched	every fix applied
+fully-patched	latest patches
+fully-patched	patched against all
+fully-patched	patched against every
+
+operator-blind	neither x0ne nor
+operator-blind	not even x0ne
+operator-blind	not even the host
+operator-blind	not even the operator
+operator-blind	not even the cloud
+operator-blind	not even us
+operator-blind	nobody can read
+operator-blind	no one can read
+operator-blind	no one else can read
+operator-blind	no one but you
+operator-blind	only you can read
+operator-blind	only you can see
+operator-blind	cannot be read by anyone
+operator-blind	zero trust
+operator-blind	trustless
+operator-blind	zero access
+operator-blind	100% private
+operator-blind	100% confidential
+operator-blind	100% secure
+operator-blind	fully private
+operator-blind	fully confidential
+operator-blind	fully secure
+operator-blind	completely private
+operator-blind	completely confidential
+operator-blind	totally private
+operator-blind	military grade
+operator-blind	unbreakable
+operator-blind	unhackable
+operator-blind	guaranteed privacy
+operator-blind	privacy guarantee*
+operator-blind	guaranteed confidential*
+operator-blind	confidentiality guarantee*

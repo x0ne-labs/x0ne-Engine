@@ -33,19 +33,21 @@ use crate::e2e_gateway::{E2e, REFUSED};
 use crate::nras::tests::{gpu_chain_b64, GPU_SERIAL_BYTES, GPU_SERIAL_DECIMAL};
 use crate::server::{self, RawEvidence, ServerState, DEFAULT_MAX_COMPLETION_TOKENS};
 use axum::body::Bytes;
-use axum::extract::{Query, State};
+use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{any, get, post};
 use axum::{Json, Router};
 use base64::Engine as _;
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use x0ne_confidential::model::{AttestationEvidence, EvidenceFormat};
 use x0ne_sdk::attest::{self, Collateral, KeyDocument, Policy};
 use x0ne_sdk::e2e::{self, Client, E2eError, Gateway};
+use x0ne_sdk::fleet::{self, Directory, Next, Selector};
+use x0ne_sdk::model_key as sdk_key;
 use x0ne_sdk::ohttp::{self, KeyConfig};
 
 fn now() -> u64 {
@@ -174,6 +176,8 @@ enum Lie {
     Rtmr0Drift,
     /// The chat handler signs receipts with a key the quote did not bind.
     UnboundSigner,
+    /// The quote names another MRTD than the image's: another firmware.
+    OtherMrtd,
 }
 
 /// The catalog name the bench's session config asks for. The bench serves
@@ -253,7 +257,12 @@ impl Td {
         } else {
             [0; 8]
         };
-        let quote = self.intel.quote(&report_data, &mrtd(), &rtmr, attributes);
+        let measured = if self.lie == Lie::OtherMrtd {
+            [0x12; 48]
+        } else {
+            mrtd()
+        };
+        let quote = self.intel.quote(&report_data, &measured, &rtmr, attributes);
         let mut doc = self.e2e.document(&quote, &crate::ccel::encode(&events));
         match self.lie {
             Lie::CarrierKey => {
@@ -379,8 +388,16 @@ async fn relayed_collateral(State(b): State<Arc<Bench>>) -> Json<Collateral> {
 }
 
 /// `POST /v2/e2e/chat`: the binary's sealed answer (`e2e_gateway::answer`).
-async fn chat(State(b): State<Arc<Bench>>, body: Bytes) -> Response {
+async fn chat(
+    State(b): State<Arc<Bench>>,
+    headers: axum::http::HeaderMap,
+    body: Bytes,
+) -> Response {
     let asked = tokio::time::Instant::now();
+    // As `cloud_serve::e2e_chat` reads it; a malformed one is its refusal.
+    let reference = headers
+        .get(x0ne_sdk::usage::REFERENCE_HEADER)
+        .map(|v| x0ne_sdk::usage::parse_reference(v.to_str().unwrap()).unwrap());
     b.carried.lock().unwrap().push(body.to_vec());
     let n = b.nonces.fetch_add(1, Ordering::SeqCst);
     let mut nonce = [0u8; ohttp::RESPONSE_NONCE_LEN];
@@ -394,6 +411,7 @@ async fn chat(State(b): State<Arc<Bench>>, body: Bytes) -> Response {
         nonce,
         now(),
         asked,
+        reference,
     )
     .await;
     let (parts, body) = response.into_parts();
@@ -422,17 +440,30 @@ async fn bench_with(
     revoked: &[Vec<u8>],
     model: Option<Box<dyn crate::backend::LoadedModel>>,
 ) -> Running {
-    let intel = Arc::new(FakeIntel::new());
-    let bound = SessionIdentity::generate([7; 32], [9; 32]);
+    serve_td(Arc::new(FakeIntel::new()), 5, 7, lie, revoked, model).await
+}
+
+/// One TD on `intel`'s platform, served on its own port: its OHTTP key from
+/// `seed`, its session key from `identity`, telling `lie`, its CRL listing
+/// `revoked`, answering with `model`, else the echo backend.
+async fn serve_td(
+    intel: Arc<FakeIntel>,
+    seed: u8,
+    identity: u8,
+    lie: Lie,
+    revoked: &[Vec<u8>],
+    model: Option<Box<dyn crate::backend::LoadedModel>>,
+) -> Running {
+    let bound = SessionIdentity::generate([identity; 32], [9; 32]);
     let signer = if lie == Lie::UnboundSigner {
-        SessionIdentity::generate([8; 32], [9; 32])
+        SessionIdentity::generate([identity.wrapping_add(1); 32], [9; 32])
     } else {
         bound.clone()
     };
     let (chat_state, digest) = chat_server_with(signer, model);
     let collateral = collateral(&intel, revoked);
     let bench = Arc::new(Bench {
-        td: Td::new(intel.clone(), 5, &bound, lie),
+        td: Td::new(intel.clone(), seed, &bound, lie),
         collateral,
         chat: chat_state,
         served: digest.clone(),
@@ -497,6 +528,32 @@ async fn send_sealed(r: &Running, request: Vec<u8>) -> (u16, Vec<u8>) {
     (resp.status().as_u16(), resp.bytes().await.unwrap().to_vec())
 }
 
+/// [`send_sealed`] as a carrier that bills: its reference goes with the
+/// request, the TD's usage record comes back next to the sealed answer.
+async fn send_referenced(
+    r: &Running,
+    request: Vec<u8>,
+    reference: &[u8; 32],
+) -> (u16, Vec<u8>, Option<String>) {
+    let resp = reqwest::Client::new()
+        .post(format!("{}/v2/e2e/chat", r.url))
+        .header("content-type", ohttp::MEDIA_TYPE_REQUEST)
+        .header(x0ne_sdk::usage::REFERENCE_HEADER, hex(reference))
+        .body(request)
+        .send()
+        .await
+        .unwrap();
+    let record = resp
+        .headers()
+        .get(x0ne_sdk::usage::RECORD_HEADER)
+        .map(|v| v.to_str().unwrap().to_string());
+    (
+        resp.status().as_u16(),
+        resp.bytes().await.unwrap().to_vec(),
+        record,
+    )
+}
+
 fn contains(hay: &[u8], needle: &[u8]) -> bool {
     hay.windows(needle.len()).any(|w| w == needle)
 }
@@ -544,6 +601,116 @@ async fn a_question_crosses_sealed_and_its_answer_comes_back_with_a_checked_rece
     // its Binary HTTP framing that fills the next bucket, 32 KiB (2026-10-24).
     let bucket = e2e::padded_len(crate::padding::MIN_WHOLE_BYTES as usize + 1).unwrap();
     assert_eq!(carried[1].len(), ohttp::RESPONSE_NONCE_LEN + bucket + 16);
+}
+
+/// SECURITY: a carrier that holds no key bills on the usage record. A
+/// failure means the record does not verify under the bound key, names other
+/// counts than the receipt sealed inside, or a reference the receipt does
+/// not sign; or that the carrier read a word of the question to get it.
+#[tokio::test]
+async fn a_referenced_question_leaves_with_a_usage_record_that_names_its_receipt() {
+    use x0ne_sdk::usage;
+    let r = bench(Lie::None, &[]).await;
+    let client = verified(&r, [0x51; 32]).await.expect("an honest TD's key");
+    let key = *client.key().session_pubkey();
+    let reference = [0x3c; 32];
+    let (request, pending) = client.seal_chat(&question(), &[0x62; 32], now()).unwrap();
+    let (status, response, record) = send_referenced(&r, request, &reference).await;
+    assert_eq!(status, 200, "{}", String::from_utf8_lossy(&response));
+    let record = record.expect("a referenced answer carries its usage record");
+    assert_eq!(record.len(), usage::HEADER_VALUE_LEN);
+
+    // The carrier's check: no key but the attested public one.
+    let billed = usage::check(&record, &key, &reference, Some(&r.digest)).expect("the record");
+    assert!(!billed.is_zero());
+    assert!(billed.prompt_tokens > 0 && billed.completion_tokens > 0);
+    let other = usage::check(&record, &key, &[0x3d; 32], Some(&r.digest)).unwrap_err();
+    assert!(other.starts_with("reference"), "{other}");
+
+    // The caller's check: the receipt inside signs the same reference and counts.
+    let (answer, checked) = pending.open_verified(&response, &r.digest, now()).unwrap();
+    let checked = checked.expect("a receipt");
+    assert_eq!(checked.signed["reference_hex"], hex(&reference).as_str());
+    assert_eq!(
+        checked.signed["prompt_tokens"].as_u64(),
+        Some(u64::from(billed.prompt_tokens))
+    );
+    assert_eq!(
+        checked.signed["completion_tokens"].as_u64(),
+        Some(u64::from(billed.completion_tokens))
+    );
+    assert_eq!(usage::matches_answer(&billed, &answer.body), Ok(()));
+
+    for bytes in r.bench.carried.lock().unwrap().iter() {
+        assert!(!contains(bytes, NEEDLE), "the carrier read the question");
+    }
+    assert!(!contains(record.as_bytes(), NEEDLE));
+
+    // No reference, no record: the unreferenced path is unchanged.
+    let (request, pending) = client.seal_chat(&question(), &[0x63; 32], now()).unwrap();
+    let resp = reqwest::Client::new()
+        .post(format!("{}/v2/e2e/chat", r.url))
+        .header("content-type", ohttp::MEDIA_TYPE_REQUEST)
+        .body(request)
+        .send()
+        .await
+        .unwrap();
+    assert!(resp.headers().get(usage::RECORD_HEADER).is_none());
+    let (_, checked) = pending
+        .open_verified(&resp.bytes().await.unwrap(), &r.digest, now())
+        .unwrap();
+    assert!(checked.unwrap().signed.get("reference_hex").is_none());
+}
+
+/// SECURITY: the caller may name, inside the envelope, the reference it
+/// expects. A failure means a carrier bills under another reference than the
+/// one the caller sealed, or that a refused chat leaks its outcome by the
+/// record's size.
+#[tokio::test]
+async fn a_sealed_reference_binds_the_carrier_and_a_refused_chat_gets_the_zero_record() {
+    use x0ne_sdk::usage;
+    let r = bench(Lie::None, &[]).await;
+    let client = verified(&r, [0x51; 32]).await.expect("an honest TD's key");
+    let key = *client.key().session_pubkey();
+    let reference = [0x3c; 32];
+    let ask = |x0ne: Value| {
+        serde_json::to_vec(&json!({
+            "messages": [{ "role": "user", "content": QUESTION }],
+            "x0ne": x0ne,
+        }))
+        .unwrap()
+    };
+
+    // The caller sealed this reference; the carrier sends another.
+    let body = ask(json!({ "reference": hex(&reference) }));
+    let (request, _) = client.seal_chat(&body, &[0x64; 32], now()).unwrap();
+    let (status, response, record) = send_referenced(&r, request, &[0x3d; 32]).await;
+    assert_eq!(status, 400);
+    assert!(contains(&response, REFUSED.as_bytes()));
+    assert!(record.is_none());
+
+    // The same one: answered, and the record names it.
+    let (request, pending) = client.seal_chat(&body, &[0x65; 32], now()).unwrap();
+    let (status, response, record) = send_referenced(&r, request, &reference).await;
+    assert_eq!(status, 200);
+    let billed = usage::check(&record.unwrap(), &key, &reference, Some(&r.digest)).unwrap();
+    let (answer, _) = pending.open_verified(&response, &r.digest, now()).unwrap();
+    assert_eq!(usage::matches_answer(&billed, &answer.body), Ok(()));
+
+    // A chat the TD refuses inside the envelope: a sealed 400, the zero
+    // record, of the size of any other.
+    let refused = ask(json!({ "adapter": "mine" }));
+    let (request, pending) = client.seal_chat(&refused, &[0x66; 32], now()).unwrap();
+    let (status, response, record) = send_referenced(&r, request, &reference).await;
+    assert_eq!(status, 200, "sealed, whatever is inside");
+    let (answer, checked) = pending.open_verified(&response, &r.digest, now()).unwrap();
+    assert_eq!(answer.status, 400);
+    assert!(checked.is_none());
+    let record = record.expect("a record all the same");
+    assert_eq!(record.len(), usage::HEADER_VALUE_LEN);
+    let zero = usage::check(&record, &key, &reference, Some(&r.digest)).unwrap();
+    assert!(zero.is_zero());
+    assert_eq!((zero.prompt_tokens, zero.completion_tokens), (0, 0));
 }
 
 /// The candle model, prompted with its messages' text alone: the qwen3
@@ -3245,4 +3412,1240 @@ fn the_key_documents_stapled_ocsp_is_judged_under_the_sdk_policy() {
         "nras_ocsp[0]",
     );
     refused_at(verify(None, true), "revocation", "no response stapled");
+}
+
+// -- The model owner's release, from the SDK ----------------------------------
+
+/// The owner's model key: what the TD must get back, byte for byte.
+const OWNER_KEY: [u8; 32] = [0x5a; 32];
+
+/// SHA-256 of the owner's sealed file, as its session config and policy name it.
+fn sealed() -> String {
+    "33".repeat(32)
+}
+
+/// SHA-256 of the plaintext weights, as the owner's policy names it.
+fn weights() -> String {
+    "44".repeat(32)
+}
+
+/// The owner's release policy for the bench's TD, `edit` applied: its image
+/// (MRTD, RTMR1, RTMR2), `UpToDate`, no GPU (the bench serves on the CPU),
+/// [`MODEL`], [`sealed`] and [`weights`], an hour on.
+fn owner_policy_with(edit: impl FnOnce(&mut Value)) -> Vec<u8> {
+    let r = rtmr();
+    let mut p = json!({
+        "schema": crate::model_key::POLICY_SCHEMA,
+        "model": MODEL,
+        "sealed_sha256": sealed(),
+        "weights_sha256": weights(),
+        "images": [{"mrtd": hex(&mrtd()), "rtmr1": hex(&r[1]), "rtmr2": hex(&r[2])}],
+        "tcb": ["UpToDate"],
+        "require_gpu": false,
+        "not_after_unix": now() + 3600,
+    });
+    edit(&mut p);
+    p.to_string().into_bytes()
+}
+
+fn owner_policy() -> Vec<u8> {
+    owner_policy_with(|_| {})
+}
+
+/// The served digest of the owner's model, as the relay computes it from the
+/// catalog (`ReleasePolicy::served_digest`) and the owner holds it from the
+/// sealing: the session config's, so the TD's grant check passes.
+fn served_digest() -> String {
+    crate::model_key::ReleasePolicy::parse(&owner_policy())
+        .unwrap()
+        .served_digest()
+        .unwrap()
+}
+
+/// [`session_config`]'s for a TD that serves the owner's sealed weights: it
+/// names [`sealed`] and [`served_digest`].
+fn sealed_config() -> Loaded {
+    CloudConfig::new(MODEL, RELAY_SPKI, [0x43; 32], now() + 3600, "cpu", 443, 64)
+        .with_sealed(crate::cloud_config::SealedWeights {
+            sealed_sha256: sealed(),
+            digest_hex: served_digest(),
+            source: None,
+        })
+        .to_loaded()
+        .unwrap()
+}
+
+/// What the simulated TD's recipient document lies about. `None`: honest.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RecipientLie {
+    None,
+    /// This TD's report, quoted on another machine: another PCK under the
+    /// same Intel root.
+    OtherPlatform,
+    /// A TD whose MRTD is one byte off: the quote's prefix, one byte changed.
+    OtherTd,
+    /// The document of an earlier release, replayed as it was.
+    Replayed,
+    /// The same, its `release_nonce_hex` rewritten to the nonce asked.
+    ReplayedRelabelled,
+    /// A key its host holds, in place of the one the quote names.
+    HostKey,
+}
+
+/// A simulated TD booted for the owner's sealed weights: the binary's
+/// gateway (its key document, under [`sealed_config`]), its boot binding,
+/// and the model key's recipient as the TD binary holds it
+/// (`model_key::Recipient`); another platform under the same Intel root.
+struct KeyTd {
+    td: Td,
+    other_platform: Arc<FakeIntel>,
+    boot: BindingV2,
+    config: Loaded,
+    recipient: crate::model_key::Recipient,
+    /// The release nonces quoted for, and whether a wrapped key used each
+    /// (`cloud_serve`'s `issued`).
+    issued: Mutex<Vec<([u8; 32], bool)>>,
+    lie: RecipientLie,
+}
+
+impl KeyTd {
+    fn new(seed: u8, lie: RecipientLie) -> Self {
+        let (intel, other) = FakeIntel::two_platforms();
+        let identity = SessionIdentity::generate([seed; 32], [9; 32]);
+        let config = sealed_config();
+        Self {
+            td: Td::under(Arc::new(intel), seed, &identity, Lie::None, &config),
+            other_platform: Arc::new(other),
+            boot: BindingV2::of(&identity, TD_TLS_SPKI, config.sha256),
+            config,
+            recipient: crate::model_key::Recipient::generate(&[seed ^ 0x3c; 32]).unwrap(),
+            issued: Mutex::new(Vec::new()),
+            lie,
+        }
+    }
+
+    /// `GET /v2/model-key/recipient?nonce=` as `cloud_serve::model_key_recipient`
+    /// answers it: a quote over this boot's recipient binding for `nonce`,
+    /// with this TD's lie told in it.
+    fn recipient_doc(&self, nonce: &[u8; 32]) -> crate::model_key::RecipientDoc {
+        self.issued.lock().unwrap().push((*nonce, false));
+        let quoted = |nonce: &[u8; 32], intel: &FakeIntel, mrtd: [u8; 48]| {
+            let kem_pk = self.recipient.public_key();
+            let report_data = crate::model_key::RecipientBinding::of(&self.boot, *nonce, kem_pk)
+                .tdx_report_data();
+            crate::model_key::RecipientDoc {
+                schema: crate::model_key::RECIPIENT_SCHEMA.into(),
+                suite: crate::hpke::SUITE.into(),
+                release_nonce_hex: hex(nonce),
+                kem_pk_hex: hex(&kem_pk),
+                quote_b64: b64(&intel.quote(&report_data, &mrtd, &rtmr(), [0; 8])),
+            }
+        };
+        let earlier = [0xE1; 32];
+        let mut one_off = mrtd();
+        one_off[0] ^= 1;
+        let (this, other) = (&*self.td.intel, &*self.other_platform);
+        match self.lie {
+            RecipientLie::None => quoted(nonce, this, mrtd()),
+            RecipientLie::OtherPlatform => quoted(nonce, other, mrtd()),
+            RecipientLie::OtherTd => quoted(nonce, this, one_off),
+            RecipientLie::Replayed => quoted(&earlier, this, mrtd()),
+            RecipientLie::ReplayedRelabelled => crate::model_key::RecipientDoc {
+                release_nonce_hex: hex(nonce),
+                ..quoted(&earlier, this, mrtd())
+            },
+            RecipientLie::HostKey => crate::model_key::RecipientDoc {
+                kem_pk_hex: hex(&crate::model_key::Recipient::generate(&[0x77; 32])
+                    .unwrap()
+                    .public_key()),
+                ..quoted(nonce, this, mrtd())
+            },
+        }
+    }
+
+    /// `POST /v2/model-key` as `cloud_serve::model_key` takes it: the body
+    /// read by the TD's own `Wrapped::parse`, the nonce issued here and not
+    /// used yet (used up now), the key opened with this boot's X25519 key
+    /// under this boot's binding, the grant judged against this session's
+    /// config at the TD's clock. The key, or why not.
+    fn takes(&self, body: &[u8]) -> Result<zeroize::Zeroizing<Vec<u8>>, String> {
+        let parts = crate::model_key::Wrapped::parse(body)?;
+        {
+            let mut issued = self.issued.lock().unwrap();
+            let Some((_, used)) = issued
+                .iter_mut()
+                .find(|(n, used)| *n == parts.release_nonce && !*used)
+            else {
+                return Err("release nonce not issued by this TD, or already used".into());
+            };
+            *used = true;
+        }
+        let binding = crate::model_key::RecipientBinding::of(
+            &self.boot,
+            parts.release_nonce,
+            self.recipient.public_key(),
+        );
+        let opened = self.recipient.open(&binding, &parts)?;
+        opened.grant.check(&self.config.config, now())?;
+        Ok(opened.key)
+    }
+}
+
+/// The TD's `/v2/e2e/key` and `/v2/model-key/recipient`, and the collateral
+/// as a carrier relays it.
+struct KeyBench {
+    td: KeyTd,
+    collateral: Collateral,
+}
+
+fn nonce_of(q: &HashMap<String, String>) -> Option<[u8; 32]> {
+    q.get("nonce")
+        .and_then(|n| crate::cloud_config::unhex::<32>(n).ok())
+}
+
+async fn owner_key_doc(
+    State(b): State<Arc<KeyBench>>,
+    Query(q): Query<HashMap<String, String>>,
+) -> Response {
+    match nonce_of(&q) {
+        Some(nonce) => Json(b.td.td.key_document(&nonce)).into_response(),
+        None => (StatusCode::BAD_REQUEST, "nonce: 64 hex digits").into_response(),
+    }
+}
+
+async fn owner_collateral(State(b): State<Arc<KeyBench>>) -> Json<Collateral> {
+    Json(b.collateral.clone())
+}
+
+async fn owner_recipient(
+    State(b): State<Arc<KeyBench>>,
+    Query(q): Query<HashMap<String, String>>,
+) -> Response {
+    match nonce_of(&q) {
+        Some(nonce) => Json(b.td.recipient_doc(&nonce)).into_response(),
+        None => (StatusCode::BAD_REQUEST, "nonce: 64 hex digits").into_response(),
+    }
+}
+
+struct KeyRunning {
+    url: String,
+    bench: Arc<KeyBench>,
+}
+
+impl KeyRunning {
+    fn td(&self) -> &KeyTd {
+        &self.bench.td
+    }
+
+    /// The owner's policy of the SDK: the bench's Intel root and reference.
+    fn policy(&self) -> Policy {
+        policy(&self.bench.td.td.intel)
+    }
+}
+
+/// A TD booted for sealed weights, its recipient document telling `lie`,
+/// its boot keys drawn from `seed`.
+async fn key_bench(seed: u8, lie: RecipientLie) -> KeyRunning {
+    let td = KeyTd::new(seed, lie);
+    let collateral = collateral(&td.td.intel, &[]);
+    let bench = Arc::new(KeyBench { td, collateral });
+    let app = Router::new()
+        .route("/v2/e2e/key", get(owner_key_doc))
+        .route("/v2/e2e/collateral", get(owner_collateral))
+        .route("/v2/model-key/recipient", get(owner_recipient))
+        .with_state(bench.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    KeyRunning {
+        url: format!("http://{addr}"),
+        bench,
+    }
+}
+
+/// The owner's side: the TD's key document verified under the owner's own
+/// `nonce`, on the collateral the carrier relays.
+async fn owner_verified(r: &KeyRunning, nonce: [u8; 32]) -> attest::VerifiedKey {
+    let http = reqwest::Client::new();
+    let doc: KeyDocument = http
+        .get(format!("{}/v2/e2e/key?nonce={}", r.url, hex(&nonce)))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let col: Collateral = http
+        .get(format!("{}/v2/e2e/collateral", r.url))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    attest::verify_key(&doc, &col, &r.policy(), &nonce, now()).expect("the bench TD's key")
+}
+
+/// `GET /v2/model-key/recipient?nonce=`, as the carrier relays it to the owner.
+async fn recipient_of(r: &KeyRunning, release_nonce: &[u8; 32]) -> sdk_key::RecipientDoc {
+    reqwest::Client::new()
+        .get(format!(
+            "{}/v2/model-key/recipient?nonce={}",
+            r.url,
+            hex(release_nonce)
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap()
+}
+
+/// The release nonce the owner draws for the release of these tests.
+const RELEASE_NONCE: [u8; 32] = [0x62; 32];
+
+/// The owner's way to a release: the key document verified under its nonce,
+/// then the recipient quote under [`RELEASE_NONCE`].
+async fn owner_recipient_checked(
+    r: &KeyRunning,
+) -> (attest::VerifiedKey, sdk_key::RecipientBinding) {
+    let verified = owner_verified(r, [0x61; 32]).await;
+    let doc = recipient_of(r, &RELEASE_NONCE).await;
+    let binding = sdk_key::verify_recipient(&verified, &doc, &RELEASE_NONCE, &r.policy(), now())
+        .expect("the TD's recipient");
+    (verified, binding)
+}
+
+/// SECURITY (the owner's own release): the SDK verifies the TD's key
+/// document under the owner's nonce, the recipient quote under a release
+/// nonce, judges the owner's policy on what it verified and wraps the key
+/// there. The TD opens it with its X25519 key under its own binding and gets
+/// the owner's 32 bytes; the carrier held the wrapped key only, and the same
+/// wrapped key posted twice opens once.
+#[tokio::test]
+async fn the_sdk_release_opens_in_the_td() {
+    let r = key_bench(5, RecipientLie::None).await;
+    let (verified, binding) = owner_recipient_checked(&r).await;
+    let wrapped = sdk_key::release(
+        &verified,
+        &binding,
+        &OWNER_KEY,
+        &owner_policy(),
+        &served_digest(),
+        now(),
+        &[0x63; 32],
+    )
+    .expect("the owner's policy says yes");
+    assert_eq!(wrapped.schema, crate::model_key::WRAPPED_SCHEMA);
+    assert_eq!(wrapped.release_nonce_hex, hex(&RELEASE_NONCE));
+    let body = serde_json::to_vec(&wrapped).unwrap();
+    assert!(
+        !contains(&body, hex(&OWNER_KEY).as_bytes()),
+        "the key in hex"
+    );
+    assert!(!contains(&body, &OWNER_KEY), "the key in the clear");
+    let key = r.td().takes(&body).expect("the TD opens the owner's key");
+    assert_eq!(&key[..], &OWNER_KEY[..]);
+    let again = r.td().takes(&body).unwrap_err();
+    assert!(again.contains("already used"), "{again}");
+}
+
+/// SECURITY (key meant for another VM): a recipient quote from another
+/// machine, from a TD whose quote prefix differs by one byte, the document
+/// of another release (as it was, or relabelled with the nonce asked), or a
+/// key substituted after the quote: refused at `recipient` with the relay's
+/// 88 and its reason, and no binding to wrap to.
+#[tokio::test]
+async fn the_recipient_must_be_the_verified_td() {
+    let cases = [
+        (RecipientLie::OtherPlatform, "another platform"),
+        (RecipientLie::OtherTd, "another TD or TCB"),
+        (RecipientLie::Replayed, "another release nonce"),
+        (
+            RecipientLie::ReplayedRelabelled,
+            "does not bind this release",
+        ),
+        (RecipientLie::HostKey, "does not bind this release"),
+    ];
+    for (lie, says) in cases {
+        let r = key_bench(5, lie).await;
+        let verified = owner_verified(&r, [0x61; 32]).await;
+        let doc = recipient_of(&r, &RELEASE_NONCE).await;
+        let e = sdk_key::verify_recipient(&verified, &doc, &RELEASE_NONCE, &r.policy(), now())
+            .expect_err("refused");
+        assert_eq!((e.step, e.code), ("recipient", 88), "{lie:?}: {e}");
+        assert!(e.reason.contains(says), "{lie:?}: {e}");
+    }
+}
+
+/// SECURITY: a recipient checked under one TD's key document is wrapped to
+/// under that document only: `release` with another TD's verified key
+/// refuses it (88), whatever that TD's policy verdict.
+#[tokio::test]
+async fn a_recipient_checked_under_another_td_is_refused_by_release() {
+    let a = key_bench(5, RecipientLie::None).await;
+    let b = key_bench(6, RecipientLie::None).await;
+    let (verified_a, _) = owner_recipient_checked(&a).await;
+    let (_, binding_b) = owner_recipient_checked(&b).await;
+    let e = sdk_key::release(
+        &verified_a,
+        &binding_b,
+        &OWNER_KEY,
+        &owner_policy(),
+        &served_digest(),
+        now(),
+        &[0x63; 32],
+    )
+    .expect_err("another TD's recipient");
+    assert_eq!((e.step, e.code), ("recipient", 88), "{e}");
+}
+
+/// The owner's policy judges what the SDK verified, at `now`: expired, for
+/// another model, another image, another TCB, a GPU the TD did not attest,
+/// another sealed file, or not a policy at all: refused with the relay's 102
+/// and its reason, and no wrapped key.
+#[tokio::test]
+async fn the_owner_policy_says_no() {
+    let r = key_bench(5, RecipientLie::None).await;
+    let (verified, binding) = owner_recipient_checked(&r).await;
+    let mut one_off = mrtd();
+    one_off[0] ^= 1;
+    let cases: [(&str, Vec<u8>, &str); 7] = [
+        (
+            "expired",
+            owner_policy_with(|p| p["not_after_unix"] = json!(now())),
+            "expired",
+        ),
+        (
+            "another model",
+            owner_policy_with(|p| p["model"] = json!("qwen3:1.7b")),
+            "base model",
+        ),
+        (
+            "another image",
+            owner_policy_with(|p| p["images"][0]["mrtd"] = json!(hex(&one_off))),
+            "image",
+        ),
+        (
+            "another TCB",
+            owner_policy_with(|p| p["tcb"] = json!(["SWHardeningNeeded"])),
+            "TCB",
+        ),
+        (
+            "a GPU",
+            owner_policy_with(|p| p["require_gpu"] = json!(true)),
+            "GPU",
+        ),
+        (
+            "another sealed file",
+            owner_policy_with(|p| p["sealed_sha256"] = json!("34".repeat(32))),
+            "sealed file",
+        ),
+        ("not a policy", b"{}".to_vec(), "model key policy"),
+    ];
+    for (name, policy_bytes, says) in cases {
+        let e = sdk_key::release(
+            &verified,
+            &binding,
+            &OWNER_KEY,
+            &policy_bytes,
+            &served_digest(),
+            now(),
+            &[0x63; 32],
+        )
+        .expect_err(name);
+        assert_eq!((e.step, e.code), ("policy", 102), "{name}: {e}");
+        assert_eq!(e.code, crate::model_key::EXIT_POLICY);
+        assert!(e.reason.contains(says), "{name}: {e}");
+    }
+}
+
+/// SECURITY: what `release` and `verify_recipient` read of the TD is what
+/// `verify_key` attested, not the public fields of the verified key, which a
+/// caller can edit: a policy for the edited values is still refused, the
+/// honest one still says yes, and a PCK edited to another machine's does not
+/// let that machine's recipient quote in.
+#[tokio::test]
+async fn what_a_caller_edits_in_a_verified_key_is_not_what_the_release_reads() {
+    let r = key_bench(5, RecipientLie::None).await;
+    let (verified, binding) = owner_recipient_checked(&r).await;
+    let mut one_off = mrtd();
+    one_off[0] ^= 1;
+    let mut edited = verified.clone();
+    edited.mrtd_hex = hex(&one_off);
+    edited.tcb_platform = "SWHardeningNeeded".into();
+    edited.gpu_ueids = vec!["1".into()];
+    edited.session_config.model = "qwen3:1.7b".into();
+    edited.session_config.sealed = None;
+    let release = |policy: Vec<u8>| {
+        sdk_key::release(
+            &edited,
+            &binding,
+            &OWNER_KEY,
+            &policy,
+            &served_digest(),
+            now(),
+            &[0x63; 32],
+        )
+    };
+    release(owner_policy()).expect("judged on what verify_key saw");
+    for (name, policy) in [
+        (
+            "the edited model",
+            owner_policy_with(|p| p["model"] = json!("qwen3:1.7b")),
+        ),
+        (
+            "the edited MRTD",
+            owner_policy_with(|p| p["images"][0]["mrtd"] = json!(hex(&one_off))),
+        ),
+        (
+            "the edited TCB",
+            owner_policy_with(|p| p["tcb"] = json!(["SWHardeningNeeded"])),
+        ),
+        (
+            "the edited GPUs",
+            owner_policy_with(|p| p["require_gpu"] = json!(true)),
+        ),
+    ] {
+        let e = release(policy).expect_err(name);
+        assert_eq!((e.step, e.code), ("policy", 102), "{name}: {e}");
+    }
+
+    let other = key_bench(5, RecipientLie::OtherPlatform).await;
+    let mut edited = owner_verified(&other, [0x61; 32]).await;
+    let other_quote = other
+        .td()
+        .other_platform
+        .quote(&[0; 64], &mrtd(), &rtmr(), [0; 8]);
+    edited.pck_sha256_hex =
+        crate::pcs::verify_tdx_chain(&other_quote, &other.td().td.intel.anchor(), now())
+            .unwrap()
+            .pck_sha256_hex;
+    let doc = recipient_of(&other, &RELEASE_NONCE).await;
+    let e = sdk_key::verify_recipient(&edited, &doc, &RELEASE_NONCE, &other.policy(), now())
+        .expect_err("another machine");
+    assert_eq!((e.step, e.code), ("recipient", 88), "{e}");
+    assert!(e.reason.contains("another platform"), "{e}");
+}
+
+/// The served digest is the caller's (the SDK has no catalog). Malformed: not
+/// 64 lowercase hex characters, refused before anything is wrapped (102).
+/// Well formed but not the session's: wrapped, and the TD's grant check
+/// (`Grant::check`, the served digest against its config's) refuses it.
+#[tokio::test]
+async fn a_wrong_served_digest_is_refused_by_the_td() {
+    let r = key_bench(5, RecipientLie::None).await;
+    let (verified, binding) = owner_recipient_checked(&r).await;
+    let good = served_digest();
+    let release = |digest: &str| {
+        sdk_key::release(
+            &verified,
+            &binding,
+            &OWNER_KEY,
+            &owner_policy(),
+            digest,
+            now(),
+            &[0x63; 32],
+        )
+    };
+    for bad in [
+        String::new(),
+        good[..63].to_string(),
+        format!("{good}0"),
+        "AB".repeat(32),
+        format!("{}g", &good[..63]),
+        format!("{}\u{e9}", &good[..62]),
+    ] {
+        let e = release(&bad).expect_err(&bad);
+        assert_eq!((e.step, e.code), ("grant", 102), "{bad:?}: {e}");
+    }
+    let wrong = "45".repeat(32);
+    assert_ne!(wrong, good);
+    let wrapped = release(&wrong).expect("a well-formed digest is wrapped");
+    let e = r
+        .td()
+        .takes(&serde_json::to_vec(&wrapped).unwrap())
+        .expect_err("the TD's grant check");
+    assert!(e.contains("served digest"), "{e}");
+}
+
+/// One code path for the crypto: the SDK's grant and wrapped key are the
+/// relay's (`OwnerKey::grant`, `OwnerKey::wrap`), byte for byte, for the same
+/// key, policy file, served digest, recipient and ephemeral seed.
+#[tokio::test]
+async fn the_sdk_wraps_byte_for_byte_as_the_relay() {
+    let r = key_bench(5, RecipientLie::None).await;
+    let (verified, binding) = owner_recipient_checked(&r).await;
+    let policy_bytes = owner_policy();
+    let sdk = sdk_key::release(
+        &verified,
+        &binding,
+        &OWNER_KEY,
+        &policy_bytes,
+        &served_digest(),
+        now(),
+        &[0x63; 32],
+    )
+    .unwrap();
+    let owner =
+        crate::model_key::OwnerKey::new(zeroize::Zeroizing::new(OWNER_KEY), &policy_bytes).unwrap();
+    let grant = owner.grant().unwrap();
+    let td_binding = crate::model_key::RecipientBinding::of(
+        &r.td().boot,
+        RELEASE_NONCE,
+        r.td().recipient.public_key(),
+    );
+    let relay = owner.wrap(&td_binding, &grant, &[0x63; 32]).unwrap();
+    assert_eq!(
+        serde_json::to_vec(&sdk).unwrap(),
+        serde_json::to_vec(&relay).unwrap()
+    );
+    let grant_bytes = base64::engine::general_purpose::STANDARD
+        .decode(&sdk.grant_b64)
+        .unwrap();
+    let g = crate::model_key::Grant::parse(&grant_bytes).unwrap();
+    assert_eq!(g, grant);
+    assert_eq!(g.schema, crate::model_key::GRANT_SCHEMA);
+    assert_eq!(g.model, MODEL);
+    assert_eq!(g.sealed_sha256, sealed());
+    assert_eq!(g.digest_hex, served_digest());
+    assert_eq!(g.not_after_unix, owner.policy.not_after_unix);
+    assert_eq!(
+        g.policy_sha256,
+        hex(&crate::cloud_config::sha256(&policy_bytes))
+    );
+}
+
+/// x0ne-sdk's copy of `model_key_wire.rs` gives the fixed vectors of
+/// x0ne-infer's (`model_key_wire::tests`).
+#[test]
+fn the_sdks_copy_of_the_wire_gives_the_fixed_vectors() {
+    use crate::model_key_wire::tests::{
+        VECTOR_FIELDS, VECTOR_HPKE_INFO_HEX, VECTOR_REPORT_DATA_HEX,
+    };
+    let (report_data, info) = sdk_key::binding_vectors(VECTOR_FIELDS);
+    assert_eq!(hex(&report_data), VECTOR_REPORT_DATA_HEX);
+    assert_eq!(hex(&info), VECTOR_HPKE_INFO_HEX);
+}
+
+/// A recipient quote whose base64 could hold more than
+/// `attest::MAX_COLLATERAL_BYTES` is refused by its length alone, before
+/// anything decodes it: 65 at `recipient`, the code `verify_key` gives an
+/// oversized quote. The text is not base64 at all: a decoder would have
+/// refused it as such, which is what happens at the cap itself.
+#[tokio::test]
+async fn an_oversized_recipient_quote_is_refused_unread() {
+    let r = key_bench(5, RecipientLie::None).await;
+    let verified = owner_verified(&r, [0x61; 32]).await;
+    let mut doc = recipient_of(&r, &RELEASE_NONCE).await;
+    let most = attest::MAX_COLLATERAL_BYTES.div_ceil(3) * 4;
+    let verify = |doc: &sdk_key::RecipientDoc| {
+        sdk_key::verify_recipient(&verified, doc, &RELEASE_NONCE, &r.policy(), now())
+    };
+    doc.quote_b64 = "!".repeat(most + 1);
+    let e = verify(&doc).expect_err("over the cap");
+    assert_eq!((e.step, e.code), ("recipient", 65), "{e}");
+    assert!(e.reason.contains("over the cap"), "{e}");
+    doc.quote_b64 = "!".repeat(most);
+    let e = verify(&doc).expect_err("not base64");
+    assert_eq!((e.step, e.code), ("recipient", 65), "{e}");
+    assert!(
+        e.reason.contains("base64") && !e.reason.contains("over the cap"),
+        "{e}"
+    );
+}
+
+// ── A fleet behind a gateway ─────────────────────────────────────────────────
+
+/// A gateway's 409 for `id`, exactly (docs/fleet-directory.md).
+fn td_draining(id: &str) -> (u16, String) {
+    (409, json!({ "error": "td_draining", "td": id }).to_string())
+}
+
+/// A gateway's 429, exactly.
+fn rate_limited(secs: u64) -> (u16, String) {
+    (
+        429,
+        json!({ "error": "rate_limited", "retry_after_s": secs }).to_string(),
+    )
+}
+
+/// A gateway's 503 `td_starting` for `id`, exactly.
+fn td_starting(id: &str, secs: u64) -> (u16, String) {
+    (
+        503,
+        json!({ "error": "td_starting", "td": id, "retry_after_s": secs }).to_string(),
+    )
+}
+
+/// What the gateway answers to a TD's chat in that TD's stead, in turn;
+/// `cycle`: the same answers again, without end; `carry`: after carrying
+/// the chat to the TD all the same, its answer dropped.
+struct StandIn {
+    answers: VecDeque<(u16, String)>,
+    cycle: bool,
+    carry: bool,
+}
+
+/// An untrusted gateway in front of simulated TDs. It serves their directory
+/// at `/directory` (where a gateway serves it is its own business, not the
+/// format's) and routes `/v2/fleet/td/<id>/<rest>` to the TD `<id>` as
+/// `/v2/<rest>`, the bytes as they are, unless the test makes it answer a
+/// TD's chat in that TD's stead, carried to the TD first or not. It logs
+/// what it received and what it carried, as `<id> <rest>`.
+struct FleetGateway {
+    /// Each TD's own address.
+    tds: HashMap<String, String>,
+    /// The directory's entries: `(id, state, load)`.
+    listed: Mutex<Vec<(String, &'static str, u64)>>,
+    stand_in: Mutex<HashMap<String, StandIn>>,
+    received: Mutex<Vec<String>>,
+    forwarded: Mutex<Vec<String>>,
+}
+
+async fn fleet_directory(State(g): State<Arc<FleetGateway>>) -> String {
+    let issued = now();
+    let tds: Vec<Value> = g
+        .listed
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|(id, state, load)| json!({ "id": id, "state": state, "load": load }))
+        .collect();
+    json!({
+        "schema": fleet::DIRECTORY_SCHEMA,
+        "model": MODEL,
+        "issued_at_unix": issued,
+        "expires_at_unix": issued + 300,
+        "tds": tds,
+    })
+    .to_string()
+}
+
+async fn fleet_route(
+    State(g): State<Arc<FleetGateway>>,
+    Path((id, rest)): Path<(String, String)>,
+    method: axum::http::Method,
+    uri: axum::http::Uri,
+    headers: axum::http::HeaderMap,
+    body: Bytes,
+) -> Response {
+    let asked = match uri.query() {
+        Some(q) => format!("{rest}?{q}"),
+        None => rest.clone(),
+    };
+    g.received.lock().unwrap().push(format!("{id} {asked}"));
+    let stood_in = if rest == "e2e/chat" {
+        g.stand_in.lock().unwrap().get_mut(&id).and_then(|s| {
+            let answer = s.answers.pop_front()?;
+            if s.cycle {
+                s.answers.push_back(answer.clone());
+            }
+            Some((answer, s.carry))
+        })
+    } else {
+        None
+    };
+    match stood_in {
+        Some(((status, answer), carry)) => {
+            if carry {
+                carry_to_td(&g, &id, &asked, method, &headers, body).await;
+            }
+            (StatusCode::from_u16(status).unwrap(), answer).into_response()
+        }
+        None => carry_to_td(&g, &id, &asked, method, &headers, body).await,
+    }
+}
+
+/// The request carried to the TD `id` as `/v2/<asked>`, and its answer;
+/// a 404 `td_unknown` for an id the gateway does not know.
+async fn carry_to_td(
+    g: &FleetGateway,
+    id: &str,
+    asked: &str,
+    method: axum::http::Method,
+    headers: &axum::http::HeaderMap,
+    body: Bytes,
+) -> Response {
+    let Some(td) = g.tds.get(id) else {
+        let unknown = json!({ "error": "td_unknown", "td": id }).to_string();
+        return (StatusCode::NOT_FOUND, unknown).into_response();
+    };
+    g.forwarded.lock().unwrap().push(format!("{id} {asked}"));
+    let mut carried = reqwest::Client::new()
+        .request(method, format!("{td}/v2/{asked}"))
+        .body(body.to_vec());
+    if let Some(kind) = headers.get("content-type") {
+        carried = carried.header("content-type", kind.clone());
+    }
+    let resp = carried.send().await.unwrap();
+    let status = StatusCode::from_u16(resp.status().as_u16()).unwrap();
+    (status, resp.bytes().await.unwrap()).into_response()
+}
+
+/// The fleet's bench: one platform, three TDs on their own ports, the
+/// gateway in front. td-x runs another firmware (another MRTD); td-a and
+/// td-b run the image. Listed in that order, ready, all of load 0.
+struct Fleet {
+    url: String,
+    gw: Arc<FleetGateway>,
+    intel: Arc<FakeIntel>,
+    x: Running,
+    a: Running,
+    b: Running,
+}
+
+async fn fleet() -> Fleet {
+    let intel = Arc::new(FakeIntel::new());
+    let x = serve_td(intel.clone(), 4, 11, Lie::OtherMrtd, &[], None).await;
+    let a = serve_td(intel.clone(), 5, 7, Lie::None, &[], None).await;
+    let b = serve_td(intel.clone(), 6, 13, Lie::None, &[], None).await;
+    let gw = Arc::new(FleetGateway {
+        tds: HashMap::from([
+            ("td-x".to_string(), x.url.clone()),
+            ("td-a".to_string(), a.url.clone()),
+            ("td-b".to_string(), b.url.clone()),
+        ]),
+        listed: Mutex::new(Vec::new()),
+        stand_in: Mutex::new(HashMap::new()),
+        received: Mutex::new(Vec::new()),
+        forwarded: Mutex::new(Vec::new()),
+    });
+    let app = Router::new()
+        .route("/directory", get(fleet_directory))
+        .route("/v2/fleet/td/{id}/{*rest}", any(fleet_route))
+        .with_state(gw.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    let f = Fleet {
+        url: format!("http://{addr}"),
+        gw,
+        intel,
+        x,
+        a,
+        b,
+    };
+    f.list(&[
+        ("td-x", "ready", 0),
+        ("td-a", "ready", 0),
+        ("td-b", "ready", 0),
+    ]);
+    f
+}
+
+impl Fleet {
+    /// The gateway lists these TDs from now on.
+    fn list(&self, entries: &[(&str, &'static str, u64)]) {
+        *self.gw.listed.lock().unwrap() = entries
+            .iter()
+            .map(|(id, state, load)| ((*id).to_string(), *state, *load))
+            .collect();
+    }
+
+    /// The gateway answers `id`'s chat with `answers`, in turn, from now on.
+    fn stand_in(&self, id: &str, answers: &[(u16, String)], cycle: bool) {
+        self.set_stand_in(id, answers, cycle, false);
+    }
+
+    /// The gateway carries every chat to `id`, then answers it with
+    /// `answers` in turn, without end, from now on: the TD ran it, and the
+    /// client hears it did not.
+    fn carry_then_stand_in(&self, id: &str, answers: &[(u16, String)]) {
+        self.set_stand_in(id, answers, true, true);
+    }
+
+    fn set_stand_in(&self, id: &str, answers: &[(u16, String)], cycle: bool, carry: bool) {
+        self.gw.stand_in.lock().unwrap().insert(
+            id.to_string(),
+            StandIn {
+                answers: answers.iter().cloned().collect(),
+                cycle,
+                carry,
+            },
+        );
+    }
+
+    /// The gateway's directory, as the client reads it at `now`.
+    async fn directory(&self, now: u64) -> Directory {
+        let bytes = reqwest::get(format!("{}/directory", self.url))
+            .await
+            .unwrap()
+            .bytes()
+            .await
+            .unwrap();
+        Directory::parse(&bytes, now).unwrap()
+    }
+
+    /// What the gateway carried to `id`, each `<rest>` in order.
+    fn forwarded(&self, id: &str) -> Vec<String> {
+        let prefix = format!("{id} ");
+        self.gw
+            .forwarded
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|r| r.strip_prefix(&prefix).map(str::to_string))
+            .collect()
+    }
+
+    fn received(&self) -> usize {
+        self.gw.received.lock().unwrap().len()
+    }
+}
+
+/// The client's side: x0ne-sdk's selector, verifier and client, over HTTP
+/// through the gateway. `steps` says what it did, in order.
+struct FleetClient {
+    url: String,
+    http: reqwest::Client,
+    /// The image's MRTD and RTMR1..3 pinned.
+    policy: Policy,
+    digest: String,
+    /// Each nonce and seal seed is the next byte, repeated: never one twice.
+    drawn: u8,
+    /// The nonces drawn for key documents, in hex, in order.
+    nonces: Vec<String>,
+    steps: Vec<String>,
+}
+
+impl FleetClient {
+    fn new(f: &Fleet) -> Self {
+        FleetClient {
+            url: f.url.clone(),
+            http: reqwest::Client::new(),
+            policy: pinned(&f.intel),
+            digest: f.a.digest.clone(),
+            drawn: 0x80,
+            nonces: Vec::new(),
+            steps: Vec::new(),
+        }
+    }
+
+    fn draw(&mut self) -> [u8; 32] {
+        self.drawn += 1;
+        [self.drawn; 32]
+    }
+
+    async fn get(&self, td: &str, rest: &str) -> (u16, Vec<u8>) {
+        let resp = self
+            .http
+            .get(format!("{}/v2/fleet/td/{td}/{rest}", self.url))
+            .send()
+            .await
+            .unwrap();
+        (resp.status().as_u16(), resp.bytes().await.unwrap().to_vec())
+    }
+
+    /// `Next::Verify(td)`: its key document under a nonce of the client's
+    /// own and the collateral, through the gateway, verified here. A non-2xx
+    /// goes to `classify`, then `answered`. Then the selector's next step.
+    async fn verify(&mut self, s: &mut Selector, td: &str, t: u64) -> Next {
+        let nonce = self.draw();
+        self.nonces.push(hex(&nonce));
+        let (status, doc) = self
+            .get(td, &format!("e2e/key?nonce={}", hex(&nonce)))
+            .await;
+        if !(200..300).contains(&status) {
+            self.steps.push(format!("{td}: {status} to its key"));
+            return s.answered(td, fleet::classify(td, status, &doc), t, 0);
+        }
+        let (status, col) = self.get(td, "e2e/collateral").await;
+        assert_eq!(status, 200, "{td}: the collateral");
+        let doc: KeyDocument = serde_json::from_slice(&doc).unwrap();
+        let col: Collateral = serde_json::from_slice(&col).unwrap();
+        match attest::verify_key(&doc, &col, &self.policy, &nonce, t) {
+            Ok(key) => {
+                self.steps.push(format!("verified {td}"));
+                s.verified(td, key, t).unwrap();
+            }
+            Err(e) => {
+                self.steps.push(format!("refused {td} at {}", e.step));
+                s.refused(td);
+            }
+        }
+        s.next(t, 0)
+    }
+
+    /// `Next::Use(td)`: the question sealed at `t` to the key verified for
+    /// `td`, sent through the gateway, its answer reported to the selector
+    /// at `answered_at` (later than `t` when the answer took that long).
+    /// Done: the answer opened and its receipt checked under that key, and
+    /// the text the receipt signs.
+    async fn send(
+        &mut self,
+        s: &mut Selector,
+        td: &str,
+        t: u64,
+        answered_at: u64,
+    ) -> (Next, Option<String>) {
+        let key = s.key(td, t).cloned().expect("a Use names a live key");
+        let seed = self.draw();
+        let (request, pending) = Client::new(key).seal_chat(&question(), &seed, t).unwrap();
+        self.steps.push(format!("sealed to {td}"));
+        let resp = self
+            .http
+            .post(format!("{}/v2/fleet/td/{td}/e2e/chat", self.url))
+            .header("content-type", ohttp::MEDIA_TYPE_REQUEST)
+            .body(request)
+            .send()
+            .await
+            .unwrap();
+        let status = resp.status().as_u16();
+        let body = resp.bytes().await.unwrap();
+        let next = s.answered(td, fleet::classify(td, status, &body), answered_at, 0);
+        if next != Next::Done {
+            self.steps.push(format!("{td}: {status}"));
+            return (next, None);
+        }
+        let (answer, checked) = pending
+            .open_verified(&body, &self.digest, answered_at)
+            .expect("the receipt checks under the key sealed to");
+        assert_eq!(answer.status, 200);
+        self.steps.push(format!("done on {td}"));
+        (next, Some(checked.expect("a 200 carries a receipt").text))
+    }
+
+    /// One request, driven by `s` from `t` to its end: the text the receipt
+    /// signs, or why it failed. A wait moves `t` on; nobody sleeps. A
+    /// request not over after 32 steps is a client kept busy without end.
+    async fn ask(&mut self, s: &mut Selector, t: u64) -> Result<String, String> {
+        let mut t = t;
+        let mut next = s.next(t, 0);
+        for _ in 0..32 {
+            next = match next {
+                Next::Verify(td) => self.verify(s, &td, t).await,
+                Next::Use(td) => match self.send(s, &td, t, t).await {
+                    (Next::Done, Some(text)) => return Ok(text),
+                    (next, _) => next,
+                },
+                Next::Wait { td, secs } => {
+                    self.steps.push(format!("wait {secs} s on {td}"));
+                    t += secs;
+                    s.next(t, 0)
+                }
+                Next::Done => panic!("a Done outside an answer: {:?}", self.steps),
+                Next::Report(td) => panic!("{td}: a send not reported: {:?}", self.steps),
+                Next::Fail(why) => {
+                    self.steps.push("fail".into());
+                    return Err(why);
+                }
+            };
+        }
+        panic!("32 steps and the request is not over: {:?}", self.steps);
+    }
+}
+
+/// SECURITY (the fleet): two TDs of the image and one of another firmware,
+/// behind an untrusted gateway that serves their directory and routes by TD
+/// id. The client verifies each TD under a nonce of its own before it seals
+/// to it, never seals to the refused one, follows a 409 to the other TD
+/// once, and fails without sending anything once both drain.
+#[tokio::test]
+async fn a_fleet_of_two_tds() {
+    let f = fleet().await;
+    let t = now();
+    let mut s = Selector::new(f.directory(t).await, MODEL).unwrap();
+    let mut c = FleetClient::new(&f);
+
+    // Equal loads: the draw lands on td-x, listed first. Verified under the
+    // client's nonce and refused; then td-a, verified, sealed to, answering.
+    let text = c.ask(&mut s, t).await.expect("td-a answers");
+    assert!(text.contains("Lyon-Perrache"), "{text}");
+    assert_eq!(
+        c.steps,
+        [
+            "refused td-x at measurement",
+            "verified td-a",
+            "sealed to td-a",
+            "done on td-a"
+        ]
+    );
+    assert_eq!(
+        f.forwarded("td-a")[0],
+        format!("e2e/key?nonce={}", c.nonces[1])
+    );
+
+    // The refused TD never received a sealed request: the gateway carried it
+    // the key fetch, under the client's nonce, and the collateral.
+    assert_eq!(
+        f.forwarded("td-x"),
+        [
+            format!("e2e/key?nonce={}", c.nonces[0]),
+            "e2e/collateral".into()
+        ]
+    );
+    assert!(f.x.bench.carried.lock().unwrap().is_empty());
+
+    // td-a drains: the gateway answers its chat with a 409. The client takes
+    // the request to td-b, verified first, once, and td-b answers.
+    f.stand_in("td-a", &[td_draining("td-a")], true);
+    c.steps.clear();
+    let text = c.ask(&mut s, t).await.expect("td-b answers");
+    assert!(text.contains("Lyon-Perrache"), "{text}");
+    assert_eq!(
+        c.steps,
+        [
+            "sealed to td-a",
+            "td-a: 409",
+            "verified td-b",
+            "sealed to td-b",
+            "done on td-b"
+        ]
+    );
+    let chats = |id: &str| f.forwarded(id).iter().filter(|r| *r == "e2e/chat").count();
+    assert_eq!((chats("td-x"), chats("td-a"), chats("td-b")), (0, 1, 1));
+    // The first request and its answer on td-a, the second and its answer on td-b.
+    assert_eq!(f.a.bench.carried.lock().unwrap().len(), 2);
+    assert_eq!(f.b.bench.carried.lock().unwrap().len(), 2);
+
+    // Both drain, and the directory says so: the request fails before
+    // anything is sent. td-x, listed ready, stays refused.
+    f.stand_in("td-b", &[td_draining("td-b")], true);
+    f.list(&[
+        ("td-x", "ready", 0),
+        ("td-a", "draining", 0),
+        ("td-b", "draining", 0),
+    ]);
+    s.refresh(f.directory(t).await).unwrap();
+    let received = f.received();
+    c.steps.clear();
+    let why = c.ask(&mut s, t).await.expect_err("no TD left");
+    assert!(why.contains("no verified TD"), "{why}");
+    assert_eq!(c.steps, ["fail"]);
+    assert_eq!(f.received(), received, "nothing was sent");
+}
+
+/// SECURITY (the fleet, a paid request runs once): what a hostile gateway
+/// meets, end to end. A request sealed to a TD stays on it: the gateway that
+/// drops that TD from the directory while the client waits does not move
+/// it, and its answer counts though it comes back past the session's guard,
+/// so the client never sends it again. A gateway that asks for waits without
+/// end gets a Fail at the request's second send, one that asks for a wait
+/// longer than the request may last gets it at once, and the TD never
+/// receives the request (a gateway that carries it all the same:
+/// `a_gateway_that_carries_every_send_has_it_run_twice_at_most`).
+#[tokio::test]
+async fn a_fleet_request_runs_once_and_waits_a_bounded_time() {
+    let f = fleet().await;
+    let t = now();
+    f.list(&[("td-a", "ready", 0), ("td-b", "ready", 0)]);
+    let mut s = Selector::new(f.directory(t).await, MODEL).unwrap();
+    let mut c = FleetClient::new(&f);
+
+    // td-a: a 429 once, then out of the directory while the client waits.
+    f.stand_in("td-a", &[rate_limited(1)], false);
+    assert_eq!(s.next(t, 0), Next::Verify("td-a".into()));
+    assert_eq!(c.verify(&mut s, "td-a", t).await, Next::Use("td-a".into()));
+    let (next, _) = c.send(&mut s, "td-a", t, t).await;
+    assert_eq!(
+        next,
+        Next::Wait {
+            td: "td-a".into(),
+            secs: 1
+        }
+    );
+    f.list(&[("td-b", "ready", 0)]);
+    s.refresh(f.directory(t + 1).await).unwrap();
+    // Still td-a. Its key went with the listing: verified again.
+    assert_eq!(s.next(t + 1, 0), Next::Verify("td-a".into()));
+    assert_eq!(
+        c.verify(&mut s, "td-a", t + 1).await,
+        Next::Use("td-a".into())
+    );
+    // The answer comes back at the session's end, past its guard: done.
+    let late = s
+        .key("td-a", t + 1)
+        .map(|k| k.session_config.expires_at_unix)
+        .unwrap();
+    let (next, text) = c.send(&mut s, "td-a", t + 1, late).await;
+    assert_eq!(next, Next::Done);
+    assert!(text.unwrap().contains("Lyon-Perrache"));
+    assert_eq!(
+        c.steps,
+        [
+            "verified td-a",
+            "sealed to td-a",
+            "td-a: 429",
+            "verified td-a",
+            "sealed to td-a",
+            "done on td-a"
+        ]
+    );
+    assert_eq!(
+        f.a.bench.carried.lock().unwrap().len(),
+        2,
+        "td-a ran it once"
+    );
+    assert!(f.b.bench.carried.lock().unwrap().is_empty());
+
+    // td-b asks to wait, 429 and td_starting in turn, without end: the
+    // request goes out twice, then fails, and td-b never received it.
+    f.stand_in("td-b", &[rate_limited(1), td_starting("td-b", 1)], true);
+    c.steps.clear();
+    let why = c.ask(&mut s, t + 1).await.expect_err("waits without end");
+    assert!(why.contains("at most twice"), "{why}");
+    assert_eq!(
+        c.steps,
+        [
+            "verified td-b",
+            "sealed to td-b",
+            "td-b: 429",
+            "wait 1 s on td-b",
+            "sealed to td-b",
+            "td-b: 503",
+            "fail"
+        ]
+    );
+    assert!(f.b.bench.carried.lock().unwrap().is_empty());
+
+    // A wait longer than the request may last: a Fail at once, no wait.
+    f.stand_in("td-b", &[rate_limited(3600)], true);
+    c.steps.clear();
+    let why = c.ask(&mut s, t + 1).await.expect_err("past the deadline");
+    assert!(why.contains("deadline"), "{why}");
+    assert_eq!(c.steps, ["sealed to td-b", "td-b: 429", "fail"]);
+    assert!(f.b.bench.carried.lock().unwrap().is_empty());
+}
+
+/// SECURITY (the fleet, a request runs twice at most): a gateway that
+/// carries every sealed request to its TD and still answers 429 and
+/// `td_starting` in the TD's stead has the client send it twice, never
+/// more. The TD runs it twice at most, each time sealed anew to the key the
+/// client verified, and the client gets a Fail.
+#[tokio::test]
+async fn a_gateway_that_carries_every_send_has_it_run_twice_at_most() {
+    let f = fleet().await;
+    let t = now();
+    f.list(&[("td-a", "ready", 0)]);
+    let mut s = Selector::new(f.directory(t).await, MODEL).unwrap();
+    let mut c = FleetClient::new(&f);
+    f.carry_then_stand_in("td-a", &[rate_limited(1), td_starting("td-a", 1)]);
+    let why = c.ask(&mut s, t).await.expect_err("an answer never comes");
+    let chats = f
+        .forwarded("td-a")
+        .iter()
+        .filter(|r| *r == "e2e/chat")
+        .count();
+    assert_eq!(chats, 2, "{:?}", c.steps);
+    // The TD ran both: each request and its answer.
+    assert_eq!(f.a.bench.carried.lock().unwrap().len(), 4);
+    assert!(why.contains("at most twice"), "{why}");
+    assert_eq!(
+        c.steps,
+        [
+            "verified td-a",
+            "sealed to td-a",
+            "td-a: 429",
+            "wait 1 s on td-a",
+            "sealed to td-a",
+            "td-a: 503",
+            "fail"
+        ]
+    );
 }

@@ -271,6 +271,15 @@ pub fn hex(bytes: &[u8]) -> String {
 mod tests {
     use super::*;
 
+    /// A nonce drawn for this call, as a verifier draws one for each session.
+    /// No test depends on its value: each asserts on what `parse` and `verify`
+    /// do with a quote that echoes it, or does not.
+    fn fresh_nonce() -> [u8; 64] {
+        use std::hash::{BuildHasher, RandomState};
+        let state = RandomState::new();
+        std::array::from_fn(|i| state.hash_one(i).to_le_bytes()[0])
+    }
+
     /// TD Quote v4 offsets (Intel SGX/TDX Quote format): 48-byte header,
     /// then 584-byte TD report body; within the body, mr_td at [136..184],
     /// MROWNERCONFIG at [280..328], rtmr0..3 at [328..520], report_data at
@@ -296,7 +305,7 @@ mod tests {
     /// does not implement.
     #[test]
     fn a_v5_quote_is_refused_not_read_with_v4_offsets() {
-        let mut q = synthetic_quote(&[7u8; 64]);
+        let mut q = synthetic_quote(&fresh_nonce());
         q[0] = 5;
         assert!(matches!(
             parse(&q),
@@ -310,7 +319,7 @@ mod tests {
     #[test]
     fn an_attestation_key_type_other_than_ecdsa_p256_is_refused() {
         for other in [0u16, 1, 3, 0x0200, 0x0102, u16::MAX] {
-            let mut q = synthetic_quote(&[7u8; 64]);
+            let mut q = synthetic_quote(&fresh_nonce());
             q[2..4].copy_from_slice(&other.to_le_bytes());
             let e = parse(&q).expect_err("another key type parses");
             assert_eq!(
@@ -324,7 +333,7 @@ mod tests {
     #[test]
     fn a_qe_vendor_other_than_intel_is_refused() {
         for at in 12..28 {
-            let mut q = synthetic_quote(&[7u8; 64]);
+            let mut q = synthetic_quote(&fresh_nonce());
             q[at] ^= 1;
             let e = parse(&q).expect_err("another QE vendor parses");
             assert!(
@@ -336,7 +345,7 @@ mod tests {
 
     #[test]
     fn a_wellformed_quote_yields_its_claims() {
-        let nonce = [7u8; 64];
+        let nonce = fresh_nonce();
         let claims = parse(&synthetic_quote(&nonce)).unwrap();
         assert_eq!(claims.tee_type, 0x81);
         assert_eq!(claims.mr_td, [0xAB; 48]);
@@ -352,7 +361,7 @@ mod tests {
             parse(&[0u8; 100]),
             Err(QuoteRejected::TooShort { .. })
         ));
-        let mut q = synthetic_quote(&[0u8; 64]);
+        let mut q = synthetic_quote(&fresh_nonce());
         q[4..8].copy_from_slice(&0u32.to_le_bytes()); // SGX, not TDX
         assert!(matches!(parse(&q), Err(QuoteRejected::NotTdx { .. })));
     }
@@ -362,8 +371,10 @@ mod tests {
     /// would mean a replayed proof is accepted.
     #[test]
     fn a_stale_nonce_is_rejected_however_wellformed_the_quote() {
-        let quote = synthetic_quote(&[1u8; 64]);
-        let (claims, verdict) = verify(&quote, &[2u8; 64]);
+        let asked = fresh_nonce();
+        let stale = asked.map(|b| !b);
+        let quote = synthetic_quote(&stale);
+        let (claims, verdict) = verify(&quote, &asked);
         assert!(!verdict.is_verified());
         assert!(
             claims.is_some(),
@@ -375,7 +386,7 @@ mod tests {
     /// read the TD's memory. A fresh, well-formed quote from one is refused.
     #[test]
     fn a_debug_td_is_refused_however_fresh_the_quote() {
-        let nonce = [9u8; 64];
+        let nonce = fresh_nonce();
         let mut q = synthetic_quote(&nonce);
         q[48 + 120] |= 1;
         let (_, verdict) = verify(&q, &nonce);
@@ -400,7 +411,7 @@ mod tests {
     /// profiled by the host. Each of the 16 bits alone refuses, by name.
     #[test]
     fn every_debug_or_profiling_bit_refuses() {
-        let nonce = [9u8; 64];
+        let nonce = fresh_nonce();
         for bit in 0..16 {
             let name = match bit {
                 0 => "DEBUG".to_string(),
@@ -421,7 +432,7 @@ mod tests {
     /// cannot judge. Each refuses.
     #[test]
     fn a_migratable_td_and_the_reserved_negative_bits_refuse() {
-        let nonce = [9u8; 64];
+        let nonce = fresh_nonce();
         for (bit, name) in [
             (29, "MIGRATABLE"),
             (23, "bit 23"),
@@ -443,7 +454,7 @@ mod tests {
     /// TPA and PERFMON verify. The policy refuses no more than it says.
     #[test]
     fn the_attributes_of_real_tds_and_the_positive_bits_verify() {
-        let nonce = [9u8; 64];
+        let nonce = fresh_nonce();
         let bits = [16, 17, 18, 19, 20, 21, 22, 27, 30, 31, 62, 63];
         let mut cases = vec![0, 1 << 28, (1 << 28) | (1 << 63)];
         cases.extend(bits.iter().map(|b| (1 << 28) | (1u64 << b)));
@@ -455,7 +466,7 @@ mod tests {
 
     #[test]
     fn a_fresh_nonce_verifies_structurally() {
-        let nonce = [9u8; 64];
+        let nonce = fresh_nonce();
         let (claims, verdict) = verify(&synthetic_quote(&nonce), &nonce);
         assert!(verdict.is_verified());
         assert_eq!(claims.unwrap().report_data, nonce);

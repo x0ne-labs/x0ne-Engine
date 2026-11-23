@@ -356,6 +356,10 @@ async fn chat_whole(
 ) -> Result<Json<ChatResponse>, (StatusCode, String)> {
     let max_tokens = params.max_tokens;
     let mut decoding = Decoding::of(&params);
+    decoding
+        .claims
+        .reference_hex
+        .clone_from(&req.x0ne.reference);
     decoding.conversation.clone_from(&conversation);
     // Generation is seconds of synchronous CPU work; run it off the reactor
     // so /attestation and the accept loop keep answering while a completion
@@ -557,6 +561,10 @@ async fn chat_stream(
     turn.hold(slot.take());
     let max_tokens = params.max_tokens;
     let mut decoding = Decoding::of(&params);
+    decoding
+        .claims
+        .reference_hex
+        .clone_from(&req.x0ne.reference);
     decoding.conversation.clone_from(&conversation);
     // Its own draw: the receipt's salt is the caller's alone, drawn at the end.
     let shape = crate::stream::Shape {
@@ -662,6 +670,10 @@ pub fn sealed_stream_start(
         turn.hold(slot.take());
         let max_tokens = params.max_tokens;
         let mut decoding = Decoding::of(&params);
+        decoding
+            .claims
+            .reference_hex
+            .clone_from(&req.x0ne.reference);
         decoding.conversation.clone_from(&conversation);
         let generation = {
             let state = state.clone();
@@ -1694,8 +1706,8 @@ pub(crate) mod tests {
 
     /// The `x0ne` block of the largest real answer, in bytes: the H100 one
     /// of 2026-10-17 (7322 bytes, GPU, before receipts carried a TCB view or
-    /// the decoding's claims), grown by what those two and a turn of a
-    /// conversation add, measured here: a strict view of the host of
+    /// the decoding's claims), grown by what those two, a turn of a
+    /// conversation and the caller's reference add, measured here: a strict view of the host of
     /// 2026-10-28 kept past a failed re-read, its three advisories named,
     /// the widest sampling and schema digest, the context block at its
     /// widest and the next turn's handle.
@@ -1771,6 +1783,7 @@ pub(crate) mod tests {
                 reused_prefix_commitment_hex: "f".repeat(64),
                 conversation_commitment_hex: "f".repeat(64),
             }),
+            reference_hex: Some("f".repeat(64)),
         };
         let issued = crate::context::Issued {
             handle: crate::context::Handle::from_bytes([0xff; 32]),
@@ -2755,6 +2768,17 @@ pub(crate) mod tests {
         .unwrap();
         assert_eq!(r.status(), 400);
         assert!(r.text().await.unwrap().contains("name"));
+        for bad in [
+            serde_json::json!("3C".repeat(32)),
+            serde_json::json!("3c"),
+            serde_json::json!(7),
+        ] {
+            let r = send(serde_json::json!({"messages": hi.clone(), "x0ne": {"reference": bad}}))
+                .await
+                .unwrap();
+            assert_eq!(r.status(), 400);
+            assert!(r.text().await.unwrap().contains("x0ne.reference"));
+        }
         let r = send(serde_json::json!({"messages": hi, "x0ne": {"adapterr": "a"}}))
             .await
             .unwrap();

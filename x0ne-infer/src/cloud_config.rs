@@ -9,8 +9,9 @@
 use sha2::{Digest, Sha256};
 use std::path::Path;
 
-// Moved to hex.rs (2026-10-24): x0ne-sdk compiles that file, not this one.
-pub use crate::hex::{hex_array, hex_bytes};
+// Moved to hex.rs (2026-10-24; `unhex` 2026-11-20): x0ne-sdk compiles that
+// file, not this one.
+pub use crate::hex::{hex_array, hex_bytes, unhex};
 
 // The types moved to cloud_config_types.rs (2026-10-30): x0ne-sdk compiles that file.
 pub use crate::cloud_config_types::{
@@ -174,27 +175,6 @@ pub fn hex(bytes: &[u8]) -> String {
 /// 64 lowercase hex characters, or a refusal naming what was wrong.
 pub fn unhex32(s: &str) -> Result<[u8; 32], String> {
     unhex::<32>(s)
-}
-
-pub fn unhex<const N: usize>(s: &str) -> Result<[u8; N], String> {
-    if s.len() != N * 2 {
-        return Err(format!(
-            "expected {} hex characters, got {}",
-            N * 2,
-            s.len()
-        ));
-    }
-    if !s
-        .bytes()
-        .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
-    {
-        return Err("not lowercase hex".into());
-    }
-    let mut out = [0u8; N];
-    for (i, b) in out.iter_mut().enumerate() {
-        *b = u8::from_str_radix(&s[i * 2..i * 2 + 2], 16).map_err(|e| e.to_string())?;
-    }
-    Ok(out)
 }
 
 #[cfg(test)]

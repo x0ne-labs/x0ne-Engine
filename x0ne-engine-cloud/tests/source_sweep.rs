@@ -136,7 +136,7 @@ fn no_other_module_reads_an_endpoint_from_the_environment() {
 /// number on both sides.
 #[test]
 fn the_key_policy_code_up_keeps_is_the_relays() {
-    let path = manifest_dir().join("../x0ne-infer/src/model_key.rs");
+    let path = manifest_dir().join("../x0ne-infer/src/model_key_wire.rs");
     let relay =
         std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
     let line = format!(
