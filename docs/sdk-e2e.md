@@ -243,8 +243,13 @@ caller                                 carrier(s)                          TD
   relay, each said in `LIMITATIONS`: the signature time and the checkpoint's
   age are judged on the caller's clock; no newer checkpoint is fetched, and
   the log's history is held to the caller's memory of it, not to a state
-  directory (next bullet). A build made before the signing
-  ceremony pins no key and no log: it refuses every reference, with 99. A
+  directory (next bullet). A release build of this tree without
+  `test-anchor` that checks the reference's signature, made before the
+  signing ceremony, pins no key and no log, and refuses every reference:
+  past a size cap with that cap's code first (the reference's 89, its
+  signature's 99, its log proof's 100), else with 99; a release relay of
+  this tree that checks the reference's signature, built before the signing
+  ceremony, reads no reference and refuses every one with 99. A
   `test-anchor` build pins the TEST key and log instead
   (`reference_keys: "test"` in the ABI; `"production"` and anything else are
   refused, tested). Whoever supplies the reference still chooses which image
@@ -976,8 +981,9 @@ relay's path: the relay reads its text, as `docs/cloud.md` says.
   verified, returned to keep and handed back: same size, same root; a
   smaller one refused; a larger one only with a consistency proof the
   caller supplies); no checkpoint is fetched, so a fork is seen only once
-  this caller met both heads, and a memory lost starts over; a build made
-  before the signing ceremony admits none;
+  this caller met both heads, and a memory lost starts over; a release build
+  of this tree without `test-anchor` that checks the reference's signature,
+  made before the signing ceremony, admits none;
 - the TCB policy is the relay's: `transparent` by default, accepted on
   Intel's standard collateral, `early` named in the disclosure and not
   judged; `strict` accepts on `early` alone and holds every receipt to it;
@@ -1133,7 +1139,7 @@ and its own target directory, builds the wasm32 SDK with `test-anchor`, runs
    only by a caller who met both heads.
    Until x0ne's archive key and log are pinned (the signing ceremony) and an
    image reference is published under them, a release build of the SDK
-   admits no reference: the path runs only under the TEST keys.
+   without `test-anchor` admits no reference: the path runs only under the TEST keys.
 8. A third-party relay and anonymous tokens; a log of TD keys.
 9. A hybrid post-quantum KEM, not implemented: the SDK seals with
    DHKEM(X25519, HKDF-SHA256) alone until HPKE's identifiers for one are stable.

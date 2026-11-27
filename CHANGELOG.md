@@ -7,6 +7,229 @@ the first non-beta tag will freeze the receipt protocol below.
 
 ### Security
 
+- A witness named as the log is refused (2026-11-26): a cosignature/v1 key
+  that carries the log's origin as its name, with a key of its own, was
+  taken as a witness by `transparency::pinned_shape` (a build's pin,
+  `x0ne-engine-tlog check-log-pin`), by `scripts/pin-transparency-log.sh`
+  and by `x0ne-engine-tlog cosign` and `add-cosignatures`. The tool tells
+  the log's signature from a cosignature by the name, so a checkpoint
+  cosigned by that witness met its quorum and `prove` still answered "no
+  cosignature yet": no proof could be published. No forged proof passed.
+  All of them now refuse the key and say a witness is named by its own
+  key; `prove` and `witness-request` refuse a checkpoint that already
+  holds a cosignature under the log's name, and say so.
+- `scripts/pin-archive-key.sh` and `scripts/pin-transparency-log.sh` write
+  only in directories of the user running them (2026-11-25): the top of the
+  tree and each directory below it down to a file written must belong to
+  that user and be writable by neither group nor others, or the script
+  refuses and writes nothing. The directories above it
+  count too, from `/` down: each must belong to root or to that user and be
+  writable by neither group nor others, unless it is sticky and the next
+  one on the way belongs to that user or to root (a tree under `/tmp`);
+  another account that could rename one of them could put a second clone in
+  the place of the first after its files were compared. One refusal, at
+  the start of the run, names every directory of that user left writable by
+  group or others (above the tree, the tree, its `.git`, those down to each
+  file written) with the one `chmod` command that closes them, and
+  `docs/cloud.md` says how to make a tree that passes ("The tree of a
+  pin"). The tree is taken by its physical path. The run holds the
+  top of the tree open and looks that the path still leads to it before it
+  compares the tree with `HEAD`, before it checks the paths it will write,
+  before each temporary and before each rename, and at no other step; a
+  path that is a link, or
+  holds a control character, is refused. The scripts open files by their
+  path, and the check of a path was followed by a write another account
+  could redirect in a directory it could write to; the same user still can.
+  One pin runs at a time on a tree: a run holds a lock on `pin.lock` in the
+  tree's git directory from its first check to its last rename, and a
+  second run is refused (that directory is the tree's own `.git`, held to
+  the same rule, owner and mode, before the lock is opened; a linked
+  worktree or a separate git directory is refused, since nothing looks at
+  the directories above a git directory elsewhere). No pin without the
+  lock: a tree git
+  does not answer for, or whose path holds a newline, is refused, where the
+  lock used to be skipped without a word; two runs used to pass the same
+  checks and write over each other. A write or a rename that fails stops
+  the run, which removes the temporaries it made and names them (one in a
+  tree moved away meanwhile, through the directory the run holds open); one
+  whose name holds another file by then is named and left. One used to stay as
+  `<file>.pin-tmp` and refuse the next run. A file written is 0644 when it
+  is new, and loses the write bits of group and others when it replaces
+  one, whatever the umask: under a umask of 002 the pinned keyring was 0664
+  until it was committed.
+- `scripts/pin-archive-key.sh` and `scripts/pin-transparency-log.sh` read
+  each file once and write in two phases (2026-11-28). A text they rewrite
+  was read again after its comparison with `HEAD`: a file its group could
+  write to could change in between, and the change was kept. The bytes
+  compared are now the bytes rewritten, and a file they read that belongs
+  to another user, or that group or others can write to, is refused and
+  named with the `chmod` command that closes it. The files were renamed one
+  by one as they were written: a write that failed midway left a tree half
+  pinned, which the next run refused. Every temporary is now written and
+  flushed first, then each is renamed: a failure or a signal before the
+  first rename leaves the tree as it was, a signal while the files are
+  renamed waits for the last rename, and a failure after the first rename
+  names the files replaced and the commands, for one shell, that restore
+  them. The claim register reads a value of the ceremony where a text
+  writes it byte for byte: a tiles location or a key written in another
+  case was read as the pinned one.
+- A pinned log's tile location is one a client can ask (2026-11-25):
+  `transparency::https_location` reads it, without the network, for
+  `transparency::pinned`, for the tile client and for `x0ne-engine-tlog
+  check-log-pin`. In the relay and in that tool it parses the location with
+  the parser the client's requests go through, then applies x0ne's rules:
+  `https://`, a host the parser reads as it is written (one ending in a
+  number is an IPv4 address of four decimal parts), a port from 1 to 65535
+  when one is given, no credentials, query or fragment. The SDK carries
+  neither that client nor that parser and applies the rules on the text
+  alone. `scripts/pin-transparency-log.sh` reads the location with a
+  pattern of its own, a first filter (it lets `https://256.0.0.1/`
+  through); `check-log-pin`, which it runs before it writes anything,
+  decides. Before, `https://host:99999/` was pinned: the build accepted it
+  and no request to it could be made.
+- A build refuses a transparency log whose origin or a witness of which
+  says REHEARSAL, in any case (2026-11-26, `transparency::pinned`), as it
+  refuses a REHEARSAL archive key. Only `scripts/pin-transparency-log.sh`
+  kept a rehearsal log out of a tree; with `ALLOW_REHEARSAL_LOG=1` it still
+  pins one in a throwaway clone, where `x0ne-engine-tlog check-log-pin` and
+  the test the script writes still pass (`transparency::pinned_shape`), and
+  a build of that tree trusts no image. The script says so and no longer
+  sends a rehearsal on to `make ci`. For a log that is not a rehearsal's,
+  the test the script writes asserts `transparency::pinned`, the reader a
+  build uses.
+- A build refuses an archive key whose user ID says REHEARSAL, in any case,
+  as it refuses TEST (2026-11-25, `archive_key::pinned`). Only
+  `scripts/pin-archive-key.sh` kept a rehearsal key out of a tree; with
+  `ALLOW_REHEARSAL_KEY=1` it still pins one in a throwaway clone, and the
+  script's own check and the test it writes still pass there
+  (`archive_key::pinned_at`), but a build of that tree trusts no image
+  signed by that key.
+- `x0ne-engine-tlog keygen` writes a secret key through no symbolic link
+  (2026-11-25): the directory of `<secret-file>` is opened one name at a
+  time, none through a link, and the key is created in it; a link anywhere
+  in the path is refused (exit 1) and named, with nothing written. Before,
+  only the file's own name was protected: a directory of the path that was
+  a link, on a medium used before, took the unencrypted key wherever the
+  link led.
+- `scripts/pin-transparency-log.sh` runs the Engine's reader on the pin
+  file before anything is written (2026-11-25): the new `x0ne-engine-tlog
+  check-log-pin <log.pin>` (`transparency::pinned_shape`), which refuses
+  what a build that pins the file would refuse, a key that is not a point
+  of the curve included, less one refusal: a build also refuses a
+  REHEARSAL name. Before, the script checked a key's encoding, type and key
+  ID only, and wrote a pin whose build then refused every reference. The
+  script takes only the one verdict line that names the SHA-256 of the
+  bytes it read, the origin, the number of witnesses, the quorum and the
+  age it read from them, and the commit the binary was built from, which
+  must be the tree's `HEAD`, a git tree whose tracked files are those of
+  `HEAD`: the same binary and the same comparison as
+  `scripts/pin-archive-key.sh` (`scripts/pin-tree.pl`). So the tree that
+  pins the archive key is committed, and `x0ne-engine-tlog` built from that
+  commit, before the log is pinned.
+- A transparency log pin whose quorum leaves a checkpoint no room for the
+  log's own signature is refused (2026-11-25): a checkpoint carries at most
+  32 signature lines (`tlog::MAX_SIGNATURES`), so `transparency::pinned`
+  (a release build's pin, `x0ne-engine-tlog verify`) and
+  `scripts/pin-transparency-log.sh` take a quorum of 31 at most. Before, a
+  quorum of 32 of 32 witnesses could be pinned, and no checkpoint meeting
+  it would parse.
+- `x0ne-engine-tlog append` appends with the key that signed the log's
+  checkpoint and no other (2026-11-25): before anything is written, the
+  checkpoint on disk must verify under the secret key given, or the append
+  is refused (exit 1) and the log is left as it was. Before, only the key's
+  name was compared with the log's origin, so a second key made under the
+  same origin appended and signed a checkpoint that the witnesses and the
+  relays pinning the first key refuse.
+- `scripts/pin-archive-key.sh` refuses, before anything is written, a
+  keyring that is not the shape the signing ceremony makes (2026-11-25):
+  one Ed25519 subkey with one binding signature by the primary for signing
+  (key flags), a back-signature by the subkey, the subkey and its binding
+  alive through `PIN_DATE`, the primary too by its newest self-signature on
+  a user ID, and no revocation. Pin the export made at generation: a
+  keyring exported after a change of expiry (a second binding), a rotation
+  or a revocation is refused. The script checks packets, issuers, flags,
+  dates and the 16-bit digest prefix of each self-signature, binding and
+  back-signature. Then, still before anything is written, it runs the
+  Engine's check of a key to pin on a private copy of the bytes it read,
+  the ones it writes (a keyring file replaced meanwhile changes neither;
+  the copy is made once the script's own refusals are passed, so a keyring
+  it refuses, a secret one first, reaches no file), the new
+  `x0ne-engine-tlog check-archive-key <keyring> <fingerprint> <YYYY-MM-DD>`
+  (`archive_key::pinned_at`), stricter than the reader of a release relay:
+  every signature packet of the keyring verified and none made by another
+  key (`openpgp::Cert::parse_strict`: a certification of the user ID by
+  another key, or one that does not verify, is refused there, where the
+  run-time reader skips it), the back-signature embedded in the signing
+  subkey's binding verified (an embedded signature anywhere else is not
+  read), and the key valid at the end of `PIN_DATE` as the relay judges a
+  signature made then, its primary neither revoked nor expired, a
+  direct-key signature included, and a signing subkey live. Any failure is
+  a refusal (exit 1). The script runs `target/release/x0ne-engine-tlog` of
+  the tree it pins, or, when the tree has none, the build
+  `X0NE_ENGINE_TLOG` names, never one found on the `PATH` (a name without a
+  directory is a file of the current directory); it takes only the one
+  verdict line that names the fingerprint and `PIN_DATE` given (a program
+  that exits 0 and says nothing, or clears another key, is refused), the
+  live signing subkey, which must be the subkey the script read in the
+  keyring (an echo of the script's arguments does not know it), and the
+  commit the binary was built from, which must be the tree's `HEAD`. That
+  commit is the `X0NE_GIT_SHA` of the build, set by whoever builds it: the
+  script compares the name, it does not rebuild. A build that names no
+  commit, a directory that is not the top of a git tree, and a tree whose
+  tracked files are not those of `HEAD` are refused. The script makes that
+  comparison itself (`scripts/pin-tree.pl`), not `git status`: the index
+  must hold the entries of `HEAD`'s tree and no other, and each file of
+  that tree must be on disk with the same bytes, executable bit or link
+  target, read and hashed by the script. Git only names `HEAD`, its tree
+  and the index (2.32 or later), with every inherited `GIT_*` variable
+  dropped, the system's and the user's configuration unread and the index
+  not rewritten. A repository that holds a replace ref is refused (git is
+  told to leave them, but before git 2.43 the repository's configuration
+  turns them back on), and so are a tree that belongs to another user (the
+  user's `safe.directory` is not read) and a link in place of a directory
+  of the tree; the files the script writes are reached through no symbolic
+  link either, each through a new temporary beside it (`<file>.pin-tmp`,
+  created, never followed; one that exists is refused, with nothing
+  written). No filter, attribute, file-mode setting or mark on an index
+  entry (assume-unchanged, skip-worktree) takes part. Files git does not
+  track or ignores are not compared, and the repository's own configuration
+  and objects are git's to read. The test the script writes runs the same
+  check (`archive_key::pinned_at`, at the end of `PIN_DATE`), so `make ci`
+  on the pinned tree repeats it. `archive_key::pinned`, which a release
+  build reads the keyring through, now refuses a keyring without a signing
+  subkey (bound for signing, signed back, not revoked, as `openpgp::Cert`
+  verifies them). Before, a keyring stripped of its subkey and binding, the
+  primary, its user ID and self-signature kept, passed the script: same
+  fingerprint, no TEST; and a keyring whose signatures did not verify, or
+  whose primary a direct-key signature expired before `PIN_DATE`, was
+  written and refused only later, by `make ci` or by the relay.
+- `x0ne-engine-tlog` writes a log only from its current state
+  (2026-11-25): `append` and `add-cosignatures` hold an exclusive lock on
+  `<log-dir>/.lock`, a file they create in the log directory and keep, and
+  compare the checkpoint on disk with the one they read; a write made from
+  an older copy of the log is refused (exit 1) with nothing written. Before,
+  an `add-cosignatures` still reading its standard input while an `append`
+  grew the log wrote back the older checkpoint, taking the log back, and two
+  appends from the same size sent at once could both write, leaving tiles
+  and a checkpoint of different histories. A lock file that is not a
+  regular file of the user running the tool is refused. The lock file is
+  not part of the published log: serve or copy the directory without it.
+- `x0ne-engine-tlog cosign` cosigns one history of a log (2026-11-25): it
+  reads its state file, checks the request against it and replaces it
+  under an exclusive lock on `<state file>.lock`, a file it creates next to
+  the state and keeps. Of two requests from the same size that grow the log
+  differently, sent at once, one is cosigned and the other refused with
+  409. Before, both were checked against the old state, and the state kept
+  could be the checkpoint of the request not cosigned. The state file is
+  named through its directory's real path; one that is a symbolic link is
+  refused, as is a lock file that is not a regular file of the user running
+  the tool, so one state has one lock. The new state is synced to disk,
+  file and directory, and a directory made for it in its parent, before the
+  cosignature is printed; the log's tiles and checkpoint are synced the same
+  way, each before the next is written. Each file is written to a new
+  temporary beside it (one left there is removed, never followed): before,
+  a symbolic link planted at `<state file>.tmp` or `<log>/checkpoint.tmp`
+  had the next write go to the file it named.
 - THREAT_MODEL: a client who exploits a flaw in the engine is an adversary
   (2026-11-23). It runs code inside the TD with the engine's rights and
   reads what the engine holds, other clients' requests included. The
@@ -91,8 +314,10 @@ the first non-beta tag will freeze the receipt protocol below.
   and judges no version. A test build that pins the TEST key keeps the
   floor 0.1: the test fixtures name 0.1.0, and the references kept from GCE
   boots (`x0ne-infer/tests/reference/`) name 0.2, 0.2.3 and 0.2.4, which a
-  release build refuses. A relay built before the signing ceremony pins no
-  archive key and refuses every reference with 99 before it reads a version.
+  release relay refuses. A release relay of this tree that checks the
+  reference's signature, built before the signing ceremony without debug
+  assertions and without `test-archive-key`, pins no archive key and refuses
+  every reference with 99 before it reads a version.
 - The Go program that made the other transparency-log test data
   (`x0ne-infer/tests/tlog/go-src`) moves to golang.org/x/mod v0.40.0 and
   golang.org/x/crypto v0.59.0 (2026-11-17), the first versions the Go
@@ -391,6 +616,27 @@ the first non-beta tag will freeze the receipt protocol below.
 
 ### Fixed
 
+- docs/cloud.md, `x0ne-infer/src/archive_key.rs` and
+  `scripts/pin-archive-key.sh` say what the archive key is (an Ed25519
+  primary and one Ed25519 signing subkey bound to it, generated offline)
+  where they cited a document absent from this tree, and FEATURES cites
+  docs/cloud.md and `tests/pin_archive_key.rs` in its place (2026-11-25).
+  `tests/doc_claims_follow_code.rs` holds the public texts to it.
+- `x0ne-engine-tlog cosign` and `add-cosignatures` refuse a witness key
+  named as the log before they read their standard input (2026-11-27). They
+  read it first, so on an input left open the command waited for a request
+  or a line it would then refuse. The refusal and its exit code (1) are
+  unchanged, and nothing was written either way.
+- FEATURES, "Confidential serving on your own servers" (2026-11-25): the
+  planned entry cites the README, which announces it, where it cited a
+  document of x0ne OS. `tests/doc_claims_follow_code.rs` holds every
+  planned entry to a text of this tree.
+- docs/cloud.md, the first session (2026-11-25): the files to get, to keep
+  next to the reference and to install for the default reference now
+  include `x0ne-cvm-<V>.json.tlog-proof`, which the relay requires with the
+  `.sig`; the recipe named the image, the reference and its signature only.
+  `tests/doc_claims_follow_code.rs` holds the recipe to the two files the
+  relay reads next to a reference.
 - `install.sh` still refuses a release without `SHA256SUMS.sig`, and now
   says what to do: install a signed release (`sh install.sh`, or
   `--version X.Y.Z`), or build from source; and where to report privately
@@ -421,11 +667,11 @@ the first non-beta tag will freeze the receipt protocol below.
   build runs it, the image and the .deb included. It is a proc-macro, run by
   the compiler and not linked into the binaries. Both now say so.
 - FEATURES.md and docs/cloud.md no longer say that no release and no package
-  are published (2026-11-17). v0.2.0-beta.7 carries the client binaries; what
-  is missing is said by name: no VM image is published and no release key is
-  pinned. `tests/doc_claims.rs` holds those texts to the release `install.sh`
-  names. The CHANGELOG and the comments cite no document that is absent from
-  this tree.
+  are published (2026-11-17): v0.2.0-beta.7 carries the client binaries. In
+  that tag, README.md and docs/cloud.md named what was missing: no VM image
+  was published and no release key was pinned. `tests/doc_claims.rs` holds
+  the documents to the release `install.sh` names. The CHANGELOG and the
+  comments cite no document that is absent from this tree.
 - The fallback price of us-east5 is the Cloud Billing catalog of 2026-11-18,
   4.70 USD/h, not the 3.16 of 2026-10-16 (2026-11-19). The embedded table
   prices the VM when the catalog cannot be read, and `--max-cost` is then

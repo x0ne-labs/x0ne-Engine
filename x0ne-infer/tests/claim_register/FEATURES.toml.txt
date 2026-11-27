@@ -1,0 +1,357 @@
+== FEATURES.toml
+-- none: archive_key::RELEASE is None in this state; no image is published; the records of docs/hardware-runs.md: the relays of 2026-10-14 (the apt package) and 2026-10-17 (built --release) predate the reference signature check, from 2026-10-18 the relays pinned the TEST archive key (debug assertions and test-archive-key), from 2026-10-25 the TEST log too (2026-10-18 and 2026-10-22 predate the log check)
+The relays of 2026-10-14 (the apt package) and 10-17 (built --release) predate the reference signature check and took their reference unsigned; from 10-18 on the relay pinned the TEST archive key (debug assertions and test-archive-key), and from 10-25 on the TEST log too (10-18 and 10-22 predate the log check). No release key pinned, no published image. Not confidential against the host, which still sees timing, sizes and the model name.
+
+-- none key key+log: the prototype's runs and tests used the TEST key and the TEST log (docs/sdk-e2e.md; docs/hardware-runs.md 2026-10-28 to 11-04, TEST-signed references); a pin sets the relay's RELEASE constants and runs no new test of that path
+Prototype (LIMITATIONS in docs/sdk-e2e.md): the caller's clock, no multi-turn through the relay, TEST key and TEST log; the relay still sees sizes and timing.
+
+-- none key key+log: the feature's record in FEATURES.toml; the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+A signed receipt with every answer
+
+-- none key key+log: the feature's record in FEATURES.toml; the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+Every answer carries a receipt signed inside the VM, binding the question and the answer; the relay verifies it.
+
+-- none key key+log: receipt protocol v1 (CHANGELOG 2026-09-18) changed the signed bytes, and the verifier reads v1 only (x0ne-infer/src/receipt.rs, docs/verification.md); no pin changes it: the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+Receipts signed before 2026-09-18 do not verify; the relay does not check that a receipt answers the request it forwarded (docs/limitations.md).
+
+-- none key key+log: the feature's record in FEATURES.toml; the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+The whole boot is pinned, firmware included
+
+-- none key key+log: the feature's record in FEATURES.toml; the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+Your machine fetches the firmware Google signed for the VM and requires its 16 boot events, identical over 3 boots.
+
+-- none key key+log: the feature's record in FEATURES.toml (docs/hardware-runs.md, x0ne-cvm); the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+CHANGELOG 0.2.0-beta.7 (gce-endorsed, 2026-10-22); docs/hardware-runs.md 2026-10-31 (RTMR0 pinned, x0ne-cvm 0.2.8)
+
+-- none key key+log: a dated record: docs/hardware-runs.md 2026-10-31 (RTMR0 pinned, x0ne-cvm 0.2.8); every reference before it was TEST-signed and none was published; no pin changes it: the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+Published references were of policy report until 0.2.8 (TEST-signed, not published); since 2026-10-31 the relay refuses a report reference (104).
+
+-- none key key+log: the default generate_turn of x0ne-infer/src/backend.rs refuses a conversation on x0ne Core, held by the two tests it names; no pin changes it: the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+docs/session-kv-cache.md; docs/hardware-runs.md 2026-10-31 (the engine before x0ne Core); on x0ne Core: none kept, a 400 (the default generate_turn, x0ne-infer/src/backend.rs; tests a_conversation_is_refused_by_name_and_its_handle_never_quoted and a_model_that_keeps_no_conversation_refuses_one_on_the_sealed_stream)
+
+-- none key key+log: the feature's record in FEATURES.toml; the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+Unpatched Intel flaws are named, or refused
+
+-- none key key+log: the feature's record in FEATURES.toml; the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+In transparent mode the relay names the host's unpatched Intel advisories in each verdict and receipt; strict mode refuses the host.
+
+-- none key key+log: the dated records of docs/hardware-runs.md: 2026-10-30 and 2026-10-31, a VM each under strict, refused with 76 before any question, 0.29 USD each; 2026-10-28, a run under transparent of 0.50 USD whose attestation document the relay's verification code judged again under strict on the operator's machine, refused with 76; no pin changes a record: the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+3 strict refusals recorded: 2 VMs, 0.29 USD each (2026-10-30 and 10-31), and the 2026-10-28 attestation document judged again under strict inside a 0.50 USD transparent run
+
+-- none key key+log: the feature's record in FEATURES.toml (docs/hardware-runs.md); the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+CHANGELOG 0.2.0-beta.7 (TCB transparent, 2026-10-28); docs/hardware-runs.md 2026-10-28 (ministral3:14b VERIFIED under transparent, refused 76 under strict), 2026-10-30 and 10-31 (strict VMs refused)
+
+-- none key key+log: the dated records it cites: bench/results/2026-11-04-h100-tdx-cc-core-e2e and 2026-11-03-h100-tdx-cc-core, and docs/hardware-runs.md 2026-11-04 (up refused that run's test relay, exit 95); no pin changes it: the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+docs/hardware-runs.md 2026-11-04 (this Engine on x0ne Core, VERIFIED under transparent, a TEST measurement; earlier that day up refused the run's test relay, exit 95) and 2026-11-03 (x0ne Core alone, bench image, CC mode); bench/results/2026-11-04-h100-tdx-cc-core-e2e; bench/results/2026-11-03-h100-tdx-cc-core; the runs of 2026-10-17 to 2026-11-01 served on the engine before x0ne Core
+
+-- none: archive_key::RELEASE is None in this state, so no relay pins the release key; the runs pinned the TEST keys (docs/hardware-runs.md); the runs of 2026-11-03 and 2026-11-04 in docs/hardware-runs.md and the bench/results directories the row names (136.87 tok/s; earlier on 2026-11-04 up refused the TEST relay with 95, proxy_link::check_pins; under strict the SDK refused the host, 76)
+One run through this Engine, a TEST measurement: TEST archive key and TEST log, up from an earlier build; a relay that pins the release archive key waits for the signing ceremony. qwen3:8b only on that path; under strict the SDK refused this host (76). Qwen3 dense in BF16 only; one GPU, no MIG, no multi-GPU run.
+
+-- none key key+log: the feature's record in FEATURES.toml; the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+The VM's proof chains to Intel's pinned root; the host's security level and signer are checked live, and refused on doubt.
+
+-- none key key+log: the feature's record in FEATURES.toml (docs/hardware-runs.md, tests/tdx_layout_live.rs); the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+CHANGELOG 2026-08-21, 2026-08-22 (validity windows, TCB signing certificate); docs/hardware-runs.md (the DCAP and collateral verifiers replayed on the genuine quote of 2026-10-18, vendored); tests/tdx_layout_live.rs
+
+-- none key key+log: x0ne-infer/src/gce_endorsement.rs pins Google's root without reading its validity window; x0ne-infer/src/nras_ocsp.rs judges stapled OCSP responses since 2026-10-31 and no x0ne-cvm image staples them (README, What we intend); no pin changes it: the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+UpToDate and SWHardeningNeeded both accepted; Google's pinned root not checked against its validity window; the OCSP responses about NVIDIA's signing chain are judged since 2026-10-31, and no TD staples them yet.
+
+-- none key key+log: the feature's record in FEATURES.toml; the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+The signer, attributes and version of Intel's TDX module are checked against Intel's published identities; an unknown module is refused.
+
+-- none key key+log: x0ne-infer/src/reference.rs checks the detached signature before it parses the reference, by the key Anchor::production gives; with archive_key::RELEASE None (state none) a release relay has no key and refuses every reference with 99 before reading it, so the check comes first in each state
+The image reference is signed, checked before reading
+
+-- none key key+log: reference.rs checks the detached signature by the key the build pins (Anchor::production: the TEST key under debug assertions with test-archive-key, else archive_key::RELEASE) before parsing; with RELEASE None (state none) a release relay refuses every reference with 99, so none is parsed unchecked in any state
+The relay checks the reference's detached signature by the pinned archive key before parsing it; otherwise it stops (99).
+
+-- none key key+log: the dated record of docs/hardware-runs.md 2026-10-18 (a TEST-signed reference, VERIFIED) and measurements/0.2.0-beta.7.json, provenance test-archive-key; no pin changes it: the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+CHANGELOG 0.2.0-beta.5; docs/hardware-runs.md 2026-10-18 (reference signed by the TEST key, VERIFIED); measurements/0.2.0-beta.7.json, provenance test-archive-key
+
+-- none: archive_key::RELEASE None (bin/proxy.rs, 99); Anchor::production pins the TEST key only with test-archive-key under debug assertions, Anchor::test only with test-anchor
+This source tree pins no release archive key: its release relay refuses every reference (99); only the TEST key is pinned, in debug builds with test-archive-key and in SDK builds with test-anchor.
+
+-- none key key+log: the feature's record in FEATURES.toml; the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+13 adversarial boot-log changes refused (2026-10-17)
+
+-- none key key+log: the feature's record in FEATURES.toml (docs/hardware-runs.md); the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+CHANGELOG 2026-10-13 (CCEL policy closed list), 0.2.0-beta.5 (reference v2, thirteen RTMR1 changes refused); docs/hardware-runs.md 2026-10-17 and 10-18 (logs pass)
+
+-- none key key+log: the dated records of docs/hardware-runs.md 2026-10-17 and 10-18: references signed by the TEST key and measurements of provenance test-archive-key; no pin changes it: the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+The reference and the measurements of the runs are signed by the TEST key.
+
+-- none key key+log: the feature's record in FEATURES.toml; the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+Each version pins its own boot measurements
+
+-- none key key+log: the feature's record in FEATURES.toml; the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+Each version embeds and pins its measurements file; a release with nothing to pin refuses to serve (87).
+
+-- none key key+log: the feature's record in FEATURES.toml (docs/pinning.md, docs/hardware-runs.md); the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+CHANGELOG 2026-10-13 (published measurements), 0.2.0-beta.3 (beta.2 run registers), beta.5, beta.7; docs/pinning.md; docs/hardware-runs.md 2026-10-14 (recorded in one pass, matched when pinned in the next)
+
+-- none: measurements/*.json provenance (measurements.rs, 87); archive_key::RELEASE None in this state
+Provenance test-archive-key, release false, until the signing ceremony; cloud mode pins the image reference instead.
+
+-- none key key+log: the feature's record in FEATURES.toml; the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+The firmware must be one Google signed
+
+-- none key key+log: the feature's record in FEATURES.toml; the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+The VM's firmware measurement must appear in Google's signed list of endorsed firmware for that machine type.
+
+-- none key key+log: the feature's record in FEATURES.toml (docs/pinning.md); the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+CHANGELOG 2026-10-12; docs/pinning.md (RTMR0 and Google's firmware); every run since 2026-10-14
+
+-- none key key+log: the feature's record in FEATURES.toml; the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+Each GPU token from NVIDIA's attestation service is verified under the pinned chain and must name the serial of the local GPU.
+
+-- none key key+log: x0ne-infer/src/nras_ocsp.rs judges stapled responses since 2026-10-31 and no TD staples them yet; x0ne-infer/src/nras.rs refuses a host clock more than 300 s before the token's issue time, on the GPU path only; no pin changes it: the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+NVIDIA signing chain revocation judged from stapled OCSP responses since 2026-10-31, none stapled by a TD yet; a host clock more than 300 s before the token's issue time is refused, GPU path only.
+
+-- none key key+log: the feature's record in FEATURES.toml; the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+Two pinned NVIDIA signing certificates
+
+-- none key key+log: the feature's record in FEATURES.toml; the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+NVIDIA's tokens are verified under two pinned intermediate certificates, one RSA and one P-384, each with its fixed algorithm.
+
+-- none key key+log: x0ne-infer/src/nras.rs pins NVIDIA's two intermediates and not the root CA (its LIMITATIONS); a re-issued intermediate is not among the pinned ones and is refused; these are NVIDIA pins, not the archive key or the log; no pin changes it: the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+The root CA is not pinned; a re-issued intermediate is refused until pinned.
+
+-- none key key+log: the feature's record in FEATURES.toml; the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+The VM reads the NVIDIA attestation key from a file, never prints it, and stops (103) when the service refuses it.
+
+-- none key key+log: the feature's record in FEATURES.toml; the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+The VM refuses to serve (74) unless the GPU reports production confidential computing mode with developer tools off.
+
+-- none key key+log: the feature's record in FEATURES.toml; the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+Revoked Intel certificates are refused
+
+-- none key key+log: the feature's record in FEATURES.toml; the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+The VM at start-up and your machine at each verdict read Intel's revocation list; a listed certificate is refused.
+
+-- none key key+log: the feature's record in FEATURES.toml; the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+Intel's root revocation list is read; a certificate authority or signer listed on it is treated as revoked.
+
+-- none key key+log: the feature's record in FEATURES.toml; the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+Transparent by default: the host is judged on Intel's standard data and its advisories are named; strict, on request, refuses an out-of-date host.
+
+-- none key key+log: the feature's record in FEATURES.toml; the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+3 VMs refused, 1 verified (2026-10-25)
+
+-- none key key+log: the feature's record in FEATURES.toml (docs/hardware-runs.md); the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+CHANGELOG 0.2.0-beta.7 (TCB floor); docs/hardware-runs.md 2026-10-25 (qwen3:0.6b VERIFIED under evaluation 22; 3 VMs refused 76, FMSPC 00806f050000 OutOfDate)
+
+-- none key key+log: the feature's record in FEATURES.toml (docs/verification.md, docs/hardware-runs.md); the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+docs/verification.md (NONE_OF_IT, compute_device first 2026-10-24); docs/hardware-runs.md 2026-10-30 (json_schema receipt, signed seed)
+
+-- none key key+log: the feature's record in FEATURES.toml; the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+No event for 90 s ends the stream in error; nothing is signed for a stream its client left.
+
+-- none key key+log: the feature's record in FEATURES.toml; the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+Sampling settings honoured, the sampler signed
+
+-- none key key+log: the feature's record in FEATURES.toml; the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+Temperature, top_p, seed and stop sequences are honoured; the receipt signs temperature, top_p and seed; tool calling answers 400, not supported yet.
+
+-- none key key+log: the feature's record in FEATURES.toml (docs/api.md, docs/hardware-runs.md); the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+CHANGELOG 0.2.0-beta.7 (OpenAI API: temperature, first 2026-10-18); docs/api.md (fields honoured and refused); docs/hardware-runs.md 2026-10-30 (signed seed)
+
+-- none key key+log: docs/api.md (signed fields): the receipt signs the sampling fields and not stop or max_tokens (x0ne-infer/src/receipt.rs); no pin changes it: the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+Greedy stays the default; max_completion_tokens ceiling 4096; stop and max_tokens are not signed. Run on hardware with the engine before x0ne Core only.
+
+-- none key key+log: the feature's record in FEATURES.toml (docs/api.md); the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+Schema subset per docs/api.md; a schema using pattern is refused with 400. Run on hardware with the engine before x0ne Core only.
+
+-- none key key+log: the feature's record in FEATURES.toml (model_digest.rs, --expected-model-digest); the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+CHANGELOG 0.2.0-beta.6 (model_digest.rs, pin table v1 to v2); every run since 2026-10-18 (model digest in the verdict); CHANGELOG 0.2.0-beta.7 (in local mode --expected-model-digest is compared on the plaintext weights before a backend opens them, exit 77, 2026-11-04)
+
+-- none key key+log: the feature's record in FEATURES.toml; the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+5 Qwen3 models, pinned file by file
+
+-- none key key+log: x0ne-infer/catalog/models.toml pins 5 Qwen3 models to one commit, each file's size and SHA-256 (registry/catalog.rs reads it); no pin changes it: the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+The built-in catalog pins 5 Apache-2.0 Qwen3 models to one Hugging Face commit, with every file's size and SHA-256; safetensors only.
+
+-- none key key+log: x0ne-engine-cloud/src/up.rs creates, waits, chats and deletes; tests/chaos.rs holds the delete on exit, signal and panic; no pin changes it: the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+x0ne-engine cloud creates the confidential VM, waits until it serves, chats, and always deletes the VM on exit or signal.
+
+-- none key key+log: the feature's record in FEATURES.toml (docs/hardware-runs.md); the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+docs/hardware-runs.md 2026-10-14 (9 VMs, 6.02 USD) through 2026-11-01; CHANGELOG 0.2.0-beta.4 (run), beta.5 (signals, dead up detection)
+
+-- none key key+log: x0ne-engine-cloud/src/myaddr.rs finds the machine's address and provider/gcp.rs writes the /32 rule on port 443 (CHANGELOG 0.2.0-beta.7, 2026-10-30); no pin changes it: the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+By default the VM's cloud firewall admits your machine's public address alone on port 443, no longer the whole Internet.
+
+-- none key key+log: the feature's record in FEATURES.toml (--allow-from); the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+tcp:443 only, from the IPv4 address Google's name server sees, as a /32: machines behind the same NAT share it and reach the port, where mutual TLS refuses them. --allow-from widens the rule, 0.0.0.0/0 included. A client behind a changing address loses the session.
+
+-- none key key+log: the feature's record in FEATURES.toml; the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+up reads the VM's console, prints why it refused and deletes a VM that never serves (97), instead of waiting.
+
+-- none key key+log: the feature's record in FEATURES.toml (docs/api.md); the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+The fields refused are listed in docs/api.md (tools, logprobs, ...).
+
+-- none key key+log: the feature's record in FEATURES.toml; the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+Outside a confidential VM, the engine refuses to serve
+
+-- none key key+log: the feature's record in FEATURES.toml; the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+Off a TDX VM the engine stops (64) before any port opens; a release with nothing to pin stops too (87).
+
+-- none key key+log: the feature's record in FEATURES.toml (ci/release-refusal.sh; x0ne-infer/src/main.rs stops with 64 off a TDX VM); the x0ne OS file it cites is not public yet, as it says, and cannot be read from this tree; no pin changes it: the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+CHANGELOG 2026-09-19 (exits 64 outside an enclave), 0.2.0-beta.3 (evidence before pull), 2026-10-13 (exit 87); ci/release-refusal.sh (22 refusals on each release binary, make ci, 2026-11-04); README; x0ne-OS (not public yet) README (exit 64 on the Google VM of 2026-10-17 without the boot log)
+
+-- none key key+log: the feature's record in FEATURES.toml; the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+The OS image's engine exited 64 on 2026-10-17 without the boot log: a refusal, as designed.
+
+-- none key key+log: the feature's record in FEATURES.toml; the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+A VM in debug mode is refused
+
+-- none key key+log: the feature's record in FEATURES.toml; the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+A hardware proof whose debug flag is set is refused by the VM, by your machine and by the structural verifier.
+
+-- none key key+log: the feature's record in FEATURES.toml (docs/limitations.md); the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+CHANGELOG 2026-09-23 (debug TDs refused); docs/limitations.md (TD attributes)
+
+-- none key key+log: x0ne-infer/src/main.rs refuses those variables in a release build with 73, and ci/release-refusal.sh plays it (CHANGELOG 0.2.0-beta.7); no pin changes it: the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log; a release relay or build here: one built without debug assertions and without test-archive-key (Anchor::production needs both to pin the TEST key)
+CHANGELOG 2026-10-13 (harden::process, harden::SecretBytes, measured on the real binary); CHANGELOG 0.2.0-beta.7 (LD_PRELOAD exit 73, 2026-10-23; a release build also refuses LD_LIBRARY_PATH, CUDA_INJECTION64_PATH and NVTX_INJECTION64_PATH, exit 73, 2026-11-04, played by ci/release-refusal.sh)
+
+-- none key key+log: the feature's record in FEATURES.toml; the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+The released key has ordinary copies (parsed array, ReleasedKey) and the receipt signing key is ordinary heap.
+
+-- none key key+log: the feature's record in FEATURES.toml (x0ne-cvm, docs/pinning.md); the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+CHANGELOG 2026-10-13 (reproducible .deb); CHANGELOG 0.2.0-beta.7 (repro-compare, 2026-10-22: three packages and x0ne-cvm 0.2.3 identical); docs/pinning.md
+
+-- none key key+log: the feature's record in FEATURES.toml; the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+An image reference may set a minimum firmware version; an older firmware Google once signed is refused.
+
+-- none key key+log: the feature's record in FEATURES.toml; the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+Applies to the boot document and to connections; a serial named twice is refused (75).
+
+-- none key key+log: the feature's record in FEATURES.toml; the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+8 refusals tested against the simulated VM
+
+-- none key key+log: x0ne-sdk/tests/real_quote_2026_10_18.rs replays the genuine proof of 2026-10-18 offline; no pin changes it: the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+The SDK replays a real hardware proof offline
+
+-- none key key+log: the feature's record in FEATURES.toml; the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+A test accepts the real Google Cloud proof of 2026-10-18 with its boot log and endorsement, and refuses each one-bit change.
+
+-- none key key+log: the dated record of docs/hardware-runs.md 2026-11-01: one sealed stream from the SDK in Node, under the TEST key and the TEST log; no pin changes it: the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+One stream on hardware, from the SDK run in Node, under the TEST key and TEST log; not yet from a browser tab. The host sees each frame's size and the cadence.
+
+-- none key key+log: the feature's record in FEATURES.toml; the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+The VM refuses a sealed request replayed within its window.
+
+-- none key key+log: the feature's record in FEATURES.toml; the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+Your machine can verify an AMD SEV-SNP report up to AMD's pinned roots (Milan, Genoa, Turin), with floors on the firmware.
+
+-- none key key+log: the feature's record in FEATURES.toml; the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+Not wired to any host or guest image; the guest side is built, never executed on an SNP machine; Milan refused unless allowed.
+
+-- none key key+log: the feature's record in FEATURES.toml; the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+The relay requires a transparency-log proof for the image reference; a forked, stale or unreachable log is refused.
+
+-- none key: before the log pin transparency::RELEASE is None: the relay pins no public log and docs/pinning.md says x0ne runs none; scripts/pin-transparency-log.sh rewrites this proof to "no public log has been read" when it pins one; the x0ne OS file it cites is not public yet, as it says, and cannot be read from this tree
+CHANGELOG 0.2.0-beta.7 (tlog-proof, 2026-10-22; tests/tlog_http.rs); docs/pinning.md (no public log); x0ne-OS (not public yet) README (make verify-dist)
+
+-- none key: before the log pin transparency::RELEASE is None: the only log the tests read is the TEST log (x0ne-infer/src/transparency.rs `test`, tests/tlog_http.rs) and none is public; the relay keeps its state directory (transparency::remember, state_file) and reads tiles (TileSource); the SDK's checkpoint memory is the caller's (sdk-log-memory); the log pin rewrites this limit
+TEST log only, no public log; the relay compares with its state directory and reads the log's tiles; the SDK's memory is the caller's (sdk-log-memory).
+
+-- none key key+log: the feature's record in FEATURES.toml; the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+No command prints the value of an unknown argument; a key typed in place of a file name is refused without being printed.
+
+-- none key key+log: the feature's record in FEATURES.toml; the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+The SDK keeps the last log checkpoint it verified; a log that forks, goes back, or grows without proof is refused.
+
+-- none key key+log: x0ne-sdk takes the consistency proof from its caller and fetches no tile (docs/sdk-e2e.md, The log's memory; x0ne-sdk/tests/tlog_consistency.rs); no pin changes it: the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+TEST log only, not run on hardware. The memory is the caller's to keep (tlog_checkpoint in the ABI, localStorage in the loader); the consistency proof (tlog-witness add-checkpoint body) comes from the integrator, the SDK fetches no tile; a memory emptied starts over.
+
+-- none key key+log: the feature's record in FEATURES.toml; the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+NVIDIA's signing certificates are checked for revocation
+
+-- none key key+log: the feature's record in FEATURES.toml; the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+Revocation answers about NVIDIA's signing certificates are verified; a revoked one is refused, and the verdict says what was checked.
+
+-- none key key+log: the feature's record in FEATURES.toml (x0ne-infer/src/nras_ocsp.rs, docs/limitations.md); the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+CHANGELOG 0.2.0-beta.7 (the NRAS signing chain's revocation, 2026-10-31); x0ne-infer/src/nras_ocsp.rs (tests on an in-process responder); docs/limitations.md (NRAS chain)
+
+-- none: the planned item while archive_key::RELEASE is None: no release key is pinned, no distribution is signed and no image is published (README, What is left); the key pin replaces this title with "Signed binaries and a published image"
+A release key, a signed distribution, a published image
+
+-- none: archive_key::RELEASE is None in this state
+Planned: the archive key's signing ceremony, then signed binaries and a published VM image you can pin.
+
+-- none: the records it cites; archive_key::RELEASE None in this state
+README (What is left); CHANGELOG 0.2.0-beta.5 (RELEASE is None); docs/cloud.md, The image reference (the key, and scripts/pin-archive-key.sh, which pins it); x0ne-infer/tests/pin_archive_key.rs (the pin, on keys the test makes)
+
+-- none key: the planned item while transparency::RELEASE is None: no public log of image references is pinned (README, What is left); the log pin replaces this title with "A relay run by a third party"
+A public log of every image reference
+
+-- none key: transparency::RELEASE is None in this state, and no third party runs a relay
+Planned: a public transparency log with witnesses, and a relay run by a third party.
+
+-- none key: before the log pin transparency::RELEASE is None: no public log is pinned, README (What is left) lists it and docs/pinning.md says x0ne runs none; scripts/pin-transparency-log.sh rewrites this proof when it pins one
+README (What is left); docs/pinning.md (no public log)
+
+-- none key: before the log pin transparency::RELEASE is None and the only log is the TEST one (transparency.rs `test`, tests/tlog_http.rs); the SDK holds each checkpoint to the one it remembers (feature sdk-log-memory, x0ne-sdk/tests/tlog_consistency.rs); the log pin rewrites this limit
+Only a TEST log exists today; the SDK already holds each checkpoint to the one it remembers (sdk-log-memory).
+
+-- none key key+log: the feature's record in FEATURES.toml; the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+The SDK refuses a proof in the old form.
+
+-- none key key+log: the feature's record in FEATURES.toml; the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+Connection proofs carried CPU evidence only; the next version adds the GPU tokens per connection and refuses the old form.
+
+-- none key key+log: the feature's record in FEATURES.toml; the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+CHANGELOG 2026-10-13; CHANGELOG 0.2.0-beta.7 (session-attestation/v4: schema v3 refused)
+
+-- none key key+log: the feature's record in FEATURES.toml (registry::pull_served); the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+CHANGELOG 2026-10-13 (digest_sha256 pin), 0.2.0-beta.5 (registry::pull_served), 0.2.0-beta.6 (v1 to v2 table)
+
+-- none key key+log: the feature's record in FEATURES.toml; the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+The first reference accepted any well-hashed partition table and the boot image twice; refused by name since beta.5.
+
+-- none key key+log: the feature's record in FEATURES.toml; the x0ne OS file it cites is not public yet, as it says, and cannot be read from this tree; the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+CHANGELOG 0.2.0-beta.5 (v1 refused: proxy 89, image import and up 2); x0ne-OS (not public yet) README (reference-v1.json not published)
+
+-- key key+log: docs/hardware-runs.md and bench/results: every recorded relay pinned the TEST key or predates the signature check; the records of docs/hardware-runs.md: the relays of 2026-10-14 (the apt package) and 2026-10-17 (built --release) predate the reference signature check, from 2026-10-18 the relays pinned the TEST archive key (debug assertions and test-archive-key), from 2026-10-25 the TEST log too (2026-10-18 and 2026-10-22 predate the log check)
+The relays of 2026-10-14 (the apt package) and 10-17 (built --release) predate the reference signature check and took their reference unsigned; from 10-18 on the relay pinned the TEST archive key (debug assertions and test-archive-key), and from 10-25 on the TEST log too (10-18 and 10-22 predate the log check). No relay that pins the release archive key has run on real hardware, no published image. Not confidential against the host, which still sees timing, sizes and the model name.
+
+-- key key+log: docs/hardware-runs.md and bench/results: every recorded relay pinned the TEST key or predates the signature check; the runs of 2026-11-03 and 2026-11-04 in docs/hardware-runs.md and the bench/results directories the row names (136.87 tok/s; earlier on 2026-11-04 up refused the TEST relay with 95, proxy_link::check_pins; under strict the SDK refused the host, 76)
+One run through this Engine, a TEST measurement: TEST archive key and TEST log, up from an earlier build; no relay that pins the release archive key has run on real hardware. qwen3:8b only on that path; under strict the SDK refused this host (76). Qwen3 dense in BF16 only; one GPU, no MIG, no multi-GPU run.
+
+-- key: transparency::RELEASE None in this state: bin/proxy.rs refuses with 100 once the key passes; archive_key::RELEASE written on 2026-10-24 by scripts/pin-archive-key.sh; Anchor::production pins the TEST key only with test-archive-key under debug assertions, Anchor::test only with test-anchor
+This source tree pins the x0ne archive key since <pin date> (docs/cloud.md, The image reference). It pins no transparency log, so its release relay still refuses every reference (100). Debug builds with test-archive-key and SDK builds with test-anchor pin the TEST key.
+
+-- key key+log: measurements/*.json: every provenance says release false
+Provenance test-archive-key, release false: no measurements file has release provenance; cloud mode pins the image reference instead.
+
+-- key key+log: the planned item once the key pin has set archive_key::RELEASE: neither pin signs a binary or publishes an image (they write only the two RELEASE constants, the keyring and the listed texts), so both stay planned (README, What is left); the key pin writes this title
+Signed binaries and a published image
+
+-- key key+log: archive_key::RELEASE, written on that date by scripts/pin-archive-key.sh; FEATURES.toml gives signed binaries and a published image the status planned; no pin signs a binary or publishes an image
+Planned: signed binaries and a published VM image you can pin. The archive key is pinned since <pin date>.
+
+-- key key+log: the CHANGELOG entry and the docs the key pin writes
+README (What is left); CHANGELOG (the archive key pinned on <pin date>); docs/cloud.md, The image reference (the key, and scripts/pin-archive-key.sh, which pinned it); x0ne-infer/tests/pin_archive_key.rs (the pin, on keys the test makes)
+
+-- key+log: transparency::RELEASE, written on that date by scripts/pin-transparency-log.sh; no image is published; archive_key::RELEASE written on 2026-10-24 by scripts/pin-archive-key.sh; Anchor::production pins the TEST key only with test-archive-key under debug assertions, Anchor::test only with test-anchor
+This source tree pins the x0ne archive key since <pin date> (docs/cloud.md, The image reference). It pins the transparency log since <pin date> (docs/cloud.md, The transparency log); no image is published. Debug builds with test-archive-key and SDK builds with test-anchor pin the TEST key.
+
+-- key+log: written by the log pin: transparency::RELEASE then names a log, and no run or test reads it (the tests read the TEST log only, tests/tlog_http.rs; docs/hardware-runs.md records no read of a public log); the x0ne OS file it cites is not public yet, as it says, and cannot be read from this tree
+CHANGELOG 0.2.0-beta.7 (tlog-proof, 2026-10-22; tests/tlog_http.rs); docs/pinning.md (no public log has been read); x0ne-OS (not public yet) README (make verify-dist)
+
+-- key+log: written by the log pin: the tests read the TEST log only (transparency.rs `test`, tests/tlog_http.rs) and no run read the pinned log (docs/hardware-runs.md); the relay keeps its state directory (transparency::remember, state_file) and reads tiles (TileSource); the SDK's memory is the caller's (sdk-log-memory)
+Tested on a TEST log only, no public log has been read; the relay compares with its state directory and reads the log's tiles; the SDK's memory is the caller's (sdk-log-memory).
+
+-- key+log: the planned item the log pin writes in place of the public log: every relay of this tree is run by x0ne and none by a third party (README, What is left); no pin starts one
+A relay run by a third party
+
+-- key+log: transparency::RELEASE, written on that date by scripts/pin-transparency-log.sh
+Planned: a relay run by a third party. The transparency log of image references is pinned since <pin date>.
+
+-- key+log: written by the log pin: transparency::RELEASE then names a log, and no run or test reads it (tests/tlog_http.rs reads the TEST log only; docs/hardware-runs.md records no read of a public log); README (What is left) lists what remains
+README (What is left); docs/pinning.md (no public log has been read)
+
+-- key+log: written by the log pin: the tests read the TEST log only (tests/tlog_http.rs) and no run read the pinned log (docs/hardware-runs.md); the SDK holds each checkpoint to the one it remembers (sdk-log-memory, x0ne-sdk/tests/tlog_consistency.rs)
+Tested on a TEST log only, no public log has been read; the SDK already holds each checkpoint to the one it remembers (sdk-log-memory).
+
+-- none key key+log: the feature's record in FEATURES.toml: x0ne-infer/src/core_backend.rs reserves the arena for the model's whole max_position_embeddings at load, or does not load it; the 413 is the shared loop's, held by the_context_cuts_the_budget and the_context_window_is_enforced_before_the_model_runs (backend.rs, stepped.rs); the word read as a pin is max_position_embeddings, a field of the model's config; no pin changes it: the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+CHANGELOG 0.2.0-beta.4; 0.2.0-beta.6 (/v2/ready context_tokens); on x0ne Core: the model's whole max_position_embeddings in the arena reserved at load, or no load (x0ne-infer/src/core_backend.rs, read in the code; built with cuda only, not run by the tests without a GPU); the 413 is the shared loop's (tests the_context_cuts_the_budget and the_context_window_is_enforced_before_the_model_runs)

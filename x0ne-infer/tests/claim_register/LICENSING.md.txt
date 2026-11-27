@@ -1,0 +1,12 @@
+== LICENSING.md
+-- none key key+log: the code it describes (x0ne-sdk, x0ne-infer, x0ne-sdk/src/lib.rs, x0ne-infer/src/archive_key.rs); the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+x0ne-sdk compiles these files of x0ne-infer as they are (#[path], see x0ne-sdk/src/lib.rs), so that the client and the server check a proof with the same code. They are under Apache-2.0, as x0ne-sdk is: each opens with // SPDX-License-Identifier: Apache-2.0. - x0ne-infer/src/archive_key.rs
+
+-- none key key+log: LICENSING.md's terms for the test data it names, both files in the tree; no pin changes it: the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+The certificates these files embed (x0ne-infer/tests/.der) are their issuers' published material (NOTICE). The x0ne test data their tests include, x0ne-infer/tests/reference/x0ne-cvm-0.2.json and the TEST keyring x0ne-infer/tests/archive_key/test-archive-keyring.gpg, are under Apache-2.0 too; third parties' data they include keeps its own terms (x0ne-infer/tests/VENDORED.md).
+
+-- none key key+log: the code it describes (contributing.md); the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+## Contributions External pull requests are accepted once the Contributor License Agreement is signed. It is not published here yet: until it is, no external pull request is merged. Issues are welcome. See CONTRIBUTING.md.
+
+-- none key key+log: the code it describes (contributing.md); the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+External pull requests are accepted once the Contributor License Agreement is signed. It is not published here yet: until it is, no external pull request is merged. Issues are welcome. See CONTRIBUTING.md.

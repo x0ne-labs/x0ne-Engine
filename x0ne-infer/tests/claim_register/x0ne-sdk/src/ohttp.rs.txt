@@ -1,0 +1,18 @@
+== x0ne-sdk/src/ohttp.rs
+-- none key key+log: the code of x0ne-sdk/src/ohttp.rs it documents (keyconfig::parse); the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+Oblivious HTTP message encapsulation (RFC 9458 §3 and §4), on [hpke]: the key configuration, the Encapsulated Request and the Encapsulated Response. Standard labels and media types, so any OHTTP relay can carry these bytes and any OHTTP client can be checked against them. One suite only, the one [hpke] implements. [KeyConfig::parse] refuses a configuration that offers anything else: a client never picks among suites a carrier could have edited.
+
+-- none key key+log: x0ne-sdk/src/ohttp.rs: why one key and nonce never seal twice; no pin changes it: the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+Seal request (a Binary HTTP message) to config. ikm_e: fresh random bytes, at least 32, never reused: two requests under one ikm_e share the AES-GCM keystream and disclose the XOR of their plaintexts to whoever carries them, before a gateway can refuse the second as a replay.
+
+-- none key key+log: x0ne-sdk/src/ohttp.rs checks the header first; no pin changes it: the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+The gateway's side: the request, and what writes its response. Header first: another key id or another suite is refused before any decryption.
+
+-- none key key+log: the code of x0ne-sdk/src/ohttp.rs it documents; the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+The request's encapsulated key: unique per request, what a gateway remembers to refuse a replay (RFC 9458 §6.5).
+
+-- none key key+log: x0ne-sdk/src/ohttp.rs checks the header first and refuses those chunks; no pin changes it: the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+The gateway's side of a chunked request held whole: its chunks opened in order into one plaintext of at most max bytes, and what writes the response. Header first: another key id or suite is refused before any decryption. No final chunk, an empty non-final chunk, a chunk that does not open in its place: refused.
+
+-- none key key+log: the code of x0ne-sdk/src/ohttp.rs it documents; the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+The body ended: the final chunk's data, if the zero length came and what followed it opens with AAD "final" at its place. Otherwise the response was cut, and is refused.

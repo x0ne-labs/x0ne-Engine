@@ -1,0 +1,6 @@
+== x0ne-sdk/src/bhttp.rs
+-- none key key+log: x0ne-sdk/src/bhttp.rs decoding, per RFC 9292; no pin changes it: the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+Binary HTTP (RFC 9292): what Oblivious HTTP carries. Known-length messages whole: encoding writes every section and pads with zero bytes (RFC 9292 §3.8); decoding accepts the truncated forms RFC 9292 allows, refuses indeterminate-length framing, informational responses, trailers and non-zero padding, and bounds every length before it allocates. Indeterminate-length responses (§3.2) piece by piece, for chunked OHTTP: [indeterminate] writes them, [ResponseReader] reads them as they arrive, under the same refusals.
+
+-- none key key+log: the code of x0ne-sdk/src/bhttp.rs it documents (self::finish); the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+Reads one indeterminate-length response (RFC 9292 §3.2) from bytes as they arrive. Refuses another framing, an informational or invalid status, more than [MAX_FIELDS] fields or one over [MAX_FIELD_BYTES], content past max_content, any trailer, a non-zero byte after the end. Whole only at [Self::finish], once the content and trailers ended.

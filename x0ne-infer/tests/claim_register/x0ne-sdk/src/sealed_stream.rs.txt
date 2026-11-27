@@ -1,0 +1,27 @@
+== x0ne-sdk/src/sealed_stream.rs
+-- none key key+log: the code of x0ne-sdk/src/sealed_stream.rs it documents (docs/sdk-e2e.md, crate::ohttp, pendingstream::finish); the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+The streamed answer of the caller-sealed path (docs/sdk-e2e.md, step 6): chunked Oblivious HTTP (draft-ietf-ohai-chunked-ohttp-08, [crate::ohttp]) at a cadence the session config fixes ([E2eStream]), so that what a carrier sees does not follow the answer's tokens: - every chunk but the last carries exactly chunk_bytes (L) bytes of plaintext, the last [FINAL_CHUNK_BYTES]; the TD writes one every tick_ms (T), the first T after it read the request, tokens or not; - their number, the last included, is a power of two, [MIN_CHUNKS] at least and [max_chunks] at most: success, refusal and failure alike; - the plaintext is one Binary HTTP response of indeterminate length (RFC 9292 §3.2), as the draft requires: a 200 whose content is OpenAI's SSE chunks, or a refusal whose content is its JSON error. Content that does not fill a chunk is followed by line feeds, blank lines SSE and JSON both skip, and only after a whole event; the last chunk ends the content and the trailers, then zeros (§3.8). [PendingStream] checks all of it as the bytes come: a chunk of another size, out of order, replayed, altered, or a stream without its final chunk (CVE-2026-48480: a cut stream read as whole) is refused. The deltas it hands out before [PendingStream::finish] are not verified, and their type says so ([UnverifiedDelta]): the receipt, in the final chunk, is checked over the whole text there.
+
+-- none key key+log: x0ne-sdk/src/sealed_stream.rs: deltas unverified until PendingStream::finish; no pin changes it: the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+The text of one delta as the stream brought it, NOT VERIFIED: the stream may still be refused, its receipt checked only by [PendingStream::finish]. Only the text of finish's receipt is.
+
+-- none key key+log: the code of x0ne-sdk/src/sealed_stream.rs it documents; the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+The decoding the question asked, which the final receipt must sign; else why it could not be read. The question itself is not kept.
+
+-- none key key+log: the code of x0ne-sdk/src/sealed_stream.rs it documents; the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+The TD's status: 200 once the stream began, else the refusal's.
+
+-- none key key+log: the code of x0ne-sdk/src/sealed_stream.rs it documents; the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+The error object: a 200's error event, or a refusal's body's.
+
+-- none key key+log: the code of x0ne-sdk/src/sealed_stream.rs it documents; the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+A refusal's JSON body, blanks trimmed; empty for a 200.
+
+-- none key key+log: x0ne-sdk/src/sealed_stream.rs cap; no pin changes it: the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+The reader of response at cadence, asked at now in a session ending at ends ([cap]); refused if no stream fits before it.
+
+-- none key key+log: the code of x0ne-sdk/src/sealed_stream.rs it documents (self::finish); the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+bytes as they came off the transport: every delta they complete, NOT VERIFIED until [Self::finish] checks the receipt. After an error, every call is refused.
+
+-- none key key+log: x0ne-sdk/src/sealed_stream.rs: an error event or a refusal has no receipt; no pin changes it: the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+The body ended. Whole only if: its final chunk came, of [FINAL_CHUNK_BYTES], at a count of chunks [may_end_at] allows, and ended the Binary HTTP response, zeros after. Then, for a 200 without an error event: [DONE] came, and the receipt of the final chunk checks over the whole text, as [crate::e2e::Pending::open_verified] checks a whole answer's (the model the caller names, the attested key, the decoding the question asked, the TCB under strict at now). A 200 with an error event, or a refusal, comes back with no receipt.

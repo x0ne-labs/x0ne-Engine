@@ -52,9 +52,10 @@ pub const LIMITS: &[&str] = &[
     "a compromise of Intel's, NVIDIA's or Google's roots;",
     "availability: Google can stop the VM (spot); it sees times, sizes, IP addresses and the bill;",
     "the image reference: the relay takes one only with a signature by the x0ne archive key \
-     pinned in its build, and a relay built before the signing ceremony pins none and \
-     refuses them all; whoever holds the signing subkey can sign any image, and a \
-     revocation reaches you only with a new release;",
+     pinned in its build, and a release relay that checks the reference's signature, \
+     built before the signing ceremony without debug assertions and without \
+     test-archive-key, pins none and refuses them all; whoever holds the \
+     signing subkey can sign any image, and a revocation reaches you only with a new release;",
     "the behaviour of the model itself.",
 ];
 

@@ -1,0 +1,3 @@
+== x0ne-engine-cloud/src/image_import.rs
+-- none key key+log: x0ne-engine-cloud/src/image_import.rs prints it for a v1 reference; no pin changes it: the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+schema {REFERENCE_SCHEMA_V1}: written before RTMR1 pinned the disk's GPT, refused by this version; use the {REFERENCE_SCHEMA} reference.json built with the image

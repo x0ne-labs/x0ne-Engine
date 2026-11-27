@@ -1,0 +1,3 @@
+== x0ne-engine-cloud/src/lib.rs
+-- none key key+log: a message x0ne-engine-cloud/src/lib.rs prints as written; the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+{name} is a test setting: refused unless X0NE_ENGINE_GCP_ENDPOINT is the loopback

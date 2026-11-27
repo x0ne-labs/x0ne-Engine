@@ -1,0 +1,48 @@
+== x0ne-sdk/src/e2e.rs
+-- none key key+log: the code of x0ne-sdk/src/e2e.rs it documents (client::seal_chat_stream, gateway::open_stream, crate::sealed_stream); the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+The caller-to-TD path: what binds the TD's OHTTP key to its quote, what a question and an answer look like inside the encryption, and the two ends. - [key_binding]: the 64 bytes the TD writes into report_data, over its OHTTP key, the caller's nonce, the receipt key and the TD's [Boot] (its boot nonce, its TLS key, its session config's digest); [key_binding_gpu] for a TD that attests GPUs, over their evidence too, which answers [gpu_nonce]. - [Client]: built only from a [VerifiedKey]; seals a chat request, opens its response and checks the receipt under the attested key. - [Gateway]: the TD's end; holds the private key, opens a request, refuses anything but POST /v1/chat/completions with a JSON object body and one valid Date, and seals the answer. [ReplayGuard] answers each request once, inside a time window. A question that asks to stream is sealed as a chunked OHTTP request ([Client::seal_chat_stream], [Gateway::open_stream]) and answered by a chunked response at the session's cadence ([crate::sealed_stream]); one that does not, as one Encapsulated Request, answered whole. Neither path opens the other's requests. Both directions are padded (RFC 9292 §3.8) to [padded_len]: a carrier learns the bucket, not the length.
+
+-- none key key+log: x0ne-sdk/src/e2e.rs refuses a quote over v1; no pin changes it: the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+Domain of [key_binding]: no other x0ne report_data starts with it. v2 since 2026-10-30, when the binding took in the TD's [Boot]; a quote over v1 binds no session config and is refused.
+
+-- none key key+log: the code of x0ne-sdk/src/e2e.rs it documents; the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+Domain of [gpu_nonce], the nonce the TD's GPUs sign their reports over.
+
+-- none key key+log: the code of x0ne-sdk/src/e2e.rs it documents; the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+An IMF-fixdate, exactly: 29 bytes, the weekday that date falls on, a real day of a real month, 1970 or later, GMT. The obsolete RFC 850 and asctime forms are refused: this SDK writes neither.
+
+-- none key key+log: x0ne-sdk/src/e2e.rs refuses before sending, x0ne-infer/src/e2e_gateway.rs at opening, in clear; no pin changes it: the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+Both ends' rule: one JSON object whose stream is streamed: true on the chunked path, absent or false on the whole one. Every string in it is text: a lone surrogate (\ud800), which the grammar allows and the TD's chat cannot read, is refused here, by the caller before sending and by the gateway at opening. A refusal leaves the TD in clear: it names no byte of the body.
+
+-- none key key+log: x0ne-sdk/src/e2e.rs: the reason for a body the TD refuses; no pin changes it: the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+What body asks of the decoding, read as the TD reads it; else why not (the TD refuses such a body, so no 200 is checked against it).
+
+-- none key key+log: x0ne-sdk/src/e2e.rs: the reason for a body the TD refuses; no pin changes it: the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+The decoding the body asked for, which the receipt must sign; the reason, for a body the TD will refuse (no 200 is checked against it). The body itself is not kept: it holds the prompt.
+
+-- none key key+log: the code of x0ne-sdk/src/e2e.rs it documents (crate::attest::session_expiry_guard_secs); the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+body: the JSON of a chat completion request. ikm: 32 fresh random bytes (the ephemeral key); never reused. now: the caller's clock, sealed inside as the request's Date. Refused within [crate::attest::SESSION_EXPIRY_GUARD_SECS] of the session's end, as the relay refuses new requests then.
+
+-- none key key+log: the code of x0ne-sdk/src/e2e.rs it documents (crate::attest::session_expiry_guard_secs); the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+Refused within [crate::attest::SESSION_EXPIRY_GUARD_SECS] of the session's end, as the relay refuses new requests then.
+
+-- none key key+log: the code of x0ne-sdk/src/e2e.rs it documents (tcb_disclosure::strict_receipt_check); the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+Under strict (want), the receipt's signed TCB disclosure at the key's floor and judged within its age limit at now (tcb_disclosure::strict_receipt_check, the relay's check).
+
+-- none key key+log: the code of x0ne-sdk/src/e2e.rs it documents (self::open, tcb_disclosure::strict_receipt_check); the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+[Self::open], then, for a 200, the receipt: signed by the session key the quote bound, over the text shown, for the model whose digest the caller names (the relay checks its catalogue's; required here since 2026-10-27); under strict, its signed TCB disclosure at the key's floor and judged within its age limit at now, the caller's clock (tcb_disclosure::strict_receipt_check, the relay's check). A 200 without a receipt that checks is refused. Another status is returned as the TD sent it, with no receipt.
+
+-- none key key+log: x0ne-sdk/src/e2e.rs: replayguard::admit before answering; no pin changes it: the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+The chat request, or why not: padded, POST [CHAT_PATH], a JSON object that does not ask to stream ([Client::seal_chat]'s rule), one valid Date. The caller then runs [ReplayGuard::admit] on [Responder::replay_id] and [Opened::sent_at] before answering.
+
+-- none key key+log: x0ne-sdk/src/e2e.rs refuses a smaller chunk before opening, at most 257; no pin changes it: the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+[Self::open] for a chunked request (message/ohttp-chunked-req): its chunks opened in order, whole, to at most [MAX_PADDED] bytes, the same chat request inside, whose stream is true. Its non-final chunks carry [ohttp::MAX_CHUNK_DATA] bytes, as [Client::seal_chat_stream] seals them: a smaller one is refused before any chunk is opened, so at most 257 are.
+
+-- none key key+log: the code of x0ne-sdk/src/e2e.rs it documents; the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+The gateway's memory of the requests it answered (RFC 9458 §6.5.1): a request is answered once, and only within window seconds of the gateway's clock. That clock is the TD's wall clock, which the host sets: the window's old edge follows the highest now the guard was given, a high-water mark as in IPsec's anti-replay window (RFC 4303 §3.4.3), so a clock set back reopens nothing. An entry is dropped only once its date is past that edge, where its date alone refuses it for good; a full table refuses new requests rather than forget one still in the window. The memory lives as long as the gateway's key, one boot: a request sealed to an earlier boot's key does not open.
+
+-- none key key+log: the code of x0ne-sdk/src/e2e.rs it documents (self::admit); the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+The highest now [Self::admit] was given.
+
+-- none key key+log: x0ne-sdk/src/e2e.rs replayguard::admit's window; no pin changes it: the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+Admit the request id sealed at sent_at, at the gateway's now: no older than the window before the highest now seen, no further ahead of this now than the window, never admitted before.

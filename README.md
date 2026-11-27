@@ -83,8 +83,8 @@ $ x0ne-engine cloud up --project <project> --zone us-central1-a --model qwen3:32
 - **Sealed by the caller, a prototype.** With `x0ne-sdk` (Rust, or wasm run
   in Node; not yet in a browser tab), your application checks the proof itself
   and seals its request to a key the proof binds; the relay passes it on
-  without reading it. A release build of the SDK admits no image reference
-  yet: it pins no release key and no log
+  without reading it. A release build of the SDK without `test-anchor`
+  admits no image reference yet: it pins no release key and no log
   ([what is left](docs/sdk-e2e.md#what-is-left-in-order)).
   Ran on H100 on 2026-10-28, 2026-10-30, 2026-10-31, 2026-11-01 (the answer
   streamed sealed through the relay) and, on x0ne Core, 2026-11-04; the
@@ -142,8 +142,8 @@ $ x0ne-engine cloud up --project <project> --zone us-central1-a --model qwen3:32
   streamed through the relay, every receipt verified by it
   ([results](bench/results/2026-11-04-h100-tdx-cc-core-e2e/)). A TEST
   measurement, the relay pinning a TEST key for the image reference and a
-  TEST transparency log, not a release measurement: a release relay waits
-  for the signing ceremony
+  TEST transparency log, not a release measurement: a relay that pins the
+  release archive key waits for the signing ceremony
   ([hardware runs](docs/hardware-runs.md), [What is left](#what-is-left)).
 - **The client-sealed path.** With `x0ne-sdk`, the caller checks the TD's
   quote itself, in the relay's order, and seals its request to a key that
@@ -174,8 +174,9 @@ $ x0ne-engine cloud up --project <project> --zone us-central1-a --model qwen3:32
 
 Today, this is **not end-to-end
 confidential**, and the cloud path does not start from this source tree: its
-relay pins no archive key (exit 99) and no transparency log (exit 100), and no
-image is published.
+relay, built without debug assertions and without `test-archive-key`, pins no
+archive key (exit 99) and no transparency log (exit 100), and no image is
+published.
 
 - On the relay path, the application you type into speaks plain HTTP to the
   relay on your machine: the attested channel starts at the relay, not at
@@ -190,8 +191,8 @@ image is published.
   receipt. Five runs of one question each, under a TEST archive key and a
   TEST transparency log, through a relay built with debug assertions
   ([docs/hardware-runs.md](docs/hardware-runs.md)); the SDK ran in Node,
-  not in a browser tab, and a release build of the SDK
-  admits no image reference yet. Since 2026-10-31 the SDK keeps the log's
+  not in a browser tab, and a release build of the SDK without
+  `test-anchor` admits no image reference yet. Since 2026-10-31 the SDK keeps the log's
   last verified checkpoint, as the caller's memory, and refuses a log that
   forks, goes back, or grows without a consistency proof (tested on the
   TEST log, not on hardware; [docs/sdk-e2e.md](docs/sdk-e2e.md), "The
@@ -202,8 +203,10 @@ image is published.
   count the tokens. Deduced, not measured in CC mode (the
   [threat model](x0ne-infer/THREAT_MODEL.md), row "Host reading an answer's
   length from the computation").
-- The VERIFIED runs used a relay built with debug assertions, pinning a TEST
-  archive key (and, since 2026-10-25, a TEST transparency log).
+- The VERIFIED runs from 2026-10-18 on used a relay built with debug
+  assertions, pinning a TEST archive key (and, since 2026-10-25, a TEST
+  transparency log); the relays of 2026-10-14 and 2026-10-17 predate the
+  reference signature check and took their reference unsigned.
 - RTMR0 (the host's TD HOB, Secure Boot variables, ACPI tables and boot
   variables, with the configuration volume of Google's firmware) is pinned
   by the image reference since 2026-10-31 (`rtmr0.policy` `gce-endorsed`,
@@ -435,8 +438,9 @@ What to expect:
   12) on Linux 6.12.115; `make ci` counted the same for `x0ne-infer` that
   day. No TEE, GPU, CUDA toolkit or network is needed: x0ne Core builds with
   the `cuda` feature only.
-  `perl` with its `Digest::SHA` is needed (`scripts/pin-archive-key.sh` and
-  `scripts/pin-transparency-log.sh` run in the tests). The two blocks fill
+  `perl` with its `Digest::SHA` and `git` are needed
+  (`scripts/pin-archive-key.sh` and `scripts/pin-transparency-log.sh` run in
+  the tests, in git trees the tests make). The two blocks fill
   about 19 GiB of `target/` with Cargo's defaults (2026-11-07, in the
   `debian:trixie-slim` container above), 15.6 GiB in the CI image
   (2026-11-04, Debian 12, which sets `CARGO_INCREMENTAL=0`).

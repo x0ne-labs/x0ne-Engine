@@ -1,0 +1,7 @@
+== x0ne-engine-cloud/src/http.rs
+-- none key key+log: a message x0ne-engine-cloud/src/http.rs prints as written; the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+{ENDPOINT_ENV}={base:?} refused: test overrides go to http://127.0.0.1:<port> only (the token never leaves for anything but .googleapis.com)
+
+== x0ne-engine-cloud/src/http.rs x0ne-engine-cloud/src/proxy_link.rs
+-- none key key+log: a message x0ne-engine-cloud/src/http.rs prints as written; the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+refused

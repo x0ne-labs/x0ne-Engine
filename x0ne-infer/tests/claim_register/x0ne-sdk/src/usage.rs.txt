@@ -1,0 +1,39 @@
+== x0ne-sdk/src/usage.rs
+-- none key key+log: x0ne-sdk/src/usage.rs: the zero record; no pin changes it: the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+The usage record of a sealed answer, checked by whoever carries it. On the caller-sealed path the receipt travels inside the sealed answer: a carrier that holds no key (a gateway that bills) cannot read the token counts. A carrier that sends [REFERENCE_HEADER] with POST /v2/e2e/chat gets [RECORD_HEADER] back next to the sealed body: a record of fixed size, signed by the TD's session key under [USAGE_DOMAIN], never the receipt domain. It names the token counts, the model digest, the session key, the carrier's reference and the SHA-256 of the receipt's signed payload. Nothing of the question or the answer: the receipt's commitments are salted, and the salt stays inside the envelope. What a record tells its carrier, and whoever reads the carrier's link to the TD in clear: the two token counts of that answer. A carrier that sends no reference gets no record. The record of an answer that is not a 200 with a receipt is the zero record: no tokens, an all-zero receipt digest, signed all the same, so the header's size says nothing of the outcome.
+
+-- none key key+log: the code of x0ne-sdk/src/usage.rs it documents; the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+The response header: base64 of the record's body and its signature.
+
+-- none key key+log: the code of x0ne-sdk/src/usage.rs it documents; the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+Body and Ed25519 signature, bytes.
+
+-- none key key+log: the code of x0ne-sdk/src/usage.rs it documents; the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+[SIGNED_LEN] bytes in standard base64, padded: the header's value.
+
+-- none key key+log: the code of x0ne-sdk/src/usage.rs it documents; the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+One answer's usage, as the TD signed it. Body layout, big-endian: prompt_tokens u32, completion_tokens u32, model_digest 32, session_pubkey 32, reference 32, receipt_sha256 32.
+
+-- none key key+log: the code of x0ne-sdk/src/usage.rs it documents; the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+The Ed25519 key that signed this record and the receipt.
+
+-- none key key+log: the code of x0ne-sdk/src/usage.rs it documents; the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+SHA-256 of the receipt's signed payload (x0ne.signed_payload_b64, decoded); all zero on the zero record.
+
+-- none key key+log: the code of x0ne-sdk/src/usage.rs it documents; the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+The bytes the TD signs under [USAGE_DOMAIN].
+
+-- none key key+log: x0ne-sdk/src/usage.rs: the zero record; no pin changes it: the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+The record of the 200 answer (the TD's JSON), for reference: counts and model digest read from the receipt's signed payload. None when answer carries no such payload: the caller signs the zero record.
+
+-- none key key+log: the code of x0ne-sdk/src/usage.rs it documents; the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+What the session key signs for a record: [USAGE_DOMAIN] ‖ body.
+
+-- none key key+log: the code of x0ne-sdk/src/usage.rs it documents; the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+The value of [RECORD_HEADER] for body and its signature.
+
+-- none key key+log: the code of x0ne-sdk/src/usage.rs it documents; the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+The check of one [RECORD_HEADER] value, each refusal naming its check: 1. record: base64 of exactly [SIGNED_LEN] bytes; 2. signature: by attested_key, the session key a quote bound, under [USAGE_DOMAIN]; 3. session key: the record names that key; 4. reference: the record names reference, the one that was sent; 5. model: the record names the pinned digest, when one is pinned.
+
+-- none key key+log: the code of x0ne-sdk/src/usage.rs it documents (crate::receipt::check_answer); the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+The caller's check of a record against the answer it opened, once the answer's receipt checked ([crate::receipt::check_answer]): the record names that receipt's signed payload, its counts, and the reference the receipt signs as reference_hex.

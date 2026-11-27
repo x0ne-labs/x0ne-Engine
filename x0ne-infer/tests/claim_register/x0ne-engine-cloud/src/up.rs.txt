@@ -1,0 +1,42 @@
+== x0ne-engine-cloud/src/up.rs
+-- none key key+log: the limits x0ne-engine-cloud/src/up.rs prints (LIMITS): x0ne-infer/src/tdvf.rs measures Google's signed firmware, whose source is not published; no pin changes it: the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+Google's firmware: the binary Google signed is fetched and measured, its source is not published; RTMR0 (the host's TD HOB, Secure Boot variables, ACPI tables and boot variables) is pinned to the reference's events as one boot showed them, not audited;
+
+-- none key key+log: a message x0ne-engine-cloud/src/up.rs prints as written; the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+revocation: the TD's PCK is checked against Intel's PCK CRL, its PCK CA and Intel's TCB signing certificate against Intel's root CA CRL, both fetched live; the OCSP responses a document staples about NVIDIA's signing chain are judged under the policy the verdict names, a verified revoked refused either way; no TD staples them yet;
+
+-- none key key+log: the limits x0ne-engine-cloud/src/up.rs prints: x0ne-infer/src/tcb.rs under transparent names what the latest collateral rates not fixed, on the VERIFIED line and in receipts; no pin changes it: the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+the platform's patch level: under the default transparent TCB policy the host is accepted on Intel's standard TCB collateral, and what Intel's latest collateral rates not fixed is named on the VERIFIED line and in each receipt, not refused; --tcb-policy strict refuses it;
+
+-- none: reference::load (99); archive_key::RELEASE None before the ceremony; relays before the signature check are left out by property; a release relay or build here: one built without debug assertions and without test-archive-key (Anchor::production needs both to pin the TEST key)
+the image reference: the relay takes one only with a signature by the x0ne archive key pinned in its build, and a release relay that checks the reference's signature, built before the signing ceremony without debug assertions and without test-archive-key, pins none and refuses them all; whoever holds the signing subkey can sign any image, and a revocation reaches you only with a new release;
+
+-- none key key+log: a message x0ne-engine-cloud/src/up.rs prints as written; the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+a real-time signal
+
+-- none key key+log: a message x0ne-engine-cloud/src/up.rs prints as written; the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+signals: {name}: {e}
+
+-- none key key+log: a message x0ne-engine-cloud/src/up.rs prints as written; the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+REFUSED ({said}): {reason}
+
+-- none key key+log: a message x0ne-engine-cloud/src/up.rs prints as written; the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+the chat was killed by signal {}
+
+-- none key key+log: a message x0ne-engine-cloud/src/up.rs prints as written; the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+relay config refused: {e}; nothing was created
+
+-- none key key+log: a message x0ne-engine-cloud/src/up.rs prints as written; the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+the relay refused ({said}): {reason}{tail}
+
+-- none key key+log: a message x0ne-engine-cloud/src/up.rs prints as written; the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+proof refused: {reason}
+
+-- none key key+log: a message x0ne-engine-cloud/src/up.rs prints as written, about x0ne-infer; the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+REFUSED by x0ne-infer in the VM (exit {}, {} restarts): {reason}
+
+-- none key key+log: a message x0ne-engine-cloud/src/up.rs prints as written, about x0ne-infer; the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+x0ne-infer in the VM refused to serve (exit {}, {} restarts); {where}
+
+-- key key+log: archive_key::RELEASE; reference::load (99); a revocation needs a new pin
+the image reference: the relay takes one only with a signature by the x0ne archive key pinned in its build, primary <fingerprint>; whoever holds the signing subkey can sign any image, and a revocation reaches you only with a new release;

@@ -19,8 +19,8 @@
 //!
 //! Everything refused here exits 100. A build pins its log the way it pins
 //! the archive key (`archive_key.rs`): `RELEASE` is None until x0ne runs a
-//! log and witnesses agree to cosign it, and until then every reference is
-//! refused; a debug build with `test-archive-key` pins the TEST log
+//! log and witnesses agree to cosign it, and until then a release relay
+//! refuses every reference; a debug build with `test-archive-key` pins the TEST log
 //! (`test_log`), whose keys anyone can derive. No flag and no variable adds
 //! a log or a witness or skips a check.
 //!
@@ -129,10 +129,145 @@ impl Anchor {
     }
 }
 
-/// A pin is a log key named by its origin, witnesses of distinct names and
-/// keys, none of them the log's key, a quorum of at least one of them, a
-/// maximum age, and an HTTPS location.
+/// The syntax of a log's HTTPS location, with nothing asked of the network.
+///
+/// In a build that carries the client that reads the log (`HttpTiles`), the
+/// location is parsed by the parser that client's requests go through
+/// (`reqwest::Url::parse`), and what it read must be an https URL with a
+/// host and no credentials, query or fragment. Then x0ne's rules, on the
+/// text: `https://` in lower case, a host of letters, digits, dots and
+/// hyphens with no empty label, read by the parser as it is written (a
+/// host ending in a number is an IPv4 address of four decimal parts or is
+/// refused), an optional port from 1 to 65535, an optional path.
+/// `HttpTiles` takes an https location by this function alone: there, what
+/// is pinned is what the client takes.
+///
+/// The SDK carries neither that client nor that parser (it checks proofs
+/// its caller brings and asks no log): its build applies the rules on the
+/// text alone. `x0ne-engine-tlog check-log-pin`, which a pin passes before
+/// it is written, is a build with the parser.
+pub fn https_location(url: &str) -> Result<(), String> {
+    let refused = |why: &str| Err(format!("tile location {url:?}: {why}"));
+    let Some(rest) = url.strip_prefix("https://") else {
+        return refused("an https:// location is required");
+    };
+    #[cfg(not(x0ne_sdk))]
+    let parsed = match reqwest::Url::parse(url) {
+        Ok(parsed) => parsed,
+        Err(e) => {
+            return refused(&format!(
+                "the host or the port is not one the client takes ({e})"
+            ));
+        }
+    };
+    #[cfg(not(x0ne_sdk))]
+    {
+        if parsed.scheme() != "https" || parsed.host_str().is_none() {
+            return refused("the client reads no https host in it");
+        }
+        if !parsed.username().is_empty() || parsed.password().is_some() {
+            return refused("credentials in the location");
+        }
+        if parsed.query().is_some() || parsed.fragment().is_some() {
+            return refused("a query or a fragment");
+        }
+    }
+    if rest.contains(['?', '#']) {
+        return refused("a query or a fragment");
+    }
+    if rest.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return refused("a space or a control character");
+    }
+    let authority = rest.split('/').next().unwrap_or("");
+    if authority.contains('@') {
+        return refused("credentials in the location");
+    }
+    let (host, port) = match authority.split_once(':') {
+        Some((host, port)) => (host, Some(port)),
+        None => (authority, None),
+    };
+    let label_ok = |label: &str| {
+        !label.is_empty()
+            && label
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    };
+    if !host.split('.').all(label_ok) {
+        return refused(
+            "a host of letters, digits, dots and hyphens, with no empty label, is required",
+        );
+    }
+    // A host whose last label is a number is an IPv4 address to a URL
+    // parser, in whatever base and number of parts: only the plain form,
+    // four decimal parts of 0 to 255, is the host it is written as.
+    let labels: Vec<&str> = host.split('.').collect();
+    let number = |label: &str| {
+        label.bytes().all(|b| b.is_ascii_digit())
+            || label
+                .strip_prefix("0x")
+                .or_else(|| label.strip_prefix("0X"))
+                .is_some_and(|hex| hex.bytes().all(|b| b.is_ascii_hexdigit()))
+    };
+    let octet = |label: &&str| {
+        label.bytes().all(|b| b.is_ascii_digit())
+            && (label.len() == 1 || !label.starts_with('0'))
+            && label.parse::<u16>().is_ok_and(|n| n <= 255)
+    };
+    if labels.last().is_some_and(|last| number(last))
+        && !(labels.len() == 4 && labels.iter().all(octet))
+    {
+        return refused(
+            "the host ends in a number and is not an IPv4 address of four decimal parts",
+        );
+    }
+    #[cfg(not(x0ne_sdk))]
+    if !parsed
+        .host_str()
+        .is_some_and(|read| read.eq_ignore_ascii_case(host))
+    {
+        return refused("the client reads another host than the one written");
+    }
+    if let Some(port) = port {
+        let in_range = !port.is_empty()
+            && port.len() <= 5
+            && port.bytes().all(|b| b.is_ascii_digit())
+            && port.parse::<u32>().is_ok_and(|p| (1..=65535).contains(&p));
+        if !in_range {
+            return refused("the port is not a number from 1 to 65535");
+        }
+    }
+    Ok(())
+}
+
+/// The pin a build trusts: a pin as `pinned_shape` reads it, and not the
+/// log of a rehearsal. An origin or a witness name that says REHEARSAL, in
+/// any case, is refused, as `archive_key::pinned` refuses a REHEARSAL key:
+/// such a log is thrown away after the rehearsal, and its keys may sit on
+/// the rehearsal's media.
 pub fn pinned(pin: &Pin) -> Result<Policy, String> {
+    let policy = pinned_shape(pin)?;
+    let names = std::iter::once(&policy.log).chain(&policy.witnesses);
+    if let Some(key) = names
+        .into_iter()
+        .find(|key| key.name.to_ascii_uppercase().contains("REHEARSAL"))
+    {
+        return Err(format!(
+            "pinned log: REHEARSAL name {:?}: the throwaway log of a rehearsal, never trusted by a build",
+            key.name
+        ));
+    }
+    Ok(policy)
+}
+
+/// A pin is a log key named by its origin, witnesses of distinct names and
+/// keys, none of them the log's key, a quorum of at least one of them that
+/// leaves a checkpoint room for the log's own signature, a maximum age, and
+/// an HTTPS location the client takes (`https_location`). This is the check
+/// a pin passes before it is written (`x0ne-engine-tlog check-log-pin`) and
+/// the reader of a pin file given to that tool; a REHEARSAL name is not
+/// refused here, so that a rehearsal pins and verifies its own log. A build
+/// reads its pin through `pinned`.
+pub fn pinned_shape(pin: &Pin) -> Result<Policy, String> {
     let log = NoteKey::parse(pin.log_key).map_err(|e| format!("pinned log: {e}"))?;
     if log.kind != KeyKind::Ed25519 || log.name != pin.origin {
         return Err(format!(
@@ -149,6 +284,16 @@ pub fn pinned(pin: &Pin) -> Result<Policy, String> {
         if w.kind != KeyKind::CosignatureV1 {
             return Err(format!(
                 "pinned witness {}: not a cosignature/v1 key",
+                w.name
+            ));
+        }
+        // A signature line under the origin's name is the log's: the tool
+        // that builds proofs tells it from a cosignature by that name
+        // (`tlog_ops::witness_named_apart`).
+        if w.name == pin.origin {
+            return Err(format!(
+                "pinned witness {}: it carries the log's name; a witness is named by its own \
+                 key, and a signature under the log's name is the log's",
                 w.name
             ));
         }
@@ -177,9 +322,22 @@ pub fn pinned(pin: &Pin) -> Result<Policy, String> {
             witnesses.len()
         ));
     }
-    if pin.max_age_s == 0 || !pin.tiles.starts_with("https://") {
-        return Err("pinned log: a maximum age and an https:// tile location are required".into());
+    // A checkpoint that meets the quorum carries the log's signature and one
+    // cosignature per witness counted, and a note holds at most
+    // `tlog::MAX_SIGNATURES` signature lines: a larger quorum is never met.
+    if pin.quorum + 1 > tlog::MAX_SIGNATURES {
+        return Err(format!(
+            "pinned log: quorum {}; at most {}, as a checkpoint carries at most {} signatures, \
+             the log's among them",
+            pin.quorum,
+            tlog::MAX_SIGNATURES - 1,
+            tlog::MAX_SIGNATURES
+        ));
     }
+    if pin.max_age_s == 0 {
+        return Err("pinned log: a maximum age is required, and this pin gives 0".into());
+    }
+    https_location(pin.tiles).map_err(|e| format!("pinned log: {e}"))?;
     Ok(Policy {
         origin: pin.origin.into(),
         log,
@@ -283,16 +441,14 @@ impl HttpTiles {
 
     pub fn with_timeout(base: &str, timeout: Duration) -> Result<Self, String> {
         let loopback = is_loopback_http(base);
-        let https = reqwest::Url::parse(base).is_ok_and(|u| {
-            u.scheme() == "https"
-                && u.host_str().is_some()
-                && u.username().is_empty()
-                && u.password().is_none()
-        });
-        if !https && !loopback {
-            return Err(format!(
-                "log location {base:?} refused: https only (plain http is allowed to the loopback)"
-            ));
+        // The rule of a pinned location, which parses it as the requests
+        // made here are parsed (`https_location`).
+        if let Err(why) = https_location(base) {
+            if !loopback {
+                return Err(format!(
+                    "log location refused: {why} (plain http is allowed to the loopback alone)"
+                ));
+            }
         }
         Ok(HttpTiles {
             base: base.trim_end_matches('/').to_string(),
@@ -1557,7 +1713,7 @@ mod tests {
         assert_ne!(l.cosigned_by[0].0, l.cosigned_by[1].0, "{l:?}");
     }
 
-    /// The release pin: none yet, and every reference is refused saying why.
+    /// The release pin: none yet, and a release relay refuses every reference saying why.
     /// A pin without a witness, with a log key of another name, or with
     /// a plain HTTP location is refused.
     #[test]
@@ -1602,7 +1758,7 @@ mod tests {
             ..day()
         };
         let err = p.source(&refs[0]).checkpoint().unwrap_err();
-        assert!(err.contains("https only"), "{err}");
+        assert!(err.contains("an https:// location is required"), "{err}");
     }
 
     /// A pin of the TEST log, its HTTPS location, one hour, these witnesses.
@@ -1617,6 +1773,144 @@ mod tests {
             max_age_s: 3600,
             tiles: "https://log.example/",
         }
+    }
+
+    /// A location a pin takes is one the HTTP client takes: a port out of
+    /// range, a port of 0, credentials or no host are refused by the pin's
+    /// reader as by the client, so no pin is written whose log can never
+    /// be read. Nothing is asked of the network.
+    #[test]
+    fn a_pinned_location_is_one_the_client_can_ask() {
+        let ws = [witness_key().vkey()];
+        let at = |tiles: &str| Pin {
+            tiles: Box::leak(tiles.to_owned().into_boxed_str()),
+            ..test_pin(&ws, 1)
+        };
+        for good in [
+            "https://log.example/",
+            "https://log.example",
+            "https://log.example:443/engine/",
+            "https://log.example:65535/",
+            "https://192.0.2.1:8443/tlog",
+            "https://203.0.113.255/",
+            "https://log-1.x0ne.example/",
+        ] {
+            assert!(https_location(good).is_ok(), "{good}");
+            assert!(pinned(&at(good)).is_ok(), "{good}");
+            assert!(HttpTiles::new(good).is_ok(), "{good}");
+        }
+        for bad in [
+            "https://log.example:99999/",
+            "https://log.example:65536/",
+            "https://log.example:0/",
+            "https://log.example:/",
+            "https://log.example:44a/",
+            "https://user@log.example/",
+            "https://user:word@log.example/",
+            "https:///engine/",
+            "https://",
+            "https://log.example/engine?x=1",
+            "https://log.example/engine#x",
+            "https://log example/",
+            "http://log.example/",
+            // Hosts the client's parser refuses, or reads as another host:
+            // a name that ends in a number is an IPv4 address or nothing.
+            "https://256.0.0.1/",
+            "https://999999999999/",
+            "https://log.09/",
+            "https://log.example.0x10/",
+            "https://0x7f.1/",
+            "https://2130706433/",
+            "https://192.0.2.1./",
+            "https://192.0.2.01/",
+            "https://log..example/",
+            "https://.log.example/",
+        ] {
+            let err = pinned(&at(bad))
+                .err()
+                .unwrap_or_else(|| panic!("{bad} is pinned"));
+            assert!(err.starts_with("pinned log: "), "{bad}: {err}");
+            assert!(HttpTiles::new(bad).is_err(), "{bad}: the client takes it");
+        }
+    }
+
+    /// The client says why it refuses a location: the reason of the rule,
+    /// not one sentence for every refusal.
+    #[test]
+    fn the_client_says_why_it_refuses_a_location() {
+        for (base, why) in [
+            (
+                "https://log.example:0/",
+                "the port is not a number from 1 to 65535",
+            ),
+            (
+                "https://256.0.0.1/",
+                "the host or the port is not one the client takes",
+            ),
+            ("https://0x7f.1/", "the host ends in a number"),
+            ("https://user@log.example/", "credentials"),
+            ("http://log.example/", "an https:// location is required"),
+        ] {
+            let err = HttpTiles::new(base)
+                .err()
+                .unwrap_or_else(|| panic!("{base} is taken"));
+            assert!(err.contains(why) && err.contains(base), "{base}: {err}");
+            assert!(!err.contains("https only"), "{base}: {err}");
+        }
+    }
+
+    /// SECURITY: a build trusts no log of a rehearsal. A pin whose origin
+    /// or a witness of which says REHEARSAL, in any case, is refused by
+    /// `pinned`, the reader of a build; `pinned_shape`, the check a pin
+    /// passes before it is written, takes it, so that a rehearsal pins.
+    #[test]
+    fn a_rehearsal_log_is_refused_by_a_build() {
+        let key = |name: &str, kind, label: &str| {
+            NoteKey::new(name, kind, secret(label).verifying_key().to_bytes())
+                .unwrap()
+                .vkey()
+        };
+        let pin_of = |origin: &'static str, witness: &str| Pin {
+            origin,
+            log_key: Box::leak(key(origin, KeyKind::Ed25519, "log").into_boxed_str()),
+            witnesses: Box::leak(
+                vec![&*Box::leak(
+                    key(witness, KeyKind::CosignatureV1, "witness").into_boxed_str(),
+                )]
+                .into_boxed_slice(),
+            ),
+            quorum: 1,
+            max_age_s: 3600,
+            tiles: "https://log.example/",
+        };
+        let fine = pin_of("log.x0ne.example/engine", "witness.x0ne.example");
+        assert!(pinned(&fine).is_ok() && pinned_shape(&fine).is_ok());
+        for (origin, witness) in [
+            ("rehearsal.x0ne.example/engine", "witness.x0ne.example"),
+            ("log.x0ne.example/REHEARSAL", "witness.x0ne.example"),
+            ("log.x0ne.example/engine", "witness.Rehearsal.example"),
+        ] {
+            let pin = pin_of(origin, witness);
+            assert!(pinned_shape(&pin).is_ok(), "{origin} {witness}");
+            let err = pinned(&pin)
+                .err()
+                .unwrap_or_else(|| panic!("{origin} {witness}: a build trusts it"));
+            assert!(err.contains("REHEARSAL"), "{err}");
+        }
+    }
+
+    /// A refused pin names the one condition that failed.
+    #[test]
+    fn a_pin_without_a_maximum_age_says_so() {
+        let ws = [witness_key().vkey()];
+        let err = pinned(&Pin {
+            max_age_s: 0,
+            ..test_pin(&ws, 1)
+        })
+        .err()
+        .unwrap_or_else(|| panic!("a pin without a maximum age is taken"));
+        assert!(err.contains("maximum age"), "{err}");
+        assert!(!err.contains("location"), "{err}");
     }
 
     /// SECURITY: a cosignature/v1 does not sign its cosigner's name (C2SP
@@ -1641,6 +1935,29 @@ mod tests {
             err.contains("witness-alias") && err.contains(WITNESS),
             "{err}"
         );
+    }
+
+    /// A witness named as the log, with a key of its own: a signature line
+    /// under the origin's name is the log's, so its cosignature would never
+    /// be counted by the tool that builds proofs, and no proof would come
+    /// out of a quorum met. Refused by the reader of the shape, and so by
+    /// the reader of a build.
+    #[test]
+    fn a_witness_named_as_the_log_is_refused() {
+        let named_as_the_log = NoteKey::new(
+            ORIGIN,
+            KeyKind::CosignatureV1,
+            secret("witness").verifying_key().to_bytes(),
+        )
+        .unwrap();
+        let pin = test_pin(&[named_as_the_log.vkey()], 1);
+        for err in [pinned_shape(&pin).unwrap_err(), pinned(&pin).unwrap_err()] {
+            assert!(
+                err.contains("carries the log's name")
+                    && err.contains("a witness is named by its own key"),
+                "{err}"
+            );
+        }
     }
 
     /// SECURITY: the log's own key pinned as a witness lets the log cosign
@@ -1688,6 +2005,55 @@ mod tests {
                 src.read(bad).unwrap_err().contains("not a tile path"),
                 "{bad}"
             );
+        }
+    }
+}
+
+/// The rules of a location on its text alone, as the SDK's build applies
+/// them: it carries no URL parser, so nothing but these rules stands between
+/// a pin and the hosts a parser would refuse or read as another host. This
+/// module is compiled in the SDK's test build only (`cargo test -p x0ne-sdk
+/// --lib https_location`).
+#[cfg(all(test, x0ne_sdk))]
+mod text_rules_alone {
+    use super::https_location;
+
+    #[test]
+    fn https_location_on_the_text_alone_refuses_what_a_parser_would() {
+        for good in [
+            "https://log.example/",
+            "https://log.example",
+            "https://log-1.x0ne.example:443/engine/",
+            "https://192.0.2.1:8443/tlog",
+            "https://203.0.113.255/",
+        ] {
+            assert!(https_location(good).is_ok(), "{good}");
+        }
+        for bad in [
+            "https://256.0.0.1/",
+            "https://999999999999/",
+            "https://log.09/",
+            "https://0x7f.1/",
+            "https://log.example.0x10/",
+            "https://2130706433/",
+            "https://192.0.2.01/",
+            "https://192.0.2.1./",
+            "https://log.example./",
+            "https://log..example/",
+            "https://.log.example/",
+            "https:///engine/",
+            "https://",
+            "https://log.example:0/",
+            "https://log.example:65536/",
+            "https://log.example:/",
+            "https://user@log.example/",
+            "https://log.example/engine?x=1",
+            "https://log.example/engine#x",
+            "https://log example/",
+            "HTTPS://log.example/",
+            "http://log.example/",
+        ] {
+            assert!(https_location(bad).is_err(), "{bad} is taken");
         }
     }
 }

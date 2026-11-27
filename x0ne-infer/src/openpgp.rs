@@ -49,7 +49,7 @@ const SUB_ISSUER_FPR: u8 = 33;
 /// Understood: the ones above, revocation reason, and preferences that do
 /// not bear on a verification. A critical subpacket outside this list voids
 /// the signature (RFC 9580 §5.2.3.7).
-const KNOWN: [u8; 16] = [2, 3, 9, 11, 16, 21, 22, 23, 25, 27, 29, 30, 32, 33, 34, 39];
+pub const KNOWN: [u8; 16] = [2, 3, 9, 11, 16, 21, 22, 23, 25, 27, 29, 30, 32, 33, 34, 39];
 const FLAG_SIGN: u8 = 0x02;
 
 #[derive(Clone, Copy, Debug)]
@@ -155,6 +155,30 @@ fn be32(s: &[u8]) -> Result<u32, String> {
 
 pub fn hex_upper(b: &[u8]) -> String {
     b.iter().map(|x| format!("{x:02X}")).collect()
+}
+
+/// The Unix time a `YYYY-MM-DD` day starts, UTC (H. Hinnant,
+/// days_from_civil); `None` for anything `utc_date` does not print.
+pub fn utc_day_start(date: &str) -> Option<u64> {
+    let digits = date.bytes().enumerate().all(|(i, c)| {
+        if i == 4 || i == 7 {
+            c == b'-'
+        } else {
+            c.is_ascii_digit()
+        }
+    });
+    if date.len() != 10 || !digits {
+        return None;
+    }
+    let n = |r: std::ops::Range<usize>| date[r].parse::<i64>().ok();
+    let (y, m, d) = (n(0..4)?, n(5..7)?, n(8..10)?);
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let doy = (153 * ((m + 9) % 12) + 2) / 5 + d - 1;
+    let days = era * 146_097 + yoe * 365 + yoe / 4 - yoe / 100 + doy - 719_468;
+    let secs = u64::try_from(days).ok()? * 86_400;
+    (utc_date(secs) == date).then_some(secs)
 }
 
 /// `YYYY-MM-DD` of a Unix time, UTC (H. Hinnant, civil_from_days).
@@ -487,7 +511,24 @@ pub struct Cert {
 }
 
 impl Cert {
+    /// The run-time reader: a certification of a user ID that is not the
+    /// primary's own, or does not verify, is skipped.
     pub fn parse(bytes: &[u8]) -> Result<Cert, String> {
+        Self::read(bytes, false)
+    }
+
+    /// `parse`, refusing also a user ID certification made by another key or
+    /// whose signature does not verify: every signature packet of the
+    /// keyring is then verified, and all are the key's own, as in the export
+    /// made at the signing ceremony. As in `parse`, a signature embedded in
+    /// another is verified where it is used and not read elsewhere: the
+    /// back-signature in the binding of a subkey bound for signing. The pin
+    /// check uses it (`archive_key::pinned_at`).
+    pub fn parse_strict(bytes: &[u8]) -> Result<Cert, String> {
+        Self::read(bytes, true)
+    }
+
+    fn read(bytes: &[u8], strict: bool) -> Result<Cert, String> {
         if bytes.len() > MAX_KEYRING_BYTES {
             return Err(format!(
                 "keyring of {} bytes, cap {MAX_KEYRING_BYTES}",
@@ -556,8 +597,27 @@ impl Cert {
                             let mut uf = vec![0xb4];
                             uf.extend_from_slice(&(u.raw.len() as u32).to_be_bytes());
                             uf.extend_from_slice(&u.raw);
-                            // Not by the primary: a third party's certification, ignored.
-                            if !s.names(&primary) || verify(&s, &primary, &[&pf, &uf]).is_err() {
+                            // Not by the primary: a third party's certification, ignored
+                            // by the run-time reader, refused by the strict one.
+                            let uid = || String::from_utf8_lossy(&u.raw).into_owned();
+                            if !s.names(&primary) {
+                                if strict {
+                                    return Err(format!(
+                                        "user ID {:?}: a certification by another key ({}); \
+                                         the keyring holds only the key's own signatures",
+                                        uid(),
+                                        s.issuer_text()
+                                    ));
+                                }
+                                continue;
+                            }
+                            if let Err(e) = verify(&s, &primary, &[&pf, &uf]) {
+                                if strict {
+                                    return Err(format!(
+                                        "user ID {:?}: a certification by the primary: {e}",
+                                        uid()
+                                    ));
+                                }
                                 continue;
                             }
                             if s.sig_type == SIG_CERT_REVOCATION {
@@ -631,14 +691,21 @@ impl Cert {
         &self.user_ids
     }
 
-    /// A detached signature (binary, one packet, type 0x00) over `data`, by
-    /// a live signing subkey of this key, judged at `now`.
-    pub fn verify_detached(
-        &self,
-        data: &[u8],
-        signature: &[u8],
-        now: u64,
-    ) -> Result<Signer, String> {
+    /// The fingerprints of the subkeys bound for signing and not revoked:
+    /// binding and back-signature verified by `parse`. Their dates are
+    /// judged when a signature is (`verify_detached`).
+    pub fn signing_subkeys(&self) -> Vec<String> {
+        self.subkeys
+            .iter()
+            .filter(|k| !k.revoked)
+            .filter(|k| k.binding.as_ref().is_some_and(|b| b.flags & FLAG_SIGN != 0))
+            .map(|k| k.key.fpr())
+            .collect()
+    }
+
+    /// The primary at `now`: neither revoked nor expired (its newest
+    /// self-signature, on a user ID or direct, gives its expiry).
+    fn primary_live(&self, now: u64) -> Result<(), String> {
         let primary = self.primary.fpr();
         if self.primary_revoked {
             return Err(format!("the archive key {primary} is revoked"));
@@ -649,6 +716,42 @@ impl Cert {
                 utc_date(e)
             ));
         }
+        Ok(())
+    }
+
+    /// The signing subkey with which this key verifies a signature made at
+    /// `now`, judged as `verify_detached` judges one: the primary neither
+    /// revoked nor expired, and a subkey made by then, bound for signing,
+    /// signed back, not revoked, neither it nor its binding expired.
+    pub fn valid_at(&self, now: u64) -> Result<String, String> {
+        self.primary_live(now)?;
+        let mut why = "no subkey".to_string();
+        for k in &self.subkeys {
+            let fpr = k.key.fpr();
+            match live(k, now) {
+                Ok(_) if now < u64::from(k.key.created) => {
+                    why = format!("subkey {fpr}: made after {}", utc_date(now));
+                }
+                Ok(_) => return Ok(fpr),
+                Err(e) => why = format!("subkey {fpr}: {e}"),
+            }
+        }
+        Err(format!(
+            "no signing subkey valid on {}: {why}",
+            utc_date(now)
+        ))
+    }
+
+    /// A detached signature (binary, one packet, type 0x00) over `data`, by
+    /// a live signing subkey of this key, judged at `now`.
+    pub fn verify_detached(
+        &self,
+        data: &[u8],
+        signature: &[u8],
+        now: u64,
+    ) -> Result<Signer, String> {
+        let primary = self.primary.fpr();
+        self.primary_live(now)?;
         if signature.starts_with(b"-----BEGIN PGP") {
             return Err("an armored signature: the signature is binary (gpg --detach-sign, without --armor)".into());
         }
@@ -762,7 +865,9 @@ fn binding(primary: &Key, sub: &Key, s: &Sig) -> Result<Binding, String> {
     })
 }
 
-fn usable(k: &Subkey, s: &Sig, now: u64) -> Result<(), String> {
+/// A signing subkey at `now`: bound, not revoked, bound for signing,
+/// neither its binding signature nor the subkey expired.
+fn live(k: &Subkey, now: u64) -> Result<&Binding, String> {
     let b = k
         .binding
         .as_ref()
@@ -776,16 +881,19 @@ fn usable(k: &Subkey, s: &Sig, now: u64) -> Result<(), String> {
     if let Some(e) = b.sig_expires_at.filter(|&e| now >= e) {
         return Err(format!("its binding signature expired on {}", utc_date(e)));
     }
-    if let Some(e) = b.expires_at {
-        if now >= e {
-            return Err(format!("expired on {}", utc_date(e)));
-        }
-        if u64::from(s.created) >= e {
-            return Err(format!(
-                "the signature was made after it expired ({})",
-                utc_date(e)
-            ));
-        }
+    if let Some(e) = b.expires_at.filter(|&e| now >= e) {
+        return Err(format!("expired on {}", utc_date(e)));
+    }
+    Ok(b)
+}
+
+fn usable(k: &Subkey, s: &Sig, now: u64) -> Result<(), String> {
+    let b = live(k, now)?;
+    if let Some(e) = b.expires_at.filter(|&e| u64::from(s.created) >= e) {
+        return Err(format!(
+            "the signature was made after it expired ({})",
+            utc_date(e)
+        ));
     }
     if s.created < k.key.created {
         return Err("the signature predates the subkey".into());

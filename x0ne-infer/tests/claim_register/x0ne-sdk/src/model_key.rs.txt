@@ -1,0 +1,9 @@
+== x0ne-sdk/src/model_key.rs
+-- none key key+log: the code of x0ne-sdk/src/model_key.rs it documents; the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+The relay's exit when the TD refuses or the key cannot be wrapped.
+
+-- none key key+log: the code of x0ne-sdk/src/model_key.rs it documents (crate::attest::max_collateral_bytes, crate::attest::verify_key); the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+The recipient document doc, answered for release_nonce, held to the TD verified accepted, its quote under policy's Intel root at now. Every no is at recipient, with the relay's code and reason: 88 schema, suite, release nonce, key, platform, TD or binding; 65 the quote itself, and a quote whose base64 could hold more than [crate::attest::MAX_COLLATERAL_BYTES], refused unread as [crate::attest::verify_key] refuses one.
+
+-- none key key+log: the code of x0ne-sdk/src/model_key.rs it documents; the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+The owner's key owner_key, wrapped to the TD binding names, once the owner's release policy file (policy_bytes, its exact bytes: their SHA-256 goes in the grant) says yes at now to what verified attested. digest_hex: the served digest the TD's session config names, 64 lowercase hex characters (the owner has it from sealing; the TD refuses a grant for another). ikm_e: 32 fresh random bytes, the caller's. Refused, and nothing wrapped: recipient 88, a binding checked under another key document than verified; policy 102, a policy file that does not parse or that says no; grant 102, a malformed digest_hex.

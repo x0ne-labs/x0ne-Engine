@@ -1,0 +1,9 @@
+== x0ne-infer/docs/oblivious-tokenizer.md
+-- none key key+log: x0ne-infer/src/oblivious_tok.rs is a model of the channel and reads no hardware; no pin changes it: the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+The reconstruction runs only on fixtures built in this module, against our own tokenizer, to size our own exposure. It reads no real hardware channel.
+
+-- none key key+log: the account of published attacks (TDXRay, Spill the Beans) in x0ne-infer/docs/oblivious-tokenizer.md, cited as reported; the embedding rows are the model's, not a pin; no pin changes it: the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+Because the hash function is public and the table layout is stable, each touched slot maps back to a token. TDXRay (IEEE S&P 2026) reconstructs prompts from a single tokenization at 91.5% similarity for Llama 3.2 and 94.2% for Gemma 3, tokenizing in only 62–346 ms, imperceptibly to the user. Spill the Beans (arXiv:2505.00817) is the de-tokenization analogue: a Flush+Reload on the embedding/token rows leaks output tokens (reported up to 80–90% of a high-entropy key, ~40% of English text). Intel's advisory SA-01271 (2026-04-02) and AMD's SB-3044 accompany the TDXRay disclosure.
+
+-- none key key+log: the limits of x0ne-infer/docs/oblivious-tokenizer.md: tokenize_into returns a slice whose length is the token count; the embedding table is the model's, not a pin; no pin changes it: the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+Not covered: - What the caller does with the ids. The slice tokenize_into returns has the token count as its length, and the ids index the embedding table next: both leave the tokenizer. De-tokenization and the embedding lookup (Spill the Beans) are not covered.

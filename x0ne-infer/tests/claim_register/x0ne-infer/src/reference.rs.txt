@@ -1,0 +1,87 @@
+== x0ne-infer/src/reference.rs
+-- none key key+log: the code of x0ne-infer/src/reference.rs it documents (x0ne-os); the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+The image reference the client pins (written by the image build, x0ne-OS; read here). What each register must say, and how it is judged: - MRTD: a Google launch endorsement under the pinned root, with the ram_gib of the machine type (gce_endorsement); - RTMR0, policy report: replayed, compared to the known values, reported, not blocking. Policy gce-endorsed: every event that extends it, in log order, is the reference's for the machine type, where the slot firmware:cfv is the configuration volume of the firmware binary Google endorsed (tdvf: its SHA-384 is the signed one and the MRTD it measures is the quote's); a missing, extra, reordered or other event refuses; - RTMR1: the reference GPT event exactly once, before the first boot application; the reference boot applications, each once, in the reference's order; nothing else but benign content (separator, EFI action) carrying the hash of its own data; - RTMR2: the reference sections, each once, plus separators of their own hash; nothing else; - RTMR3: zero, and nothing in the log extends it. All four RTMRs must replay from the CCEL to the quote's values first. The replay covers digests only: event_type and the data are not authenticated by the quote, so the policy is a closed list on digests (2026-10-12 attack: a skipped type with a foreign digest passed). Schema v2 pins the GPT and orders the applications: under v1, a correctly hashed foreign GPT, a log without the UKI and the UKI twice all passed (2026-10-17). A v1 reference is refused by name.
+
+-- none key key+log: the code of x0ne-infer/src/reference.rs it documents; the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+RTMR0 pinned: the endorsed firmware's CFV and the reference's host events.
+
+-- none key key+log: reference.rs refuses the schema before the RTMR1 GPT pin, naming what to use; no pin changes it: the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+The schema before the RTMR1 GPT pin: refused with what to use instead.
+
+-- none key key+log: reference::require_not_retired and Anchor::min_image_version: the TEST key's floor in test builds, reference::MIN_IMAGE_VERSION otherwise; no pin changes it: the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+The oldest image a reference signed by the release archive key may name. Raise it when an image is retired: every build carrying the new floor then refuses a reference for the old image, however it is signed and logged, so it cannot be handed back to the relay or to x0ne-sdk. 0.2.10 since 2026-11-19: every image before it is retired, 0.2.4 to 0.2.9 among them. The loaders hold a reference to the floor of the key that signed it (require_not_retired, archive_key::Anchor::min_image_version): the TEST key, pinned by test builds alone, keeps the floor of the test fixtures. [parse] reads the format and judges no version.
+
+-- none key key+log: reference.rs's exit 99, documented on its constant: no signature, another key, other bytes, or no key in the build (archive_key::RELEASE None in state none)
+The relay's exit when the reference is not signed by the pinned archive key: no signature, another key, other bytes, or no key in this build (built before the signing ceremony).
+
+-- none key key+log: the code of x0ne-infer/src/reference.rs it documents; the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+The reference reports RTMR0 instead of pinning it (rtmr0.policy [RTMR0_REPORT]): the attested path, relay and SDK, admits [RTMR0_GCE_ENDORSED] alone. The lab's replay ([check_image_rtmr0_reported]) is the only reader of such a reference.
+
+-- none key key+log: the code of x0ne-infer/src/reference.rs it documents; the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+SHA-256 of the SPKI of the Google root the verifier pins.
+
+-- none key key+log: the code of x0ne-infer/src/reference.rs it documents; the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+Floor on the TDX SVN of the endorsement that names the MRTD: an older firmware Google once endorsed is refused. 0: no floor.
+
+-- none key key+log: reference.rs: only load makes one, after signed_by and logged, which are private; no pin changes it: the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+A reference as loaded: the file is named in every verdict. Only [load] makes one, after the signature and the transparency log (signed_by and logged are not public).
+
+-- none key key+log: reference.rs: the doc of the field holding where the log the build pins shows the reference; no pin changes it: the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+Where the pinned transparency log shows this reference.
+
+-- none key key+log: the code of x0ne-infer/src/reference.rs it documents; the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+Why a reference was refused, with the relay's exit code.
+
+-- none key key+log: reference.rs's refusal when Anchor::production gives no usable key (archive_key::RELEASE None in state none, or a broken pin)
+This build has no usable archive key: nothing can pass.
+
+-- none key key+log: reference.rs's refusal when the reference is not shown in the log the build pins, or it pins none (transparency::RELEASE None in states none and key)
+Not shown to be in the transparency log this build pins, or this build pins none: nothing can pass.
+
+-- none key key+log: reference.rs EXIT_RTMR0_UNPINNED (104) for a reference that is not gce-endorsed; no pin changes it: the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+Signed, logged and valid, but rtmr0.policy is not gce-endorsed: RTMR0 would be reported, not pinned ([EXIT_RTMR0_UNPINNED]).
+
+-- none key key+log: reference.rs: load and admit_offline refuse a non gce-endorsed reference (104); no pin changes it: the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+The attested path pins RTMR0: a reference whose rtmr0.policy is not [RTMR0_GCE_ENDORSED] is refused by both loaders ([load], [admit_offline]) once signed, logged and parsed. parse still reads it: the format did not change, the lab's replay still takes it.
+
+-- none key key+log: reference::require_not_retired; the finding cited is the published audit it names; no pin changes it: the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+A retired image is refused by both loaders ([load], [admit_offline]) and by the SEV-SNP one, once its reference is signed, logged and parsed: version is below floor, the oldest image the key that signed the reference admits (archive_key::Anchor::min_image_version). A reference signed before an image was retired cannot be handed back to a build made after (Trail of Bits, Meta Private Processing 2025, finding 21).
+
+-- none key key+log: the code of x0ne-infer/src/reference.rs it documents; the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+<reference>.sig: the detached signature, next to the file.
+
+-- none key key+log: the code of x0ne-infer/src/reference.rs it documents; the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+The policies of schema v2, by name, and the digest shapes: a reference asking for another policy is refused rather than approximated.
+
+-- none key key+log: reference.rs load: the signature by the archive key the build pins, then transparency.rs's log with its state; in a build that pins neither, every reference is refused (99, 100)
+Load a reference file, its signature <file>.sig and its proof of inclusion <file>.tlog-proof. A build without a usable archive key or transparency log pin refuses first, whatever the files. The signature is checked against the pinned archive key, then the bytes are shown in the pinned log (transparency.rs, consistent with the last checkpoint kept under state_dir), before a byte is parsed; the installed default must also belong to root and be writable by nobody else. An explicit --reference is named, with its digest, in the verdict.
+
+-- none key key+log: the code of x0ne-infer/src/reference.rs it documents; the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+The bytes [load_signed] admitted, parsed as a TDX reference.
+
+-- none key key+log: reference.rs admits bytes in that order, by the key and log the build pins; with archive_key::RELEASE or transparency::RELEASE None a release relay refuses every reference
+A reference file's bytes, as [load] admits them before parsing: the signature under the pinned archive key, then the pinned log. Shared by every reference schema (snp_reference.rs too), so none skips a step.
+
+-- none key key+log: the code of x0ne-infer/src/reference.rs it documents (anchor::min_image_version); the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+The floor of the key that signed them (Anchor::min_image_version).
+
+-- none key key+log: reference.rs: admission by the build's archive key and log pins, then the signature, then the log; with RELEASE None a release relay refuses every reference
+What admits a reference's bytes, once read, wherever they came from: this build's archive key and log pins, then the signature over the bytes under the pinned key, then logged, the check of the pinned log. [load_signed] runs it on a file and its neighbours, [admit_offline] (x0ne-sdk) on bytes.
+
+-- none key key+log: the code of x0ne-infer/src/reference.rs it documents; the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+A reference [admit_offline] admitted: its bytes' digest, who signed them, where the log shows them.
+
+-- none key key+log: reference.rs admit_signed runs the steps of load on bytes; no pin changes it: the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+A reference handed over as bytes, with its detached signature and its log proof (the .sig and .tlog-proof beside a file), admitted by the steps [load] runs (admit_signed), under the caps it reads them with, the log checked on the proof alone (transparency::check_offline: no refresh, no checkpoint kept here; x0ne-sdk then holds it to the caller's memory of the log, transparency::remember), then parsed. x0ne-sdk's admission: it reads no file.
+
+-- none key key+log: reference.rs schema v2 carries the GPT in the reference; no pin changes it: the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+The events the firmware logs around our components, accepted for their content: a closed list of types, a closed list of data, and the digest must be the SHA-384 of that data. event_type alone proves nothing. The GPT is not here: it is the reference's, pinned (schema v2).
+
+-- none key key+log: the code of x0ne-infer/src/reference.rs it documents; the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+The lab's replay: reported with its warnings, pinned to nothing.
+
+-- none key key+log: the code of x0ne-infer/src/reference.rs it documents (run_fixtures.rs); the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+The lab's replay of a boot: RTMR1..3 as [check_image_with] checks them, RTMR0 reported against rtmr0.known and pinned to nothing (run_fixtures.rs, the tests). Never the attested path, whose loaders refuse such a reference (104): a gce-endorsed reference refuses here, it needs the endorsed binary.
+
+-- none key key+log: reference.rs refuses a non gce-endorsed reference again (104); no pin changes it: the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+RTMR0..3 against the reference, from the quote and its log, RTMR0 pinned to firmware, the binary Google endorsed as this client measured it (tdvf::verify_endorsed): the attested path, relay and SDK. A reference whose rtmr0.policy is not gce-endorsed is refused here too, after both loaders refused it (104).

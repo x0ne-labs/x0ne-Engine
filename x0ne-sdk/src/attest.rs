@@ -556,9 +556,13 @@ impl LogMemory {
 /// extend it by `consistency`, a tlog-witness `add-checkpoint` body from
 /// the remembered size (`log-consistency` when missing, false or from
 /// another size); a smaller one is refused (`log-rollback`). On success
-/// `memory` holds the checkpoint to keep. A build made before the signing
-/// ceremony pins no key and no log: it refuses every reference, with 99,
-/// as the relay does.
+/// `memory` holds the checkpoint to keep. A release build of this tree
+/// without `test-anchor` that checks the reference's signature, made before
+/// the signing ceremony, pins no key and no log, and refuses every
+/// reference: past a size cap with that cap's code first (the reference's
+/// 89, its signature's 99, its log proof's 100), else with 99. A release
+/// relay of this tree that checks the reference's signature, built before
+/// the signing ceremony, reads no reference and refuses every one with 99.
 pub fn admit_reference(
     signed: &SignedReference<'_>,
     memory: &mut LogMemory,

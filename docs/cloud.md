@@ -28,7 +28,8 @@ compromise of Intel's, NVIDIA's or Google's roots, availability and what the
 traffic shows: [What it does not protect](#what-it-does-not-protect) lists
 them, with this path's own gaps.
 
-> **Status: a session does not start from this source tree.** Its relay
+> **Status: a session does not start from this source tree.** Its relay,
+> built without debug assertions and without `test-archive-key`,
 > pins no archive key, so it refuses every image reference and exits 99
 > (measured on 2026-10-24), and it pins no transparency log, which a relay
 > with the key refuses with 100. `up` asks the relay first and stops there,
@@ -116,7 +117,7 @@ x0ne-engine cloud login gcp            gcloud auth login --no-launch-browser
 | `--max-run <30m\|2h>` | `60m`; from 10 min to 8 h. The VM deletes itself after this. `up` and `run` refuse a value under the boot timeout plus 5 min (exit 2). With `--auth paste` or `stdin`, the session ends 5 min before the token expires, and a token that leaves too little is refused (exit 91): see [Expiry](#the-token) |
 | `--auth paste\|stdin\|gcloud` | `paste` |
 | `--listen <ip:port>` | `127.0.0.1:8478`; loopback addresses only |
-| `--reference <file>` | the image reference values you chose, signed by the x0ne archive key in `<file>.sig` (see [The image reference](#the-image-reference)); its `image.gcp_image` picks the image. Without it the relay takes the newest installed reference, and `quote`, `up`, `run` and `image import` name the image that reference names; with no reference installed, `x0ne-cvm-0-2-1` (`DEFAULT_IMAGE`), which the relay then refuses (89) |
+| `--reference <file>` | the image reference values you chose, signed by the x0ne archive key in `<file>.sig` (see [The image reference](#the-image-reference)); its `image.gcp_image` picks the image. Without it the relay takes the newest installed reference, and `quote`, `up`, `run` and `image import` name the image that reference names; with no reference installed, `x0ne-cvm-0-2-1` (`DEFAULT_IMAGE`), which the relay then refuses (89, once its pins pass) |
 | `--yes` | ask nothing; `up --yes` and `run --yes` also need `--max-cost` |
 | `--max-cost <USD>` | refuse any quote above this |
 | `--max-tokens <N>` | `run` and `chat`: tokens per answer; `1024`, at most `4096` (the TD's ceiling) |
@@ -127,18 +128,21 @@ x0ne-engine cloud login gcp            gcloud auth login --no-launch-browser
 | `--min-tcb-evaluation <N>` | `up` and `run`: implies `--tcb-policy strict` (with `transparent`, exit 2); the oldest Intel TCB evaluation (TCB recovery) the relay accepts in the TD's latest tcbInfo and QE identity; `22`, Intel's recovery of 2026-08-11. A lower value is refused (exit 2, nothing created): the floor is raised, never lowered. Any other command, which starts no relay, refuses the option (exit 2) |
 | `--max-collateral-age <s>` | `up` and `run`: how long before the verdict Intel may have issued the tcbInfo, the QE identity and the PCK CRL; `86400`. A longer value is refused (exit 2, nothing created). Any other command refuses the option (exit 2) |
 
-A first session needs the image and its signed reference. No package installs
-a reference (`ci/deb/*.ctl` here and x0ne-OS `packages/*.ctl`, read on
-2026-10-17; x0ne OS is not public yet). They come together from the `cvm/` directory of an x0ne OS release tree,
-signed by the archive key's subkey (x0ne OS's archive key document, not public yet):
-`x0ne-cvm-<V>.tar.gz`, the reference `x0ne-cvm-<V>.json` and its
-`x0ne-cvm-<V>.json.sig`. A reference you build yourself (x0ne-OS `make cvm`, not public yet)
+A first session needs the image and its signed, logged reference. No package
+installs a reference: none of the control files in `ci/deb/` here lists one,
+and the packages x0ne OS builds carry none either. They come together from
+the `cvm/` directory of an x0ne OS release tree:
+`x0ne-cvm-<V>.tar.gz`, the reference `x0ne-cvm-<V>.json`, its signature by the
+archive key's subkey `x0ne-cvm-<V>.json.sig` ([The image reference](#the-image-reference))
+and its transparency-log proof `x0ne-cvm-<V>.json.tlog-proof`
+([The transparency log](#the-transparency-log)); the relay refuses a reference
+without either. A reference you build yourself (x0ne OS's `make cvm`)
 is not signed by that key, and the relay refuses it (99). No such release
 tree is published yet (Status, above): the `image import`, `up` and `run`
 lines below need files that cannot be obtained today, and they are given as
-what a first session will take. A release build refuses a reference for an
-image before 0.2.10 (89). Keep the `.sig` next to the reference, then, for
-0.2.10:
+what a first session will take. A release relay refuses a reference for an
+image before 0.2.10 (89). Keep the `.sig` and the `.tlog-proof` next to the
+reference, then, for 0.2.10:
 
 ```sh
 x0ne-engine cloud image import x0ne-cvm-0.2.10.tar.gz --reference x0ne-cvm-0.2.10.json   # once per project
@@ -147,8 +151,9 @@ x0ne-engine cloud up --reference x0ne-cvm-0.2.10.json            # then use http
 x0ne-engine cloud run qwen3:0.6b --reference x0ne-cvm-0.2.10.json  # or: the same, with a chat here
 ```
 
-To drop `--reference`, install those two files, owned by root and writable
-by root alone, in `/usr/share/x0ne-engine/reference/`. The relay takes the
+To drop `--reference`, install those three files (the reference, its `.sig`
+and its `.tlog-proof`), owned by root and writable by root alone, in
+`/usr/share/x0ne-engine/reference/`. The relay takes the
 newest `x0ne-cvm-<version>.json` there, and `up` starts the image it names
 (since 0.2.0-beta.6; before, `x0ne-cvm-0-2-1` whatever that version was).
 
@@ -249,7 +254,7 @@ After "yes":
    at 300 characters), saves the console (see [Files](#files)), deletes the
    VM and exits 97. The final refusals are a list in
    `x0ne-engine-cloud/src/td_console.rs`, each code with its reason:
-   - 2, 65, 66, 68, 80, 81, 82, 85, 86, 95, 101 (the NRAS key file refused;
+   - 2, 65, 66, 68, 80, 81, 82, 90, 95, 101 (the NRAS key file refused;
      a panic of x0ne-infer also ends with 101) and 103 (NRAS refused the
      key): the same image, configuration and machine give the same refusal
      at every start;
@@ -763,19 +768,172 @@ message, and nothing was created. No flag and no variable skips the check
 its long key ID, the last 16 hex digits of its fingerprint as `gpg
 --keyid-format long` prints them, and the signing date.
 
-The pinned key is the x0ne OS archive key (x0ne OS's archive key document, not public yet),
-made at the signing ceremony; its public keyring and primary fingerprint are
+The pinned key is the x0ne archive key, generated offline at the signing
+ceremony: an Ed25519 primary and one Ed25519 signing subkey bound to it; its
+public keyring and primary fingerprint are
 written into the source (`x0ne-infer/src/archive_key.rs`, `RELEASE`). A
-release build made before that pins no key: its relay refuses every
-reference with 99, before it looks for one, and says it was "built before the
+release relay of this tree that checks the reference's signature, built
+before that without debug assertions and without `test-archive-key`, pins
+no key: it refuses every reference with 99, before it looks for one, and
+says it was "built before the
 signing ceremony". **This source tree pins no archive key**: `RELEASE` is
 `None`. A key revoked after a release keeps verifying in that release until
-the next one replaces the pin. After the ceremony, `scripts/pin-archive-key.sh
+the next one replaces the pin. After the ceremony, in a tree made for it
+("The tree of a pin", below), `scripts/pin-archive-key.sh
 <public/x0ne-archive-keyring.gpg> <primary fingerprint>` writes the pin: the
 keyring goes to `x0ne-infer/archive-key/x0ne-archive-keyring.gpg`, and the
-texts that say no key is pinned name the fingerprint; then `make ci`. It
+texts that say no key is pinned name the fingerprint; then `make ci`, which
+holds those texts to the claim register ("The tree of a pin"). It
 refuses a user ID that says TEST, and one that says REHEARSAL unless
-`ALLOW_REHEARSAL_KEY=1` (a rehearsal, in a throwaway clone).
+`ALLOW_REHEARSAL_KEY=1` (a rehearsal, in a throwaway clone: a build of a tree
+that pins a REHEARSAL key refuses that key, `archive_key::pinned`, as it
+refuses a TEST one). It refuses a keyring that is not the ceremony's shape:
+one Ed25519 subkey, with one binding signature by the primary for signing,
+signed back by the subkey, alive through `PIN_DATE`, and no revocation. Pin
+the export made at generation: a keyring exported after a change of expiry (a
+second binding), a rotation or a revocation is refused. The script reads
+packets, issuers, flags, dates and the 16-bit digest prefix of each
+self-signature, binding and back-signature. Then, before it writes anything,
+it runs the Engine's check of a key to pin on a private copy of the bytes it
+read, the ones it writes (a file replaced meanwhile changes neither; the copy
+is made once the script's own refusals are passed, so a keyring it refuses, a
+secret one first, reaches no file), `x0ne-engine-tlog check-archive-key
+<keyring> <fingerprint> <PIN_DATE>` (`archive_key::pinned_at`). That check is
+stricter than the reader of a release relay: every signature packet of the
+keyring is verified and none is made by another key (`Cert::parse_strict`: a
+certification of the user ID by another key, or one that does not verify, is
+refused here, where the run-time reader skips it), the back-signature
+embedded in the signing subkey's binding is verified (an embedded signature
+anywhere else is not read), and the key is valid at the end of `PIN_DATE` as
+the relay judges a signature made then, its primary neither revoked nor
+expired (by a direct-key signature too) and a signing subkey live. Any
+failure is a refusal with nothing written. The script runs
+`target/release/x0ne-engine-tlog` of the tree it pins, or, when the tree has
+none (a `CARGO_TARGET_DIR` elsewhere), the build `X0NE_ENGINE_TLOG` names;
+never one found on the `PATH` (a name without a directory is a file of the
+current directory). Build it there, from the commit you pin on, with
+`X0NE_GIT_SHA=$(git rev-parse HEAD) cargo build --release -p x0ne-infer --bin
+x0ne-engine-tlog`. The script takes only the one verdict line that names the
+fingerprint and `PIN_DATE` given, the live signing subkey, which must be the
+subkey the script read in the keyring, and the commit the binary was built
+from, which must be the tree's `HEAD`. That commit is the `X0NE_GIT_SHA` of
+the build, set by whoever builds it: the script compares the name, it does
+not rebuild. It refuses a build that names no commit, a directory that is not
+the top of a git tree, and a tree whose tracked files are not those of
+`HEAD`. The script makes that comparison itself (`scripts/pin-tree.pl`), not
+`git status`: the index must hold the entries of `HEAD`'s tree and no other,
+and each file of that tree must be on disk with the same bytes, executable
+bit or link target, read and hashed by the script. Git (2.32 or later) only
+names `HEAD`, its tree and the index, with every inherited `GIT_*` variable
+dropped, the system's and the user's configuration unread and the index not
+rewritten. A repository that holds a replace ref is refused (before git 2.43
+the repository's configuration turns them back on), and so are a tree that
+belongs to another user (the user's `safe.directory` is not read) and a link
+in place of a directory of the tree; the files the script writes are reached
+through no symbolic link either, each through a new temporary beside it
+(`<file>.pin-tmp`, created, never followed; one that exists is refused, with
+nothing written). The top of the tree and each directory below it down to a
+file written must belong to the user running the script and be writable by
+neither group nor others, or the script refuses: the script
+opens files by their path, so this is what keeps another account from
+changing a directory between a check and a write (the same user can). The
+directories above the top of the tree count too, from `/` down: each belongs
+to root or to that user and is writable by neither group nor others, unless
+it is sticky and the next one on the way belongs to that user or to root, as
+under `/tmp`. The directories of that user left writable by group or others,
+above the tree, the tree, its `.git` and those down to each file the script
+writes, are named in one refusal, at the start of the run, with the one
+`chmod` command that closes them. The tree is taken by its physical path
+(`pwd -P`). The run holds the top of the tree open and looks that its path
+still leads to that directory, through no link, at four steps and no other:
+before it compares the tree with `HEAD`, before it checks the paths it will
+write, before each temporary and before each rename. It does not look again
+before it runs the Engine's check, reads the files it rewrites or makes the
+keyring's directory. One pin runs at a time on a tree: the run holds a
+lock on `pin.lock` in the tree's git directory from its first check to its
+last rename, and a second run is refused; that git directory is the tree's
+own `.git`, held to the same rule, owner and mode, before the lock is
+opened. A linked worktree, or a tree with a separate git directory, is
+refused: the directories above a git directory elsewhere are not looked at,
+so the pin is made in a standalone clone. A tree the run
+cannot lock (git does not answer for it, or its path holds a newline) is
+refused. The files are written in two phases: every temporary first, each
+beside its file and flushed to disk, then, when all are there, a rename
+each. A failure or a signal before the first rename stops the run with
+the tree as it was: the run removes the temporaries it made, and the
+keyring's directory if it made it and no other has its name since, and
+names them; a second signal does not cut this short. A signal (HUP, INT,
+TERM) while the files are renamed waits for the last rename, then stops the
+run. A rename that fails after another stops the run, which names the files
+already replaced and prints the commands, for one shell, that restore them:
+a checkout of the files git tracks, then the removal of the new ones and of
+the directory it made; it does not run them. A temporary the path no longer
+reaches, in a tree moved away meanwhile, is removed through the directory
+the run holds open; one whose name holds another file by then is named and
+left. A file written is 0644 when it is new, whatever the umask, and has
+the mode of the file it replaces, which was closed to group and others or
+the run was refused. No filter, attribute,
+file-mode setting or mark on an index entry takes part. Files git does not
+track or ignores are not compared, and the repository's own configuration and
+objects are git's to read. The test the script writes runs the same check
+(`archive_key::pinned_at`, at the end of `PIN_DATE`), so `make ci` on the
+pinned tree repeats it. A release build reads the keyring through
+`archive_key::pinned`, which verifies the signatures it relies on and refuses
+a keyring without a signing subkey.
+
+**The tree of a pin.** Both pin scripts refuse a tree with a directory
+that another account can write to on the way to a file they write, and
+most working trees have one: under a umask of 002, the default of many
+systems, every directory of a clone is writable by its group. The scripts
+look at directories from `/` down to the tree, its `.git`, and down to
+each file written, and at the files they read: each is read once, the
+bytes compared with `HEAD` are the bytes rewritten, and a file its group
+or others can write to is refused, named with the `chmod` command that
+closes it. They do not look at the directory of the
+`x0ne-engine-tlog` they run: `target/` of the tree, or, when the tree has
+no build of its own, wherever the build `X0NE_ENGINE_TLOG` names is.
+Closing those is yours to do: the commands below make the clone and its
+build under a umask of 022, where neither is writable by group or others;
+they do not reach a build kept elsewhere. Make the tree before
+the pin, a standalone clone (not a linked worktree) under directories only
+you can write to:
+
+```sh
+(umask 022 && mkdir -p ~/pin && chmod go-w ~/pin &&
+  git clone <the repository> ~/pin/engine)
+cd ~/pin/engine
+umask 022   # for this shell: the build below, and the files it makes
+```
+
+Your home directory and the ones above it must be writable by you or root
+alone too (`namei -l ~/pin/engine` shows each mode). To pin in a clone that
+exists instead, a standalone one, close its directories and files:
+
+```sh
+chmod -R go-w .
+umask 022   # for this shell: the build below, and the files it makes
+```
+
+(`find . -type d -perm /022` lists the directories alone). The directories
+between your home and the clone count as well, and these commands do not
+close them: `namei -l "$PWD"` shows each one, and `chmod go-w` closes one
+of yours (for a clone in `~/work/engine`, `chmod go-w ~/work`). A clone
+made as above, directly in a directory of your own under your home, has
+none to close. Then run the script. If a directory is still open, above
+the clone or in it, the script names them all in one refusal, with the
+`chmod` command that closes them, and writes nothing. Build `x0ne-engine-tlog` in
+that tree, as said above, then run the script from it.
+
+After each pin, `make ci` holds the public texts to the claim register,
+`x0ne-infer/tests/claim_register.txt`: each unit of a text that names a pin,
+or that a pin wrote or took out, is listed there for the state of the tree
+(none, key, key+log) with why it is true, and an entry listed for that state
+is still there. An entry names the values a pin writes (the fingerprint, the
+log's origin, keys, quorum and maximum age, the date of the pin) as
+placeholders, so the ceremony's own values need no new entry; a text changed
+since does. For each unit missing,
+`cargo test -p x0ne-infer --test pin_transparency_log the_register_lists_every_unit_in_the_three_states`
+prints a stub entry, its why to write.
 
 ### The transparency log
 
@@ -812,12 +970,19 @@ signature and before it parses the file, the relay (`transparency.rs`):
 Any failure is exit 100 before a config is written; `up` ends with 95 and the
 relay's reason. A release build pins the log as it pins the archive key
 (`transparency::RELEASE`: origin, log key, witness keys, quorum, maximum age,
-HTTPS tile location). A pin that names one witness key under two names, or
+HTTPS tile location). Its quorum is 31 at most: a checkpoint carries at most
+32 signatures (`tlog::MAX_SIGNATURES`), the log's among them, and a pin
+asking for more is refused, by `scripts/pin-transparency-log.sh` and by the
+relay. A pin that names a witness as the log, whatever its key, is refused
+as a missing pin is: a signature under the log's name is the log's, a
+witness is named by its own key, and `x0ne-engine-tlog` refuses such a key
+at `cosign` and `add-cosignatures` too. A pin that names one witness key
+under two names, or
 the log's key as a witness, is refused as a missing pin is: a cosignature
 does not sign its cosigner's name. **This source tree pins no log**:
-`RELEASE` is `None` and a release relay refuses every reference with 100, as
-it refuses them with 99 while no archive key is pinned. x0ne runs no public
-log and no witness yet. A pinned log is read at its pinned `https://` location
+`RELEASE` is `None`, and a release relay built from it refuses every
+reference, with 99 while the archive key is not pinned and with 100 once it
+is. x0ne runs no public log and no witness yet. A pinned log is read at its pinned `https://` location
 (`transparency::HttpTiles`): one GET per file, no redirect followed, 20 s
 for the whole request, the checkpoint capped at 64 KiB and a tile at 8 KiB;
 any other status, a longer body or a transport failure refuses. Plain
@@ -848,10 +1013,13 @@ so that committed fixtures stay valid.
 **Running the log.** `x0ne-engine-tlog` (in `x0ne-infer`, in no release
 archive) runs it on the operator's machine and opens no connection.
 `keygen log|witness` makes a key: the secret goes to a new file of mode
-0600, never replaced, and the verifier key and its fingerprint are printed
+0600, never replaced and written through no symbolic link (one anywhere in
+its path is refused), and the verifier key and its fingerprint are printed
 for paper. `append` logs references, writes the entry bundles and tiles
 (`tlog-tiles`), then the checkpoint signed by the log key; a log whose
-entries do not give its checkpoint's root is not used. `witness-request`
+entries do not give its checkpoint's root is not used, and a key under
+which the checkpoint on disk does not verify, another key of the same name
+included, appends nothing. `witness-request`
 prints the [`tlog-witness`](https://c2sp.org/tlog-witness) `add-checkpoint`
 body, for any HTTP client to send; `add-cosignatures` adds the answers, each
 verified under a witness key named on its command line. The same request
@@ -859,12 +1027,53 @@ sent again with `old` the checkpoint's own size brings each witness's newer
 cosignature, which replaces its older one: that refresh keeps the served
 checkpoint within the maximum age, and needs no log key. `prove` writes
 `<file>.tlog-proof`, and `verify` runs the relay's check of it against a pin
-file. `cosign` is a witness for rehearsals; a witness run by the log's own
-operator is not independent of it. `scripts/pin-transparency-log.sh
+file. `check-archive-key` is the archive key check `pin-archive-key.sh`
+runs before it writes. `cosign` is a witness for rehearsals; a witness
+run by the log's own
+operator is not independent of it. It reads, checks and replaces its state
+file under an exclusive lock on `<state file>.lock`, which it creates next
+to it, so of two requests from the same size the second is checked against
+the state the first wrote; the new state is synced to disk before the
+cosignature is printed. It refuses a state file that is a symbolic link,
+and a lock file that is not a regular file of the user running it. The
+log's tiles and checkpoint are synced the same way, each before the next
+is written. Every write of the log (`append`, `add-cosignatures`) holds an
+exclusive lock on `<log-dir>/.lock` and compares the checkpoint on disk with
+the one it read: a write made from an older copy of the log is refused with
+nothing written, so two appends from the same size write one, and a
+cosignature of an older checkpoint never takes the log back.
+`<log-dir>/.lock` is not part of the published log: serve or copy the
+directory without it (readers ask for `checkpoint` and `tile/` only).
+Each file is written to a new temporary beside it, never
+through a symbolic link, and a directory made for it is synced in its
+parent. `scripts/pin-transparency-log.sh
 <log.pin>` pins the log, after the archive key, and prints each key's
-fingerprint to compare with the paper.
+fingerprint to compare with the paper. Before it writes anything, it runs
+`x0ne-engine-tlog check-log-pin <log.pin>` (`transparency::pinned_shape`),
+the reader of the shape of a pinned log, which the reader of a build runs
+first and which refuses a key that is not a point
+of the curve where the script reads only its encoding, type and key ID, and a
+tile location the client would not take: `transparency::https_location`
+parses it with the parser the relay's requests to the log go through, then
+applies x0ne's rules (`https://`, a host that parser reads as it is written,
+a port from 1 to 65535 when one is given, no credentials, query or fragment).
+The script's own pattern for the location is a first filter; this check
+decides. The SDK, which asks no log, applies the rules on the text alone. The
+script takes the one verdict line that names the SHA-256 of the bytes it
+read, the origin, the number of witnesses, the quorum and the age, and the
+commit the binary was built from: as for the archive key, the tree's own
+build, of the tree's `HEAD`, in a git tree whose tracked files are those of
+`HEAD` (`scripts/pin-tree.pl`). So commit the tree that pins the archive key,
+and build `x0ne-engine-tlog` from that commit, before pinning the log. The
+directories, the lock and the temporaries are as for the archive key. A build
+refuses a log whose origin or a witness of which says REHEARSAL
+(`transparency::pinned`), as it refuses a REHEARSAL archive key:
+`ALLOW_REHEARSAL_LOG=1` pins one in a throwaway clone, where the check above
+and the test the script writes still pass (`transparency::pinned_shape`) and
+a build trusts no image. For any other log, the test the script writes
+asserts `transparency::pinned`, the reader a build uses.
 
-`cargo test` builds pin a TEST key instead, derived from public strings
+Debug `cargo test` builds pin a TEST key instead, derived from public strings
 (feature `test-archive-key`, enabled by a dev-dependency of `x0ne-infer` on
 itself). Only a debug build pins it: `cargo test --release -p x0ne-infer` and
 a release `cloud_probe` carry the feature too and keep `RELEASE` (`make ci`, step
@@ -1018,9 +1227,11 @@ own:
 - availability: Google can stop the VM (spot); it sees times, sizes, IP
   addresses and the bill;
 - the image reference: the relay takes one only with a signature by the x0ne
-  archive key pinned in its build, and a relay built before the signing
-  ceremony pins none and refuses them all; whoever holds the signing subkey
-  can sign any image, and a revocation reaches you only with a new release;
+  archive key pinned in its build, and a release relay that checks the
+  reference's signature, built before the signing ceremony without debug
+  assertions and without `test-archive-key`, pins none and refuses them all;
+  whoever holds the signing subkey can sign any image, and a revocation
+  reaches you only with a new release;
 - the behaviour of the model itself.
 
 ## What "not end-to-end confidential" covers
@@ -1066,7 +1277,7 @@ H100 on 2026-10-28, 2026-10-30, 2026-10-31, 2026-11-01 (with the answer
 also streamed sealed through the relay) and 2026-11-04 (on x0ne Core), under the TEST archive key and log
 ([hardware-runs.md](hardware-runs.md)); until the
 archive key and the log are pinned (the status at the top of this page), a
-release build admits no image reference, here as in the relay;
+release build without `test-anchor` admits no image reference, here as in the relay;
 `x0ne-engine cloud chat` and the plain `/v1` routes do not use it.
 The claim above stands until [what is left](sdk-e2e.md#what-is-left-in-order)
 is done.

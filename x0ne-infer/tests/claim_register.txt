@@ -1,0 +1,146 @@
+# The claim register: the units of the public texts that name a pin, and
+# those a pin writes or takes out, each with the files that hold it, the
+# states of the tree it is in, and why it is true in each of them
+# (x0ne-infer/tests/support/pinned_tree.rs, `register`).
+#
+# A unit is a block read whole (`claim_units`): a paragraph; a list item
+# with the paragraph that introduces its list and the items it is nested
+# in; a table row with its header row; a heading with the first unit under
+# it; a fenced block; a doc comment block in any form; a string literal
+# the cloud client can print; a prose value of FEATURES.toml. A unit names
+# a pin (`is_claim`) when a word starts with pin, refus, admit, sign,
+# witness, ceremon, reject or embed (also after un, co or re), when it
+# carries NO_KEY or NO_LOG, or RELEASE as an identifier (after ::, or
+# before "is none" or "is some"), when it says archive key, release key,
+# TEST key, transparency log or real hardware, or an exit code 89, 95, 99
+# or 100. A number spelled out is a word, not a code.
+#
+# The texts: every Markdown file, FEATURES.toml and the headnote of
+# ci/features.py; CHANGELOG.md down to its first released version, read
+# in the present of each state, dated entries included (a released
+# section is the record of that release, which no pin changes); every
+# string literal of x0ne-engine-cloud/src but its tests, and the golden
+# output of its colors; the texts the binaries print (`PRINTED`) and the
+# relay's NO_KEY and NO_LOG messages; the doc comments of x0ne-sdk and
+# of x0ne-infer's archive_key.rs, reference.rs and transparency.rs, and
+# the doc comments of their tests that a pin writes or takes out. Not
+# read: the texts under a path that a workspace added to the tree
+# (LICENSING.md) lists in its ci/claims-not-read.txt, a list that counts
+# only when it names its own directory too (`not_read`); in a tree without
+# such a list every text is read.
+#
+# The states: "none" (nothing pinned), "key" (the archive key pinned by
+# scripts/pin-archive-key.sh), "key+log" (then the transparency log, by
+# scripts/pin-transparency-log.sh). In each state a unit that names a pin
+# and is not listed for its file and that state fails, and so does an
+# entry of that state no longer in its file. On a tree that pins nothing,
+# the pins are run on a copy and every unit is held to the three states at
+# once: a unit that is not in all three (a pin writes it or takes it out)
+# is listed for exactly its states, whether it names a pin or not. On a
+# pinned tree, which cannot be unpinned, the units are held to its own
+# state alone.
+#
+# A unit a pin wrote, in a state that pins, is listed with the values the
+# pin wrote as placeholders: <fingerprint>, <log key>, <witnesses>,
+# <tiles>, <log origin>, <witness count>, <quorum>, <max age>, and
+# <pin date> after the words a pin writes before its date ("written on",
+# "pinned on", "pinned since", "since" after the key, the log or their
+# names, "the pin of"). An entry then holds whatever values the ceremony
+# pins; a date said otherwise is a record and stays as it is.
+#
+# Format: this file holds no entry. Each line "++ <part>" below names a
+# part of the register, a file beside this one: the entries of the text
+# <file> are in claim_register/<file>.txt (`register_in`). In a part,
+# "== <file> <file> ..." names the files of the entries below it, the text
+# of the part first; "-- <states>: <why>" starts an entry, the why naming
+# the code or the record that makes the unit true in each of its states;
+# the next line is the unit, flattened (`flat_cased`: Markdown marks and
+# links read as text, single spaces) and in the case of its text. Units
+# are compared in lower case (`flat`), and an entry in another case than
+# its text fails where the three states are held at once. A failure prints
+# the missing units' stubs, why TODO; the command that prints them (for the
+# three states, or for a pinned tree's own) is `REGISTER_STUBS`.
+# A unit that says what "the relay built here" or a "release relay" pins
+# says so of one built without debug assertions and without
+# test-archive-key, in its own words; elsewhere "release relay" or
+# "release build" means that build (the release profile, and the features
+# a release names): Anchor::production pins the TEST key only with both.
+
+++ claim_register/FEATURES.toml.txt
+++ claim_register/ci/features.py.txt
+++ claim_register/.github/ISSUE_TEMPLATE/bug_report.md.txt
+++ claim_register/.github/ISSUE_TEMPLATE/feature_request.md.txt
+++ claim_register/.github/PULL_REQUEST_TEMPLATE.md.txt
+++ claim_register/CODE_OF_CONDUCT.md.txt
+++ claim_register/CONTRIBUTING.md.txt
+++ claim_register/FEATURES.md.txt
+++ claim_register/GOVERNANCE.md.txt
+++ claim_register/LICENSING.md.txt
+++ claim_register/README.md.txt
+++ claim_register/SECURITY.md.txt
+++ claim_register/bench/results/2026-11-03-h100-tdx-cc-core/README.md.txt
+++ claim_register/bench/results/2026-11-04-h100-tdx-cc-core-bench/README.md.txt
+++ claim_register/bench/results/2026-11-04-h100-tdx-cc-core-e2e/README.md.txt
+++ claim_register/bench/results/README.md.txt
+++ claim_register/docs/BRANCHING.md.txt
+++ claim_register/docs/README.md.txt
+++ claim_register/docs/api.md.txt
+++ claim_register/docs/attested-channel.md.txt
+++ claim_register/docs/benchmarks.md.txt
+++ claim_register/docs/ci-local.md.txt
+++ claim_register/docs/cloud.md.txt
+++ claim_register/docs/fleet-directory.md.txt
+++ claim_register/docs/hardware-runs.md.txt
+++ claim_register/docs/learn-manual-test.md.txt
+++ claim_register/docs/limitations.md.txt
+++ claim_register/docs/model-key.md.txt
+++ claim_register/docs/models.md.txt
+++ claim_register/docs/pinning.md.txt
+++ claim_register/docs/pull-run.md.txt
+++ claim_register/docs/related-work.md.txt
+++ claim_register/docs/running.md.txt
+++ claim_register/docs/sdk-e2e.md.txt
+++ claim_register/docs/session-kv-cache.md.txt
+++ claim_register/docs/testing.md.txt
+++ claim_register/docs/verification.md.txt
+++ claim_register/fuzz/README.md.txt
+++ claim_register/x0ne-core/PROVENANCE.md.txt
+++ claim_register/x0ne-infer/RUN_2026-10-14_beta2.md.txt
+++ claim_register/x0ne-infer/THREAT_MODEL.md.txt
+++ claim_register/x0ne-infer/docs/oblivious-tokenizer.md.txt
+++ claim_register/x0ne-infer/tests/VENDORED.md.txt
+++ claim_register/x0ne-infer/tests/archive_key/README.md.txt
+++ claim_register/x0ne-ohttp/README.md.txt
+++ claim_register/x0ne-infer/src/bin/proxy.rs.txt
+++ claim_register/x0ne-infer/src/bin/tlog.rs.txt
+++ claim_register/x0ne-infer/src/bin/engine.rs.txt
+++ claim_register/x0ne-engine-cloud/src/cli.rs.txt
+++ claim_register/x0ne-engine-cloud/src/up.rs.txt
+++ claim_register/x0ne-infer/src/remote_verify.rs.txt
+++ claim_register/x0ne-sdk/src/lib.rs.txt
+++ claim_register/CHANGELOG.md.txt
+++ claim_register/x0ne-engine-cloud/tests/golden/colors_forced.ansi.txt
+++ claim_register/x0ne-infer/src/archive_key.rs.txt
+++ claim_register/x0ne-infer/src/reference.rs.txt
+++ claim_register/x0ne-infer/src/transparency.rs.txt
+++ claim_register/x0ne-sdk/src/abi.rs.txt
+++ claim_register/x0ne-sdk/src/attest.rs.txt
+++ claim_register/x0ne-sdk/src/bhttp.rs.txt
+++ claim_register/x0ne-sdk/src/e2e.rs.txt
+++ claim_register/x0ne-sdk/src/fleet.rs.txt
+++ claim_register/x0ne-sdk/src/hpke.rs.txt
+++ claim_register/x0ne-sdk/src/model_key.rs.txt
+++ claim_register/x0ne-sdk/src/ohttp.rs.txt
+++ claim_register/x0ne-sdk/src/receipt.rs.txt
+++ claim_register/x0ne-sdk/src/sealed_stream.rs.txt
+++ claim_register/x0ne-sdk/src/usage.rs.txt
+++ claim_register/x0ne-engine-cloud/src/catalog.rs.txt
+++ claim_register/x0ne-engine-cloud/src/http.rs.txt
+++ claim_register/x0ne-engine-cloud/src/image_import.rs.txt
+++ claim_register/x0ne-engine-cloud/src/lib.rs.txt
+++ claim_register/x0ne-engine-cloud/src/main.rs.txt
+++ claim_register/x0ne-engine-cloud/src/nras_key.rs.txt
+++ claim_register/x0ne-engine-cloud/src/provider/gcp.rs.txt
+++ claim_register/x0ne-engine-cloud/src/proxy_link.rs.txt
+++ claim_register/x0ne-engine-cloud/src/td_console.rs.txt
+++ claim_register/x0ne-engine-cloud/src/quote.rs.txt

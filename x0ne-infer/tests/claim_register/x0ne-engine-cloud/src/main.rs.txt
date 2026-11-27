@@ -1,0 +1,3 @@
+== x0ne-engine-cloud/src/main.rs
+-- none key key+log: a message x0ne-engine-cloud/src/main.rs prints as written, about x0ne-gcloud-repo, --auth; the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+gcloud is not part of x0ne OS (412 MiB, from Google's repository). As root: apt install x0ne-gcloud-repo apt update && apt install google-cloud-cli x0ne-gcloud-repo adds Google's apt repository with its key pinned, at a priority that cannot replace a Debian package. gcloud is optional here: the default --auth paste only needs an access token, printed by gcloud auth print-access-token on any machine you trust.

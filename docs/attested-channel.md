@@ -1,6 +1,7 @@
 # The attested channel to a cloud GPU
 
-> **Status: does not start from this source tree.** The relay built here
+> **Status: does not start from this source tree.** The relay built here,
+> without debug assertions and without `test-archive-key`,
 > pins no archive key, so it refuses every image reference and exits 99
 > (measured on 2026-10-24); with the key it would refuse them with 100, as
 > it pins no transparency log. No `x0ne-cvm` image is published, and
@@ -61,8 +62,10 @@ release archive key has run, on real hardware or anywhere.
 When it starts, before it writes a config or contacts anything, the relay
 loads the image reference (`reference.rs`) and checks its signature by
 the pinned x0ne archive key before it parses the file (`bin/proxy.rs`,
-`reference::load`; 99, and a build made before the signing ceremony pins no
-key and refuses every reference, see
+`reference::load`; 99, and a release relay of this tree that checks the
+reference's signature, built before the signing ceremony without debug
+assertions and without `test-archive-key`, pins no key and refuses every
+reference, see
 [docs/cloud.md](cloud.md#the-image-reference)).
 
 Each of the relay's GETs to Intel (PCS, the root CA CRL) is made at most

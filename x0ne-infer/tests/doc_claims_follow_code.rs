@@ -648,13 +648,14 @@ fn the_grant_end_is_said_to_rest_on_the_tds_clock() {
     }
 }
 
-/// The first paragraph, or table row, of `text` that names the archive key:
-/// the status line of README.md, docs/cloud.md and docs/attested-channel.md.
+/// The status line of README.md, docs/cloud.md and docs/attested-channel.md:
+/// the first paragraph, or table row, that says whether this tree pins the
+/// archive key (other lines name the archive key too).
 fn status_unit(rel: &str) -> String {
     units(&read(rel))
         .into_iter()
-        .find(|u| u.contains("archive key"))
-        .unwrap_or_else(|| panic!("{rel} names no archive key"))
+        .find(|u| u.contains("pins no archive key") || u.contains("pins the x0ne archive key"))
+        .unwrap_or_else(|| panic!("{rel} says nowhere whether it pins the archive key"))
 }
 
 /// While `transparency::RELEASE` is None, a release relay refuses every
@@ -673,6 +674,108 @@ fn the_cloud_status_names_the_transparency_log_while_none_is_pinned() {
             status.contains("no transparency log") && status.contains("100"),
             "{rel}: the status line does not say that no transparency log is pinned (exit \
              100): {status}"
+        );
+    }
+}
+
+/// While `transparency::RELEASE` is None, the texts that say this tree pins
+/// no log say what a release relay built from it does, and say it of the
+/// relay (x0ne-sdk holds a reference to its size caps first): `bin/proxy.rs`
+/// checks the archive key before the log, so it refuses every reference
+/// with 99 while no archive key is pinned, and with 100 once one is.
+#[test]
+fn the_texts_that_say_no_log_is_pinned_name_99_before_100() {
+    let tlog = read("x0ne-infer/src/transparency.rs");
+    if !tlog.contains("pub const RELEASE: Option<Pin> = None;") {
+        return;
+    }
+    let proxy = read("x0ne-infer/src/bin/proxy.rs");
+    let checks = &proxy[proxy
+        .find("// No pin, no reference can pass")
+        .expect("bin/proxy.rs: the check of the pins before the reference")..];
+    let (key, log) = (checks.find(".key()"), checks.find("tlog.policy()"));
+    assert!(
+        matches!((key, log), (Some(k), Some(l)) if k < l),
+        "bin/proxy.rs no longer checks the archive key before the log: re-read this test"
+    );
+    for rel in ["docs/cloud.md", "x0ne-infer/THREAT_MODEL.md"] {
+        let unit = units(&read(rel))
+            .into_iter()
+            .find(|u| u.contains("this source tree pins no log"))
+            .unwrap_or_else(|| panic!("{rel} says nowhere that this tree pins no log"));
+        assert!(
+            unit.contains(
+                "a release relay built from it refuses every reference, with 99 while the \
+                 archive key is not pinned and with 100 once it is"
+            ),
+            "{rel}: what a release relay that pins no log does, 99 and 100: {unit}"
+        );
+    }
+}
+
+/// What x0ne-sdk does with a reference while its build pins no archive key
+/// and no log: `reference::admit_offline` holds the reference, its
+/// signature and its log proof to their size caps before it asks for the
+/// pins, so one past a cap is refused with that cap's code (89, 99, 100)
+/// before the 99 of the missing key. The SDK's texts say so where they say
+/// what such a build does: the doc of `attest::admit_reference` and
+/// docs/sdk-e2e.md.
+#[test]
+fn the_sdk_texts_name_the_size_caps_before_99() {
+    let reference = read("x0ne-infer/src/reference.rs");
+    let admit = &reference[reference
+        .find("pub fn admit_offline(")
+        .expect("reference.rs: admit_offline")..];
+    let admit = &admit[..admit.find("\n}\n").expect("the end of admit_offline")];
+    let pins = admit
+        .find("admit_signed(")
+        .expect("admit_offline runs admit_signed");
+    for (cap, code) in [
+        ("MAX_BYTES", "LoadError::Unusable"),
+        (
+            "crate::openpgp::MAX_SIGNATURE_BYTES",
+            "LoadError::Signature",
+        ),
+        (
+            "crate::transparency::MAX_PROOF_BYTES",
+            "LoadError::NotLogged",
+        ),
+    ] {
+        let at = admit
+            .find(&format!("> {cap}"))
+            .unwrap_or_else(|| panic!("admit_offline no longer checks {cap}: re-read this test"));
+        assert!(
+            at < pins && admit[at..pins].contains(code),
+            "admit_offline no longer refuses past {cap} with {code} before the pins: re-read \
+             this test"
+        );
+    }
+    let attest = read("x0ne-sdk/src/attest.rs");
+    let doc_end = attest
+        .find("\npub fn admit_reference(")
+        .expect("attest.rs: admit_reference");
+    let doc: Vec<&str> = attest[..doc_end]
+        .lines()
+        .rev()
+        .take_while(|l| l.starts_with("///"))
+        .map(|l| l.trim_start_matches('/'))
+        .collect();
+    let doc = doc.into_iter().rev().collect::<Vec<_>>().join("\n");
+    for (rel, text) in [
+        ("x0ne-sdk/src/attest.rs (admit_reference)", flat(&doc)),
+        ("docs/sdk-e2e.md", flat(&read("docs/sdk-e2e.md"))),
+    ] {
+        let at = text
+            .find("pins no key and no log")
+            .unwrap_or_else(|| panic!("{rel}: no longer says what a build that pins nothing does"));
+        assert!(
+            text[at..].starts_with(
+                "pins no key and no log, and refuses every reference: past a size cap with \
+                 that cap's code first (the reference's 89, its signature's 99, its log \
+                 proof's 100), else with 99"
+            ),
+            "{rel}: what a build that pins nothing does names the size caps before 99: {}",
+            &text[at..text.len().min(at + 300)]
         );
     }
 }
@@ -719,4 +822,158 @@ fn the_cloud_build_documented_is_the_one_ci_runs() {
         gh.contains(build) && gh.contains(help),
         ".github/workflows/ci.yml does not run the documented build"
     );
+}
+
+/// The first session docs/cloud.md gives ("A first session needs", up to the
+/// next section) names every file the relay reads next to a reference, the
+/// signature and the transparency-log proof, wherever it lists the files to
+/// get, keep and install: a recipe that leaves one out gives a reference the
+/// relay refuses.
+#[test]
+fn the_first_session_names_every_file_read_next_to_the_reference() {
+    let reference = Path::new("x0ne-cvm-<V>.json");
+    let beside = [
+        x0ne_infer::reference::signature_path(reference),
+        x0ne_infer::transparency::proof_path(reference),
+    ];
+    let doc = read("docs/cloud.md");
+    let at = doc
+        .find("A first session needs")
+        .expect("docs/cloud.md: A first session needs");
+    let end = doc[at..].find("\n## ").expect("a section after it");
+    let recipe = &doc[at..at + end];
+    let keep = flat(&recipe[recipe.find("Keep the").expect("Keep the")..]);
+    let keep = &keep[..keep.find("next to the").expect("next to the")];
+    let install = flat(
+        &recipe[recipe
+            .find("To drop `--reference`")
+            .expect("To drop `--reference`")..],
+    );
+    for file in &beside {
+        let name = file.to_str().expect("an ASCII name");
+        assert!(
+            recipe.contains(&format!("`{name}`")),
+            "docs/cloud.md, first session: {name} is not among the files to get"
+        );
+        let suffix = format!("`{}`", &name[reference.as_os_str().len()..]);
+        assert!(
+            keep.contains(&suffix),
+            "docs/cloud.md, first session: {suffix} is not kept next to the reference: {keep}"
+        );
+        assert!(
+            install.contains(&suffix),
+            "docs/cloud.md, first session: {suffix} is not installed with the reference"
+        );
+    }
+}
+
+/// The log's lock is a file in the log's directory (`tlog_ops::lock_log`),
+/// but no part of the log: docs/cloud.md and the module that makes it say
+/// that the published log leaves it out.
+#[test]
+fn the_log_lock_is_said_to_stay_out_of_the_published_log() {
+    let ops = read("x0ne-infer/src/tlog_ops.rs");
+    assert!(
+        ops.contains("dir.join(\".lock\")"),
+        "tlog_ops no longer locks <log-dir>/.lock: fix this test and the texts"
+    );
+    let said = "`<log-dir>/.lock` is not part of the published log";
+    assert!(
+        flat(&read("docs/cloud.md")).contains(&said.to_lowercase()),
+        "docs/cloud.md does not say {said:?}"
+    );
+    let module = &ops[..ops.find("\nuse ").expect("the module's imports")];
+    assert!(
+        flat(&module.replace("//!", "")).contains("not part of the published log"),
+        "tlog_ops' module documentation does not say the lock is not published"
+    );
+}
+
+/// The archive key is described where it is cited: no public text points
+/// at an archive key document, which this tree does not hold.
+#[test]
+fn no_public_text_cites_an_archive_key_document() {
+    let mut texts = documents();
+    for rel in [
+        "FEATURES.md",
+        "FEATURES.toml",
+        "CHANGELOG.md",
+        "scripts/pin-archive-key.sh",
+        "x0ne-infer/src/archive_key.rs",
+    ] {
+        texts.push((rel.to_string(), flat(&read(rel))));
+    }
+    for (name, text) in texts {
+        assert!(
+            !text.contains("archive key document"),
+            "{name} cites an archive key document"
+        );
+    }
+}
+
+/// `x0ne-engine-tlog check-log-pin` reads a pin file through
+/// `transparency::pinned_shape`, which takes the pin of a rehearsal; a
+/// build reads its pin through `transparency::pinned`, which refuses one.
+/// Each text that says what `check-log-pin` runs names the reader of the
+/// shape, and none calls it the reader a build runs.
+#[test]
+fn check_log_pin_is_said_to_read_the_shape_of_a_pin() {
+    let ops = read("x0ne-infer/src/tlog_ops.rs");
+    let policy = ops
+        .find("fn policy(")
+        .expect("tlog_ops.rs: PinFile::policy is gone");
+    assert!(
+        ops[policy..policy + 400].contains("transparency::pinned_shape("),
+        "check-log-pin no longer reads through pinned_shape: the texts below say it does"
+    );
+    // The usage the tool prints names no function: it says the shape.
+    let usage = flat(&read("x0ne-infer/src/bin/tlog.rs"));
+    assert!(
+        !usage.contains("the reader a build that pins"),
+        "x0ne-infer/src/bin/tlog.rs: check-log-pin is called the reader of a build"
+    );
+    assert!(
+        usage.contains("the reader of the shape of a pinned log")
+            && usage.contains("a rehearsal name is taken here and refused by a build"),
+        "x0ne-infer/src/bin/tlog.rs: the usage of check-log-pin does not say it reads the shape"
+    );
+    for rel in [
+        "docs/cloud.md",
+        "CHANGELOG.md",
+        "scripts/pin-transparency-log.sh",
+    ] {
+        // Comment marks of the script are dropped with the line breaks.
+        let text = flat(&read(rel).replace("\n# ", "\n"));
+        assert!(
+            !text.contains("the reader a build that pins"),
+            "{rel}: check-log-pin is called the reader of a build"
+        );
+        // The text from 40 bytes before `at` to 40 bytes after `at + len`.
+        let around = |at: usize, len: usize| {
+            let from = (0..=at.saturating_sub(40))
+                .rev()
+                .find(|i| text.is_char_boundary(*i))
+                .unwrap_or(0);
+            let to = ((at + len + 40).min(text.len())..=text.len())
+                .find(|i| text.is_char_boundary(*i))
+                .unwrap_or(text.len());
+            &text[from..to]
+        };
+        let mut told = false;
+        for (at, name) in text.match_indices("transparency::pinned") {
+            let near = around(at, name.len());
+            if text[at + name.len()..].starts_with("_shape") {
+                told |= near.contains("check-log-pin");
+            } else {
+                assert!(
+                    !near.contains("check-log-pin"),
+                    "{rel}: check-log-pin is said to run `transparency::pinned`: \"{near}\""
+                );
+            }
+        }
+        assert!(
+            told,
+            "{rel}: no text names `transparency::pinned_shape` next to check-log-pin"
+        );
+    }
 }

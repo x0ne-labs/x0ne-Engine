@@ -908,10 +908,12 @@ fn the_transparency_log_is_pinned_and_the_test_log_never_ships() {
         "the TEST log writer is compiled without the feature"
     );
     // The reader of a pinned log follows no redirect and speaks plain http
-    // to the loopback alone; the pin itself must be https (`pinned`).
+    // to the loopback alone; the pin itself must be https, by the one
+    // rule of a location (`pinned`, `https_location`).
     assert!(t.contains(".redirect(reqwest::redirect::Policy::none())"));
     assert!(t.contains(".https_only(!loopback)"));
-    assert!(t.contains("!pin.tiles.starts_with(\"https://\")"));
+    assert!(t.contains("https_location(pin.tiles).map_err("));
+    assert!(t.contains("let Some(rest) = url.strip_prefix(\"https://\") else {"));
 }
 
 /// Shipped Rust sources under `dir`, relative to the workspace, sorted.

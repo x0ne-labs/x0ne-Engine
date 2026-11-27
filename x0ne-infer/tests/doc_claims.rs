@@ -264,6 +264,24 @@ fn the_reference_signature_is_described_as_the_code_checks_it() {
     }
 }
 
+/// What the public texts say of the pins follows the pins: each sentence
+/// whose truth depends on the archive key or the log pinned is in its text
+/// exactly in the state it is true in (the pin scripts rewrite it); once a
+/// key or a log is pinned no public text says that none is, and in no state
+/// does one say in the old words that no release relay has run
+/// (`OLD_RELAY_SAID`), or what every build made before a pin does
+/// (`BUILT_BEFORE_SAID`).
+#[test]
+fn the_public_texts_say_what_this_tree_pins() {
+    if let Err(e) = pinned_tree::pin_sentences(&read) {
+        panic!("{e}");
+    }
+    let (key, log) = pinned_tree::pins(&read).unwrap();
+    if let Err(e) = pinned_tree::sweep_public_texts(&workspace(), key, log, &read) {
+        panic!("{e}");
+    }
+}
+
 #[test]
 fn the_ordinary_copies_of_the_session_key_are_named_next_to_memfd_secret() {
     let relay = read("x0ne-infer/src/remote_verify.rs");

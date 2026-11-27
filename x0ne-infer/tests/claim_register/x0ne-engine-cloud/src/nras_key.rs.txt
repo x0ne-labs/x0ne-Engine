@@ -1,0 +1,3 @@
+== x0ne-engine-cloud/src/nras_key.rs
+-- none key key+log: x0ne-engine-cloud/src/nras_key.rs prints it for a key file that is not regular; no pin changes it: the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+not a regular file (links, directories, devices and FIFOs are refused)

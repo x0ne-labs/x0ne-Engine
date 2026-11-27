@@ -1,0 +1,9 @@
+== x0ne-engine-cloud/src/proxy_link.rs
+-- none key key+log: a message x0ne-engine-cloud/src/proxy_link.rs prints as written; the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+pins
+
+-- none key key+log: x0ne-engine-cloud/src/proxy_link.rs prints it when the relay's `pins` says test (check_pins); no pin changes it: the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log; a release relay or build here: one built without debug assertions and without test-archive-key (Anchor::production needs both to pin the TEST key)
+the relay pins the TEST archive key and the TEST transparency log, whose private keys are derived from public strings: anyone can sign a reference it would accept. Use a release build of x0ne-engine-proxy; no token was asked, nothing was created
+
+-- none key key+log: a message x0ne-engine-cloud/src/proxy_link.rs prints as written; the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+the relay refused ({code}): {}; no token was asked, nothing was created

@@ -1,0 +1,6 @@
+== x0ne-infer/src/remote_verify.rs
+-- none key key+log: the code of x0ne-infer/src/remote_verify.rs it documents; the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+revocations: the TD's PCK certificate is checked against Intel's PCK CRL, and its PCK CA and Intel's TCB signing certificate against Intel's root CA CRL, both fetched live at each verdict (the root CA CRL is issued for a year and judged by its own window); the NRAS signing chain's revocation is judged from the OCSP responses the document staples, under the policy the verdict names, a verified revoked refusing under every policy; no TD staples them yet, and the verdict says so
+
+-- none key key+log: the limit x0ne-infer/src/remote_verify.rs prints: references are checked against the archive key the build pins (Anchor::production), so any holder of its signing subkey can sign; with archive_key::RELEASE None (state none) a release relay refuses every reference instead
+the image reference (the installed one or your --reference) is checked against the x0ne archive key pinned in this build: whoever holds its signing subkey can sign any image, and a revocation reaches you only with a new build

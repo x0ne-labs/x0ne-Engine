@@ -1,0 +1,27 @@
+== x0ne-engine-cloud/src/td_console.rs
+-- none key key+log: x0ne-engine-cloud/src/td_console.rs prints it for a digest that is not the catalog's; no pin changes it: the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+is not the catalog's pin
+
+-- none key key+log: a message x0ne-engine-cloud/src/td_console.rs prints as written; the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+command line refused: the image's unit passes the same one at every start
+
+-- none key key+log: a message x0ne-engine-cloud/src/td_console.rs prints as written; the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+files that matched the catalog's digests give a served digest other than its pin: the same files at every start; 77 also stands for a sealed file, fetched again
+
+-- none key key+log: x0ne-engine-cloud/src/td_console.rs prints it for that console line; no pin changes it: the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+NRAS request refused before sending: not judged
+
+-- none key key+log: a message x0ne-engine-cloud/src/td_console.rs prints as written, about --device, --attest, x0ne-infer; the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+the CPU asked to serve (--device cpu, --attest cpu, a config attesting the CPU only): refused, x0ne-infer serves on the attested GPU
+
+-- none key key+log: a message x0ne-engine-cloud/src/td_console.rs prints as written, about --nras-key-file, x0ne-infer; the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+the NRAS key file refused (--nras-key-file), whose key is the VM's metadata, set at its creation; a panic of x0ne-infer also ends with 101
+
+-- none key key+log: a message x0ne-engine-cloud/src/td_console.rs prints as written, about --nras-key-file; the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+NRAS refused the key of --nras-key-file (401 or 403): the key is the VM's metadata, set at its creation
+
+-- none key key+log: x0ne-engine-cloud/src/td_console.rs prints it for the TD's exit 96; no pin changes it: the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+the pull failed (network, the source); a model the catalog refuses in cloud mode is refused by the relay before anything is created
+
+-- none key key+log: x0ne-engine-cloud/src/td_console.rs (td_console::why): the reason given when the TD's own verifier refused its evidence; rejected is the TD's verifier on its evidence, not an image reference; no pin changes it: the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+the TD's own verifier rejected its evidence (a GPU NRAS rates badly included), or Intel's CRLs list its PCK or a CA: the same machine and image give the same evidence

@@ -1,0 +1,63 @@
+== x0ne-infer/RUN_2026-10-14_beta2.md
+-- none key key+log: the dated record of the run of 2026-10-14; no pin changes it: the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+# Run of 2026-10-14: x0ne Engine 0.2.0-beta.2, attested channel on real GCP TDX + H100 First run of the beta.2 attested channel on real hardware. One a3-highgpu-1g spot VM, Confidential VM type TDX, zone us-central1-a, image built from x0ne-OS cvm/ (Debian trixie, NVIDIA open module 595.91.07). Engine 0.2.0-beta.2 (plus scripts/e2e-cloud.sh and examples/cloud_probe.rs, then uncommitted). Times are UTC. The VM address and the project are withheld from this record.
+
+-- none key key+log: the dated record of the run of 2026-10-14; no pin changes it: the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+First run of the beta.2 attested channel on real hardware. One a3-highgpu-1g spot VM, Confidential VM type TDX, zone us-central1-a, image built from x0ne-OS cvm/ (Debian trixie, NVIDIA open module 595.91.07). Engine 0.2.0-beta.2 (plus scripts/e2e-cloud.sh and examples/cloud_probe.rs, then uncommitted). Times are UTC. The VM address and the project are withheld from this record.
+
+-- none key key+log: the code it describes (x0ne-engine-proxy, x0ne-cvm); the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+x0ne-engine-proxy: verifying: attestation document received; checking it on this machine, nothing else sent CPU Intel TDX quote genuine, TCB UpToDate / QE UpToDate, TDX module identity matched (Intel PCS, fetched now) Firm Google-endorsed firmware (MRTD c1ee9c16..., svn 2, signed C=USA, ST=WA, L=Kirkland, O=Google, OU=Engineering, CN=GCE-uefi-signer, serialNumber=30) Image x0ne-cvm 0.1.0: RTMR1, RTMR2 match the reference; RTMR3 empty; RTMR0 reported GPU 1 GPU(s), confidential computing on (NRAS token, nonce bound to this session) Link TLS key and your session config are bound to this quote Model qwen3:0.6b, digest a21fba48... matches the catalog releasing: verdict VERIFIED; sending the session key over the attested channel 09:51:45.858 relay event: serving 09:51:47.062 chat through the relay: 1.2 s 09:51:50.040 second chat through the relay: 3.0 s
+
+-- none key key+log: the dated record of the run of 2026-10-14 (this file's title); no pin changes it: the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+C1 cross-connection replay: refused 88: the session quote does not bind this connection's TLS exporter: the TLS session is not the TD's (relay or replay) C2 resumption asked by the client, handshakes: ["full", "full", "full"] C3 burst of 8 session quotes: ["200 in 273 ms", "200 in 204 ms", "200 in 224 ms", "200 in 242 ms", "200 in 278 ms", "200 in 141 ms", "200 in 253 ms", "200 in 181 ms"] e: foreign client certificate: refused after handshake: read: received fatal alert: AccessDenied key released, model ready after 2.4 s chat 200 OK in 1.0 s: "Paris"
+
+-- none key key+log: the code it describes (x0ne-infer/RUN_2026-10-14_beta2.md); the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+- Attack e: a foreign client certificate is refused. "Connect without the relay" was not run as a separate case.
+
+-- none key key+log: the code it describes (measurements/0.2.0-beta.2.json, --measurements); the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+Pass 3, pinned: measurements/0.2.0-beta.2.json filled from the pass-2 quote then the probe rerun with --measurements:
+
+-- none key key+log: the code it describes (/ref/measurements.json); the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+pin rtmr1 from /ref/measurements.json: MATCH pin rtmr2 from /ref/measurements.json: MATCH document VERIFIED in 811 ms (PCS, Google, NRAS fetched live) chat 200 OK in 1.3 s: "Paris"
+
+-- none key key+log: the code it describes (x0ne-infer); the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+## What had to change to get there (attempts 1 to 8) | # | VM life | Refusal | Cause, and fix | | 1 | 1032 s | relay: connection refused, 15 min | deduced: x0ne-infer as a non-root user cannot use configfs-tsm. Test unit runs as root |
+
+-- none key key+log: the code it describes (x0ne-infer); the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+| # | VM life | Refusal | Cause, and fix | | 1 | 1032 s | relay: connection refused, 15 min | deduced: x0ne-infer as a non-root user cannot use configfs-tsm. Test unit runs as root |
+
+-- none key key+log: the dated record of the run of 2026-10-14 (this file's title); no pin changes it: the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+| # | VM life | Refusal | Cause, and fix | | 2 | 189 s | CCEL: log does not start with the TCG Spec ID Event03 header | the header is at index 1 under TDX. Fixed on 2026-10-14 |
+
+-- none key key+log: the dated record (x0ne-infer/RUN_2026-10-14_beta2.md, 2026-10-14); the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+| # | VM life | Refusal | Cause, and fix | | 3 | 184 s | CCEL: event 39 declares 4294967295 digests | GCE pads the log with 0xFF. Fixed on 2026-10-14, real log vendored as a fixture |
+
+-- none key key+log: the code it describes (x0ne-infer/RUN_2026-10-14_beta2.md); the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+| # | VM life | Refusal | Cause, and fix | | - | offline | the image reference's policy refused the real log | reference lacks systemd-stub's section-name events, the kernel PE in RTMR1, LoadOptions and initrd tags. Reference extended for this run (below) |
+
+-- none key key+log: the dated record of the run of 2026-10-14 (this file's title); no pin changes it: the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+| # | VM life | Refusal | Cause, and fix | | 4 | 285 s | nvmlInit_v2: NVML error 9 | no /dev/nvidia nodes; ExecStartPre mknod denied by the unit's device cgroup (no m) |
+
+-- none key key+log: the code it describes (x0ne-infer/RUN_2026-10-14_beta2.md); the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+| # | VM life | Refusal | Cause, and fix | | 5 | 256 s | infer ExecStartPre failed | same, with nvidia-modprobe |
+
+-- none key key+log: the dated record of the run of 2026-10-14 (this file's title); no pin changes it: the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+| # | VM life | Refusal | Cause, and fix | | 6 | 256 s | mknod: Operation not permitted | same; moved to a separate oneshot unit without device policy |
+
+-- none key key+log: the code it describes (x0ne-infer/RUN_2026-10-14_beta2.md); the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+| # | VM life | Refusal | Cause, and fix | | 7 | 255 s | nvmlInit_v2: NVML error 999 (Unknown) | DeviceAllow=char-nvidia-frontend matches nothing: /proc/devices lists 195 nvidia (measured). Path-based DeviceAllow |
+
+-- none key key+log: the dated record of the run of 2026-10-14 (this file's title); no pin changes it: the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+| # | VM life | Refusal | Cause, and fix | | 8 | 190 s | GPU is not accepting client requests (ready state Some(0)) (79) | nothing sets the CC ready state. Oneshot gpu-arm calls nvmlSystemSetConfComputeGpusReadyState(1) |
+
+-- none key key+log: the code it describes (x0ne-infer/RUN_2026-10-14_beta2.md); the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+| # | VM life | Refusal | Cause, and fix | | 9 | 637 s | none | this record |
+
+-- none key key+log: the code it describes (x0ne-gcloud-repo); the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+- The local apt repo was flat and unsigned ([trusted=yes]). Google's repo came from x0ne-gcloud-repo, signed.
+
+-- none key key+log: the code it describes (scripts/e2e-cloud.sh, --pin); the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+## Reproduce scripts/e2e-cloud.sh (phases preflight, relay, probe [--pin F], down, image-delete). Two bash coprocess bugs found during the run and fixed in the script: $NAME_PID is unset once the coprocess exits, and coprocess descriptors are closed in a pipeline's subshell.
+
+-- none key key+log: the code it describes (scripts/e2e-cloud.sh, --pin); the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+scripts/e2e-cloud.sh (phases preflight, relay, probe [--pin F], down, image-delete). Two bash coprocess bugs found during the run and fixed in the script: $NAME_PID is unset once the coprocess exits, and coprocess descriptors are closed in a pipeline's subshell.

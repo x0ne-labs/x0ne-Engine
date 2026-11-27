@@ -1,11 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0
 //! The x0ne archive key, pinned in this binary: its signing subkey signs
 //! every image reference the relay accepts. The maintainer generates it
-//! offline (x0ne OS's archive key document, not public yet); a build carries the public part
-//! and the primary's fingerprint, and nothing at run time adds a key.
+//! offline: an Ed25519 primary and one Ed25519 signing subkey bound to it.
+//! A build carries the public part and the primary's fingerprint, and
+//! nothing at run time adds a key.
 //!
-//! A build made before the signing ceremony pins no key (`RELEASE` is
-//! None): its relay refuses every reference with 99 and says so. A debug
+//! A release relay of this tree that checks the reference's signature,
+//! built before the signing ceremony without debug assertions and without
+//! `test-archive-key`, pins no key (its `RELEASE` is None), refuses every
+//! reference with 99 and says so. A debug
 //! build with `test-archive-key` pins a TEST key instead, and the verdict
 //! names it TEST. Without debug assertions the feature pins nothing: the
 //! release test build and the release `cloud_probe` keep `RELEASE`.
@@ -13,7 +16,7 @@
 //! The key carries the floor of the images it admits
 //! (`Anchor::min_image_version`): `reference::MIN_IMAGE_VERSION` for the
 //! release key, and for the TEST key the floor of the test fixtures, which
-//! name images a release build refuses.
+//! name images a release relay refuses.
 
 use crate::openpgp::{Cert, Signer};
 
@@ -83,9 +86,29 @@ impl Anchor {
     }
 }
 
-/// The keyring parses, its primary is the fingerprint written down, and it
-/// is not a TEST key (as x0ne-OS `archive-key.sh check` and `dist-check.sh`).
+/// The key a build trusts: `read`, and no user ID that says REHEARSAL, in
+/// any case. A rehearsal of the ceremony pins its throwaway key in a
+/// throwaway clone (scripts/pin-archive-key.sh, ALLOW_REHEARSAL_KEY=1); a
+/// build of such a tree refuses the key, as it refuses a TEST key.
 pub fn pinned(pin: &Pin) -> Result<Cert, String> {
+    let cert = read(pin)?;
+    if let Some(uid) = cert
+        .user_ids()
+        .iter()
+        .find(|u| u.to_ascii_uppercase().contains("REHEARSAL"))
+    {
+        return Err(format!(
+            "pinned archive key: REHEARSAL user ID {uid:?}: the throwaway key of a rehearsal, \
+             never trusted by a build"
+        ));
+    }
+    Ok(cert)
+}
+
+/// The keyring parses, its primary is the fingerprint written down, it has
+/// a signing subkey (bound, signed back, not revoked), and it is not a TEST
+/// key (as x0ne-OS `archive-key.sh check` and `dist-check.sh`).
+fn read(pin: &Pin) -> Result<Cert, String> {
     let cert = Cert::parse(pin.keyring).map_err(|e| format!("pinned archive key: {e}"))?;
     let want = pin.primary_fingerprint.to_ascii_uppercase();
     if cert.primary_fingerprint() != want {
@@ -94,10 +117,36 @@ pub fn pinned(pin: &Pin) -> Result<Cert, String> {
             cert.primary_fingerprint()
         ));
     }
+    // A reference is signed by a subkey, never by the primary: a keyring
+    // without a signing subkey verifies none.
+    if cert.signing_subkeys().is_empty() {
+        return Err(format!(
+            "pinned archive key: {want} has no signing subkey (bound for signing, signed back, \
+             not revoked), so it verifies no reference"
+        ));
+    }
     if let Some(uid) = cert.user_ids().iter().find(|u| u.contains("TEST")) {
         return Err(format!("pinned archive key: TEST user ID {uid:?}"));
     }
     Ok(cert)
+}
+
+/// `read`, with every signature packet of the keyring verified and none by
+/// another key (`Cert::parse_strict`), then the key judged at `at` as a
+/// signature made then would be (`Cert::valid_at`): the primary neither
+/// revoked nor expired, a signing subkey live. Returns the key and that
+/// subkey's fingerprint. A REHEARSAL user ID is not refused here: the pin
+/// script refuses it unless a rehearsal is declared, and `pinned` refuses
+/// it in the build. The pin script runs it at the end of PIN_DATE
+/// before it writes anything (`x0ne-engine-tlog check-archive-key`), and the
+/// test it writes runs it at that time again.
+pub fn pinned_at(pin: &Pin, at: u64) -> Result<(Cert, String), String> {
+    Cert::parse_strict(pin.keyring).map_err(|e| format!("pinned archive key: {e}"))?;
+    let cert = read(pin)?;
+    let sub = cert
+        .valid_at(at)
+        .map_err(|e| format!("pinned archive key: {e}"))?;
+    Ok((cert, sub))
 }
 
 #[cfg(test)]
@@ -140,7 +189,7 @@ pub mod test_key {
     /// The oldest image a reference signed by the TEST key may name: 0.1.0 is
     /// the name the test fixtures carry, and the references kept from GCE
     /// boots (`tests/reference/`) name 0.2 (2026-10-17), 0.2.3 (2026-10-18)
-    /// and 0.2.4 (2026-10-25). A release build refuses them all
+    /// and 0.2.4 (2026-10-25). A release relay refuses them all
     /// (`reference::MIN_IMAGE_VERSION`).
     pub const MIN_IMAGE_VERSION: &str = "0.1";
     /// 2026-10-16T00:00:00Z. No expiry: the tests run on the real clock.
@@ -209,11 +258,49 @@ mod tests {
         assert!(err.starts_with("pinned archive key:"), "{err}");
     }
 
+    /// SECURITY: a build never trusts the throwaway key of a rehearsal. A
+    /// pin whose keyring has a user ID that says REHEARSAL, in any case, is
+    /// refused by the reader of a build, as a TEST key is; the check of a
+    /// key to pin still clears it, so that a rehearsal in a throwaway clone
+    /// can run the pin script to its end.
+    #[test]
+    fn a_rehearsal_key_is_refused_by_a_build() {
+        use crate::openpgp::build::{primary_block, subkey_block, KeyPair};
+        for (uid, seed) in [
+            (
+                "x0ne archive key REHEARSAL throwaway <rehearsal@x0ne.invalid>",
+                11u8,
+            ),
+            ("x0ne archive key (rehearsal) <archive@invalid>", 13),
+            ("x0ne archive key ReHearSal <archive@invalid>", 14),
+        ] {
+            let primary = KeyPair::from_seed([seed; 32], 1_792_108_800);
+            let sub = KeyPair::from_seed([seed ^ 0x5a; 32], 1_792_108_800);
+            let mut ring = primary_block(&primary, uid.as_bytes(), 0);
+            ring.extend(subkey_block(&primary, &primary, &sub, 0x02, 0, true));
+            let fpr: String = primary
+                .fingerprint()
+                .iter()
+                .map(|b| format!("{b:02X}"))
+                .collect();
+            let pin = Pin {
+                primary_fingerprint: Box::leak(fpr.into_boxed_str()),
+                keyring: Box::leak(ring.into_boxed_slice()),
+            };
+            let err = pinned(&pin)
+                .err()
+                .unwrap_or_else(|| panic!("{uid} is trusted"));
+            assert!(err.contains("REHEARSAL user ID"), "{uid}: {err}");
+            assert!(pinned_at(&pin, 1_792_200_000).is_ok(), "{uid}");
+        }
+    }
+
     /// SECURITY: the key a build pins carries the floor of the images it
-    /// admits. A build that pins no TEST key (release, or without the
-    /// feature) carries `reference::MIN_IMAGE_VERSION`, with or without a
-    /// release pin; a debug build with `test-archive-key` carries the floor
-    /// of the TEST key, below it. A failure means a release build would
+    /// admits. A build that pins no TEST key (a relay built without debug
+    /// assertions or without the feature) carries
+    /// `reference::MIN_IMAGE_VERSION`, with or without a release pin; a debug
+    /// build with `test-archive-key` carries the floor of the TEST key,
+    /// below it. A failure means a release relay would
     /// admit a retired image, or that the two floors are one again and the
     /// fixtures of the tests are refused.
     #[test]

@@ -11,7 +11,7 @@ use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use x0ne_infer::tlog::{KeyKind, NoteKey};
-use x0ne_infer::transparency::{self, pinned, DirTiles, Pin};
+use x0ne_infer::transparency::{self, pinned_shape, DirTiles, Pin};
 
 const BIN: &str = env!("CARGO_BIN_EXE_x0ne-engine-tlog");
 const ORIGIN: &str = "rehearsal.x0ne.invalid/engine/tlog";
@@ -100,11 +100,19 @@ fn snapshot(dir: &Path) -> Vec<(PathBuf, Vec<u8>)> {
             continue;
         };
         for e in rd {
-            let path = e.unwrap().path();
-            if path.is_dir() {
+            let e = e.unwrap();
+            let (path, kind) = (e.path(), e.file_type().unwrap());
+            if kind.is_dir() {
                 stack.push(path);
-            } else {
+            } else if kind.is_file() {
                 out.push((path.clone(), std::fs::read(&path).unwrap()));
+            } else {
+                // A link or a pipe: what it names, never read through.
+                let what = std::fs::read_link(&path).map_or_else(
+                    |_| b"(not a file)".to_vec(),
+                    |l| l.into_os_string().into_encoded_bytes(),
+                );
+                out.push((path, what));
             }
         }
     }
@@ -165,7 +173,8 @@ fn relay_check(k: &Keys, log: &Path, reference: &Path, state: &Path) -> Result<u
         max_age_s: 86400,
         tiles: "https://rehearsal.x0ne.invalid/engine/tlog/",
     };
-    let policy = pinned(&pin)?;
+    // A rehearsal's own check: a build would refuse this REHEARSAL log.
+    let policy = pinned_shape(&pin)?;
     let bytes = std::fs::read(reference).unwrap();
     let proof = std::fs::read_to_string(transparency::proof_path(reference))
         .map_err(|e| format!("no proof: {e}"))?;
@@ -227,6 +236,105 @@ fn keygen_writes_a_private_secret_and_prints_the_key_for_paper() {
     );
 }
 
+/// A directory that can be searched but not listed (mode 0311, or 0711 for
+/// another user) still leads to the key: the path is walked without
+/// reading any directory. As root, the tool runs as another user, whom the
+/// modes bind.
+#[test]
+fn keygen_goes_through_a_directory_it_cannot_list() {
+    use std::os::unix::process::CommandExt as _;
+    let t = tempfile::tempdir().unwrap();
+    let root = t.path().canonicalize().unwrap();
+    let mode = |p: &Path, m: u32| {
+        std::fs::set_permissions(p, std::fs::Permissions::from_mode(m)).unwrap();
+    };
+    let (search, out) = (root.join("search"), root.join("search/out"));
+    std::fs::create_dir_all(&out).unwrap();
+    mode(&out, 0o777);
+    mode(&search, 0o311);
+    mode(&root, 0o711);
+    let file = out.join("w.key");
+    let mut cmd = Command::new(BIN);
+    cmd.args(["keygen", "witness", WITNESS, p(&file)]);
+    // SAFETY: geteuid has no preconditions.
+    if unsafe { libc::geteuid() } == 0 {
+        cmd.uid(65534).gid(65534);
+    }
+    let o = cmd.output().unwrap();
+    mode(&search, 0o755);
+    assert_eq!(
+        o.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+    assert!(file.is_file());
+}
+
+/// A secret key goes where its path says, through no symbolic link: on a
+/// medium used before, a directory that is a link to another place would
+/// take the unencrypted seed off the medium.
+#[test]
+fn keygen_writes_through_no_symbolic_link() {
+    let t = tempfile::tempdir().unwrap();
+    let root = t.path().canonicalize().unwrap();
+    let (medium, plain) = (root.join("medium"), root.join("plain"));
+    std::fs::create_dir_all(plain.join("sub")).unwrap();
+    std::fs::create_dir(&medium).unwrap();
+    let link = medium.join("tlog");
+    std::os::unix::fs::symlink(&plain, &link).unwrap();
+    let no_link = |file: &str, named: &str| {
+        format!(
+            "x0ne-engine-tlog: {file}: {named} is a symbolic link; a secret key is written \
+             through no link: name the directory itself\n"
+        )
+    };
+    // The directory of the key is a link; a directory above it is one.
+    for file in [link.join("log.key"), link.join("sub/log.key")] {
+        let o = run(&["keygen", "log", ORIGIN, p(&file)], "");
+        assert_eq!((o.code, o.stdout.as_str()), (1, ""), "{}", o.stderr);
+        assert_eq!(o.stderr, no_link(p(&file), p(&link)));
+        assert_eq!(snapshot(&plain), [], "a key went through the link");
+    }
+    // The same through a relative path, named as it was given.
+    let out = Command::new(BIN)
+        .args(["keygen", "witness", WITNESS, "tlog/w.key"])
+        .current_dir(&medium)
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(
+        String::from_utf8_lossy(&out.stderr),
+        no_link("tlog/w.key", "tlog")
+    );
+    assert_eq!(snapshot(&plain), [], "a key went through the link");
+    // A link in place of the key itself, to a file that does not exist.
+    std::fs::create_dir(medium.join("real")).unwrap();
+    let dangling = medium.join("real/log.key");
+    std::os::unix::fs::symlink(plain.join("log.key"), &dangling).unwrap();
+    refused(
+        &["keygen", "log", ORIGIN, p(&dangling)],
+        "",
+        "already exists",
+    );
+    assert_eq!(snapshot(&plain), [], "a key went through the link");
+    // Real directories, `..` among them, take the key.
+    let through = medium.join("real/../real/w.key");
+    ok(&["keygen", "witness", WITNESS, p(&through)], "");
+    let mode = std::fs::metadata(medium.join("real/w.key"))
+        .unwrap()
+        .permissions()
+        .mode();
+    assert_eq!(mode & 0o777, 0o600);
+    let out = Command::new(BIN)
+        .args(["keygen", "witness", WITNESS, "w2.key"])
+        .current_dir(&medium)
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    assert!(medium.join("w2.key").is_file());
+}
+
 #[test]
 fn a_reference_logged_cosigned_and_proven_passes_the_relays_check() {
     let t = tempfile::tempdir().unwrap();
@@ -272,6 +380,142 @@ fn a_reference_logged_cosigned_and_proven_passes_the_relays_check() {
     assert_eq!(relay_check(&k, &log, &r2, &relay_state), Ok(1));
     // The first proof still holds against the state the relay kept.
     assert_eq!(relay_check(&k, &log, &r1, &relay_state), Ok(0));
+}
+
+/// The name of a log is the log's alone. A cosignature/v1 key named as the
+/// origin, with a key and an id of its own, is refused wherever a witness
+/// key is taken: by `check-log-pin` on a policy that names it, by `cosign`
+/// when it is the witness's own key, by `add-cosignatures` on a line it
+/// signed. The tool tells the log's signature from a cosignature by the
+/// name, so a checkpoint that held both would meet its quorum and give no
+/// proof. One that holds such a line already is said to, by `prove` and by
+/// `witness-request`, not that it has no cosignature.
+#[test]
+fn a_witness_named_as_the_log_is_refused_from_policy_to_proof() {
+    const WHY: &str = "carries the log's name";
+    let t = tempfile::tempdir().unwrap();
+    let k = keys(t.path());
+    let log = t.path().join("log");
+    let r1 = write(t.path(), "r1.json", "{\"v\":1}\n");
+    let namesake_secret = t.path().join("namesake-REHEARSAL.key");
+    let namesake = field(
+        &ok(&["keygen", "witness", ORIGIN, p(&namesake_secret)], ""),
+        "vkey",
+    );
+    assert_ne!(namesake, k.log_vkey);
+
+    // The policy: one witness, named as the log, quorum 1.
+    let pin = write(
+        t.path(),
+        "log.pin",
+        &pin_text(&k).replace(&k.witness_vkey, &namesake),
+    );
+    refused(&["check-log-pin", p(&pin)], "", WHY);
+
+    ok(&["append", p(&log), p(&k.log_secret), p(&r1)], "");
+    let request = ok(&["witness-request", p(&log), "0"], "");
+    let state = t.path().join("namesake-state");
+    refused(
+        &["cosign", p(&namesake_secret), &k.log_vkey, p(&state)],
+        &request,
+        WHY,
+    );
+    assert!(!state.exists(), "the refused witness kept a state");
+
+    // A cosignature of that key all the same, valid for this checkpoint,
+    // as a witness outside this tool would make it.
+    let note = std::fs::read_to_string(log.join("checkpoint")).unwrap();
+    let text = note.split_once("\n\n").unwrap().0;
+    let signing = ed25519_dalek::SigningKey::from_bytes(&[9; 32]);
+    let outside = NoteKey::new(
+        ORIGIN,
+        KeyKind::CosignatureV1,
+        signing.verifying_key().to_bytes(),
+    )
+    .unwrap();
+    let line = x0ne_infer::tlog::sign_line(&format!("{text}\n"), &outside, &signing, 1_800_000_000);
+    let line = format!("{}\n", line.trim_end());
+    let before = snapshot(&log);
+    refused(&["add-cosignatures", p(&log), &outside.vkey()], &line, WHY);
+    // Named among other witnesses, with no line of its own: refused too.
+    refused(
+        &["add-cosignatures", p(&log), &k.witness_vkey, &namesake],
+        "",
+        WHY,
+    );
+    assert_eq!(snapshot(&log), before, "a refusal changed the log");
+    refused(&["prove", p(&log), p(&r1)], "", "no cosignature");
+
+    // A checkpoint that holds the line already: said for what it is.
+    std::fs::write(log.join("checkpoint"), format!("{note}{line}")).unwrap();
+    refused(&["prove", p(&log), p(&r1)], "", WHY);
+    refused(&["witness-request", p(&log), "0"], "", WHY);
+    assert!(
+        !transparency::proof_path(&r1).exists(),
+        "a proof was written"
+    );
+}
+
+/// Runs the tool with its standard input left open and nothing written to
+/// it, and expects the refusal `why` (exit 1) all the same. A tool that
+/// waits for its input instead is killed after 20 s and the test fails.
+fn refused_with_input_left_open(args: &[&str], why: &str) {
+    use std::time::{Duration, Instant};
+    let mut child = Command::new(BIN)
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("the tool runs");
+    // Held until the tool has exited: its input never reaches its end.
+    let open = child.stdin.take().unwrap();
+    let until = Instant::now() + Duration::from_secs(20);
+    while child.try_wait().unwrap().is_none() {
+        if Instant::now() >= until {
+            child.kill().unwrap();
+            child.wait().unwrap();
+            panic!("{args:?} waited on its standard input instead of refusing");
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let out = child.wait_with_output().unwrap();
+    drop(open);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "{args:?}: {stderr}");
+    assert!(stderr.contains(why), "{args:?}: {stderr:?} lacks {why:?}");
+}
+
+/// A witness key named as the log is refused by `cosign` and by
+/// `add-cosignatures` before they read their standard input: the keys on
+/// the command line decide it, so on an input left open (a terminal, a
+/// pipe whose writer waits) the command answers and exits 1, and does not
+/// wait for a request it would refuse. Nothing is written.
+#[test]
+fn a_witness_named_as_the_log_is_refused_before_the_input_is_read() {
+    const WHY: &str = "carries the log's name";
+    let t = tempfile::tempdir().unwrap();
+    let k = keys(t.path());
+    let log = t.path().join("log");
+    let r1 = write(t.path(), "r1.json", "{\"v\":1}\n");
+    let namesake_secret = t.path().join("namesake-REHEARSAL.key");
+    let namesake = field(
+        &ok(&["keygen", "witness", ORIGIN, p(&namesake_secret)], ""),
+        "vkey",
+    );
+    ok(&["append", p(&log), p(&k.log_secret), p(&r1)], "");
+    let before = snapshot(&log);
+    let state = t.path().join("namesake-state");
+    refused_with_input_left_open(
+        &["cosign", p(&namesake_secret), &k.log_vkey, p(&state)],
+        WHY,
+    );
+    assert!(!state.exists(), "the refused witness kept a state");
+    refused_with_input_left_open(
+        &["add-cosignatures", p(&log), &k.witness_vkey, &namesake],
+        WHY,
+    );
+    assert_eq!(snapshot(&log), before, "a refusal changed the log");
 }
 
 fn write(dir: &Path, name: &str, text: &str) -> PathBuf {
@@ -506,4 +750,537 @@ fn a_newer_cosignature_replaces_the_older_one_of_the_same_witness() {
         .map(|v| v.time)
         .collect();
     assert_eq!(times, vec![None, Some(2_000)], "{note}");
+}
+
+/// Every file under `from`, copied under `to`.
+fn copy_tree(from: &Path, to: &Path) {
+    for (path, bytes) in snapshot(from) {
+        let dest = to.join(path.strip_prefix(from).unwrap());
+        std::fs::create_dir_all(dest.parent().unwrap()).unwrap();
+        std::fs::write(dest, bytes).unwrap();
+    }
+}
+
+/// SECURITY: a witness cosigns one history of a log. Two add-checkpoint
+/// requests from the size it last cosigned, each growing the log by a
+/// different entry, reach it at the same instant: one is cosigned, the other
+/// refused with 409, round after round, and the state it keeps is the
+/// checkpoint it cosigned.
+#[test]
+fn a_witness_cosigns_one_of_two_forks_sent_at_once() {
+    use std::sync::Barrier;
+    use x0ne_infer::tlog_ops::{cosign, Log, Secret};
+    let t = tempfile::tempdir().unwrap();
+    let log_key = Secret::generate(ORIGIN, KeyKind::Ed25519).unwrap();
+    let witness = Secret::generate(WITNESS, KeyKind::CosignatureV1).unwrap();
+    let base = t.path().join("base");
+    let mut log = Log::open(&base).unwrap();
+    log.append(&log_key, &[b"r1".to_vec()]).unwrap();
+    let state = t.path().join("witness/state");
+    std::fs::create_dir_all(state.parent().unwrap()).unwrap();
+    let request = log.witness_request(0).unwrap();
+    cosign(&witness, &log_key.key, &state, &request, 1).unwrap();
+    let cosigned = std::fs::read(&state).unwrap();
+    // (the add-checkpoint request from size 1, the checkpoint text) of a fork.
+    let fork = |name: &str, entry: &[u8]| {
+        let dir = t.path().join(name);
+        copy_tree(&base, &dir);
+        let mut l = Log::open(&dir).unwrap();
+        l.append(&log_key, &[entry.to_vec()]).unwrap();
+        let note = l.note.clone().unwrap();
+        let (text, _) = note.split_once("\n\n").unwrap();
+        (l.witness_request(1).unwrap(), format!("{text}\n"))
+    };
+    let forks = [fork("a", b"r2-a"), fork("b", b"r2-b")];
+    assert_ne!(forks[0].1, forks[1].1);
+    const ROUNDS: usize = 100;
+    let (mut both, mut neither, mut other_state) = (0, 0, 0);
+    let mut not_409: Vec<String> = Vec::new();
+    for _ in 0..ROUNDS {
+        std::fs::write(&state, &cosigned).unwrap();
+        let barrier = Barrier::new(2);
+        let results: Vec<Result<String, String>> = std::thread::scope(|s| {
+            let handles: Vec<_> = forks
+                .iter()
+                .map(|(request, _)| {
+                    let (barrier, witness, log_key, state) = (&barrier, &witness, &log_key, &state);
+                    s.spawn(move || {
+                        barrier.wait();
+                        cosign(witness, &log_key.key, state, request, 2)
+                    })
+                })
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        match results.iter().position(Result::is_ok) {
+            None => neither += 1,
+            Some(_) if results.iter().all(Result::is_ok) => both += 1,
+            Some(w) => {
+                let lost = results[1 - w].as_ref().unwrap_err();
+                if !lost.contains("409") {
+                    not_409.push(lost.clone());
+                }
+                if std::fs::read_to_string(&state).unwrap() != forks[w].1 {
+                    other_state += 1;
+                }
+            }
+        }
+    }
+    not_409.truncate(3);
+    assert_eq!(
+        (both, neither, other_state, not_409.len()),
+        (0, 0, 0, 0),
+        "of {ROUNDS} rounds: {both} with both forks cosigned, {neither} with neither, \
+         {other_state} with a state other than the checkpoint cosigned; losers refused \
+         other than with 409: {not_409:?}"
+    );
+}
+
+/// SECURITY: a log is signed by one key. A second key made under the log's
+/// origin, in another file, does not append to it: the checkpoint on disk
+/// does not verify under that key, and nothing is written. The log's own
+/// key appends after that refusal.
+#[test]
+fn another_key_under_the_logs_origin_does_not_append() {
+    let t = tempfile::tempdir().unwrap();
+    let k = keys(t.path());
+    let log = t.path().join("log");
+    let r1 = write(t.path(), "r1.json", "{\"v\":1}\n");
+    let r2 = write(t.path(), "r2.json", "{\"v\":2}\n");
+    ok(&["append", p(&log), p(&k.log_secret), p(&r1)], "");
+    cosign_round(&k, &log, &t.path().join("ws"), 0);
+    let twin = t.path().join("twin-REHEARSAL.key");
+    let twin_vkey = field(&ok(&["keygen", "log", ORIGIN, p(&twin)], ""), "vkey");
+    assert_ne!(twin_vkey, k.log_vkey);
+    let before = snapshot(&log);
+    refused(
+        &["append", p(&log), p(&twin), p(&r2)],
+        "",
+        "does not verify under this key",
+    );
+    assert_eq!(snapshot(&log), before, "a refusal changed the log");
+    let out = ok(&["append", p(&log), p(&k.log_secret), p(&r2)], "");
+    assert!(out.contains("index 1"), "{out}");
+}
+
+/// A log of one entry, its key and a witness key, in a new directory.
+fn one_entry_log() -> (
+    tempfile::TempDir,
+    x0ne_infer::tlog_ops::Log,
+    x0ne_infer::tlog_ops::Secret,
+    x0ne_infer::tlog_ops::Secret,
+) {
+    use x0ne_infer::tlog_ops::{Log, Secret};
+    let t = tempfile::tempdir().unwrap();
+    let log_key = Secret::generate(ORIGIN, KeyKind::Ed25519).unwrap();
+    let witness = Secret::generate(WITNESS, KeyKind::CosignatureV1).unwrap();
+    let mut log = Log::open(&t.path().join("log")).unwrap();
+    log.append(&log_key, &[b"r1".to_vec()]).unwrap();
+    (t, log, log_key, witness)
+}
+
+/// The checkpoint text of the log's signed note.
+fn checkpoint_text(log: &x0ne_infer::tlog_ops::Log) -> String {
+    let note = log.note.clone().unwrap();
+    format!("{}\n", note.split_once("\n\n").unwrap().0)
+}
+
+/// SECURITY: a witness's state, and a log's checkpoint, are written through
+/// no link planted beside them: a symbolic link at `<state>.tmp` or
+/// `<log>/checkpoint.tmp`, naming another file, is removed, not followed,
+/// and that file is left as it was. A state in directories that do not
+/// exist yet is written once they are made.
+#[test]
+fn a_planted_temporary_is_not_followed() {
+    use std::os::unix::fs::symlink;
+    use x0ne_infer::tlog_ops::cosign;
+    let (t, mut log, log_key, witness) = one_entry_log();
+    let victim = t.path().join("victim");
+    std::fs::write(&victim, "not the witness's\n").unwrap();
+    let state = t.path().join("w/state");
+    std::fs::create_dir_all(state.parent().unwrap()).unwrap();
+    symlink(&victim, t.path().join("w/state.tmp")).unwrap();
+    let request = log.witness_request(0).unwrap();
+    cosign(&witness, &log_key.key, &state, &request, 1).unwrap();
+    assert_eq!(
+        std::fs::read_to_string(&victim).unwrap(),
+        "not the witness's\n",
+        "the state was written through <state>.tmp"
+    );
+    assert!(std::fs::symlink_metadata(&state).unwrap().is_file());
+    assert_eq!(
+        std::fs::read_to_string(&state).unwrap(),
+        checkpoint_text(&log)
+    );
+
+    let dir = t.path().join("log");
+    symlink(&victim, dir.join("checkpoint.tmp")).unwrap();
+    log.append(&log_key, &[b"r2".to_vec()]).unwrap();
+    assert_eq!(
+        std::fs::read_to_string(&victim).unwrap(),
+        "not the witness's\n",
+        "the checkpoint was written through checkpoint.tmp"
+    );
+    assert!(std::fs::symlink_metadata(dir.join("checkpoint"))
+        .unwrap()
+        .is_file());
+
+    let deep = t.path().join("new/a/b/state");
+    let request = log.witness_request(0).unwrap();
+    cosign(&witness, &log_key.key, &deep, &request, 2).unwrap();
+    assert_eq!(
+        std::fs::read_to_string(&deep).unwrap(),
+        checkpoint_text(&log)
+    );
+}
+
+/// SECURITY: one state file, one lock. A state named through a symbolic
+/// link is refused and nothing changes: its lock would be the link's, beside
+/// the state's own, and its new state would replace the link, so two
+/// requests from the same size, one by each name, would both be cosigned.
+#[test]
+fn a_state_named_through_a_link_is_refused() {
+    use std::os::unix::fs::symlink;
+    use x0ne_infer::tlog_ops::cosign;
+    let (t, mut log, log_key, witness) = one_entry_log();
+    let state = t.path().join("w/state");
+    let request = log.witness_request(0).unwrap();
+    cosign(&witness, &log_key.key, &state, &request, 1).unwrap();
+    log.append(&log_key, &[b"r2".to_vec()]).unwrap();
+    let link = t.path().join("w/link");
+    symlink("state", &link).unwrap();
+    let before = std::fs::read(&state).unwrap();
+    let request = log.witness_request(1).unwrap();
+    let got = cosign(&witness, &log_key.key, &link, &request, 2);
+    assert!(
+        got.as_ref().is_err_and(|e| e.contains("symbolic link")),
+        "{got:?}"
+    );
+    assert!(std::fs::symlink_metadata(&link)
+        .unwrap()
+        .file_type()
+        .is_symlink());
+    assert_eq!(std::fs::read(&state).unwrap(), before);
+    assert!(!t.path().join("w/link.lock").exists());
+    cosign(&witness, &log_key.key, &state, &request, 2).unwrap();
+    assert_eq!(
+        std::fs::read_to_string(&state).unwrap(),
+        checkpoint_text(&log)
+    );
+}
+
+/// SECURITY: the lock is a regular file. Anything else at `<state>.lock`
+/// (here a named pipe, which opens and locks) is refused, and no state is
+/// written.
+#[test]
+fn a_lock_that_is_not_a_regular_file_is_refused() {
+    use x0ne_infer::tlog_ops::cosign;
+    let (t, log, log_key, witness) = one_entry_log();
+    let state = t.path().join("w/state");
+    std::fs::create_dir_all(state.parent().unwrap()).unwrap();
+    let made = Command::new("mkfifo")
+        .arg(t.path().join("w/state.lock"))
+        .status()
+        .unwrap();
+    assert!(made.success());
+    let request = log.witness_request(0).unwrap();
+    let got = cosign(&witness, &log_key.key, &state, &request, 1);
+    assert!(
+        got.as_ref()
+            .is_err_and(|e| e.contains("not a regular file")),
+        "{got:?}"
+    );
+    assert!(!state.exists());
+}
+
+/// SECURITY: a log is written from the state on disk, never from an older
+/// copy. Two handles opened at the same size: once one has appended, the
+/// other's append and its addition of a cosignature of the older
+/// checkpoint are refused, and the log stays as the first left it.
+#[test]
+fn a_log_handle_older_than_the_log_writes_nothing() {
+    use x0ne_infer::tlog_ops::{cosign, Log};
+    let (t, log, log_key, witness) = one_entry_log();
+    let dir = t.path().join("log");
+    let line = cosign(
+        &witness,
+        &log_key.key,
+        &t.path().join("w/state"),
+        &log.witness_request(0).unwrap(),
+        1,
+    )
+    .unwrap();
+    let mut a = Log::open(&dir).unwrap();
+    let mut b = Log::open(&dir).unwrap();
+    b.append(&log_key, &[b"r2".to_vec()]).unwrap();
+    let after = snapshot(&dir);
+    let got = a.add_cosignatures(std::slice::from_ref(&witness.key), &line);
+    assert!(
+        got.as_ref().is_err_and(|e| e.contains("changed since")),
+        "a cosignature of the older checkpoint: {got:?}"
+    );
+    let got = a.append(&log_key, &[b"x".to_vec(), b"y".to_vec()]);
+    assert!(
+        got.as_ref().is_err_and(|e| e.contains("changed since")),
+        "an append from the older size: {got:?}"
+    );
+    assert_eq!(snapshot(&dir), after, "the log changed");
+    assert_eq!(Log::open(&dir).unwrap().size(), 2);
+}
+
+/// SECURITY: of two appends from one size sent at the same instant, with
+/// batches of different sizes, one is written and the other refused, round
+/// after round; the log then opens, and its checkpoint is the winner's.
+#[test]
+fn two_appends_sent_at_once_one_is_written() {
+    use std::sync::Barrier;
+    use x0ne_infer::tlog_ops::Log;
+    let (t, _, log_key, _) = one_entry_log();
+    let base = t.path().join("log");
+    const ROUNDS: usize = 50;
+    let (mut both, mut neither, mut broken) = (0, 0, Vec::new());
+    for round in 0..ROUNDS {
+        let dir = t.path().join(format!("round-{round}"));
+        copy_tree(&base, &dir);
+        let batches: [Vec<Vec<u8>>; 2] =
+            [vec![b"a2".to_vec()], vec![b"b2".to_vec(), b"b3".to_vec()]];
+        let barrier = Barrier::new(2);
+        let results: Vec<Result<(Vec<u64>, String), String>> = std::thread::scope(|s| {
+            let handles: Vec<_> = batches
+                .iter()
+                .map(|batch| {
+                    let (barrier, log_key, dir) = (&barrier, &log_key, &dir);
+                    s.spawn(move || {
+                        let mut log = Log::open(dir).unwrap();
+                        barrier.wait();
+                        log.append(log_key, batch)
+                    })
+                })
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        match results.iter().filter(|r| r.is_ok()).count() {
+            0 => neither += 1,
+            2 => both += 1,
+            _ => {
+                let won = results.iter().find_map(|r| r.as_ref().ok()).unwrap();
+                match Log::open(&dir) {
+                    Ok(l) if l.note.as_deref() == Some(won.1.as_str()) => {}
+                    Ok(_) => {
+                        broken.push(format!("round {round}: the checkpoint is not the winner's"))
+                    }
+                    Err(e) => broken.push(format!("round {round}: {e}")),
+                }
+            }
+        }
+    }
+    broken.truncate(3);
+    assert_eq!(
+        (both, neither, broken.len()),
+        (0, 0, 0),
+        "of {ROUNDS} rounds: {both} with both appends written, {neither} with neither; {broken:?}"
+    );
+}
+
+/// SECURITY: `add-cosignatures` waiting on its standard input while the log
+/// grows does not take it back: the cosignature of the older checkpoint is
+/// refused, and the checkpoint stays the newer one.
+#[test]
+fn add_cosignatures_does_not_take_the_log_back() {
+    let t = tempfile::tempdir().unwrap();
+    let k = keys(t.path());
+    let log = t.path().join("log");
+    let r1 = write(t.path(), "r1.json", "{\"v\":1}\n");
+    let r2 = write(t.path(), "r2.json", "{\"v\":2}\n");
+    ok(&["append", p(&log), p(&k.log_secret), p(&r1)], "");
+    let request = ok(&["witness-request", p(&log), "0"], "");
+    let line = ok(
+        &[
+            "cosign",
+            p(&k.witness_secret),
+            &k.log_vkey,
+            p(&t.path().join("ws")),
+        ],
+        &request,
+    );
+    let mut child = Command::new(BIN)
+        .args(["add-cosignatures", p(&log), &k.witness_vkey])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    // It opens the log, then waits on its standard input.
+    wait_reading_stdin(child.id());
+    ok(&["append", p(&log), p(&k.log_secret), p(&r2)], "");
+    let after = snapshot(&log);
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(line.as_bytes())
+        .unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(snapshot(&log), after, "the checkpoint went back");
+}
+
+/// Waits until `pid` is blocked reading its standard input, as
+/// `/proc/<pid>/syscall` shows it (`read` on descriptor 0):
+/// `add-cosignatures` reads the log before its input, so it has read the
+/// log by then. Elsewhere than Linux on x86_64 or aarch64, half a second.
+fn wait_reading_stdin(pid: u32) {
+    use std::time::{Duration, Instant};
+    let read = if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+        "0 0x0 "
+    } else if cfg!(all(target_os = "linux", target_arch = "aarch64")) {
+        "63 0x0 "
+    } else {
+        std::thread::sleep(Duration::from_millis(500));
+        return;
+    };
+    let path = format!("/proc/{pid}/syscall");
+    let until = Instant::now() + Duration::from_secs(30);
+    loop {
+        let now = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{path}: {e}"));
+        if now.starts_with(read) {
+            return;
+        }
+        assert!(
+            Instant::now() < until,
+            "{pid} never read its standard input: {now}"
+        );
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
+/// SECURITY: the log's lock is a regular file of the user running the
+/// tool, opened without following a link. A `<log>/.lock` that is a
+/// symbolic link, a named pipe or a file of another owner refuses `append`
+/// and `add-cosignatures`, and nothing is written, the link's target
+/// included.
+#[test]
+fn a_log_lock_that_is_not_the_users_regular_file_is_refused() {
+    use std::os::unix::fs::MetadataExt as _;
+    let t = tempfile::tempdir().unwrap();
+    let k = keys(t.path());
+    let log = t.path().join("log");
+    let r1 = write(t.path(), "r1.json", "{\"v\":1}\n");
+    let r2 = write(t.path(), "r2.json", "{\"v\":2}\n");
+    ok(&["append", p(&log), p(&k.log_secret), p(&r1)], "");
+    let request = ok(&["witness-request", p(&log), "0"], "");
+    let line = ok(
+        &[
+            "cosign",
+            p(&k.witness_secret),
+            &k.log_vkey,
+            p(&t.path().join("ws")),
+        ],
+        &request,
+    );
+    let target = write(t.path(), "target", "untouched\n");
+    let me = std::fs::metadata(&target).unwrap().uid();
+    let lock = log.join(".lock");
+    for (kind, why) in [
+        ("link", "symbolic link"),
+        ("pipe", "not a regular file"),
+        ("owner", "not by this user"),
+    ] {
+        std::fs::remove_file(&lock).unwrap();
+        match kind {
+            "link" => std::os::unix::fs::symlink(&target, &lock).unwrap(),
+            "pipe" => assert!(Command::new("mkfifo")
+                .arg(&lock)
+                .status()
+                .unwrap()
+                .success()),
+            _ => {
+                std::fs::write(&lock, b"").unwrap();
+                if let Err(e) = std::os::unix::fs::chown(&lock, Some(me + 1), None) {
+                    // Only root makes a file of another owner.
+                    assert_ne!(me, 0, "chown as root: {e}");
+                    eprintln!("chown: {e}: a lock of another owner is not exercised here");
+                    continue;
+                }
+            }
+        }
+        let before = snapshot(&log);
+        refused(&["append", p(&log), p(&k.log_secret), p(&r2)], "", why);
+        refused(&["add-cosignatures", p(&log), &k.witness_vkey], &line, why);
+        assert_eq!(snapshot(&log), before, "{kind}");
+        assert_eq!(
+            std::fs::read_to_string(&target).unwrap(),
+            "untouched\n",
+            "{kind}"
+        );
+    }
+}
+
+/// `check-log-pin` refuses a pin file whose location the HTTP client would
+/// refuse: a build that pinned it could never read its log.
+#[test]
+fn check_log_pin_refuses_a_location_no_client_can_ask() {
+    let t = tempfile::tempdir().unwrap();
+    let k = keys(t.path());
+    let file = t.path().join("log.pin");
+    let good = pin_text(&k);
+    std::fs::write(&file, &good).unwrap();
+    let out = ok(&["check-log-pin", p(&file)], "");
+    assert!(out.starts_with("check-log-pin: SHA-256 "), "{out}");
+    for port in [":99999", ":0", ":65536"] {
+        let bad = good.replace(
+            "https://rehearsal.x0ne.invalid/",
+            &format!("https://rehearsal.x0ne.invalid{port}/"),
+        );
+        assert_ne!(bad, good);
+        std::fs::write(&file, bad).unwrap();
+        let o = run(&["check-log-pin", p(&file)], "");
+        assert_eq!(o.code, 1, "{port}: {}{}", o.stdout, o.stderr);
+        assert!(
+            o.stderr.contains("pinned log: ") && o.stderr.contains("port"),
+            "{port}: {}",
+            o.stderr
+        );
+        assert_eq!(o.stdout, "", "{port}");
+    }
+}
+
+/// `check-log-pin` reads the location with the parser of the client that
+/// asks the log: a host that parser refuses, or reads as another host, is
+/// refused; an IPv4 address and a name are taken.
+#[test]
+fn check_log_pin_reads_the_host_as_the_client_does() {
+    let t = tempfile::tempdir().unwrap();
+    let k = keys(t.path());
+    let file = t.path().join("log.pin");
+    let good = pin_text(&k);
+    let at = |host: &str| {
+        let text = good.replace(
+            "https://rehearsal.x0ne.invalid/",
+            &format!("https://{host}/"),
+        );
+        assert_ne!(text, good);
+        text
+    };
+    for host in ["192.0.2.7", "203.0.113.255:8443", "log-1.x0ne.example"] {
+        std::fs::write(&file, at(host)).unwrap();
+        let out = ok(&["check-log-pin", p(&file)], "");
+        assert!(out.starts_with("check-log-pin: SHA-256 "), "{host}: {out}");
+    }
+    for host in ["256.0.0.1", "999999999999", "log.09", "0x7f.1"] {
+        std::fs::write(&file, at(host)).unwrap();
+        let o = run(&["check-log-pin", p(&file)], "");
+        assert_eq!(o.code, 1, "{host}: {}{}", o.stdout, o.stderr);
+        assert!(
+            o.stderr.contains("pinned log: ") && o.stderr.contains("host"),
+            "{host}: {}",
+            o.stderr
+        );
+        assert_eq!(o.stdout, "", "{host}");
+    }
 }

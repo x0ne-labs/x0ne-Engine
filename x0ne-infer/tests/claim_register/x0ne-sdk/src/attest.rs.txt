@@ -1,0 +1,165 @@
+== x0ne-sdk/src/attest.rs
+-- none key key+log: x0ne-sdk/src/attest.rs in remote_verify.rs's order; admit_reference by the archive key and log the build pins (99, 100 otherwise; with RELEASE None a release SDK admits none)
+The caller's check of a TD's OHTTP key, before anything is sealed to it. In order, each refusal naming its step and the relay's exit code for it ([Refusal::code]). The order is the relay's (remote_verify.rs): the platform is judged before the image, so the same evidence meets the same first refusal from both verifiers. 0. reference, once, before any key ([admit_reference]): the image reference is signed by x0ne's archive key pinned in this build (99 otherwise) and shown in x0ne's transparency log pinned in this build, under a fresh quorum of its witnesses (100 otherwise), by the relay's own steps (reference::admit_signed); then parsed (89), and refused if it reports RTMR0 instead of pinning it (104: rtmr0.policy must be gce-endorsed, as the relay requires); then its checkpoint is held to the caller's memory of the log ([LogMemory], the last checkpoint verified, kept by the caller): a fork (log-fork), a smaller checkpoint (log-rollback), a larger one without a consistency proof from the remembered size or with a false one (log-consistency), or a memory that is not a checkpoint of the pinned log (log-memory), each refused with the relay's log code, 100; 1. schema: the document's schema is [KEY_SCHEMA]; 2. key: the key configuration is exactly the suite this SDK speaks, the receipt key is an Ed25519 point, the session config is one x0ne-engine/cloud-config/v1 object of at most 64 KiB, the boot nonce and the TLS key digest are 32 bytes of hex, the GPU evidence (if any) is 1 to [crate::e2e::MAX_GPUS] entries of strict base64 under the caps; 3. quote: the DCAP chain of the TDX quote to the pinned root, every certificate in its window at now, TDATTRIBUTES.DEBUG clear (pcs.rs); 4. binding: report_data = [crate::e2e::key_binding] over this key configuration, THIS caller's nonce, the receipt key and the TD's boot binding (its boot nonce, its TLS key, SHA-256 of the session config's bytes): a quote for another key, another caller, another moment, another TD or another session config is refused. A document with GPU evidence is bound by [crate::e2e::key_binding_gpu], over that evidence too: evidence added, removed or swapped is refused; 5. tcb: Intel's signed TCB info and QE identity, relayed by anyone, judged as the relay judges them (tcb::judge_live): under transparent (the default, [Policy::production]) the platform, the TDX module and the QE are UpToDate or SWHardeningNeeded on Intel's standard collateral, and Intel's early view of them is named, not judged; under strict they must be so on the early collateral. The verdict is disclosed as the relay discloses it ([VerifiedKey::tcb], x0ne-infer/tcb-disclosure/v1); 6. revocation: the PCK is not on Intel's signed PCK CRL (tcb::verify_pck_crl), nor the PCK CA or a collateral signer on the root CA's CRL (tcb::verify_root_crl); 7. measurement: the MRTD is in Google's launch endorsement, signed under the Google root the reference names, for the caller's machine type (gce_endorsement.rs, reference::check_mrtd); the firmware binary that endorsement names, relayed in the collateral, is the one Google signed and measures the quoted MRTD (tdvf::verify_endorsed); the TD's event log replays into RTMR0..3, every RTMR1 and RTMR2 event on the reference's closed lists, RTMR3 zero, RTMR0 pinned to the reference's host events with that binary's configuration volume in its slot (ccel.rs, reference::check_image_with; the reference was admitted gce-endorsed at step 0, 104 otherwise); then the caller's pins, if any; 8. gpu: the policy's attest against the document (no GPU evidence under attest=cpu+gpu, the one value a caller asks for: refused); then NVIDIA's signed NRAS verdict, which the TD fetched for this document and carries in it (or, from a TD before 2026-10-28, which the carrier relays in the collateral), checked as the relay checks it (nras.rs, x0ne-infer's file): ES384 under a pinned NVIDIA intermediate, issuer, expiry, the nonce [crate::e2e::gpu_nonce] of THIS document, the overall verdict, per GPU measres, NVIDIA's required claims, secboot, dbgstat disabled, the three certificate chains valid and not revoked, and submods naming exactly these per-GPU tokens; each token's ueid is the leaf serial of a certificate chain the quote bound, one per GPU; 9. session: the session config the quote bound asks for the policy's attest, and ends more than [SESSION_EXPIRY_GUARD_SECS] after now, as the relay takes no new request then. The verified key names that config ([VerifiedKey::session_config]): the model the TD serves, when it ends, the relay's TLS key; the caller reads them before sealing. Steps 3 to 7 are [verify_quote], for a report_data the caller computed; [verify_key] runs it with the key binding of step 4. The collateral is signed by Intel or by Google under roots pinned here, so a carrier may fetch it: it cannot forge it, and withheld it is refused. The firmware binary is named by Google's signed endorsement (its SHA-384) and measured here: a carrier can withhold it (refused), not swap it. It can relay genuine collateral older than Intel's newest: TCB info, QE identity and PCK CRL up to the relay's day old ([Policy::max_collateral_age_secs], which a caller may shorten), and the root CA's CRL, whose age is not judged, until its nextUpdate (a year on the CRL of 2026-02-26). A recovery or a revocation Intel published since reaches this check when the carrier relays it; the relay fetches from Intel itself. Under transparent, a carrier that withholds Intel's early collateral leaves its view unnamed, said so in the disclosure; strict refuses. The reference is admitted only signed and logged, as the relay admits it; the log is checked on the proof and the caller's memory of the log (no file, no socket): a checkpoint without a fresh quorum is refused here where the relay reads the log's newer one, and the memory is the caller's to keep ([LogMemory]), so a log that shows two callers two histories is seen by a caller who met both heads, not by one who met one alone.
+
+-- none key key+log: the code of x0ne-sdk/src/attest.rs it documents (x0ne-engine, x0ne-infer, reference.rs); the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+An image reference (x0ne-engine/reference/v2): x0ne-infer's reference.rs, the relay's own type, read from an [AdmittedReference].
+
+-- none key key+log: x0ne-sdk/src/attest.rs: unknown fields refused by name; no pin changes it: the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+v2 since 2026-10-30: the document carries the TD's session config and boot binding, and its quote binds them. A v1 document is refused at schema; an SDK before v2 refuses a v2 document by its fields' names.
+
+-- none key key+log: x0ne-sdk/src/attest.rs verify_key and e2e::client::seal_chat refuse new requests near expires_at_unix; no pin changes it: the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+New requests are refused this long before the session's expires_at_unix, by [verify_key] (session) and by [crate::e2e::Client::seal_chat]: the relay's guard (local_api::EXPIRY_GUARD_SECS).
+
+-- none key key+log: the code of x0ne-sdk/src/attest.rs it documents; the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+The Ed25519 key the TD signs receipts with, hex.
+
+-- none key key+log: the code of x0ne-sdk/src/attest.rs it documents; the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+SHA-256 of the TD's TLS SubjectPublicKeyInfo, hex: the key the relay's channel pins, bound here too.
+
+-- none key key+log: the code of x0ne-sdk/src/attest.rs it documents (collateral::nras_answer); the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+NRAS's answer to [nras_request] for this document, fetched by the TD, verbatim in shape: [["JWT", <overall>], {"GPU-0": <token>}]. Signed by NVIDIA, so whoever fetched it cannot forge it. With gpu_evidence_list only; absent from a TD before 2026-10-28, whose carrier relays it in [Collateral::nras_answer].
+
+-- none key key+log: the code of x0ne-sdk/src/attest.rs it documents (policy::nras_ocsp); the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+OCSP responses about the JWKS signing chain, DER base64, as the TD fetched them: judged under [Policy::nras_ocsp]. Absent from every TD so far: no TD fetches them yet.
+
+-- none key key+log: the code of x0ne-sdk/src/attest.rs it documents; the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+The attestation report (SPDM measurements, signed by the GPU), base64.
+
+-- none key key+log: the code of x0ne-sdk/src/attest.rs it documents; the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+GET https://storage.googleapis.com/gce_tcb_integrity/ovmf_x64_csm/tdx/<MRTD hex>.binarypb, base64: Google's launch endorsement of the quote's firmware, signed under Google's root, so a carrier may fetch it too.
+
+-- none key key+log: the code of x0ne-sdk/src/attest.rs it documents; the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+GET https://storage.googleapis.com/gce_tcb_integrity/ovmf_x64_csm/<UEFI SHA-384>.fd ([gce_firmware_url] of that endorsement), base64: the firmware binary the endorsement names, 2 MiB, at most [MAX_FIRMWARE_BYTES]. Its SHA-384 is the one Google signed and it must measure the quoted MRTD, so a carrier may fetch it; RTMR0 is pinned to its configuration volume. Required: empty is refused at measurement.
+
+-- none key key+log: the code of x0ne-sdk/src/attest.rs it documents; the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+NRAS's answer to [nras_request] POSTed to [NRAS_ATTEST_URL], the body verbatim: [["JWT", <overall>], {"GPU-0": <token>, ...}]. Signed by NVIDIA under pinned intermediates, so a carrier may fetch it. Read only for a key document that carries no NRAS answer of its own (a TD before 2026-10-28). Empty for a CPU-attested TD.
+
+-- none key key+log: the code of x0ne-sdk/src/attest.rs it documents (x0ne-infer); the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+What the caller requires the TD to attest. A served TD attests its GPUs: x0ne-infer refuses a session config that attests the CPU alone (its exit 90, 2026-11-04), so cpu+gpu is the one value a caller asks for.
+
+-- none key key+log: the code of x0ne-sdk/src/attest.rs it documents; the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+The TD alone, a key document with GPU evidence refused: the simulated TDs of the tests only (test-anchor), which serve on the CPU.
+
+-- none key key+log: x0ne-sdk/src/attest.rs parse refuses "cpu" with its reason; no pin changes it: the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+[Attest::parse] on "cpu": a refusal that says why, not an unknown value.
+
+-- none key key+log: the code of x0ne-sdk/src/attest.rs it documents (x0ne-infer); the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+"cpu+gpu", the relay's session spelling. "cpu" is refused by name ([ATTEST_CPU_REFUSED]); a test-anchor build keeps it for the simulated TDs, as x0ne-infer's tests keep the CPU reference.
+
+-- none key key+log: the code of x0ne-sdk/src/attest.rs it documents (self::parse); the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+[Self::parse], the simulated TDs' "cpu" allowed or not: parse passes whether this build has test-anchor; a test passes false to see the refusal of a build without it.
+
+-- none key key+log: the code of x0ne-sdk/src/attest.rs it documents; the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+What the caller requires: the roots, the image reference the TD's registers are judged against, and pins the caller may add on top.
+
+-- none key key+log: the code of x0ne-sdk/src/attest.rs it documents; the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+Google's root, DER: the signer of every launch endorsement.
+
+-- none key key+log: the code of x0ne-sdk/src/attest.rs it documents; the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+The image the TD must run: signed and logged ([admit_reference]).
+
+-- none key key+log: the code of x0ne-sdk/src/attest.rs it documents; the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+Optional: RTMR0 must also equal this, on top of the reference's pin to the endorsed firmware and its host events.
+
+-- none key key+log: the code of x0ne-sdk/src/attest.rs it documents (tcb::tcbpolicy::tightened); the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+TCB info and QE identity issued, PCK CRL updated, at most this long before now: the relay's day by default. Shorter is the caller's choice; longer is refused at tcb (tcb::TcbPolicy::tightened).
+
+-- none key key+log: the code of x0ne-sdk/src/attest.rs it documents; the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+The TD alone, or the TD and its GPUs: refused at gpu either way it differs.
+
+-- none key key+log: the code of x0ne-sdk/src/attest.rs it documents (nras::nvidia_nras_gpu_intermediate_pins, nras.rs); the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+The NVIDIA intermediates NRAS tokens must chain to: NVIDIA's 004 and 005 (nras::NVIDIA_NRAS_GPU_INTERMEDIATE_PINS). A pin is built in nras.rs alone; a bench's only with the test-anchor feature.
+
+-- none key key+log: the code of x0ne-sdk/src/attest.rs it documents (self::with_required_nras_ocsp); the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+How the NRAS signing chain's revocation is judged from the OCSP responses the key document staples: transparent by default, as the relay's, a verified revoked refusing either way; required ([Self::with_required_nras_ocsp]) refuses anything short of a verified, current good for the signing leaf.
+
+-- none key key+log: x0ne-sdk/src/attest.rs: the defaults it lists, Intel's root by SPKI digest; no pin changes it: the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+Intel's root pinned by its SPKI digest, Google's GCE-cc-tcb-root, reference for machine_type, the transparent TCB policy as the relay's default, no pin.
+
+-- none key key+log: the code of x0ne-sdk/src/attest.rs it documents; the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+The same policy with the NRAS signing chain's OCSP required: the key document must staple a verified, current good for the signing leaf, or the key is refused at revocation (75).
+
+-- none key key+log: the code of x0ne-sdk/src/attest.rs it documents; the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+The same policy, MRTD and RTMR1..3 also pinned to these values.
+
+-- none key key+log: the code of x0ne-sdk/src/attest.rs it documents; the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+The same policy, RTMR0 also pinned to this value.
+
+-- none key key+log: the code of x0ne-sdk/src/attest.rs it documents; the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+An image reference file as x0ne publishes it: the file, its detached OpenPGP signature (<file>.sig, binary) and its log proof (<file>.tlog-proof, C2SP tlog-proof text).
+
+-- none key key+log: the code of x0ne-sdk/src/attest.rs it documents (reference::load); the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+A reference [admit_reference] admitted: what the relay's reference::load establishes, on bytes. Only the functions of this module build one.
+
+-- none key key+log: x0ne-sdk/src/attest.rs: the fields of the admitted reference, as the relay's verdict names them; no pin changes it: the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+Who signed it and where the log shows it, as the relay's verdict says it: the primary key's fingerprint, the signing subkey, the signature's time, TEST when it is the TEST key; the log's origin, the entry's index, the checkpoint's size and root, the witnesses.
+
+-- none key key+log: x0ne-sdk/src/attest.rs reads and writes no file; the caller keeps the log memory; no pin changes it: the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+The caller's memory of the pinned log: the last checkpoint it verified, as the signed note of that checkpoint. Held by the caller between calls and between runs, where a witness keeps its latest checkpoint (tlog-witness): this crate reads and writes no file, so the caller keeps [LogMemory::note] and hands it back with [LogMemory::from_note]. A checkpoint of the same size must show the same root, a smaller one is refused, a larger one needs a consistency proof ([admit_reference]). A memory lost or emptied starts over: the next checkpoint is kept as the first.
+
+-- none key key+log: x0ne-sdk/src/attest.rs verifies the memory at the next admission, under the log the build pins; no pin changes it: the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+The note kept from an earlier admission. Verified under the pinned log at the next admission, not here: a note that is not a checkpoint signed by that log refuses every reference until the caller clears it.
+
+-- none key key+log: x0ne-sdk/src/attest.rs: the memory returned; no pin changes it: the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+What to keep: the signed checkpoint note, or None when nothing was admitted yet.
+
+-- none key key+log: attest::admit_reference: the size caps first (89, 99, 100), then Anchor::production gives NO_KEY (99); bin/proxy.rs checks the key before it loads a reference; archive_key::RELEASE None before the ceremony; attest::admit_reference runs reference::admit_offline (99, 100, 89), then transparency::remember (100: log-fork, log-consistency, log-rollback); a release relay or build here: one built without debug assertions and without test-archive-key (Anchor::production needs both to pin the TEST key)
+The admission of an image reference, by the relay's own steps on bytes (reference::admit_offline): signed by the archive key this build pins (99), shown in the log this build pins under a fresh quorum (100), parsed as schema v2 with the image version floor (89); then held to the caller's memory of the log (transparency::remember, 100 too, the step named): the proof's checkpoint must be the one remembered (same size, same root: a fork otherwise, log-fork), or a larger one shown to extend it by consistency, a tlog-witness add-checkpoint body from the remembered size (log-consistency when missing, false or from another size); a smaller one is refused (log-rollback). On success memory holds the checkpoint to keep. A release build of this tree without test-anchor that checks the reference's signature, made before the signing ceremony, pins no key and no log, and refuses every reference: past a size cap with that cap's code first (the reference's 89, its signature's 99, its log proof's 100), else with 99. A release relay of this tree that checks the reference's signature, built before the signing ceremony, reads no reference and refuses every one with 99.
+
+-- none key key+log: x0ne-sdk/src/attest.rs: admit_reference under the TEST anchors, for benches; no pin changes it: the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+[admit_reference] under the TEST archive key and the TEST log, whose secrets anyone can derive: a bench's references. test-anchor builds only.
+
+-- none key key+log: x0ne-sdk/src/attest.rs: the bench helper's TEST signature and test log; no pin changes it: the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+A bench's signature and log proof for json: the TEST key's detached signature made at now, and a TEST log that holds it alone, cosigned at now. test-anchor builds only.
+
+-- none key key+log: the code of x0ne-sdk/src/attest.rs it documents; the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+field decoded from base64, refused unread when its length could hold more than cap bytes.
+
+-- none key key+log: x0ne-sdk/src/attest.rs: the refusal's step and the relay's exit code for it (bin/proxy.rs); no pin changes it: the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+Why a key was refused: the step, what it found, and the relay's exit code for the same refusal (bin/proxy.rs): 65 evidence, 75 GPU, 76 Intel's TCB, 88 schema, key, binding or session, 89 an unusable reference or a Google root other than the reference's, 99 signature, 100 log, 104 a reference that reports RTMR0 instead of pinning it. The model key's release ([crate::model_key]): recipient 88 (65 for its quote), policy and grant 102, the model owner's policy, wrap 70.
+
+-- none key key+log: the code of x0ne-sdk/src/attest.rs it documents (verifiedquote::rtmr0_hex); the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+Pinned: the reference's host events, the endorsed firmware's configuration volume in its slot ([VerifiedQuote::rtmr0_hex]).
+
+-- none key key+log: the code of x0ne-sdk/src/attest.rs it documents; the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+SHA-384 of the firmware binary measured here, the one Google signed.
+
+-- none key key+log: the code of x0ne-sdk/src/attest.rs it documents (admittedreference::provenance); the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+The admitted reference's digest, signer and log entry ([AdmittedReference::provenance]).
+
+-- none key key+log: the code of x0ne-sdk/src/attest.rs it documents; the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+What the image check reported without refusing: empty since RTMR0 is pinned (2026-10-31); kept for the callers that show it.
+
+-- none key key+log: the code of x0ne-sdk/src/attest.rs it documents (policy::nras_ocsp, nras_ocsp::ocspstanding); the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+The NRAS signing chain's revocation, by certificate, from the OCSP responses the document stapled under [Policy::nras_ocsp] (nras_ocsp::OcspStanding, one line each). Empty under attest=cpu.
+
+-- none key key+log: the code of x0ne-sdk/src/attest.rs it documents; the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+The session config the quote bound, as its bytes say it: model, the catalog name the TD serves (the receipt's digest is still the caller's to pin); expires_at_unix; client_spki_sha256, the relay's TLS key. Read before anything is sealed.
+
+-- none key key+log: the code of x0ne-sdk/src/attest.rs it documents; the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+The Ed25519 key the TD signs receipts with, as the quote bound it.
+
+-- none key key+log: the code of x0ne-sdk/src/attest.rs it documents (reference::check_image_with); the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+Pinned: every RTMR0 event is the reference's for the machine type, the firmware slot being the configuration volume of the binary Google endorsed, measured here (reference::check_image_with).
+
+-- none key key+log: the code of x0ne-sdk/src/attest.rs it documents; the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+SHA-384 of that binary, the one Google signed.
+
+-- none key key+log: the code of x0ne-sdk/src/attest.rs it documents (crate::e2e::key_binding); the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+Steps quote, binding, tcb, revocation and measurement of [verify_key], in that order, on a TD Quote v4 and the TD's event log ccel, the quote's report_data equal to expected_report_data, which the caller computed from what it asked for. [verify_key] passes [crate::e2e::key_binding]; a quote that binds anything else is refused at binding.
+
+-- none key key+log: the code of x0ne-sdk/src/attest.rs it documents; the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+One of Intel's two answers, its four fields under the cap: None when none was relayed (all four empty), refused when only some were.
+
+-- none key key+log: the code of x0ne-sdk/src/attest.rs it documents (remote_verify.rs); the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+measurement, the MRTD: Google's launch endorsement of exactly this firmware, signed under the Google root the reference names, for the caller's machine type (the relay's step 5, remote_verify.rs).
+
+-- none key key+log: the code of x0ne-sdk/src/attest.rs it documents (remote_verify::endorsed_firmware, tdvf::verify_endorsed); the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+measurement, the firmware: the binary endorsement names, relayed in the collateral, is the one Google signed (its SHA-384) and measures the quoted MRTD, as the relay checks the binary it fetches (remote_verify::endorsed_firmware, tdvf::verify_endorsed).
+
+-- none key key+log: the code of x0ne-sdk/src/attest.rs it documents (reference::check_image_with); the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+measurement, RTMR0..3: the TD's log replayed into the quote's registers, each RTMR1 and RTMR2 event on the reference's closed list, RTMR3 zero, RTMR0 pinned to the reference's host events and firmware's configuration volume (the relay's step 6, reference::check_image_with).
+
+-- none key key+log: the code of x0ne-sdk/src/attest.rs it documents (collateral::gce_endorsement_b64, gce_endorsement::url); the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+Where a carrier fetches [Collateral::gce_endorsement_b64] for the quote's MRTD: the relay's own GET (gce_endorsement::url). A 404 is relayed as an empty string, refused at measurement as the relay does.

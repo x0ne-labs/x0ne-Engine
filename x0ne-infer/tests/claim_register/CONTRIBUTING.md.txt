@@ -1,0 +1,27 @@
+== CONTRIBUTING.md
+-- none key key+log: the code it describes (CONTRIBUTING.md); the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+# Contributing This is a small, security-critical code base: a server that refuses to serve unless it can prove where it runs. Contributions are welcome; the bar is that a change leaves that refusal at least as strong as it found it.
+
+-- none key key+log: the code it describes (CONTRIBUTING.md); the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+This is a small, security-critical code base: a server that refuses to serve unless it can prove where it runs. Contributions are welcome; the bar is that a change leaves that refusal at least as strong as it found it.
+
+-- none key key+log: the code it describes (--locked, --workspace, deny.toml, scripts/third-party-licenses.sh); the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+--locked everywhere: a change to Cargo.lock is a change to review, not a side effect. If you touch a dependency, also run cargo deny --locked --workspace check (policy in deny.toml) and scripts/third-party-licenses.sh (regenerates THIRD_PARTY_LICENSES.html; CI fails on a stale one). The compiler is pinned in rust-toolchain.toml; tests/toolchain_pins.rs holds the Containerfile, CI and rust-version to it.
+
+-- none key key+log: the project's rule for contributions, which the code follows: each refusal has its exit code and reason (the codes listed in x0ne-infer/src/bin/proxy.rs and docs/cloud.md); no pin changes it: the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+## What we ask of a change - Fail closed. No evidence, an unreadable answer, a missing claim, an unknown value: refuse, with a distinct exit code and a sentence that says why. Never a default that serves.
+
+-- none key key+log: the project's rule for contributions, which the code follows: each refusal has its exit code and reason (x0ne-infer/src/bin/proxy.rs, docs/cloud.md); no pin changes it: the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+- Fail closed. No evidence, an unreadable answer, a missing claim, an unknown value: refuse, with a distinct exit code and a sentence that says why. Never a default that serves.
+
+-- none key key+log: the code it describes (CONTRIBUTING.md); the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+- Measured, not recalled. A pin, a wire format, a claim name, a price: say where it was read and when. If it could not be checked against the real thing, say so in LIMITATIONS rather than leaving it implied.
+
+-- none key key+log: the code it describes (CONTRIBUTING.md); the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+- A fixture never derives its size or shape from a constant the code under test also reads. Pin the value, assert the constant equals it.
+
+-- none key key+log: the code it describes (CONTRIBUTING.md); the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+## License and contributions External pull requests are accepted once the Contributor License Agreement is signed. It is not published here yet: until it is, no external pull request is merged. Issues are welcome.
+
+-- none key key+log: the code it describes (CONTRIBUTING.md); the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+External pull requests are accepted once the Contributor License Agreement is signed. It is not published here yet: until it is, no external pull request is merged. Issues are welcome.

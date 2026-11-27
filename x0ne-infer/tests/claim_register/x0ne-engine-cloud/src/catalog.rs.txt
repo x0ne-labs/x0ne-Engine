@@ -1,0 +1,6 @@
+== x0ne-engine-cloud/src/catalog.rs
+-- none key key+log: x0ne-engine-cloud/src/catalog.rs prints it for a model without a served digest; no pin changes it: the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+{model}: no served digest pinned yet, so neither the TD nor the relay can check what would be served; cloud sessions serve: {list}
+
+-- none key key+log: x0ne-engine-cloud/src/catalog.rs: the preflight error when the catalog embedded at build time (include_str of x0ne-infer/catalog/models.toml) does not parse; embedded names the catalog, not a pin; no pin changes it: the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+the embedded model catalog: {e}

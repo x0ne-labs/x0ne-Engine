@@ -5,10 +5,17 @@
 //! `c2sp.org/tlog-proof@v1` file of each reference.
 //!
 //! The log's directory is its whole state: `checkpoint`, `tile/<L>/...` and
-//! `tile/entries/...`, served as they are. Opening it reads every entry
+//! `tile/entries/...`, served as they are, and `.lock`, an empty file that
+//! every write of the log holds locked; a write made from a copy older than
+//! the checkpoint on disk is refused. `.lock` is not part of the published
+//! log: the directory is served or copied without it. Opening it reads every entry
 //! again and refuses one whose root is not the checkpoint's. A tile already
 //! written is never rewritten with other bytes, and the checkpoint is
 //! written last, so a reader never sees a checkpoint without its tiles.
+//! Each file goes through a new temporary beside it, never through a
+//! symbolic link, that is synced, renamed, and its directory synced (and a
+//! directory just made for it, in its parent), before the next file is
+//! written.
 //!
 //! Secret keys are files of mode 0600, in the signed-note form
 //! `PRIVATE+KEY+<name>+<id>+<base64(type || seed)>` (Go's `note` package
@@ -141,26 +148,44 @@ impl Secret {
         Self::parse(text).map_err(|e| format!("{}: {e}", path.display()))
     }
 
-    /// Written to a new file of mode 0600; an existing file is never replaced.
+    /// Written to a new file of mode 0600; an existing file is never
+    /// replaced, a symbolic link in its place included. The file is made in
+    /// its directory as `open_dir_no_link` opens it: through no symbolic
+    /// link, so that the key lands where its path says.
     pub fn write_new(&self, path: &Path) -> Result<(), String> {
         use std::io::Write as _;
-        let mut f = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(path)
-            .map_err(|e| match e.kind() {
-                std::io::ErrorKind::AlreadyExists => {
-                    format!(
-                        "{}: already exists; a key is never overwritten",
-                        path.display()
-                    )
-                }
-                _ => format!("{}: {e}", path.display()),
-            })?;
+        use std::os::fd::{AsRawFd as _, FromRawFd as _};
+        use std::os::unix::ffi::OsStrExt as _;
+        let err = |e: std::io::Error| format!("{}: {e}", path.display());
+        let name = path
+            .file_name()
+            .ok_or_else(|| format!("{}: not a file name", path.display()))?;
+        let name = std::ffi::CString::new(name.as_bytes())
+            .map_err(|_| format!("{}: a NUL byte in the name", path.display()))?;
+        let dir = open_dir_no_link(dir_of(path)).map_err(|e| format!("{}: {e}", path.display()))?;
+        let (flags, mode): (libc::c_int, libc::c_uint) = (
+            libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            0o600,
+        );
+        // SAFETY: `dir` is an open directory and `name` a NUL-terminated
+        // string, both alive for the call; a descriptor returned is owned
+        // by nothing else.
+        let fd = unsafe { libc::openat(dir.as_raw_fd(), name.as_ptr(), flags, mode) };
+        if fd < 0 {
+            let e = std::io::Error::last_os_error();
+            return Err(match e.kind() {
+                std::io::ErrorKind::AlreadyExists => format!(
+                    "{}: already exists; a key is never overwritten",
+                    path.display()
+                ),
+                _ => err(e),
+            });
+        }
+        // SAFETY: `fd` was just opened and is owned by nothing else.
+        let mut f = unsafe { std::fs::File::from_raw_fd(fd) };
         f.write_all(self.text().as_bytes())
             .and_then(|()| f.sync_all())
-            .map_err(|e| format!("{}: {e}", path.display()))
+            .map_err(err)
     }
 
     fn sign(&self, text: &str, time: u64) -> String {
@@ -168,14 +193,272 @@ impl Secret {
     }
 }
 
+/// `path` with `suffix` appended to its file name.
+fn sibling(path: &Path, suffix: &str) -> PathBuf {
+    let mut s = path.as_os_str().to_owned();
+    s.push(suffix);
+    PathBuf::from(s)
+}
+
+/// The directory a file is in; `.` for a bare file name.
+fn dir_of(path: &Path) -> &Path {
+    match path.parent() {
+        Some(d) if !d.as_os_str().is_empty() => d,
+        _ => Path::new("."),
+    }
+}
+
+/// `dir` opened one name at a time from the root (or from the current
+/// directory, for a relative path), each with O_NOFOLLOW: a symbolic link
+/// anywhere in the path is refused and named, never followed. The error
+/// lacks the path asked for, which the caller says.
+fn open_dir_no_link(dir: &Path) -> Result<std::fs::File, String> {
+    use std::os::fd::{AsRawFd as _, FromRawFd as _};
+    use std::os::unix::ffi::OsStrExt as _;
+    use std::path::Component;
+    // O_PATH: a directory is walked through, never read, so one that can
+    // be searched but not listed still leads on.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    let walk = libc::O_PATH;
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    let walk = libc::O_RDONLY;
+    let flags = walk | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+    let start = if dir.has_root() { "/" } else { "." };
+    let mut at = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(flags)
+        .open(start)
+        .map_err(|e| format!("{start}: {e}"))?;
+    let mut walked = PathBuf::new();
+    for c in dir.components() {
+        walked.push(c);
+        let name = match c {
+            Component::Normal(_) | Component::ParentDir => c.as_os_str(),
+            Component::RootDir | Component::CurDir | Component::Prefix(_) => continue,
+        };
+        let name = std::ffi::CString::new(name.as_bytes())
+            .map_err(|_| "a NUL byte in the path".to_string())?;
+        // SAFETY: `at` is an open directory and `name` a NUL-terminated
+        // string, both alive for the call; a descriptor returned is owned
+        // by nothing else.
+        let fd = unsafe { libc::openat(at.as_raw_fd(), name.as_ptr(), flags) };
+        if fd < 0 {
+            let e = std::io::Error::last_os_error();
+            // O_NOFOLLOW on a link: ELOOP, or ENOTDIR with O_DIRECTORY.
+            let link = std::fs::symlink_metadata(&walked).is_ok_and(|m| m.file_type().is_symlink());
+            return Err(if link {
+                format!(
+                    "{} is a symbolic link; a secret key is written through no link: name the \
+                     directory itself",
+                    walked.display()
+                )
+            } else {
+                format!("{}: {e}", walked.display())
+            });
+        }
+        // SAFETY: `fd` was just opened and is owned by nothing else.
+        at = unsafe { std::fs::File::from_raw_fd(fd) };
+    }
+    Ok(at)
+}
+
+/// `dir`, made with any missing directory above it if it is missing; each
+/// one made is synced in its parent, so that a file synced in it later
+/// cannot be lost with the directory's own entry.
+fn create_dir_synced(dir: &Path) -> Result<(), String> {
+    let err = |p: &Path, e: std::io::Error| format!("{}: {e}", p.display());
+    let mut made = Vec::new();
+    let mut d = dir;
+    while !d.try_exists().map_err(|e| err(d, e))? {
+        made.push(d);
+        let up = dir_of(d);
+        if up == d {
+            break;
+        }
+        d = up;
+    }
+    if made.is_empty() {
+        return Ok(());
+    }
+    std::fs::create_dir_all(dir).map_err(|e| err(dir, e))?;
+    for d in made.iter().rev() {
+        let up = dir_of(d);
+        std::fs::File::open(up)
+            .and_then(|f| f.sync_all())
+            .map_err(|e| err(up, e))?;
+    }
+    Ok(())
+}
+
+/// Written to a new `<path>.tmp` (one left there is removed first, a
+/// symbolic link included, and never followed), synced, renamed over
+/// `path`, then its directory synced, and each directory made for it synced
+/// in its parent: when it returns, the new bytes are on disk under `path`.
 fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
-    let dir = path.parent().ok_or("a file without a directory")?;
-    std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-    let mut tmp = path.as_os_str().to_owned();
-    tmp.push(".tmp");
-    let tmp = PathBuf::from(tmp);
-    std::fs::write(&tmp, bytes).map_err(|e| format!("{}: {e}", tmp.display()))?;
-    std::fs::rename(&tmp, path).map_err(|e| format!("{}: {e}", path.display()))
+    use std::io::Write as _;
+    let dir = dir_of(path);
+    let err = |p: &Path, e: std::io::Error| format!("{}: {e}", p.display());
+    create_dir_synced(dir)?;
+    let tmp = sibling(path, ".tmp");
+    match std::fs::remove_file(&tmp) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(err(&tmp, e)),
+    }
+    let mut f = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(&tmp)
+        .map_err(|e| err(&tmp, e))?;
+    f.write_all(bytes)
+        .and_then(|()| f.sync_all())
+        .map_err(|e| err(&tmp, e))?;
+    drop(f);
+    std::fs::rename(&tmp, path).map_err(|e| err(path, e))?;
+    std::fs::File::open(dir)
+        .and_then(|d| d.sync_all())
+        .map_err(|e| err(dir, e))
+}
+
+/// A witness's state file, named through the real path of its directory
+/// (made if missing), so that every spelling of one path takes one lock. A
+/// state file that is a symbolic link, or not a regular file, is refused:
+/// its lock would be the link's, beside the state's own, and its new state
+/// would replace the link.
+fn state_path(state: &Path) -> Result<PathBuf, String> {
+    let name = state
+        .file_name()
+        .ok_or_else(|| format!("{}: not a file name", state.display()))?;
+    let dir = dir_of(state);
+    create_dir_synced(dir)?;
+    let path = std::fs::canonicalize(dir)
+        .map_err(|e| format!("{}: {e}", dir.display()))?
+        .join(name);
+    match std::fs::symlink_metadata(&path) {
+        Ok(m) if m.file_type().is_symlink() => Err(format!(
+            "{}: a symbolic link; name the state file itself",
+            path.display()
+        )),
+        Ok(m) if !m.is_file() => Err(format!("{}: not a regular file", path.display())),
+        Ok(_) => Ok(path),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(path),
+        Err(e) => Err(format!("{}: {e}", path.display())),
+    }
+}
+
+/// The state's checkpoint text, `None` before the first cosignature; read
+/// without following a symbolic link, from a regular file only.
+fn read_state(state: &Path) -> Result<Option<String>, String> {
+    use std::io::Read as _;
+    let err = |e: std::io::Error| format!("{}: {e}", state.display());
+    let mut f = match std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(state)
+    {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) if e.raw_os_error() == Some(libc::ELOOP) => {
+            return Err(format!(
+                "{}: a symbolic link; name the state file itself",
+                state.display()
+            ))
+        }
+        Err(e) => return Err(err(e)),
+    };
+    if !f.metadata().map_err(err)?.is_file() {
+        return Err(format!("{}: not a regular file", state.display()));
+    }
+    let mut text = String::new();
+    f.read_to_string(&mut text).map_err(err)?;
+    Ok(Some(text))
+}
+
+/// An exclusive lock on a witness's state: `<state>.lock`, created next to
+/// it (mode 0600, never through a symbolic link) and kept, locked with
+/// flock(2). Refused unless it is a regular file owned by the user running
+/// the tool: another user's could be held by its owner for ever. Another
+/// holder makes this wait. Released when the file is dropped.
+fn lock_state(state: &Path) -> Result<std::fs::File, String> {
+    // SAFETY: geteuid has no preconditions.
+    lock_file_as(&sibling(state, ".lock"), unsafe { libc::geteuid() })
+}
+
+/// An exclusive lock on a log: `<dir>/.lock`, an empty file created in the
+/// log's directory (made if missing) and kept, opened and checked as
+/// `lock_state` does. Every write of the log holds it, and checks under it
+/// that the checkpoint on disk is still the one it read (`Log::unchanged`).
+fn lock_log(dir: &Path) -> Result<std::fs::File, String> {
+    create_dir_synced(dir)?;
+    // SAFETY: geteuid has no preconditions.
+    lock_file_as(&dir.join(".lock"), unsafe { libc::geteuid() })
+}
+
+/// The lock file at `path` for the user `uid`: created (mode 0600, never
+/// through a symbolic link) or reused if it is a regular file `uid` owns,
+/// then locked, waiting for another holder.
+fn lock_file_as(path: &Path, uid: u32) -> Result<std::fs::File, String> {
+    use std::os::unix::fs::MetadataExt as _;
+    let err = |e: std::io::Error| format!("{}: {e}", path.display());
+    let f = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(path)
+        .map_err(err)?;
+    let m = f.metadata().map_err(err)?;
+    if !m.is_file() {
+        return Err(format!("{}: not a regular file", path.display()));
+    }
+    if m.uid() != uid {
+        return Err(format!(
+            "{}: owned by uid {}, not by this user ({uid})",
+            path.display(),
+            m.uid()
+        ));
+    }
+    f.lock().map_err(err)?;
+    Ok(f)
+}
+
+/// The name of a log is the log's alone: a signature line under the
+/// origin's name is the log's, and that is how this tool tells it from a
+/// cosignature (`witness_request`, `proof`). A witness key that carries
+/// that name is refused wherever one is taken, as a pin that names it is
+/// (`transparency::pinned_shape`): its cosignature would be read as a
+/// signature of the log and never counted.
+pub fn witness_named_apart(witness: &NoteKey, origin: &str) -> Result<(), String> {
+    if witness.name == origin {
+        return Err(format!(
+            "the witness key {} {:08x} carries the log's name: a witness is named by its own key, \
+             and a signature under the log's name is the log's",
+            witness.name, witness.id
+        ));
+    }
+    Ok(())
+}
+
+/// Refuses a checkpoint that holds, under the log's name, a line that is
+/// not an Ed25519 signature (64 bytes): a cosignature, which carries its
+/// time before the signature, made by a witness named as the log.
+fn no_cosignature_under_the_logs_name(n: &tlog::Note, origin: &str) -> Result<(), String> {
+    match n
+        .sigs
+        .iter()
+        .find(|s| s.name == origin && s.bytes.len() != 64)
+    {
+        Some(s) => Err(format!(
+            "the checkpoint holds a line of {} {:08x} that is not a signature of the log: a \
+             cosignature whose witness carries the log's name. A witness is named by its own key; \
+             this line is counted by no one, remove it from the checkpoint",
+            s.name, s.id
+        )),
+        None => Ok(()),
+    }
 }
 
 /// The time a cosignature/v1 signature carries (its first 8 bytes).
@@ -219,19 +502,24 @@ pub struct Log {
     pub note: Option<String>,
 }
 
+/// The checkpoint file of the log in `dir`, `None` when there is none.
+fn read_note(dir: &Path) -> Result<Option<String>, String> {
+    let cp_path = dir.join("checkpoint");
+    match crate::fsread::read_capped(&cp_path, tlog::MAX_NOTE_BYTES as u64) {
+        Ok(b) => String::from_utf8(b)
+            .map(Some)
+            .map_err(|_| format!("{}: not UTF-8", cp_path.display())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(format!("{}: {e}", cp_path.display())),
+    }
+}
+
 impl Log {
     /// The log in `dir`, every entry read again and checked against the
     /// checkpoint's root. A directory without a checkpoint is an empty log.
     pub fn open(dir: &Path) -> Result<Self, String> {
         let cp_path = dir.join("checkpoint");
-        let note = match crate::fsread::read_capped(&cp_path, tlog::MAX_NOTE_BYTES as u64) {
-            Ok(b) => Some(
-                String::from_utf8(b).map_err(|_| format!("{}: not UTF-8", cp_path.display()))?,
-            ),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-            Err(e) => return Err(format!("{}: {e}", cp_path.display())),
-        };
-        let Some(note) = note else {
+        let Some(note) = read_note(dir)? else {
             if dir.join("tile").exists() {
                 return Err(format!(
                     "{}: tiles without a checkpoint; not a log this tool wrote",
@@ -298,6 +586,20 @@ impl Log {
         self.leaves.len() as u64
     }
 
+    /// Under the log's lock: refused unless the checkpoint on disk is still
+    /// the one this handle read. A write from an older copy would take the
+    /// log back, or fork it from the size that copy had.
+    fn unchanged(&self) -> Result<(), String> {
+        if read_note(&self.dir)? != self.note {
+            return Err(format!(
+                "{}: the log changed since it was opened (another write came first); \
+                 nothing written, open it again",
+                self.dir.display()
+            ));
+        }
+        Ok(())
+    }
+
     /// The index of an entry, if the log holds it.
     pub fn find(&self, entry: &[u8]) -> Option<u64> {
         let leaf = tlog::leaf_hash(entry);
@@ -308,7 +610,11 @@ impl Log {
     }
 
     /// Append entries, write their bundles and tiles, then the checkpoint
-    /// signed by the log key alone. Returns the indexes and the note.
+    /// signed by the log key alone. Returns the indexes and the note. The
+    /// key must be the one whose signature the current checkpoint carries;
+    /// nothing is written otherwise. The writes hold the log's lock
+    /// (`lock_log`), and nothing is written if another write changed the
+    /// log since this handle read it.
     pub fn append(
         &mut self,
         secret: &Secret,
@@ -327,6 +633,19 @@ impl Log {
                     secret.key.name
                 ));
             }
+        }
+        // A name is not a key: another key made under the log's origin would
+        // sign a checkpoint the witnesses and the pinned relays refuse. The
+        // checkpoint on disk must verify under the key given.
+        if let Some(note) = &self.note {
+            let n = tlog::parse_note(note)?;
+            tlog::open_note(&n, std::slice::from_ref(&secret.key)).map_err(|e| {
+                format!(
+                    "the log's checkpoint does not verify under this key ({} {:08x}): {e}; \
+                     a log is appended to with the key that signed its checkpoint",
+                    secret.key.name, secret.key.id
+                )
+            })?;
         }
         if new.is_empty() {
             return Err("nothing to append".into());
@@ -376,6 +695,8 @@ impl Log {
                 .collect();
             lvl += 1;
         }
+        let _held = lock_log(&self.dir)?;
+        self.unchanged()?;
         for (rel, bytes) in &files {
             let path = self.dir.join(rel);
             if let Ok(old) = std::fs::read(&path) {
@@ -428,6 +749,7 @@ impl Log {
             ));
         }
         let origin = self.origin.as_deref().unwrap_or_default();
+        no_cosignature_under_the_logs_name(&n, origin)?;
         let log_sigs: Vec<&tlog::NoteSig> = n.sigs.iter().filter(|s| s.name == origin).collect();
         if log_sigs.is_empty() {
             return Err("the checkpoint has no signature of its log".into());
@@ -453,14 +775,29 @@ impl Log {
         Ok(s)
     }
 
+    /// Refuses a witness key named as this log (`witness_named_apart`). The
+    /// tool asks this of the keys it is given before it reads a line, so
+    /// the refusal does not wait on its standard input.
+    pub fn witnesses_named_apart(&self, witnesses: &[NoteKey]) -> Result<(), String> {
+        let origin = self.origin.as_deref().unwrap_or_default();
+        for key in witnesses {
+            witness_named_apart(key, origin)?;
+        }
+        Ok(())
+    }
+
     /// Add witness signature lines to the checkpoint: each must verify under
     /// one of `witnesses`, for this checkpoint's text, or nothing is added.
+    /// A witness key named as the log is refused (`witness_named_apart`).
+    /// The write holds the log's lock, and nothing is written if another
+    /// write changed the log since this handle read it.
     pub fn add_cosignatures(
         &mut self,
         witnesses: &[NoteKey],
         lines: &str,
     ) -> Result<usize, String> {
         let (_, n, _) = self.checkpoint()?;
+        self.witnesses_named_apart(witnesses)?;
         let mut sigs = n.sigs.clone();
         let mut count = 0;
         for line in lines.lines().filter(|l| !l.trim().is_empty()) {
@@ -505,6 +842,8 @@ impl Log {
                 note.push_str(&format!("\u{2014} {} {}\n", s.name, b64(&raw)));
             }
             tlog::parse_note(&note)?;
+            let _held = lock_log(&self.dir)?;
+            self.unchanged()?;
             write_atomic(&self.dir.join("checkpoint"), note.as_bytes())?;
             self.note = Some(note);
         }
@@ -512,13 +851,16 @@ impl Log {
     }
 
     /// The `c2sp.org/tlog-proof@v1` file of an entry against the current
-    /// checkpoint, which must carry at least one cosignature.
+    /// checkpoint, which must carry at least one cosignature: a line under
+    /// another name than the log's. A checkpoint with a cosignature under
+    /// the log's name is refused and said to hold one.
     pub fn proof(&self, entry: &[u8]) -> Result<(u64, String), String> {
         let (note, n, cp) = self.checkpoint()?;
         let index = self
             .find(entry)
             .ok_or("this reference is not in the log: append it first")?;
         let origin = self.origin.as_deref().unwrap_or_default();
+        no_cosignature_under_the_logs_name(&n, origin)?;
         if !n.sigs.iter().any(|s| s.name != origin) {
             return Err(
                 "the checkpoint has no cosignature yet: witness-request, cosign, add-cosignatures first"
@@ -530,10 +872,29 @@ impl Log {
     }
 }
 
+/// What `cosign` refuses of the two keys alone, whatever the request: a
+/// secret that is not a witness key, and a witness key named as the log
+/// (`witness_named_apart`). The tool asks this before it reads a request,
+/// so a refusal the keys decide does not wait on its standard input.
+pub fn may_cosign(witness: &Secret, log: &NoteKey) -> Result<(), String> {
+    if witness.key.kind != KeyKind::CosignatureV1 {
+        return Err(format!("{} is not a witness key", witness.key.name));
+    }
+    witness_named_apart(&witness.key, &log.name).map_err(|e| format!("refused: {e}"))
+}
+
 /// A witness answering a tlog-witness `add-checkpoint` request for one log:
 /// the checkpoint signed by `log`, `old` equal to the size it last cosigned
 /// (kept in `state`, the checkpoint text), the consistency proof from that
 /// checkpoint to this one. Returns its cosignature line at `time`.
+///
+/// The state is read, checked against and replaced under an exclusive lock
+/// on `<state>.lock` (`lock_state`): of two requests from the same size, the
+/// second waits, reads the state the first wrote, and is refused with 409.
+/// The state is named through its directory's real path, and one that is a
+/// symbolic link is refused (`state_path`), so one state has one lock. The
+/// new state is on disk, file and directory synced, before the cosignature
+/// is returned.
 pub fn cosign(
     witness: &Secret,
     log: &NoteKey,
@@ -541,9 +902,7 @@ pub fn cosign(
     request: &str,
     time: u64,
 ) -> Result<String, String> {
-    if witness.key.kind != KeyKind::CosignatureV1 {
-        return Err(format!("{} is not a witness key", witness.key.name));
-    }
+    may_cosign(witness, log)?;
     let tlog::AddCheckpoint {
         old,
         hashes: proof,
@@ -563,11 +922,11 @@ pub fn cosign(
             cp.origin, log.name
         ));
     }
-    let last = match std::fs::read_to_string(state) {
-        Ok(t) => Some(tlog::parse_checkpoint(&t).map_err(|e| format!("{}: {e}", state.display()))?),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-        Err(e) => return Err(format!("{}: {e}", state.display())),
-    };
+    let state = &state_path(state)?;
+    let _held = lock_state(state)?;
+    let last = read_state(state)?
+        .map(|t| tlog::parse_checkpoint(&t).map_err(|e| format!("{}: {e}", state.display())))
+        .transpose()?;
     let last_size = last.as_ref().map_or(0, |c| c.size);
     if let Some(l) = &last {
         if l.origin != cp.origin {
@@ -655,13 +1014,15 @@ impl PinFile {
         })
     }
 
-    /// The policy a build that pins this file runs (`transparency::pinned`).
+    /// The policy of this file, as a build that pins it reads it, less one
+    /// refusal: a REHEARSAL name is taken here (`transparency::pinned_shape`)
+    /// and refused by a build (`transparency::pinned`).
     pub fn policy(&self) -> Result<transparency::Policy, String> {
         fn leak(s: &str) -> &'static str {
             Box::leak(s.to_string().into_boxed_str())
         }
         let witnesses: Vec<&'static str> = self.witnesses.iter().map(|w| leak(w)).collect();
-        transparency::pinned(&transparency::Pin {
+        transparency::pinned_shape(&transparency::Pin {
             origin: leak(&self.origin),
             log_key: leak(&self.log),
             witnesses: Box::leak(witnesses.into_boxed_slice()),
@@ -695,4 +1056,37 @@ pub fn verify(
         None => policy.source(reference),
     };
     transparency::check(&bytes, &proof, &policy, source.as_ref(), state_dir, now)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// SECURITY: a lock file owned by another user is refused, before it is
+    /// locked: its owner could hold it for ever, and no request would be
+    /// cosigned.
+    #[test]
+    fn a_lock_file_of_another_user_is_refused() {
+        let t = tempfile::tempdir().unwrap();
+        let state = t.path().join("state");
+        // SAFETY: geteuid has no preconditions.
+        let me = unsafe { libc::geteuid() };
+        let lock = sibling(&state, ".lock");
+        assert!(lock_file_as(&lock, me).is_ok());
+        let err = lock_file_as(&lock, me.wrapping_add(1)).unwrap_err();
+        assert!(err.contains("owned by uid"), "{err}");
+    }
+
+    /// Every directory made for a file is there once the file is written,
+    /// and no temporary is left.
+    #[test]
+    fn missing_directories_are_made() {
+        let t = tempfile::tempdir().unwrap();
+        let file = t.path().join("a/b/c/file");
+        write_atomic(&file, b"x").unwrap();
+        assert_eq!(std::fs::read(&file).unwrap(), b"x");
+        write_atomic(&file, b"y").unwrap();
+        assert_eq!(std::fs::read(&file).unwrap(), b"y");
+        assert!(!t.path().join("a/b/c/file.tmp").exists());
+    }
 }

@@ -1,0 +1,6 @@
+== .github/ISSUE_TEMPLATE/bug_report.md
+-- none key key+log: the issue template's own policy: refusals that should serve are bugs, vulnerabilities go by SECURITY.md; no pin changes it: the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+name: Bug report about: Something refuses when it should serve, or the reverse labels: bug Do not report a vulnerability here — see SECURITY.md.
+
+-- none key key+log: by design the engine refuses off a confidential VM (x0ne-infer exits 64 before any port opens; SECURITY.md, no development bypass); no pin changes it: the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+Is the machine a genuine confidential VM? A refusal on a machine that is not one is the intended behaviour, not a bug.

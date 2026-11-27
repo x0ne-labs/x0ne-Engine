@@ -1,0 +1,72 @@
+== docs/pull-run.md
+-- none key key+log: x0ne-infer/src/registry/catalog.rs resolves only a full tag and refuses a bare name with the list; no pin changes it: the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+Names are family:tag (qwen3:0.6b). There is no implicit latest: qwen3 alone is refused with the list of tags.
+
+-- none key key+log: the code it describes (docs/pull-run.md); the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+Refused at parse time, with the entry's name and the reason:
+
+-- none key key+log: x0ne-infer/src/registry/catalog.rs refuses at parse a revision that is not 40 lowercase hex; no pin changes it: the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+Refused at parse time, with the entry's name and the reason: - a revision that is not 40 lowercase hex (a branch or tag can move);
+
+-- none key key+log: x0ne-infer/src/registry/catalog.rs refuses a path with a /; no pin changes it: the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+Refused at parse time, with the entry's name and the reason: - a file outside the allow-list: config.json, tokenizer.json, model.safetensors, model-N-of-M.safetensors with model.safetensors.index.json, LICENSE, NOTICE. Pickle checkpoints (.bin, .pt, .pth, .pkl, .ckpt) and Python are named as such in the error. Anything with a / is refused, so no path leaves the model directory;
+
+-- none key key+log: x0ne-infer/src/registry/catalog.rs refuses at parse a bad sha256 or size; no pin changes it: the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+Refused at parse time, with the entry's name and the reason: - a sha256 that is not 64 lowercase hex, a size of 0 or above 256 GiB;
+
+-- none key key+log: x0ne-infer/src/registry/catalog.rs refuses at parse an entry missing those files; no pin changes it: the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+Refused at parse time, with the entry's name and the reason: - a missing config.json or tokenizer.json, no weights, or both a single file and shards;
+
+-- none key key+log: x0ne-infer/src/registry/catalog.rs refuses at parse those entries; no pin changes it: the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+Refused at parse time, with the entry's name and the reason: - an architecture the engine does not serve, a malformed name or repository, duplicate names or paths, unknown keys, a schema other than 1.
+
+-- none key key+log: the code it describes (docs/cloud.md); the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+Each entry also pins its served-model digest (digest_sha256, version 2, docs/cloud.md). It follows from the sha256s listed, and the parser refuses any other value.
+
+-- none key key+log: x0ne-infer/src/registry/catalog.rs refuses an entry without its served-model digest; no pin changes it: the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+Adding an entry: download each file at a pinned commit, sha256sum it, compare with the Hub's LFS digest where there is one, compute the served-model digest (the sha256sum manifest in docs/cloud.md), then cargo test -p x0ne-infer registry and a real pull. Another family needs an architecture in x0ne Core first; the catalog refuses it until then.
+
+-- none key key+log: entry::cloud_refusal in x0ne-infer/src/registry refuses an unpinned entry in the client (2) and the relay (96), and the TD after boot; no pin changes it: the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+### Qwen3 8b, 14b and 32b on one H100 80 GB Computed on 2026-10-16. Cloud mode serves an entry only on a pinned served-model digest; since 0.2.0-beta.6 all three pin one. An unpinned entry is refused by the client (exit 2) and the relay (96) before any VM exists (Entry::cloud_refusal), as the TD does after boot. In the TD, registry::pull_served checks every shard, maps the shards the catalog lists, checks the index against their headers (72), and refuses with 77 a served digest other than the pin. The context the engine serves, on x0ne Core the model's whole max_position_embeddings, is reported at /v2/ready (context_tokens) and printed by up at [5/5].
+
+-- none key key+log: entry::cloud_refusal in x0ne-infer/src/registry refuses an unpinned entry in the client (2) and the relay (96), and the TD after boot; no pin changes it: the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+Computed on 2026-10-16. Cloud mode serves an entry only on a pinned served-model digest; since 0.2.0-beta.6 all three pin one. An unpinned entry is refused by the client (exit 2) and the relay (96) before any VM exists (Entry::cloud_refusal), as the TD does after boot. In the TD, registry::pull_served checks every shard, maps the shards the catalog lists, checks the index against their headers (72), and refuses with 77 a served digest other than the pin. The context the engine serves, on x0ne Core the model's whole max_position_embeddings, is reported at /v2/ready (context_tokens) and printed by up at [5/5].
+
+-- none key key+log: the code it describes (config.json); the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+The catalog carries no context or memory limit. The context is max_position_embeddings of config.json, 40,960 for all three, and it is pinned with the file's sha256. x0ne Core runs bf16 on the GPU and has no CPU path.
+
+-- none key key+log: the code it describes (config.json, model.safetensors.index.json); the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+The catalog carries no context or memory limit. The context is max_position_embeddings of config.json, 40,960 for all three, and it is pinned with the file's sha256. x0ne Core runs bf16 on the GPU and has no CPU path. - Weights: total_size of model.safetensors.index.json, bf16.
+
+-- none key key+log: the code it describes (config.json); the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+The catalog carries no context or memory limit. The context is max_position_embeddings of config.json, 40,960 for all three, and it is pinned with the file's sha256. x0ne Core runs bf16 on the GPU and has no CPU path. - KV cache per token: 2 (K and V) x layers x KV heads x head_dim x 2 bytes. The inputs come from config.json at the pinned commit, checked by the test the_large_qwen3_configs_are_the_catalogs_and_parse.
+
+-- none key key+log: the code it describes (config.json, x0ne-core/runtime/src/arena.rs, x0ne-infer/src/core_backend.rs); the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+The catalog carries no context or memory limit. The context is max_position_embeddings of config.json, 40,960 for all three, and it is pinned with the file's sha256. x0ne Core runs bf16 on the GPU and has no CPU path. - x0ne Core sizes one arena when the model loads, for the weights, the KV cache and its working buffers, and allocates nothing after (x0ne-core/runtime/src/arena.rs). The arena is sized for the model's whole context: a model whose arena does not fit the GPU memory left is not loaded (x0ne-infer/src/core_backend.rs, read in the code).
+
+-- none key key+log: how the GPU's CC mode copies (bounce buffers in shared memory), as docs/pull-run.md explains it; not a claim of this code; no pin changes it: the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+On the host side of a TD (a3-highgpu-1g, 234 GiB), the CVM image mounts the model store as a tmpfs of half the memory (117 GiB). Until 0.2.0-beta.6, pull kept the shards and their merge side by side (2 x 61.0 GiB for qwen3:32b), which did not fit. Since then the shards stay as published, moved from partial/ by rename, and the engine maps them read-only: 61.0 GiB of the tmpfs. x0ne Core copies each tensor from the mapping to the GPU with one cuMemcpyHtoDAsync, with no copy in the process heap (x0ne-core/runtime/src/weights.rs, upload, and gpu.rs; read in the code, not measured). That is not "no copy in host memory": with the GPU in CC mode, every host-to-GPU copy goes through bounce buffers in memory the guest shares with the host, where the guest's driver encrypts and signs the data and the GPU decrypts it (NVIDIA, 2023, "Confidential Compute on NVIDIA Hopper H100", WP-11459-001, pp. 11 and 27, <https://images.nvidia.com/aem-dam/en-zz/Solutions/data-center/HCC-Whitepaper-v1.0.pdf>). The host sees every weight byte pass, encrypted. The same paper gives about 4 GB/s for that path (p. 29): about 16 s for 61.0 GiB, computed. Not measured on a TD yet.
+
+-- none key key+log: the code it describes (docs/pull-run.md); the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+In this order: 2. the server may not send more than the catalog's size (the download is cut and deleted); a declared size other than the catalog's, or a body that ends short, is refused with exit 65 and the partial deleted (a cut connection stays exit 69 and resumes);
+
+-- none key key+log: x0ne-infer/src/registry/transfer.rs checks in staging/ and refuses before the rename; no pin changes it: the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+In this order: 3. the whole file is hashed from disk, resumed prefix included; a mismatch deletes the partial and fails the pull with exit 65 (a TD in cloud mode hashes the weight files after step 4 instead, in staging/, on the mappings it will serve, and refuses the same way before step 6's rename);
+
+-- none key key+log: the code it describes (config.json); the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+In this order: 5. config.json is refused if it carries auto_map (code shipped with the model, what trust_remote_code would run) or names another architecture than the catalog;
+
+-- none key key+log: the code it describes (docs/pull-run.md); the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+A directory under models/ therefore exists only once verified. A model already installed at the same revision and digests is re-hashed and, if intact, not downloaded again; a damaged copy or a catalog that moved is replaced, by rename. Two pulls of the same name are refused (flock on locks/<family>-<tag>.lock, removed on release). Installed files are 0640 and their directory 0750; partial downloads are created 0640.
+
+-- none key key+log: x0ne-infer/src/registry/transfer.rs checks each file's SHA-256, so other bytes are refused whatever the transport; no pin changes it: the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+Transport: https://huggingface.co by default, X0NE_ENGINE_HF_ENDPOINT to change it. Plain HTTP is refused, except to the loopback (tests, a local mirror); redirects (the Hub sends weights to a CDN) are followed only to https, at most 10, and from a public endpoint never to a literal loopback, link-local, private or unspecified address nor a metadata name (names are not resolved; an endpoint you set on such a host keeps its redirects). TLS roots are the ones compiled into reqwest (webpki-roots). Integrity does not rest on the transport: a mirror that serves other bytes is refused by step 3.
+
+-- none key key+log: x0ne-infer/src/registry: the catalog is trusted as compiled in or passed, and no hub token is sent; no pin changes it: the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+What it does not do: sign the catalog (the catalog is trusted as part of the binary, or as the file you pass), authenticate to the Hub (gated models answer 401, reported as such), or protect the cache against a local user who can write to it after verify.
+
+-- none key key+log: x0ne-infer/src/registry/catalog.rs embeds catalog/models.toml (EMBEDDED, include_str); --catalog and X0NE_ENGINE_CATALOG replace it (x0ne-infer/src/bin/engine.rs), through the same validation; embedded names the catalog, not a pin; no pin changes it: the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+## The catalog x0ne-infer/catalog/models.toml, embedded in the binary. --catalog <file> or X0NE_ENGINE_CATALOG replaces it; the replacement goes through the same checks.
+
+-- none key key+log: x0ne-infer/src/registry/catalog.rs embeds catalog/models.toml (EMBEDDED, include_str); --catalog and X0NE_ENGINE_CATALOG replace it (x0ne-infer/src/bin/engine.rs), through the same validation; embedded names the catalog, not a pin; no pin changes it: the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+x0ne-infer/catalog/models.toml, embedded in the binary. --catalog <file> or X0NE_ENGINE_CATALOG replaces it; the replacement goes through the same checks.

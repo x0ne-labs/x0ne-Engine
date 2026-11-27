@@ -1,0 +1,15 @@
+== x0ne-engine-cloud/src/provider/gcp.rs
+-- none key key+log: x0ne-engine-cloud/src/provider/gcp.rs prints the quota it read; no pin changes it: the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+H100 spot quota in {region} {}; Google refuses the create if there is none, nothing is billed
+
+-- none key key+log: a message x0ne-engine-cloud/src/provider/gcp.rs prints as written; the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+Google refused the token ({e})
+
+-- none key key+log: a message x0ne-engine-cloud/src/provider/gcp.rs prints as written; the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+refusing to delete {:?}
+
+-- none key key+log: a message x0ne-engine-cloud/src/provider/gcp.rs prints as written; the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+refusing to delete {name:?}
+
+-- none key key+log: x0ne-engine-cloud/src/provider/gcp.rs: the refusal when the Cloud Billing catalog cannot be read and quote::table_row has no row for the machine type and region; embedded names that table, not a pin; no pin changes it: the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+no price for {} in {region}: the Cloud Billing catalog could not be read and the embedded table has no entry

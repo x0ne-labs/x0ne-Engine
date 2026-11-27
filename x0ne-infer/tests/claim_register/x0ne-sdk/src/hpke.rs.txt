@@ -1,0 +1,3 @@
+== x0ne-sdk/src/hpke.rs
+-- none key key+log: the code of x0ne-sdk/src/hpke.rs it documents; the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+The sender's ephemeral key from ikm_e, the caller's fresh random bytes: refused under Nsk of them (RFC 9180 §7.1.3). Every path that seals derives its ephemeral key here, so none seals with a weaker key.

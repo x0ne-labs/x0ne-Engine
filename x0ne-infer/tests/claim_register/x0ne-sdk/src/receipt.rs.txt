@@ -1,0 +1,21 @@
+== x0ne-sdk/src/receipt.rs
+-- none key key+log: the code of x0ne-sdk/src/receipt.rs it documents (x0ne-infer, receipt.rs, crate::attest::verifiedkey::session_pubkey); the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+The receipt of an answer, checked on the caller's side. The TD signs each answer's receipt with its per-boot session key (x0ne-infer receipt.rs): Ed25519 over [RECEIPT_DOMAIN] ‖ the exact bytes it hands out as x0ne.signed_payload_b64. The caller checks, in order, each refusal naming its check: 1. signature: those bytes are signed by the key the quote bound ([crate::attest::VerifiedKey::session_pubkey]), never by a key the answer names; 2. session key: the signed payload names that same key; 3. commitment: SHA-256([OUTPUT_LABEL] ‖ salt ‖ text) of the text shown is the signed output commitment; 4. model: the signed model digest is the pinned one, when one is pinned. What it returns is read from the signed bytes, never from the receipt object shown next to them.
+
+-- none key key+log: the code of x0ne-sdk/src/receipt.rs it documents; the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+An answer whose receipt checked: the text, and the signed payload.
+
+-- none key key+log: the code of x0ne-sdk/src/receipt.rs it documents; the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+Every signed field, as signed.
+
+-- none key key+log: the code of x0ne-sdk/src/receipt.rs it documents (crate::e2e::pending::open_verified); the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+The check of one chat completion answer (the JSON the TD sent), under attested_key, the session key the quote bound, for the model model_pin names; None checks no model, which [crate::e2e::Pending::open_verified] never passes.
+
+-- none key key+log: the code of x0ne-sdk/src/receipt.rs it documents; the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+Checks 1 and 2: the payload holder.x0ne carries, signed by the attested key and naming it.
+
+-- none key key+log: the code of x0ne-sdk/src/receipt.rs it documents; the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+Checks 3 and 4: text opens the signed commitment with the salt holder.x0ne.opening shows, for the pinned model.
+
+-- none key key+log: the code of x0ne-sdk/src/receipt.rs it documents (crate::decoding::asked::check_signed, crate::decoding::asked::check_context); the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+[check_answer], then the decoding asked: sampling, seed and schema digest as signed, the text a document of it (a start under length): [crate::decoding::Asked::check_signed]; and the context of the conversation it names, if any: [crate::decoding::Asked::check_context].

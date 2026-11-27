@@ -30,8 +30,9 @@ name = "x0ne-engine-proxy"
 path = "src/bin/proxy.rs"
 
 # The operator's tool for the log of image references (`src/tlog_ops.rs`):
-# keys, appends, witness requests and cosignatures, proofs. Runs on the
-# log operator's machine; no release archive ships it.
+# keys, appends, witness requests and cosignatures, proofs; and the check
+# of an archive keyring before it is pinned. Runs on the operator's
+# machine; no release archive ships it.
 [[bin]]
 name = "x0ne-engine-tlog"
 path = "src/bin/tlog.rs"

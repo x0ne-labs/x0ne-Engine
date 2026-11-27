@@ -1,0 +1,54 @@
+== x0ne-infer/src/archive_key.rs
+-- none key key+log: Anchor::production without RELEASE gives NO_KEY, 99 in bin/proxy.rs; relays before the signature check are left out by property; Anchor::min_image_version, test_key::MIN_IMAGE_VERSION; archive_key::RELEASE holds the public keyring and the primary fingerprint, compiled in, and Anchor::production reads nothing else at run time; a release relay or build here: one built without debug assertions and without test-archive-key (Anchor::production needs both to pin the TEST key)
+The x0ne archive key, pinned in this binary: its signing subkey signs every image reference the relay accepts. The maintainer generates it offline: an Ed25519 primary and one Ed25519 signing subkey bound to it. A build carries the public part and the primary's fingerprint, and nothing at run time adds a key. A release relay of this tree that checks the reference's signature, built before the signing ceremony without debug assertions and without test-archive-key, pins no key (its RELEASE is None), refuses every reference with 99 and says so. A debug build with test-archive-key pins a TEST key instead, and the verdict names it TEST. Without debug assertions the feature pins nothing: the release test build and the release cloud_probe keep RELEASE. The key carries the floor of the images it admits (Anchor::min_image_version): reference::MIN_IMAGE_VERSION for the release key, and for the TEST key the floor of the test fixtures, which name images a release relay refuses.
+
+-- none key key+log: the doc of Pin::keyring in archive_key.rs, the file the ceremony makes; in state none RELEASE is None and no Pin holds one
+The ceremony's public/x0ne-archive-keyring.gpg, binary.
+
+-- none: RELEASE is None in this state
+The release pin: None in a tree made before the signing ceremony.
+
+-- none key key+log: the code of x0ne-infer/src/archive_key.rs it documents; the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+The key every reference must be signed by, or why there is none, and the oldest image a reference signed by it may name.
+
+-- none key key+log: archive_key.rs Anchor::production: the pinned key, or why the build has none; without one every reference is refused (99, bin/proxy.rs), with archive_key::RELEASE None in state none
+The pinned key, or why this build has none (no pin, or a broken one): then every reference is refused, whatever its signature.
+
+-- none key key+log: the code of x0ne-infer/src/archive_key.rs it documents; the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+data signed by a live signing subkey of the pinned key, at now.
+
+-- none key key+log: reference::require_not_retired holds the reference to the key's floor (archive_key.rs); no pin changes it: the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+The oldest image a reference signed by this key may name: the loaders refuse an older one once it is signed, logged and parsed (reference::require_not_retired). The release key retires every image below reference::MIN_IMAGE_VERSION. The TEST key, which anyone can sign with, retires none of the images its fixtures name.
+
+-- none key key+log: archive_key.rs: scripts/pin-archive-key.sh pins a rehearsal key only with ALLOW_REHEARSAL_KEY, and archive_key::pinned refuses it in a build; no pin changes it: the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+The key a build trusts: read, and no user ID that says REHEARSAL, in any case. A rehearsal of the ceremony pins its throwaway key in a throwaway clone (scripts/pin-archive-key.sh, ALLOW_REHEARSAL_KEY=1); a build of such a tree refuses the key, as it refuses a TEST key.
+
+-- none key key+log: archive_key::pinned_at: the checks it documents, run by the pin script (x0ne-engine-tlog check-archive-key); no pin changes it: the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+The keyring parses, its primary is the fingerprint written down, it has a signing subkey (bound, signed back, not revoked), and it is not a TEST key (as x0ne-OS archive-key.sh check and dist-check.sh).
+
+-- none key key+log: archive_key::pinned_at leaves the rehearsal user id to scripts/pin-archive-key.sh and archive_key::pinned; no pin changes it: the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+read, with every signature packet of the keyring verified and none by another key (Cert::parse_strict), then the key judged at at as a signature made then would be (Cert::valid_at): the primary neither revoked nor expired, a signing subkey live. Returns the key and that subkey's fingerprint. A REHEARSAL user ID is not refused here: the pin script refuses it unless a rehearsal is declared, and pinned refuses it in the build. The pin script runs it at the end of PIN_DATE before it writes anything (x0ne-engine-tlog check-archive-key), and the test it writes runs it at that time again.
+
+-- none key key+log: archive_key.rs: the TEST pin compiled for x0ne-sdk's test-anchor builds only; no pin changes it: the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+The TEST key, pinned on a bench: x0ne-sdk's test-anchor builds only, debug or release (its wasm smoke build is a release one).
+
+-- none key key+log: archive_key.rs: the TEST key derived from public strings, a Pin like the archive key's; no pin changes it: the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+The TEST key: derived from public strings, so anyone can sign with it. Same shape as the archive key. Compiled in every test-archive-key build, pinned only by a debug one (Anchor::production).
+
+-- none key key+log: reference::MIN_IMAGE_VERSION, 0.2.10; test_key::MIN_IMAGE_VERSION is 0.1.0, and x0ne-infer/tests/reference/ keeps the references of the GCE boots of 2026-10-17, 2026-10-18 and 2026-10-25 (0.2, 0.2.3, 0.2.4); the same in every state; a release relay or build here: one built without debug assertions and without test-archive-key (Anchor::production needs both to pin the TEST key)
+The oldest image a reference signed by the TEST key may name: 0.1.0 is the name the test fixtures carry, and the references kept from GCE boots (tests/reference/) name 0.2 (2026-10-17), 0.2.3 (2026-10-18) and 0.2.4 (2026-10-25). A release relay refuses them all (reference::MIN_IMAGE_VERSION).
+
+-- none key key+log: the code of x0ne-infer/src/archive_key.rs it documents; the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+A detached signature over data, as <reference>.sig.
+
+-- key key+log: RELEASE as scripts/pin-archive-key.sh wrote it
+The release pin of the signing ceremony, written on <pin date> by scripts/pin-archive-key.sh. A tree made before it had None.
+
+-- none key key+log: the relay's NO_KEY message (x0ne-infer/src/archive_key.rs): Anchor::production gives it only in a build without both debug assertions and test-archive-key whose archive_key::RELEASE is None, a build of a tree made before the ceremony, and bin/proxy.rs then exits 99 (Anchor::none gives it to the tests); in key and key+log RELEASE is Some and no build gives it; Anchor::production takes no argument, so no flag replaces the pin; no pin changes it: the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+this build pins no x0ne archive key: it was built before the signing ceremony, so it verifies no image reference; a build made after the ceremony pins the key, and no flag replaces it
+
+-- none key key+log: the doc comment of archive_key::Pin::primary_fingerprint: the fingerprint written in the ceremony's public/FINGERPRINTS, which scripts/pin-archive-key.sh takes as its argument; no pin changes it: the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+The primary line of the ceremony's public/FINGERPRINTS.
+
+-- key key+log: a doc comment of the test scripts/pin-archive-key.sh writes into archive_key.rs with the pin (the_release_pin_is_the_ceremony_key: pinned_at on the pin, then its fingerprint); a relay built without both debug assertions and test-archive-key whose archive_key::RELEASE is None gets NO_KEY from Anchor::production; the pin writes it, so it is in key and key+log, with the date of the pin
+The pin of <pin date> passes the check it was pinned with (pinned_at); a release relay without one still refuses with NO_KEY.

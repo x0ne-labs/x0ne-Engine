@@ -1,0 +1,24 @@
+== bench/results/2026-11-04-h100-tdx-cc-core-e2e/README.md
+-- none key key+log: the dated record of that run: the relay was a test build, the TEST archive key and TEST log; no pin changes it: the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+# 2026-11-04, H100 TDX, qwen3:8b on x0ne Core, streamed through the relay VERIFIED with the TEST archive key and the TEST transparency log; not a release measurement.
+
+-- none key key+log: the dated record of that run: the relay was a test build, the TEST archive key and TEST log; no pin changes it: the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+VERIFIED with the TEST archive key and the TEST transparency log; not a release measurement.
+
+-- none key key+log: a dated record; and proxy_link::check_pins in up.rs refuses with 95 a relay whose `pins` says test, off a loopback fake, whatever the RELEASE constants of this tree hold
+GCP a3-highgpu-1g spot, us-east5-a, Intel TDX and one H100 in CC mode, transparent TCB policy, the VM from 15:20 to 15:31 UTC. Image x0ne-cvm 0.2.9 (disk tar 1ebd1348…, its x0ne-infer 0254fd6b…), not published: a build of this tree does not give it (CHANGELOG, 0.2.0-beta.7, "x0ne Core is the served engine"). The x0ne-engine front and the relay x0ne-engine-proxy were built from earlier sources of the same day, with the TEST archive key and the TEST transparency log pinned. up was the x0ne-engine-cloud built from the sources of 2026-10-31, before up refused a relay that pins the TEST keys (2026-11-03): the up of this tree refuses this relay with 95 (cloud.md). Verdict VERIFIED, see hardware-runs.md. summarize.py does not read this directory; rb-analyse.py does.
+
+-- none key key+log: the code it describes (bench/results/2026-11-04-h100-tdx-cc-core-e2e/README.md); the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+- Every final chunk said receipt_verified true, 36 of 36 with the warm-up: the relay verified each receipt. Its signed fields gave compute_device cuda:0, the catalog's model digest e1776f7c…, and the four isolation flags false (kv_cache_shared_between_requests, prefix_cache_shared_between_sessions, requests_batched_across_clients, prompt_text_logged).
+
+-- none key key+log: the dated record of what that run did not measure; no pin changes it: the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log; a release relay or build here: one built without debug assertions and without test-archive-key (Anchor::production needs both to pin the TEST key)
+## Not measured The cost of the confidential mode on this path (no run of this Engine with confidential computing off), streams sent together, whole answers (padded), sealed streams, other models, sampling parameters, prompts beyond 16,068 tokens, answers beyond 1,024 tokens, a release build (the relay pinned the TEST keys). One VM, one host.
+
+-- none key key+log: the dated record of what that run did not measure; no pin changes it: the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log; a release relay or build here: one built without debug assertions and without test-archive-key (Anchor::production needs both to pin the TEST key)
+The cost of the confidential mode on this path (no run of this Engine with confidential computing off), streams sent together, whole answers (padded), sealed streams, other models, sampling parameters, prompts beyond 16,068 tokens, answers beyond 1,024 tokens, a release build (the relay pinned the TEST keys). One VM, one host.
+
+-- none key key+log: the dated record: that run served without the relay, so no receipt, signature or session key; no pin changes it: the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+## Files - streams.jsonl: one stream per line as rb-bench.py wrote it: every SSE event with its time, size and text, the usage, and the final chunk's fields (receipt verified, token counts, model digest, isolation flags, the names of the signed fields); no receipt, signature or session key.
+
+-- none key key+log: the dated record: that run served without the relay, so no receipt, signature or session key; no pin changes it: the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+- streams.jsonl: one stream per line as rb-bench.py wrote it: every SSE event with its time, size and text, the usage, and the final chunk's fields (receipt verified, token counts, model digest, isolation flags, the names of the signed fields); no receipt, signature or session key.

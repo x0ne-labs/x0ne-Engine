@@ -1951,9 +1951,8 @@ pub(crate) mod tests {
         );
     }
 
-    /// A build made before the signing ceremony pins no key: every reference
-    /// is refused with 99, with or without its .sig, and the reason names
-    /// the build, not the reference.
+    /// A build that pins no key refuses every reference with 99, with or
+    /// without its .sig, and the reason names the build, not the reference.
     #[test]
     fn a_build_without_a_pin_refuses_every_reference_and_says_why() {
         let dir = tempfile::tempdir().unwrap();

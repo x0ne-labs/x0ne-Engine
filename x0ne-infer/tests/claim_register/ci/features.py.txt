@@ -1,0 +1,9 @@
+== ci/features.py FEATURES.md
+-- none: docs/hardware-runs.md, bench/results: the relays of 2026-10-14 and 2026-10-17 took the reference unsigned, the later ones pinned the TEST key, the TEST log from 2026-10-25; the pins of this state
+Not end-to-end confidential: the host still sees timing, sizes and the model name; none of the recorded runs pinned the release key: their relays predate the reference signature check (2026-10-14, 2026-10-17) or pinned a TEST archive key, and a TEST transparency log from 2026-10-25; no VM image is published, no release key is pinned and no external audit has been done. The README's What is left is the reference.
+
+-- key: docs/hardware-runs.md, bench/results: the relays of 2026-10-14 and 2026-10-17 took the reference unsigned, the later ones pinned the TEST key, the TEST log from 2026-10-25; the pins of this state
+Not end-to-end confidential: the host still sees timing, sizes and the model name; none of the recorded runs pinned the release key: their relays predate the reference signature check (2026-10-14, 2026-10-17) or pinned a TEST archive key, and a TEST transparency log from 2026-10-25; no VM image is published, no transparency log is pinned and no external audit has been done. The README's What is left is the reference.
+
+-- key+log: docs/hardware-runs.md, bench/results: the relays of 2026-10-14 and 2026-10-17 took the reference unsigned, the later ones pinned the TEST key, the TEST log from 2026-10-25; the pins of this state
+Not end-to-end confidential: the host still sees timing, sizes and the model name; none of the recorded runs pinned the release key: their relays predate the reference signature check (2026-10-14, 2026-10-17) or pinned a TEST archive key, and a TEST transparency log from 2026-10-25; no VM image is published and no external audit has been done. The README's What is left is the reference.
