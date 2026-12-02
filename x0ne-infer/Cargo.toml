@@ -72,7 +72,8 @@ ed25519-dalek = { version = "3.0.0", features = ["rand_core"] }
 aes-gcm = "0.11"
 # HPKE (RFC 9180) of a model key to the TD's attested key (`hpke.rs`): X25519 and
 # HMAC for HKDF, both already in the lock (through ed25519-dalek and the RustCrypto stack).
-curve25519-dalek = "5.0.0"
+# 5.1.0 at least since 2026-12-02: 5.0.0 carries RUSTSEC-2026-0620, which a lower floor lets in.
+curve25519-dalek = "5.1.0"
 hmac = "0.13"
 axum.workspace = true
 reqwest.workspace = true

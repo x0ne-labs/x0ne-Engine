@@ -89,6 +89,22 @@ Yanked crates are refused (`deny.toml`, `yanked = "deny"`): `yoke-derive`
 2026-10-05, when the lock moved to 0.8.4; `crypto-bigint` 0.7.6, found
 yanked on 2026-11-03, left it that day for 0.7.10.
 
+**RUSTSEC-2026-0620 — `curve25519-dalek`, wrong results on its AVX-512
+backend: fixed, not ignored.** On 2026-12-02 `cargo deny check`, as
+`make ci` runs it (cargo-deny 0.20.2, offline against the vendored crates,
+RustSec database at its commit 8b46c1a of 2026-12-01), refused
+`curve25519-dalek` 5.0.0. The root's lock moved to 5.1.0 that day, three
+days after its release, an exemption from the 7-day rule like `url`
+2.5.9's, and the same check then passed: advisories, bans, licenses and
+sources ok. The manifests of `x0ne-infer` and `x0ne-sdk` now ask for 5.1.0
+at least. In 5.0.0 the AVX-512 backend is compiled only with
+`--cfg curve25519_dalek_backend="avx512"` or with the `avx512ifma` and
+`avx512vl` target features, which nothing in this repository sets: the
+builds `make ci` made of 5.0.0 took the `simd` backend, which the advisory
+says is not affected (measured on 2026-12-02, CHANGELOG.md). A build of
+5.0.0 made with `-C target-cpu=native` on a CPU that has those features had
+the AVX-512 backend: rebuild it from this lock.
+
 **RUSTSEC-2023-0071 — `rsa`, Marvin timing sidechannel: fixed, no longer
 ignored.** RustSec gives it as patched in `rsa` 0.10.0 and later. The locks
 moved from `rsa` 0.9.10 to 0.10.0 on 2026-11-17, and the ignore left

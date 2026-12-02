@@ -47,7 +47,8 @@ base64.workspace = true
 sha2 = "0.11"
 hmac = "0.13"
 aes-gcm = { version = "0.11", default-features = false, features = ["aes", "alloc"] }
-curve25519-dalek = "5"
+# 5.1.0 at least since 2026-12-02: 5.0.0 carries RUSTSEC-2026-0620, which a lower floor lets in.
+curve25519-dalek = "5.1.0"
 ed25519-dalek = "3.0.0"
 zeroize = "1"
 # No default features: they bring `getrandom`, which wasm32-unknown-unknown lacks.
