@@ -84,7 +84,7 @@ $ x0ne-engine cloud up --project <project> --zone us-central1-a --model qwen3:32
   in Node; not yet in a browser tab), your application checks the proof itself
   and seals its request to a key the proof binds; the relay passes it on
   without reading it. A release build of the SDK without `test-anchor`
-  admits no image reference yet: it pins no release key and no log
+  admits no image reference yet: it pins the release key but no log
   ([what is left](docs/sdk-e2e.md#what-is-left-in-order)).
   Ran on H100 on 2026-10-28, 2026-10-30, 2026-10-31, 2026-11-01 (the answer
   streamed sealed through the relay) and, on x0ne Core, 2026-11-04; the
@@ -111,7 +111,7 @@ $ x0ne-engine cloud up --project <project> --zone us-central1-a --model qwen3:32
 > [!IMPORTANT]
 > **Preview.** x0ne Engine is not end-to-end confidential yet, and the cloud
 > path does not start from this source tree: no image is published and no
-> release key is pinned. [What is left](#what-is-left) lists what is missing,
+> transparency log is pinned. [What is left](#what-is-left) lists what is missing,
 > in order.
 
 ### What is protected, and measured
@@ -142,8 +142,8 @@ $ x0ne-engine cloud up --project <project> --zone us-central1-a --model qwen3:32
   streamed through the relay, every receipt verified by it
   ([results](bench/results/2026-11-04-h100-tdx-cc-core-e2e/)). A TEST
   measurement, the relay pinning a TEST key for the image reference and a
-  TEST transparency log, not a release measurement: a relay that pins the
-  release archive key waits for the signing ceremony
+  TEST transparency log, not a release measurement: no relay that pins the
+  release archive key has run on real hardware
   ([hardware runs](docs/hardware-runs.md), [What is left](#what-is-left)).
 - **The client-sealed path.** With `x0ne-sdk`, the caller checks the TD's
   quote itself, in the relay's order, and seals its request to a key that
@@ -174,9 +174,9 @@ $ x0ne-engine cloud up --project <project> --zone us-central1-a --model qwen3:32
 
 Today, this is **not end-to-end
 confidential**, and the cloud path does not start from this source tree: its
-relay, built without debug assertions and without `test-archive-key`, pins no
-archive key (exit 99) and no transparency log (exit 100), and no image is
-published.
+relay, built without debug assertions and without `test-archive-key`,
+pins the x0ne archive key with primary `4ABAB3DA15976EB6054D030B2467A45BD3127429` since 2026-12-02,
+but no transparency log (exit 100), and no image is published.
 
 - On the relay path, the application you type into speaks plain HTTP to the
   relay on your machine: the attested channel starts at the relay, not at
@@ -224,7 +224,7 @@ since 2026-10-31 and ran on hardware from Node on 2026-11-01, not from a
 tab); the TD fetching the OCSP responses of
 NVIDIA's signing chain (the verifier judges them since 2026-10-31, on
 synthetic responders); a third-party relay; for the cloud
-path, the archive key's signing ceremony, a public transparency log and a
+path, a public transparency log and a
 published image; signed distribution and an external audit.
 
 ### What no TEE protects

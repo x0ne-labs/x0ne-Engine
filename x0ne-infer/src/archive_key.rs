@@ -28,8 +28,12 @@ pub struct Pin {
     pub keyring: &'static [u8],
 }
 
-/// The release pin: None in a tree made before the signing ceremony.
-pub const RELEASE: Option<Pin> = None;
+/// The release pin of the signing ceremony, written on 2026-12-02 by
+/// scripts/pin-archive-key.sh. A tree made before it had None.
+pub const RELEASE: Option<Pin> = Some(Pin {
+    primary_fingerprint: "4ABAB3DA15976EB6054D030B2467A45BD3127429",
+    keyring: include_bytes!("../archive-key/x0ne-archive-keyring.gpg"),
+});
 
 #[cfg_attr(all(feature = "test-archive-key", debug_assertions), allow(dead_code))]
 const NO_KEY: &str = "this build pins no x0ne archive key: it was built before the signing \
@@ -223,11 +227,25 @@ mod tests {
     const GNUPG_TEST: &[u8] = include_bytes!("../tests/archive_key/test-archive-keyring.gpg");
     const GNUPG_TEST_FPR: &str = "2F957D30FAE5CD616C23FD44AAC12AC5E4D7FDCB";
 
+    /// The pin of 2026-12-02 passes the check it was pinned with
+    /// (`pinned_at`); a release relay without one still refuses with NO_KEY.
     #[test]
-    fn no_release_key_refuses_everything() {
-        assert!(
-            RELEASE.is_none(),
-            "a pin landed: replace this test by one on its fingerprint"
+    fn the_release_pin_is_the_ceremony_key() {
+        let Some(pin) = &RELEASE else {
+            panic!("RELEASE is None")
+        };
+        assert_eq!(
+            pin.primary_fingerprint,
+            "4ABAB3DA15976EB6054D030B2467A45BD3127429"
+        );
+        // Every signature packet of the keyring verified and none by
+        // another key, and a signature made at the end of 2026-12-02
+        // verifies: the key was valid through the day it was pinned.
+        let (cert, _) =
+            pinned_at(pin, 1796255999).expect("the keyring passes the check it was pinned with");
+        assert_eq!(
+            cert.primary_fingerprint(),
+            "4ABAB3DA15976EB6054D030B2467A45BD3127429"
         );
         let err = Anchor::none().verify(b"x", b"", 0).unwrap_err();
         assert!(err.contains("pins no x0ne archive key"), "{err}");

@@ -40,7 +40,7 @@ The cloud path:
 
 - [attested-channel.md](attested-channel.md): the attested channel between
   your machine and the TD, and every check the relay makes. Does not start
-  from this source tree yet: no archive key is pinned, no image published.
+  from this source tree yet: no transparency log is pinned, no image published.
 - [cloud.md](cloud.md): `x0ne-engine cloud`, one confidential GPU VM per
   session, and how to build it.
 - [model-key.md](model-key.md): the model key, released after the proof to

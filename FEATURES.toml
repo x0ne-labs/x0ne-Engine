@@ -21,7 +21,7 @@ title_en = "The VM is verified before each question"
 sentence_en = "A relay on your machine checks the VM's hardware proof before any question or key leaves your computer."
 figure = "relay verdict in 1.2 s, key released and model ready 2.4 s later (2026-10-14); 10 recorded runs"
 proof = "CHANGELOG 2026-10-12 (the attested channel); docs/hardware-runs.md, runs of 2026-10-14, 10-17, 10-18, 10-22, 10-25, 10-28, 10-30, 10-31, 11-01 and 11-04; README (VERIFIED on 10-18 qwen3:32b, 10-25 qwen3:0.6b, 10-28 ministral3:14b)"
-limit = "The relays of 2026-10-14 (the apt package) and 10-17 (built `--release`) predate the reference signature check and took their reference unsigned; from 10-18 on the relay pinned the TEST archive key (debug assertions and `test-archive-key`), and from 10-25 on the TEST log too (10-18 and 10-22 predate the log check). No release key pinned, no published image. Not confidential against the host, which still sees timing, sizes and the model name."
+limit = "The relays of 2026-10-14 (the apt package) and 10-17 (built `--release`) predate the reference signature check and took their reference unsigned; from 10-18 on the relay pinned the TEST archive key (debug assertions and `test-archive-key`), and from 10-25 on the TEST log too (10-18 and 10-22 predate the log check). No relay that pins the release archive key has run on real hardware, no published image. Not confidential against the host, which still sees timing, sizes and the model name."
 
 [[feature]]
 id = "sdk-caller-sealed-path"
@@ -96,7 +96,7 @@ title_en = "GPU inference inside the confidential VM"
 sentence_en = "x0ne Core serves the model on the GPU inside the confidential VM, through this Engine: a test run on an H100, not a release."
 figure = "qwen3:8b on an H100 in CC mode, through this Engine and the relay: 136.87 tok/s after 58 prompt tokens (TEST); x0ne Core alone, its own bench: 138.62 tok/s after 20"
 proof = "docs/hardware-runs.md 2026-11-04 (this Engine on x0ne Core, VERIFIED under transparent, a TEST measurement; earlier that day up refused the run's test relay, exit 95) and 2026-11-03 (x0ne Core alone, bench image, CC mode); bench/results/2026-11-04-h100-tdx-cc-core-e2e; bench/results/2026-11-03-h100-tdx-cc-core; the runs of 2026-10-17 to 2026-11-01 served on the engine before x0ne Core"
-limit = "One run through this Engine, a TEST measurement: TEST archive key and TEST log, up from an earlier build; a relay that pins the release archive key waits for the signing ceremony. qwen3:8b only on that path; under strict the SDK refused this host (76). Qwen3 dense in BF16 only; one GPU, no MIG, no multi-GPU run."
+limit = "One run through this Engine, a TEST measurement: TEST archive key and TEST log, up from an earlier build; no relay that pins the release archive key has run on real hardware. qwen3:8b only on that path; under strict the SDK refused this host (76). Qwen3 dense in BF16 only; one GPU, no MIG, no multi-GPU run."
 
 [[feature]]
 id = "tdx-quote-verification-live-pcs"
@@ -170,7 +170,7 @@ version = "0.2.0-beta.5"
 title_en = "The image reference is signed, checked before reading"
 sentence_en = "The relay checks the reference's detached signature by the pinned archive key before parsing it; otherwise it stops (99)."
 proof = "CHANGELOG 0.2.0-beta.5; docs/hardware-runs.md 2026-10-18 (reference signed by the TEST key, VERIFIED); measurements/0.2.0-beta.7.json, provenance test-archive-key"
-limit = "This source tree pins no release archive key: its release relay refuses every reference (99); only the TEST key is pinned, in debug builds with test-archive-key and in SDK builds with test-anchor."
+limit = "This source tree pins the x0ne archive key since 2026-12-02 (docs/cloud.md, The image reference). It pins no transparency log, so its release relay still refuses every reference (100). Debug builds with test-archive-key and SDK builds with test-anchor pin the TEST key."
 
 [[feature]]
 id = "ccel-closed-list-reference"
@@ -196,7 +196,7 @@ title_en = "Each version pins its own boot measurements"
 sentence_en = "Each version embeds and pins its measurements file; a release with nothing to pin refuses to serve (87)."
 figure = "beta.7: the measurements of 2026-10-18 equal what x0ne OS predicted"
 proof = "CHANGELOG 2026-10-13 (published measurements), 0.2.0-beta.3 (beta.2 run registers), beta.5, beta.7; docs/pinning.md; docs/hardware-runs.md 2026-10-14 (recorded in one pass, matched when pinned in the next)"
-limit = "Provenance test-archive-key, release false, until the signing ceremony; cloud mode pins the image reference instead."
+limit = "Provenance test-archive-key, release false: no measurements file has release provenance; cloud mode pins the image reference instead."
 
 [[feature]]
 id = "google-launch-endorsement-mrtd"
@@ -934,9 +934,9 @@ limit = "The browser SDK has chatStream, run in Node and not in a browser tab; t
 id = "signing-ceremony-release-key"
 level = "planned"
 order = 2
-title_en = "A release key, a signed distribution, a published image"
-sentence_en = "Planned: the archive key's signing ceremony, then signed binaries and a published VM image you can pin."
-proof = "README (What is left); CHANGELOG 0.2.0-beta.5 (RELEASE is None); docs/cloud.md, The image reference (the key, and scripts/pin-archive-key.sh, which pins it); x0ne-infer/tests/pin_archive_key.rs (the pin, on keys the test makes)"
+title_en = "Signed binaries and a published image"
+sentence_en = "Planned: signed binaries and a published VM image you can pin. The archive key is pinned since 2026-12-02."
+proof = "README (What is left); CHANGELOG (the archive key pinned on 2026-12-02); docs/cloud.md, The image reference (the key, and scripts/pin-archive-key.sh, which pinned it); x0ne-infer/tests/pin_archive_key.rs (the pin, on keys the test makes)"
 limit = "Until then every reference, image and measurements file is TEST."
 
 [[feature]]

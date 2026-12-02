@@ -13,8 +13,8 @@ or to verify (exit 87). The file of 0.2.0-beta.7 names the RTMR1 and RTMR2
 that x0ne-cvm 0.2.4 (disk tar `03d53a41…`) quoted on GCE on 2026-10-25. That
 run's reference was signed by the TEST archive key, so the file's
 `provenance` says `"release": false` and a release build refuses it (exit
-87); it stays TEST provenance until the signing ceremony, before which no
-release archive key is pinned. The file of 0.2.0-beta.6 names no register.
+87); it stays TEST provenance: no measurements file has release
+provenance. The file of 0.2.0-beta.6 names no register.
 The file of 0.2.0-beta.5 names the RTMR1
 and RTMR2 that x0ne-cvm 0.2 (disk tar `48180d78…`) quoted on GCE on
 2026-10-17, and is not signed (the beta.2 file holds the registers of the test image of the

@@ -2,8 +2,8 @@
 
 > **Status: does not start from this source tree.** The relay built here,
 > without debug assertions and without `test-archive-key`,
-> pins no archive key, so it refuses every image reference and exits 99
-> (measured on 2026-10-24); with the key it would refuse them with 100, as
+> pins the x0ne archive key, primary `4ABAB3DA15976EB6054D030B2467A45BD3127429`, since 2026-12-02;
+> it refuses every image reference with 100, as
 > it pins no transparency log. No `x0ne-cvm` image is published, and
 > [`x0ne-engine cloud`](cloud.md#building) needs one built with
 > [x0ne OS](https://x0ne.co/x0ne-os/). The runs on real hardware used a
@@ -57,14 +57,15 @@ from pre-release 0.2.0-beta.5 sources, which carry the TD side of 0.2.0-beta.3 (
 handshakes, attestation before the model pull); no test on that VM aimed at
 those two; and 0.2.0-beta.7 on 2026-10-18, whose relay checked the
 reference's signature under the TEST archive key. No relay that pins the
-release archive key has run, on real hardware or anywhere.
+release archive key has run on real hardware.
 
 When it starts, before it writes a config or contacts anything, the relay
 loads the image reference (`reference.rs`) and checks its signature by
 the pinned x0ne archive key before it parses the file (`bin/proxy.rs`,
-`reference::load`; 99, and a release relay of this tree that checks the
-reference's signature, built before the signing ceremony without debug
-assertions and without `test-archive-key`, pins no key and refuses every
+`reference::load`; 99; this tree pins the key with primary
+`4ABAB3DA15976EB6054D030B2467A45BD3127429` since 2026-12-02, and a release relay of this tree
+that checks the reference's signature, built before then without debug
+assertions and without `test-archive-key`, pins none and refuses every
 reference, see
 [docs/cloud.md](cloud.md#the-image-reference)).
 

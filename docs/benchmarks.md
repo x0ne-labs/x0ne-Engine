@@ -261,8 +261,8 @@ each answer, `usage`, `finish_reason` and the receipt fields named in
 
 - **Speed with confidential computing off.** This page publishes runs in CC
   mode only, and gives no cost of confidential computing.
-- **A release build of this Engine on x0ne Core on the H100.** A relay that
-  pins the release archive key waits for the signing ceremony
+- **A release build of this Engine on x0ne Core on the H100.** No relay
+  that pins the release archive key has run on real hardware
   ([hardware-runs.md](hardware-runs.md));
   the run of 2026-11-04 pinned the TEST keys.
 - **Other engines** on the same machines.

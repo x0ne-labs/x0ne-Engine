@@ -30,9 +30,9 @@ them, with this path's own gaps.
 
 > **Status: a session does not start from this source tree.** Its relay,
 > built without debug assertions and without `test-archive-key`,
-> pins no archive key, so it refuses every image reference and exits 99
-> (measured on 2026-10-24), and it pins no transparency log, which a relay
-> with the key refuses with 100. `up` asks the relay first and stops there,
+> pins the x0ne archive key, primary `4ABAB3DA15976EB6054D030B2467A45BD3127429`, since 2026-12-02,
+> but it pins no transparency log, so it refuses every image reference
+> with 100. `up` asks the relay first and stops there,
 > before the token. No `x0ne-cvm` image is published to import:
 > [x0ne OS](https://x0ne.co/x0ne-os/) builds one. What follows describes
 > the code and its tests.
@@ -776,8 +776,10 @@ release relay of this tree that checks the reference's signature, built
 before that without debug assertions and without `test-archive-key`, pins
 no key: it refuses every reference with 99, before it looks for one, and
 says it was "built before the
-signing ceremony". **This source tree pins no archive key**: `RELEASE` is
-`None`. A key revoked after a release keeps verifying in that release until
+signing ceremony". **This source tree pins the archive key** with primary
+`4ABAB3DA15976EB6054D030B2467A45BD3127429`, since 2026-12-02
+(keyring `x0ne-infer/archive-key/x0ne-archive-keyring.gpg`). A key revoked
+after a release keeps verifying in that release until
 the next one replaces the pin. After the ceremony, in a tree made for it
 ("The tree of a pin", below), `scripts/pin-archive-key.sh
 <public/x0ne-archive-keyring.gpg> <primary fingerprint>` writes the pin: the
@@ -1227,11 +1229,9 @@ own:
 - availability: Google can stop the VM (spot); it sees times, sizes, IP
   addresses and the bill;
 - the image reference: the relay takes one only with a signature by the x0ne
-  archive key pinned in its build, and a release relay that checks the
-  reference's signature, built before the signing ceremony without debug
-  assertions and without `test-archive-key`, pins none and refuses them all;
-  whoever holds the signing subkey can sign any image, and a revocation
-  reaches you only with a new release;
+  archive key pinned in its build, primary
+  `4ABAB3DA15976EB6054D030B2467A45BD3127429`; whoever holds the signing subkey
+  can sign any image, and a revocation reaches you only with a new release;
 - the behaviour of the model itself.
 
 ## What "not end-to-end confidential" covers
@@ -1251,7 +1251,7 @@ and the application speaks plain HTTP to the relay.
 | the relay, `x0ne-engine-proxy` | the question, the answer, the client key | root and the kernel of your machine (the relay is not dumpable, which keeps `ptrace` and `/proc/<pid>/mem` from other processes of your user) | THREAT_MODEL, same row |
 | the network from your machine to the TD | not the text: TLS 1.3, mutual, each connection's exporter quoted by the TD (binding v3). In clear: the TD's address, when connections open, each request's size, each whole answer's size, a stream's start and end, so its duration, and its frame size class, which follows the model name | anyone on the path, the cloud provider | THREAT_MODEL, rows "Holder of the TD's TLS private key" and "Host reading a stream's record sizes and timing"; [api.md](api.md), "What the API honours, and what it refuses" |
 | the cloud project | the session's configuration, the model's name included (instance metadata `x0ne-config`), the NRAS key given by `--nras-key-file` (instance metadata `x0ne-nras-key`), the model download the TD makes from Hugging Face, the bill | the cloud provider, anyone with access to the project | [What `up` does](#what-up-does), steps 6 and 7 |
-| inside the TD: its memory, then the H100's | the question, the answer, the session key, the model | the code of the image the signed reference names (signed by the x0ne archive key; no release key is pinned yet); the host through side channels (TDXRay reads the tokenizer's accesses); the operator with physical access to the host (TEE.fail, DDRop forge the proof itself) | THREAT_MODEL, "Explicitly OUT" and "Known attacks as of 2026-10-22" |
+| inside the TD: its memory, then the H100's | the question, the answer, the session key, the model | the code of the image the signed reference names (signed by the x0ne archive key, pinned since 2026-12-02); the host through side channels (TDXRay reads the tokenizer's accesses); the operator with physical access to the host (TEE.fail, DDRop forge the proof itself) | THREAT_MODEL, "Explicitly OUT" and "Known attacks as of 2026-10-22" |
 
 ### The sealed path through the relay (prototype)
 
@@ -1276,7 +1276,7 @@ It is a prototype: tested on synthetic evidence, through the real relay
 H100 on 2026-10-28, 2026-10-30, 2026-10-31, 2026-11-01 (with the answer
 also streamed sealed through the relay) and 2026-11-04 (on x0ne Core), under the TEST archive key and log
 ([hardware-runs.md](hardware-runs.md)); until the
-archive key and the log are pinned (the status at the top of this page), a
+log is pinned as the archive key is (the status at the top of this page), a
 release build without `test-anchor` admits no image reference, here as in the relay;
 `x0ne-engine cloud chat` and the plain `/v1` routes do not use it.
 The claim above stands until [what is left](sdk-e2e.md#what-is-left-in-order)

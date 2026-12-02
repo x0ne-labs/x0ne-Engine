@@ -5,6 +5,12 @@ the first non-beta tag will freeze the receipt protocol below.
 
 ## Unreleased
 
+- The x0ne archive key is pinned since 2026-12-02, primary
+  `4ABAB3DA15976EB6054D030B2467A45BD3127429` (`scripts/pin-archive-key.sh`,
+  keyring `x0ne-infer/archive-key/x0ne-archive-keyring.gpg`). A release
+  relay of this tree that checks the reference's signature, built before
+  that without debug assertions and without `test-archive-key`, pins none
+  and refuses every reference with 99.
 ### Security
 
 - A witness named as the log is refused (2026-11-26): a cosignature/v1 key
