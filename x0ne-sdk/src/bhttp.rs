@@ -25,6 +25,10 @@ pub enum BhttpError {
     Status(u64),
     #[error("trailer fields are not accepted")]
     Trailers,
+    /// The offset counts from the message's first byte when a whole
+    /// message is decoded, and from the first byte not yet read when
+    /// [`ResponseReader`] reads one in pieces: it keeps no count of what it
+    /// has consumed.
     #[error("padding holds a non-zero byte at offset {0}")]
     Padding(usize),
     #[error("more than {0} header fields")]
@@ -77,6 +81,9 @@ impl<'a> Reader<'a> {
         self.at == self.b.len()
     }
 
+    /// A QUIC variable-length integer, as RFC 9292 uses. One need not be
+    /// minimal (RFC 9000 §16): a zero written in two bytes conforms, and is
+    /// read as zero, a trailer section's length included.
     fn varint(&mut self, what: &'static str) -> Result<u64, BhttpError> {
         let first = *self.b.get(self.at).ok_or(BhttpError::Truncated(what))?;
         let len = 1usize << (first >> 6);
@@ -139,11 +146,36 @@ impl<'a> Reader<'a> {
 
     /// Trailers (none accepted), then padding: zeros to the end.
     fn finish(&mut self) -> Result<(), BhttpError> {
+        // A `Trailers` or `Truncated` refusal is given here, before the scan:
+        // the equal time below holds among padding refusals and acceptances
+        // only.
         if !self.at_end() && self.varint("trailer section")? != 0 {
             return Err(BhttpError::Trailers);
         }
-        if let Some(i) = self.b[self.at..].iter().position(|b| *b != 0) {
-            return Err(BhttpError::Padding(self.at + i));
+        // SECURITY: the padding is as long as the message is short of its
+        // bucket. Every byte of the message is read, those before the
+        // padding masked out, with no branch on a byte: the time follows the
+        // bucket, not where the padding starts. The same pass keeps where
+        // the first byte that is not zero sits, by masks too, so a refusal
+        // takes the time of an acceptance wherever that byte is.
+        let from = self.at;
+        let mut set = 0u8;
+        let mut first = 0usize;
+        let mut found = 0usize;
+        for (i, b) in self.b.iter().enumerate() {
+            let padding = *b & u8::from(i >= from).wrapping_neg();
+            set |= padding;
+            // All ones when this byte is not zero, by its sign once negated
+            // in a wider type; `take`, when it is the first such byte.
+            let not_zero =
+                (usize::from(padding).wrapping_neg() >> (usize::BITS - 1)).wrapping_neg();
+            let take = not_zero & !found;
+            first |= i & take;
+            found |= not_zero;
+        }
+        if std::hint::black_box(set) != 0 {
+            // Not zeros: a message no honest sender pads.
+            return Err(BhttpError::Padding(first));
         }
         Ok(())
     }
@@ -187,6 +219,15 @@ impl Request {
     }
 
     pub fn decode(bytes: &[u8]) -> Result<Self, BhttpError> {
+        let (mut head, at) = Self::decode_head(bytes)?;
+        head.content = Self::decode_content(bytes, at)?;
+        Ok(head)
+    }
+
+    /// The control data and the header section, the content left empty, and
+    /// where the content starts: nothing here reads the content, its length
+    /// or the padding.
+    pub(crate) fn decode_head(bytes: &[u8]) -> Result<(Self, usize), BhttpError> {
         let mut r = Reader { b: bytes, at: 0 };
         let framing = r.varint("framing indicator")?;
         if framing != 0 {
@@ -197,16 +238,24 @@ impl Request {
         let authority = r.text("authority")?;
         let path = r.text("path")?;
         let headers = r.fields("header section")?;
-        let content = r.content()?;
-        r.finish()?;
-        Ok(Self {
+        let head = Self {
             method,
             scheme,
             authority,
             path,
             headers,
-            content,
-        })
+            content: Vec::new(),
+        };
+        Ok((head, r.at))
+    }
+
+    /// The content that starts at `at` ([`Self::decode_head`]'s), no
+    /// trailers, zeros to the end.
+    pub(crate) fn decode_content(bytes: &[u8], at: usize) -> Result<Vec<u8>, BhttpError> {
+        let mut r = Reader { b: bytes, at };
+        let content = r.content()?;
+        r.finish()?;
+        Ok(content)
     }
 
     /// The first value of a header field, by case-insensitive name.

@@ -31,7 +31,8 @@ use crate::attest_v2::Document;
 use crate::openai::error::ApiError;
 use crate::receipt::{self, CommitmentKind, CommitmentOpening, InferenceReceipt};
 use crate::remote_verify::{
-    ChatStream, FrameSource, Report, SealedStream, TdAnswer, TdClient, TdError, CHAT_TIMEOUT,
+    ChatStream, FrameSource, HandOver, Report, SealedStream, TdAnswer, TdClient, TdError,
+    CHAT_TIMEOUT,
 };
 use crate::sse::{Chunks, Data, SseReader};
 use axum::body::Body;
@@ -75,6 +76,38 @@ pub const FROZEN: Duration = Duration::from_secs(1);
 pub const ERROR_END: Duration = Duration::from_secs(1);
 /// Items queued for the local client before the relay waits on it.
 const CLIENT_QUEUE: usize = 4;
+/// A request the TD answered busy (503, `code: "busy"`) is sent again this
+/// long after, in its turn (`in_turn`); one whose body is larger than
+/// [`TD_BUSY_LARGE_BODY`] waits longer after each busy answer (`BusyPace`).
+pub const TD_BUSY_RETRY_EVERY: Duration = Duration::from_millis(100);
+/// A request whose body is larger than this, answered busy, is sent again
+/// after waits that double from [`TD_BUSY_RETRY_EVERY`] up to
+/// [`TD_BUSY_RETRY_AT_MOST`] (`BusyPace`): each send takes the whole body
+/// over the user's uplink again.
+pub const TD_BUSY_LARGE_BODY: usize = 64 * 1024;
+/// The longest wait between two sends of a large request the TD answers busy.
+pub const TD_BUSY_RETRY_AT_MOST: Duration = Duration::from_secs(1);
+/// The wait after the TD's quote limits refused a new connection while a
+/// request waited for a busy TD, when the refusal names no `Retry-After`.
+pub const TD_QUOTE_WAIT: Duration = Duration::from_secs(1);
+/// How long a request waits at the relay, from its arrival, for its turn
+/// and through a busy TD's answers, before its caller gets the busy 503
+/// ([`LocalState::busy_wait_at_most`]). A sealed request waits
+/// [`SEALED_BUSY_WAIT_AT_MOST`].
+pub const TD_BUSY_WAIT_AT_MOST: Duration = Duration::from_secs(120);
+/// The same wait for a sealed request (`/v2/e2e/chat`): half the TD's replay
+/// window ([`x0ne_sdk::e2e::DEFAULT_WINDOW_SECS`]), counted from the
+/// request's arrival at the relay, which is after the caller sealed it. The
+/// TD refuses a request sealed more than the window before its clock, with
+/// the opaque 400 of a request that does not open; the other half of the
+/// window is left for the caller's clock behind the TD's and the way to it
+/// ([`LocalState::sealed_busy_wait_at_most`]).
+pub const SEALED_BUSY_WAIT_AT_MOST: Duration =
+    Duration::from_secs(x0ne_sdk::e2e::DEFAULT_WINDOW_SECS / 2);
+const _: () = assert!(
+    x0ne_sdk::e2e::DEFAULT_WINDOW_SECS >= SEALED_BUSY_WAIT_AT_MOST.as_secs() + 30,
+    "a sealed request's wait leaves at least 30 s of the TD's replay window"
+);
 
 /// The verified session the endpoint fronts.
 pub struct Session {
@@ -253,6 +286,18 @@ pub struct LocalState {
     /// `--owner-key-from-client`: the owner's key on its way to the TD, and
     /// whether the TD took it ([`Self::owner_release`]).
     owner_release: watch::Sender<OwnerRelease>,
+    /// The TD's turn: a fair semaphore of one, so the chat requests go to
+    /// the TD one at a time, in the order they asked for it, which is once
+    /// their body is in, not at their head, each holding it from before it
+    /// is sent until its local body ends ([`in_turn`]).
+    td_turn: Arc<tokio::sync::Semaphore>,
+    /// How long a request waits at the relay, from its arrival, for its
+    /// turn and through a busy TD's answers, before its caller gets the
+    /// busy 503: [`TD_BUSY_WAIT_AT_MOST`], shorter in tests.
+    pub busy_wait_at_most: Duration,
+    /// The same for a sealed request: [`SEALED_BUSY_WAIT_AT_MOST`], shorter
+    /// in tests.
+    pub sealed_busy_wait_at_most: Duration,
 }
 
 /// The posts of the model owner's key this endpoint carried
@@ -283,10 +328,14 @@ impl Drop for ReleaseInFlight<'_> {
 }
 
 impl LocalState {
+    /// `busy_wait_at_most`: [`Self::busy_wait_at_most`];
+    /// `sealed_busy_wait_at_most`: [`Self::sealed_busy_wait_at_most`].
     pub fn new(
         session: Session,
         bearer: &[u8; 32],
         clock: Arc<dyn Fn() -> u64 + Send + Sync>,
+        busy_wait_at_most: Duration,
+        sealed_busy_wait_at_most: Duration,
     ) -> (Arc<Self>, watch::Receiver<Option<(i32, String)>>) {
         let (fatal, rx) = watch::channel(None);
         (
@@ -301,6 +350,9 @@ impl LocalState {
                 last_receipt_tcb: std::sync::Mutex::new(None),
                 sealed: SealedCounts::default(),
                 owner_release: watch::channel(OwnerRelease::default()).0,
+                td_turn: Arc::new(tokio::sync::Semaphore::new(1)),
+                busy_wait_at_most,
+                sealed_busy_wait_at_most,
             }),
             rx,
         )
@@ -753,8 +805,12 @@ async fn owner_model_key(
 /// (`message/ohttp-chunked-req`, at most the SDK's largest of that kind)
 /// gets the TD's chunked answer frame by frame ([`relay_sealed_stream`]).
 /// Over its largest: 413, [`SEALED_REQUEST_TOO_LARGE`], before the TD.
+/// Either is sent in its turn, and again, the same bytes, while the TD
+/// answers it busy before opening it ([`in_turn`]).
 async fn e2e_chat(
     State(st): State<Arc<LocalState>>,
+    caller: Option<axum::Extension<crate::server::Caller>>,
+    arrived: Option<axum::Extension<Arrived>>,
     headers: HeaderMap,
     body: Result<Bytes, axum::extract::rejection::BytesRejection>,
 ) -> Response {
@@ -817,24 +873,26 @@ async fn e2e_chat(
             }
         },
     };
+    let caller = caller.map(|axum::Extension(caller)| caller);
+    let give_up = Arrived::at(arrived) + st.sealed_busy_wait_at_most;
     if chunked {
-        return e2e_chat_streamed(st, body).await;
+        return e2e_chat_streamed(st, body, caller.as_ref(), give_up).await;
     }
-    let answered = match &reference {
-        None => st
-            .session
-            .client
-            .e2e_chat(body.to_vec())
-            .await
-            .map(|(status, retry_after, bytes)| (status, retry_after, bytes, None)),
-        Some(reference) => {
-            st.session
-                .client
-                .e2e_chat_referenced(body.to_vec(), reference)
-                .await
-        }
+    let (client, reference) = (&st.session.client, reference.as_deref());
+    let (turn, answered) = match in_turn(
+        &st,
+        caller.as_ref(),
+        give_up,
+        body.len(),
+        |by| e2e_whole(client, &body, reference, by),
+        |answered| td_again(answered, |(status, _, bytes, _)| busy_bytes(*status, bytes)),
+    )
+    .await
+    {
+        Ok(in_turn) => in_turn,
+        Err(refused) => return refused,
     };
-    match answered {
+    let answer = match answered {
         Ok((status, retry_after, bytes, record)) => {
             let media = if status.is_success() {
                 x0ne_sdk::ohttp::MEDIA_TYPE_RESPONSE
@@ -856,20 +914,83 @@ async fn e2e_chat(
             r
         }
         Err(e) => unreachable_td(&st, e),
+    };
+    turn.holds(answer)
+}
+
+/// A whole sealed request sent to the TD, with the carrier's `reference`
+/// when it gave one: the TD's status, `Retry-After`, bytes and usage record.
+async fn e2e_whole(
+    client: &TdClient,
+    sealed: &Bytes,
+    reference: Option<&str>,
+    by: HandOver<'_>,
+) -> Result<
+    (
+        StatusCode,
+        Option<u32>,
+        Bytes,
+        Option<axum::http::HeaderValue>,
+    ),
+    TdError,
+> {
+    match reference {
+        None => client
+            .e2e_chat(sealed.to_vec(), Some(by))
+            .await
+            .map(|(status, retry_after, bytes)| (status, retry_after, bytes, None)),
+        Some(reference) => {
+            client
+                .e2e_chat_referenced(sealed.to_vec(), reference, Some(by))
+                .await
+        }
     }
 }
 
-/// A chunked sealed request to the TD: the 200 once the TD's is in, with
-/// its content type, then its frames as they come, by
-/// [`relay_sealed_stream`]. The TD's refusal is carried whole, as it came.
-async fn e2e_chat_streamed(st: Arc<LocalState>, sealed: Bytes) -> Response {
-    let started = Instant::now();
-    let source = match st
-        .session
-        .client
-        .e2e_chat_stream(sealed.to_vec(), started + CHAT_TIMEOUT)
-        .await
+/// A chunked sealed request to the TD, in its turn ([`in_turn`]): the 200
+/// once the TD's is in, with its content type, then its frames as they
+/// come, by [`relay_sealed_stream`]. The TD's refusal is carried whole, as
+/// it came.
+async fn e2e_chat_streamed(
+    st: Arc<LocalState>,
+    sealed: Bytes,
+    caller: Option<&crate::server::Caller>,
+    give_up: Instant,
+) -> Response {
+    let (client, sent) = (&st.session.client, &sealed);
+    let (turn, (started, answered)) = match in_turn(
+        &st,
+        caller,
+        give_up,
+        sealed.len(),
+        move |by| async move {
+            let started = Instant::now();
+            let answered = client
+                .e2e_chat_stream(sent.to_vec(), started + CHAT_TIMEOUT, Some(by))
+                .await;
+            (started, answered)
+        },
+        |(_, answered)| {
+            td_again(answered, |s| {
+                matches!(s, SealedStream::Refused { status, body, .. } if busy_bytes(*status, body))
+            })
+        },
+    )
+    .await
     {
+        Ok(in_turn) => in_turn,
+        Err(refused) => return refused,
+    };
+    turn.holds(sealed_stream_reply(st, answered, started))
+}
+
+/// The local answer to a chunked sealed request once the TD answered it.
+fn sealed_stream_reply(
+    st: Arc<LocalState>,
+    answered: Result<SealedStream, TdError>,
+    started: Instant,
+) -> Response {
+    let source = match answered {
         Ok(SealedStream::Open {
             chunked: true,
             body,
@@ -926,6 +1047,7 @@ async fn e2e_chat_streamed(st: Arc<LocalState>, sealed: Bytes) -> Response {
         ],
         Body::new(RelayBody {
             rx,
+            first: None,
             flow: Flow::Open,
         }),
     )
@@ -1187,9 +1309,17 @@ fn unreachable_td(st: &LocalState, e: TdError) -> Response {
             format!("{r}; the session is being stopped"),
         );
     }
+    // Not handed to a connection: the wait ran out first ([`in_turn`] says so itself).
+    if e == TdError::Late {
+        return busy_in_line();
+    }
+    // Not handed to a connection either: nobody reads this ([`in_turn`] says so itself).
+    if e == TdError::Left {
+        return caller_left();
+    }
     // Eight local requests at once against a TD at --max-queue 2 lost the
     // session on a 429 of its quote limits (2026-10-22): busy, not lost.
-    if let TdError::Busy(why) = &e {
+    if let TdError::Busy { why, .. } = &e {
         let mut r = error(
             StatusCode::SERVICE_UNAVAILABLE,
             format!("the attested VM is busy, retry: {why}"),
@@ -1253,8 +1383,312 @@ async fn no_blind_retry(mut resp: Response) -> Response {
     resp
 }
 
+// ── The TD's turn ────────────────────────────────────────────────────────────
+
+/// A 503 with `code: "busy"` (`server::BUSY_CODE`): the TD's model or its
+/// stream places taken, said before it read the request. The only answer
+/// [`in_turn`] sends the same request again for.
+fn busy(status: StatusCode, body: &Value) -> bool {
+    status == StatusCode::SERVICE_UNAVAILABLE && body["error"]["code"] == crate::server::BUSY_CODE
+}
+
+/// The bytes of `body` as [`TdClient::chat`] and [`TdClient::chat_stream`]
+/// send it.
+fn json_len(body: &Value) -> usize {
+    serde_json::to_vec(body).map_or(usize::MAX, |bytes| bytes.len())
+}
+
+/// [`busy`] on a body as it came: a sealed request's refusal.
+fn busy_bytes(status: StatusCode, bytes: &[u8]) -> bool {
+    status == StatusCode::SERVICE_UNAVAILABLE
+        && serde_json::from_slice::<Value>(bytes).is_ok_and(|body| busy(status, &body))
+}
+
+/// What [`in_turn`] does after one answer of the TD.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Again {
+    /// Nothing more: this is the request's answer.
+    No,
+    /// The TD's busy 503 ([`busy`]): the request is sent again at its pace
+    /// ([`BusyPace`]).
+    Busy,
+    /// A new connection the TD's quote limits refused ([`TdError::Busy`]),
+    /// with the refusal's `Retry-After` in seconds.
+    QuoteRefused(Option<u32>),
+    /// The wait ran out before the request was handed to a connection
+    /// ([`TdError::Late`]).
+    Late,
+    /// The caller left before the request was handed to a connection
+    /// ([`TdError::Left`]).
+    Left,
+}
+
+/// [`Again`] after a send that `answered`, `is_busy` telling the TD's busy
+/// 503 among its answers.
+fn td_again<A>(answered: &Result<A, TdError>, is_busy: impl Fn(&A) -> bool) -> Again {
+    match answered {
+        Ok(a) if is_busy(a) => Again::Busy,
+        Err(TdError::Busy { retry_after, .. }) => Again::QuoteRefused(*retry_after),
+        Err(TdError::Late) => Again::Late,
+        Err(TdError::Left) => Again::Left,
+        _ => Again::No,
+    }
+}
+
+/// The waits between the sends of one request the TD answers busy
+/// ([`in_turn`]): [`TD_BUSY_RETRY_EVERY`] each for a body of at most
+/// [`TD_BUSY_LARGE_BODY`] bytes; for a larger one, the same after the first
+/// busy answer, then twice the wait before after each further one, up to
+/// [`TD_BUSY_RETRY_AT_MOST`].
+#[derive(Debug)]
+struct BusyPace {
+    large: bool,
+    next: Duration,
+}
+
+impl BusyPace {
+    /// For a request whose body is `body_len` bytes.
+    fn of(body_len: usize) -> Self {
+        Self {
+            large: body_len > TD_BUSY_LARGE_BODY,
+            next: TD_BUSY_RETRY_EVERY,
+        }
+    }
+
+    /// The wait after one more busy answer.
+    fn after_busy(&mut self) -> Duration {
+        let wait = self.next;
+        if self.large {
+            self.next = (wait * 2).min(TD_BUSY_RETRY_AT_MOST);
+        }
+        wait
+    }
+}
+
+/// When a request's head reached the relay, before its body: its wait for
+/// the TD counts from here ([`in_turn`]), so a body that comes slowly takes
+/// from that wait. Put in by [`arrived`] on every local route.
+#[derive(Clone, Copy, Debug)]
+struct Arrived(Instant);
+
+impl Arrived {
+    /// The instant in `arrived`, or now for a request that came another way.
+    fn at(arrived: Option<axum::Extension<Self>>) -> Instant {
+        arrived.map_or_else(Instant::now, |axum::Extension(Self(at))| at)
+    }
+}
+
+/// [`Arrived`] in the request's extensions, before any of its body is read.
+async fn arrived(mut req: axum::extract::Request, next: axum::middleware::Next) -> Response {
+    req.extensions_mut().insert(Arrived(Instant::now()));
+    next.run(req).await
+}
+
+/// The TD's turn ([`LocalState::td_turn`]), held by one request until
+/// dropped.
+struct Turn {
+    _permit: tokio::sync::OwnedSemaphorePermit,
+}
+
+impl Turn {
+    /// `answer`, its body holding the turn until it ends or is dropped: the
+    /// next request goes once the local caller has this one's last byte, or
+    /// has left.
+    fn holds(self, answer: Response) -> Response {
+        answer.map(|body| Body::new(InTurn { body, _turn: self }))
+    }
+}
+
+/// A local body that holds the TD's turn ([`Turn::holds`]).
+struct InTurn {
+    body: Body,
+    _turn: Turn,
+}
+
+impl hyper::body::Body for InTurn {
+    type Data = Bytes;
+    type Error = axum::Error;
+
+    fn poll_frame(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Bytes>, axum::Error>>> {
+        Pin::new(&mut self.get_mut().body).poll_frame(cx)
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.body.is_end_stream()
+    }
+
+    fn size_hint(&self) -> hyper::body::SizeHint {
+        self.body.size_hint()
+    }
+}
+
+/// The TD's busy 503, said by the relay to a request still waiting for its
+/// turn when its wait ran out: the cloud TD's `Retry-After`, `code: "busy"`.
+fn busy_in_line() -> Response {
+    let retry_after = crate::server::Admission::cloud().retry_after_seconds;
+    ApiError::new(StatusCode::SERVICE_UNAVAILABLE, crate::server::BUSY_MESSAGE)
+        .code(crate::server::BUSY_CODE)
+        .retry_after(u64::from(retry_after))
+        .into_response()
+}
+
+/// The relay's answer to a request whose caller left before it was handed
+/// to a connection to the TD: read by nobody.
+fn caller_left() -> Response {
+    error(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "the caller left: nothing more is sent",
+    )
+}
+
+/// One request to the TD, in its turn. Waits for [`LocalState::td_turn`],
+/// in the order of the calls, so of the requests whose body is in (a body
+/// that comes slowly lets a later request go first, though `give_up`
+/// counts from its head); then `send`s, and while the TD's answer
+/// is busy (`again` says [`Again::Busy`]) sends again, the same request, at
+/// the pace of its `body_len` ([`BusyPace`]: every [`TD_BUSY_RETRY_EVERY`]
+/// up to [`TD_BUSY_LARGE_BODY`] bytes, slower above). Once the TD answered
+/// busy, a new connection its quote limits refuse ([`Again::QuoteRefused`])
+/// is not an answer: the request is sent again after the refusal's
+/// `Retry-After`, or [`TD_QUOTE_WAIT`] when it names none, and never less
+/// than [`TD_BUSY_RETRY_EVERY`]. Before any busy answer that refusal is the
+/// answer, as any other.
+///
+/// `give_up`: when the request arrived ([`Arrived`]) plus its wait
+/// ([`LocalState::busy_wait_at_most`], or
+/// [`LocalState::sealed_busy_wait_at_most`] for a sealed request), its body
+/// included, and covering all these waits. A request still in line then,
+/// or whose turn comes then, gets the busy 503 here ([`busy_in_line`]); one
+/// in its turn gets the TD's last answer, busy or not, or its last busy
+/// answer when the wait ran out after a quote refusal, with the turn, which
+/// the handler keeps until its local body ends ([`Turn::holds`]). No send
+/// starts once it has passed: the last wait between two sends ends there,
+/// and `send` gets it, past which the request is not handed to a
+/// connection ([`TdClient::chat`]: one not ready by then, or ready only
+/// after it, is [`Again::Late`], and the request is answered as if the wait
+/// had run out before that send, the relay's busy 503 when the TD had not
+/// answered busy yet).
+///
+/// The wait ends, and nothing more is sent, once the local caller has hung
+/// up (`caller`: the request's task outlives it, [`crate::server::Caller`])
+/// or the session no longer serves ([`not_serving`]), both looked at every
+/// [`TD_BUSY_RETRY_EVERY`]; its place in line or its turn goes to the next.
+/// A send looks too, as often, while it waits for a connection to the TD,
+/// a new one's handshake and session quote included, and last, with the
+/// clock, right before it hands the request over (`send` gets the caller
+/// with `give_up`, [`HandOver`]): a caller gone by then is
+/// [`Again::Left`], nothing of that send handed over, and the turn goes to
+/// the next. A request handed over is not cut by its caller leaving; only the
+/// call timeout ([`CHAT_TIMEOUT`]) ends it.
+async fn in_turn<'c, T, Fut>(
+    st: &LocalState,
+    caller: Option<&'c crate::server::Caller>,
+    give_up: Instant,
+    body_len: usize,
+    mut send: impl FnMut(HandOver<'c>) -> Fut,
+    again: impl Fn(&T) -> Again,
+) -> Result<(Turn, T), Response>
+where
+    Fut: Future<Output = T>,
+{
+    let still_asked = || match not_serving(st) {
+        Some(refused) => Err(refused),
+        // Nobody reads this answer: the caller has left.
+        None if caller.is_some_and(crate::server::Caller::gone) => Err(caller_left()),
+        None => Ok(()),
+    };
+    let mut stop = st.stopping.subscribe();
+    // Its place in line is kept while this future lives.
+    let mut line = std::pin::pin!(st.td_turn.clone().acquire_owned());
+    let permit = loop {
+        still_asked()?;
+        // The caller who leaves is not woken for: looked at every so often.
+        let look = give_up.min(Instant::now() + TD_BUSY_RETRY_EVERY);
+        tokio::select! {
+            biased;
+            permit = &mut line => break permit,
+            () = stopped(&mut stop) => {}
+            () = tokio::time::sleep_until(look) => {
+                if Instant::now() >= give_up {
+                    return Err(busy_in_line());
+                }
+            }
+        }
+    };
+    let turn = Turn {
+        _permit: permit.map_err(|_| {
+            error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "the session is stopping: no new requests",
+            )
+        })?,
+    };
+    // A turn that comes once the wait has run out sends nothing.
+    if Instant::now() >= give_up {
+        return Err(busy_in_line());
+    }
+    still_asked()?;
+    let by = HandOver::before(give_up).asked_by(caller);
+    let first = send(by).await;
+    match again(&first) {
+        Again::Busy => {}
+        // Not handed over, and nobody to answer: the turn goes to the next.
+        Again::Left => return Err(caller_left()),
+        // Not handed over: as for a request whose turn came once its wait ran out.
+        Again::Late => return Err(busy_in_line()),
+        Again::No | Again::QuoteRefused(_) => return Ok((turn, first)),
+    }
+    // The TD's last busy answer: the caller's when the wait runs out.
+    let mut busy = first;
+    let mut pace = BusyPace::of(body_len);
+    let mut wait = pace.after_busy();
+    loop {
+        let until = give_up.min(Instant::now() + wait);
+        loop {
+            let look = until.min(Instant::now() + TD_BUSY_RETRY_EVERY);
+            tokio::select! {
+                biased;
+                () = stopped(&mut stop) => {}
+                () = tokio::time::sleep_until(look) => {}
+            }
+            if Instant::now() >= until {
+                break;
+            }
+            still_asked()?;
+        }
+        // Never sent again once the wait has run out.
+        if Instant::now() >= give_up {
+            return Ok((turn, busy));
+        }
+        still_asked()?;
+        let answer = send(by).await;
+        wait = match again(&answer) {
+            Again::No => return Ok((turn, answer)),
+            // Not handed over, and nobody to answer: the turn goes to the next.
+            Again::Left => return Err(caller_left()),
+            // Not handed over: the TD's last busy answer, as at the end of the wait.
+            Again::Late => return Ok((turn, busy)),
+            Again::Busy => {
+                busy = answer;
+                pace.after_busy()
+            }
+            Again::QuoteRefused(secs) => secs
+                .map_or(TD_QUOTE_WAIT, |s| Duration::from_secs(u64::from(s)))
+                .max(TD_BUSY_RETRY_EVERY),
+        };
+    }
+}
+
+/// `POST /v1/chat/completions`: checked here, then sent to the TD in its
+/// turn ([`in_turn`]); a whole answer is returned once its receipt
+/// verifies, a stream as [`chat_streamed`] relays it.
 async fn chat(
     State(st): State<Arc<LocalState>>,
+    caller: Option<axum::Extension<crate::server::Caller>>,
+    arrived: Option<axum::Extension<Arrived>>,
     body: Result<Json<Value>, JsonRejection>,
 ) -> Response {
     let mut body = match body {
@@ -1300,15 +1734,51 @@ async fn chat(
         obj.remove("stream");
         obj.remove("stream_options");
     }
+    let caller = caller.map(|axum::Extension(caller)| caller);
+    let give_up = Arrived::at(arrived) + st.busy_wait_at_most;
     if stream && st.session.limits().streaming {
-        return chat_streamed(st, body, include_usage, asked).await;
+        return chat_streamed(st, body, include_usage, asked, caller.as_ref(), give_up).await;
     }
-    let td_answer = match st.session.client.chat(&body).await {
+    let (client, sent) = (&st.session.client, &body);
+    let (turn, answered) = match in_turn(
+        &st,
+        caller.as_ref(),
+        give_up,
+        json_len(sent),
+        |by| client.chat(sent, Some(by)),
+        |answered| td_again(answered, |a| busy(a.status, &a.body)),
+    )
+    .await
+    {
+        Ok(in_turn) => in_turn,
+        Err(refused) => return refused,
+    };
+    turn.holds(whole_reply(
+        &st,
+        answered,
+        &asked,
+        stream,
+        include_usage,
+        now,
+    ))
+}
+
+/// The local answer to a whole question once the TD answered it: verified,
+/// or why not.
+fn whole_reply(
+    st: &LocalState,
+    answered: Result<TdAnswer, TdError>,
+    asked: &crate::decoding::Asked,
+    stream: bool,
+    include_usage: bool,
+    now: u64,
+) -> Response {
+    let td_answer = match answered {
         Ok(a) if a.status.is_success() => a.body,
         Ok(a) => return refused_by_td(&a),
-        Err(e) => return unreachable_td(&st, e),
+        Err(e) => return unreachable_td(st, e),
     };
-    let mut answer = match whole_answer(&st, &td_answer, &asked) {
+    let mut answer = match whole_answer(st, &td_answer, asked) {
         Ok(answer) => answer,
         Err(why) => {
             st.fail(
@@ -1340,25 +1810,70 @@ async fn chat(
     }
 }
 
-/// `stream: true` to a TD that streams: the 200 once the TD's is in, then
-/// the TD's chunks as they are checked, by [`relay_stream`].
+/// `stream: true` to a TD that streams: the 200 once the TD's first chunk is
+/// checked, then the TD's chunks as they are, by [`relay_stream`]. Sent in
+/// its turn ([`in_turn`]), each attempt with its own deadline.
 async fn chat_streamed(
     st: Arc<LocalState>,
     mut body: Value,
     include_usage: bool,
     asked: crate::decoding::Asked,
+    caller: Option<&crate::server::Caller>,
+    give_up: Instant,
 ) -> Response {
     body["stream"] = json!(true);
     // Always asked of the TD: its usage is checked against the receipt, then
     // dropped when the client did not ask for it.
     body["stream_options"] = json!({ "include_usage": true });
-    let started = Instant::now();
-    let source = match st
-        .session
-        .client
-        .chat_stream(&body, started + CHAT_TIMEOUT)
-        .await
+    let (client, sent) = (&st.session.client, &body);
+    let (turn, (started, answered)) = match in_turn(
+        &st,
+        caller,
+        give_up,
+        json_len(sent),
+        move |by| async move {
+            let started = Instant::now();
+            (
+                started,
+                client
+                    .chat_stream(sent, started + CHAT_TIMEOUT, Some(by))
+                    .await,
+            )
+        },
+        |(_, answered)| {
+            td_again(
+                answered,
+                |s| matches!(s, ChatStream::Status(a) if busy(a.status, &a.body)),
+            )
+        },
+    )
+    .await
     {
+        Ok(in_turn) => in_turn,
+        Err(refused) => return refused,
+    };
+    turn.holds(stream_reply(st, answered, started, include_usage, asked, caller).await)
+}
+
+/// The local answer to a stream once the TD answered it: its body relayed
+/// as it comes, or the TD's refusal. A refusal the TD found in its turn
+/// after its 200 (`server::StreamHead::AtFirstTick`) is its stream's one
+/// event: answered here with its status and error, as a refusal the TD
+/// sent as a status, so the 200 waits for the first item. The request's
+/// task outlives a `caller` who hangs up ([`crate::server::Caller`]), and
+/// its channel with it: looked at every [`TD_BUSY_RETRY_EVERY`] while the
+/// first item is awaited, a caller gone closes the channel, which stops
+/// [`relay_stream`] and drops the TD's stream, and the turn goes with the
+/// answer nobody reads.
+async fn stream_reply(
+    st: Arc<LocalState>,
+    answered: Result<ChatStream, TdError>,
+    started: Instant,
+    include_usage: bool,
+    asked: crate::decoding::Asked,
+    caller: Option<&crate::server::Caller>,
+) -> Response {
+    let source = match answered {
         Ok(ChatStream::Open {
             event_stream: true,
             body: source,
@@ -1377,7 +1892,7 @@ async fn chat_streamed(
         Ok(ChatStream::Status(answer)) => return refused_by_td(&answer),
         Err(e) => return unreachable_td(&st, e),
     };
-    let (tx, rx) = mpsc::channel(CLIENT_QUEUE);
+    let (tx, mut rx) = mpsc::channel(CLIENT_QUEUE);
     tokio::spawn(relay_stream(
         st,
         source,
@@ -1387,6 +1902,25 @@ async fn chat_streamed(
         Arc::new(TokioClock),
         started,
     ));
+    let first = loop {
+        tokio::select! {
+            biased;
+            first = rx.recv() => break first,
+            () = tokio::time::sleep(TD_BUSY_RETRY_EVERY) => {
+                if caller.is_some_and(crate::server::Caller::gone) {
+                    drop(rx);
+                    return error(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "the caller left: nothing more is sent",
+                    );
+                }
+            }
+        }
+    };
+    let first = match first {
+        Some(Out::Refused(answer)) => return refused_by_td(&answer),
+        first => first,
+    };
     (
         StatusCode::OK,
         [
@@ -1395,6 +1929,7 @@ async fn chat_streamed(
         ],
         Body::new(RelayBody {
             rx,
+            first,
             flow: Flow::Open,
         }),
     )
@@ -1430,6 +1965,9 @@ enum Out {
     Failed(Bytes),
     /// The clean end of a sealed stream, whose every byte was a `Bytes`.
     End,
+    /// The TD's refusal in its turn, before any chunk, its stream's one
+    /// event: the only item, answered as its status ([`stream_reply`]).
+    Refused(TdAnswer),
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -1446,6 +1984,8 @@ enum Flow {
 /// The body of a stream to the local client: no clean end without `Last` or `Failed`.
 struct RelayBody {
     rx: mpsc::Receiver<Out>,
+    /// The item read before the 200 ([`stream_reply`]), handed first.
+    first: Option<Out>,
     flow: Flow,
 }
 
@@ -1470,7 +2010,11 @@ impl hyper::body::Body for RelayBody {
             }
             Flow::Open => {}
         }
-        match std::task::ready!(this.rx.poll_recv(cx)) {
+        let next = match this.first.take() {
+            Some(first) => Some(first),
+            None => std::task::ready!(this.rx.poll_recv(cx)),
+        };
+        match next {
             Some(Out::Bytes(bytes)) => Poll::Ready(Some(Ok(Frame::data(bytes)))),
             Some(Out::Last(bytes) | Out::Failed(bytes)) => {
                 this.flow = Flow::Ending;
@@ -1480,7 +2024,8 @@ impl hyper::body::Body for RelayBody {
                 this.flow = Flow::Done;
                 Poll::Ready(None)
             }
-            None => {
+            // Never after a first item: `relay_stream` sends it alone.
+            Some(Out::Refused(_)) | None => {
                 // Pending once: hyper 1.11.1 flushes a frame when the body is
                 // Pending, and drops it unsent when the body errs in the same poll.
                 this.flow = Flow::Breaking;
@@ -1500,6 +2045,8 @@ enum Exit {
     Protocol(&'static str),
     Cut,
     Generation,
+    /// The TD's refusal in its turn, its stream's one event.
+    Refused(TdAnswer),
     Stopped,
 }
 
@@ -1513,7 +2060,7 @@ impl Exit {
     /// The error event the client reads: a fixed message, nothing from the TD.
     fn event(&self) -> Option<Bytes> {
         let (code, message) = match self {
-            Exit::Gone => return None,
+            Exit::Gone | Exit::Refused(_) => return None,
             Exit::Receipt(why) => (
                 "receipt_verification_failed",
                 format!(
@@ -1538,6 +2085,28 @@ impl Exit {
 
 fn protocol<T>(why: &'static str) -> Result<T, Exit> {
     Err(Exit::Protocol(why))
+}
+
+/// The TD's refusal in its turn, the one event of a stream that carried no
+/// chunk (`server::StreamHead::AtFirstTick`): its error, with a message,
+/// and the 4xx or 5xx `x0ne_status` names.
+fn refused_in_turn(error: Option<&Value>, status: &Value) -> Result<Option<Bytes>, Exit> {
+    let status = status
+        .as_u64()
+        .and_then(|s| u16::try_from(s).ok())
+        .and_then(|s| StatusCode::from_u16(s).ok())
+        .filter(|s| s.is_client_error() || s.is_server_error());
+    let (Some(error), Some(status)) = (error, status) else {
+        return protocol("a refusal without an error or a 4xx or 5xx x0ne_status");
+    };
+    if !error["message"].is_string() {
+        return protocol("a refusal without a message");
+    }
+    Err(Exit::Refused(TdAnswer {
+        status,
+        body: json!({ "error": error }),
+        retry_after: None,
+    }))
 }
 
 type Map = serde_json::Map<String, Value>;
@@ -1638,9 +2207,10 @@ impl Reading {
             return protocol("an event that is not an object");
         };
         if map.contains_key("error") {
-            let lone = map.len() == 1 && map.get("error").is_some_and(Value::is_object);
-            return match self.phase {
-                Phase::Role | Phase::Content if lone => Err(Exit::Generation),
+            let error = map.get("error").filter(|e| e.is_object());
+            return match (self.phase, map.len(), map.get("x0ne_status")) {
+                (Phase::Role | Phase::Content, 1, None) if error.is_some() => Err(Exit::Generation),
+                (Phase::Role, 2, Some(status)) => refused_in_turn(error, status),
                 _ => protocol("an error event out of place"),
             };
         }
@@ -1957,9 +2527,9 @@ async fn read_stream<S: FrameSource>(
             match reading.take(st, data) {
                 Ok(Some(chunk)) => forward(out, chunk, clock, &mut stop, deadline).await?,
                 Ok(None) => {}
-                Err(Exit::Generation) => {
+                Err(exit @ (Exit::Generation | Exit::Refused(_))) => {
                     reading.error_last = batch.next().is_none() && !sse.read_past_event();
-                    return Err(Exit::Generation);
+                    return Err(exit);
                 }
                 Err(exit) => return Err(exit),
             }
@@ -2015,6 +2585,17 @@ async fn relay_stream<S: FrameSource>(
             keep_if_ended(&st, source, &*clock, deadline).await;
             Exit::Generation
         }
+        Err(Exit::Refused(answer)) => {
+            // As a generation's error: the session goes on, and the
+            // connection is kept when the TD's body ends there.
+            if reading.error_last {
+                keep_if_ended(&st, source, &*clock, deadline).await;
+            } else {
+                drop(source);
+            }
+            deliver(&out, Out::Refused(answer), &*clock, deadline).await;
+            return;
+        }
         Err(exit) => {
             drop(source);
             exit
@@ -2023,7 +2604,7 @@ async fn relay_stream<S: FrameSource>(
     match &exit {
         Exit::Receipt(_) | Exit::Protocol(_) => st.stop_streams(),
         Exit::Cut => st.mark_lost(),
-        Exit::Gone | Exit::Generation | Exit::Stopped => {}
+        Exit::Gone | Exit::Generation | Exit::Refused(_) | Exit::Stopped => {}
     }
     if let Some(event) = exit.event() {
         deliver(&out, Out::Failed(event), &*clock, deadline).await;
@@ -2181,6 +2762,7 @@ pub fn router(state: Arc<LocalState>) -> Router {
         )
         .layer(axum::middleware::from_fn_with_state(state.clone(), guard))
         .with_state(state)
+        .layer(axum::middleware::from_fn(arrived))
         .layer(axum::middleware::from_fn(crate::server::isolate_panics))
         .layer(axum::middleware::map_response(no_blind_retry))
 }
@@ -2368,6 +2950,168 @@ mod tests {
         use tokio::sync::mpsc::{unbounded_channel, UnboundedSender};
         use tokio::sync::Notify;
 
+        // -- the busy wait ------------------------------------------------
+
+        /// One answer of the TD to [`in_turn`]: `Ok("busy")` its busy 503,
+        /// another `Ok` the answer, an `Err` a send that got none.
+        type Said = Result<&'static str, TdError>;
+
+        /// A new connection the TD's quote limits refused, with this
+        /// `Retry-After`.
+        fn quote_refused(retry_after: Option<u32>) -> Said {
+            Err(TdError::Busy {
+                why: "/v2/attestation/session answered 429 Too Many Requests".into(),
+                retry_after,
+            })
+        }
+
+        /// [`in_turn`] for a request of `body_len` bytes that waits
+        /// `wait_at_most`, the TD answering `script` in order and its last
+        /// answer from then on: when each send left, in ms from the call,
+        /// and what the caller got (`Err`: the status of the relay's own
+        /// refusal).
+        async fn sent_at(
+            body_len: usize,
+            wait_at_most: Duration,
+            script: &[Said],
+        ) -> (Vec<u128>, Result<Said, u16>) {
+            let (st, _fatal) = state(&identity());
+            let t0 = Instant::now();
+            let sends = std::sync::Mutex::new(Vec::new());
+            let got = in_turn(
+                &st,
+                None,
+                t0 + wait_at_most,
+                body_len,
+                |by: HandOver<'_>| {
+                    assert_eq!(
+                        by.not_after(),
+                        t0 + wait_at_most,
+                        "each send gets the wait's end"
+                    );
+                    let mut sends = sends.lock().unwrap();
+                    sends.push(t0.elapsed().as_millis());
+                    std::future::ready(script[(sends.len() - 1).min(script.len() - 1)].clone())
+                },
+                |said: &Said| td_again(said, |s| *s == "busy"),
+            )
+            .await;
+            let got = got.map(|(_, said)| said).map_err(|r| r.status().as_u16());
+            (sends.into_inner().unwrap(), got)
+        }
+
+        /// The waits between the sends of a request the TD answers busy
+        /// follow its body: 100 ms each up to 64 KiB; for a larger one
+        /// 100 ms, then twice the wait before, up to 1 s.
+        #[test]
+        fn a_busy_request_waits_more_between_sends_the_larger_its_body() {
+            let waits = |body_len| {
+                let mut pace = BusyPace::of(body_len);
+                (0..6)
+                    .map(|_| pace.after_busy().as_millis())
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(waits(TD_BUSY_LARGE_BODY), [100; 6]);
+            assert_eq!(
+                waits(TD_BUSY_LARGE_BODY + 1),
+                [100, 200, 400, 800, 1000, 1000]
+            );
+            assert_eq!(waits(1 << 20), [100, 200, 400, 800, 1000, 1000]);
+        }
+
+        /// A request the TD keeps answering busy is sent again at its pace
+        /// and never once its wait has run out: a 64 KiB body every 100 ms
+        /// over a wait of 1 s, a 1 MiB body at 0, 100, 300, 700 and 1500 ms
+        /// over a wait of 2.5 s, nothing at the end of either; the caller
+        /// gets the TD's last busy answer. Paused clock.
+        #[tokio::test(start_paused = true)]
+        async fn a_busy_request_is_sent_again_at_its_pace_until_its_wait() {
+            let busy: &[Said] = &[Ok("busy")];
+            let (sends, got) = sent_at(64 * 1024, Duration::from_secs(1), busy).await;
+            assert_eq!(sends, (0..10).map(|i| i * 100).collect::<Vec<u128>>());
+            assert_eq!(got, Ok(Ok("busy")));
+            let (sends, got) = sent_at(1 << 20, Duration::from_millis(2500), busy).await;
+            assert_eq!(sends, [0, 100, 300, 700, 1500]);
+            assert_eq!(got, Ok(Ok("busy")));
+        }
+
+        /// Once the TD answered busy, a new connection its quote limits
+        /// refuse is waited out: the request is sent again after the
+        /// refusal's `Retry-After`, 1 s when it names none, and its caller
+        /// gets the answer that follows; when the wait runs out first, the
+        /// TD's last busy answer, never the refusal, and no send starts
+        /// then. A refusal before any busy answer is the answer, as any other
+        /// failed send. Paused clock.
+        #[tokio::test(start_paused = true)]
+        async fn a_quote_refused_during_a_busy_wait_is_waited_out_within_the_wait() {
+            let minute = Duration::from_secs(60);
+            let script = [Ok("busy"), quote_refused(Some(2)), Ok("answer")];
+            let (sends, got) = sent_at(1024, minute, &script).await;
+            assert_eq!(sends, [0, 100, 2100]);
+            assert_eq!(got, Ok(Ok("answer")));
+            let script = [Ok("busy"), quote_refused(None), Ok("answer")];
+            let (sends, got) = sent_at(1024, minute, &script).await;
+            assert_eq!(sends, [0, 100, 1100]);
+            assert_eq!(got, Ok(Ok("answer")));
+            let script = [Ok("busy"), quote_refused(Some(5))];
+            let (sends, got) = sent_at(1024, Duration::from_secs(3), &script).await;
+            assert_eq!(sends, [0, 100]);
+            assert_eq!(got, Ok(Ok("busy")));
+            let script = [quote_refused(Some(1)), Ok("answer")];
+            let (sends, got) = sent_at(1024, minute, &script).await;
+            assert_eq!(sends, [0]);
+            assert_eq!(got, Ok(quote_refused(Some(1))));
+        }
+
+        /// A send not handed to a connection before the wait's end
+        /// ([`TdError::Late`]) is answered as if the wait had run out before
+        /// it: the relay's busy 503 when it was the first send, the TD's last
+        /// busy answer after one. No send follows it. Paused clock.
+        #[tokio::test(start_paused = true)]
+        async fn a_send_too_late_to_be_handed_over_ends_the_wait() {
+            let minute = Duration::from_secs(60);
+            let (sends, got) = sent_at(1024, minute, &[Err(TdError::Late)]).await;
+            assert_eq!(sends, [0]);
+            assert_eq!(got, Err(503));
+            let script = [Ok("busy"), Err(TdError::Late), Ok("answer")];
+            let (sends, got) = sent_at(1024, minute, &script).await;
+            assert_eq!(sends, [0, 100]);
+            assert_eq!(got, Ok(Ok("busy")));
+        }
+
+        /// A send not handed to a connection because its caller had left
+        /// ([`TdError::Left`]) ends the request: no send follows it, on a
+        /// first send as after a busy answer, the relay's own 503 is its
+        /// answer, which nobody reads, and the turn is free. Paused clock.
+        #[tokio::test(start_paused = true)]
+        async fn a_send_whose_caller_left_before_the_hand_over_frees_the_turn() {
+            for (script, sent) in [
+                (&[Err(TdError::Left), Ok("answer")][..], &[0][..]),
+                (&[Ok("busy"), Err(TdError::Left), Ok("answer")], &[0, 100]),
+            ] {
+                let (st, _fatal) = state(&identity());
+                let t0 = Instant::now();
+                let sends = std::sync::Mutex::new(Vec::new());
+                let got = in_turn(
+                    &st,
+                    None,
+                    t0 + Duration::from_secs(60),
+                    1024,
+                    |_| {
+                        let mut sends = sends.lock().unwrap();
+                        sends.push(t0.elapsed().as_millis());
+                        std::future::ready(script[sends.len() - 1].clone())
+                    },
+                    |said: &Said| td_again(said, |s| *s == "busy"),
+                )
+                .await;
+                let refused = got.map(|(_, said)| said).expect_err("no answer of the TD");
+                assert_eq!(refused.status(), 503);
+                assert_eq!(sends.into_inner().unwrap(), sent);
+                assert_eq!(st.td_turn.available_permits(), 1, "the turn is free");
+            }
+        }
+
         // ── doubles ──────────────────────────────────────────────────────
 
         /// Moves only when told.
@@ -2546,7 +3290,13 @@ mod tests {
                 owner_key_from_client,
                 e2e,
             };
-            LocalState::new(session, &[1u8; 32], clock)
+            LocalState::new(
+                session,
+                &[1u8; 32],
+                clock,
+                TD_BUSY_WAIT_AT_MOST,
+                SEALED_BUSY_WAIT_AT_MOST,
+            )
         }
 
         fn proof() -> crate::gate::Attested {
@@ -2676,7 +3426,9 @@ mod tests {
                 self.frame()
             }
             fn delta(&mut self, text: &str) -> Step {
-                self.events.send(Event::Delta(text.into())).unwrap();
+                self.events
+                    .send(Event::Delta(crate::wiped::text(text)))
+                    .unwrap();
                 self.frame()
             }
             fn padding(&mut self) -> Step {
@@ -2831,6 +3583,7 @@ mod tests {
                 Out::Bytes(b) | Out::Failed(b) => (String::from_utf8(b.to_vec()).unwrap(), false),
                 Out::Last(b) => (String::from_utf8(b.to_vec()).unwrap(), true),
                 Out::End => panic!("a plain stream ends with its last item, not bare"),
+                Out::Refused(_) => panic!("a refusal in the turn is answered as a status"),
             }
         }
 
@@ -2860,7 +3613,7 @@ mod tests {
         }
 
         async fn status_of(st: &Arc<LocalState>) -> (StatusCode, String) {
-            let resp = chat(State(st.clone()), Ok(Json(chat_body()))).await;
+            let resp = chat(State(st.clone()), None, None, Ok(Json(chat_body()))).await;
             let status = resp.status();
             let body = axum::body::to_bytes(resp.into_body(), 1 << 20)
                 .await
@@ -3964,6 +4717,83 @@ mod tests {
             }
         }
 
+        /// The TD's refusal in its turn, its stream's one event after
+        /// padding comments, is the client's only item: the TD's status and
+        /// error, answered as a status (`stream_reply`).
+        /// The session goes on, and the TD's connection is kept when its
+        /// body ends there. The same event after a chunk, or with a status
+        /// that is not a 4xx or 5xx, or without a message, breaks the
+        /// protocol: the session stops.
+        #[tokio::test]
+        async fn a_td_refusal_in_its_turn_is_the_only_item_and_out_of_place_breaks_the_protocol() {
+            let id = identity();
+            let mut td = Td::new();
+            let role = bytes_of(td.role());
+            let message = "the prompt is 24 tokens and this model's context is 16";
+            let refusal = |status: Value, message: Value| {
+                data(&json!({
+                    "error": {"message": message, "type": "x0ne_engine", "param": null, "code": null},
+                    "x0ne_status": status,
+                }))
+            };
+            let (st, fatal) = state(&id);
+            let clock = FakeClock::new();
+            let steps = vec![
+                Step::Bytes(b": \n\n".to_vec()),
+                refusal(json!(413), json!(message)),
+                Step::End,
+            ];
+            let mut run = launch(&st, &clock, steps, false);
+            let Some(Out::Refused(answer)) = run.rx.recv().await else {
+                panic!("the refusal first");
+            };
+            assert!(run.rx.recv().await.is_none(), "and alone");
+            run.task.await.unwrap();
+            assert_eq!(answer.status, StatusCode::PAYLOAD_TOO_LARGE);
+            let refused = refused_by_td(&answer);
+            assert_eq!(refused.status(), StatusCode::PAYLOAD_TOO_LARGE);
+            let body = axum::body::to_bytes(refused.into_body(), 1 << 16)
+                .await
+                .unwrap();
+            let body: Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(body["error"]["message"], message, "{body}");
+            assert!(body.get("x0ne_status").is_none(), "{body}");
+            assert!(!st.lost.load(SeqCst) && fatal.borrow().is_none() && !st.is_stopping());
+            assert!(run.seen.kept.load(SeqCst));
+
+            let out_of_place: [(&str, Vec<Step>); 4] = [
+                (
+                    "after the role",
+                    vec![
+                        Step::Bytes(role),
+                        refusal(json!(413), json!(message)),
+                        Step::End,
+                    ],
+                ),
+                (
+                    "a 200",
+                    vec![refusal(json!(200), json!(message)), Step::End],
+                ),
+                (
+                    "a string",
+                    vec![refusal(json!("413"), json!(message)), Step::End],
+                ),
+                (
+                    "no message",
+                    vec![refusal(json!(413), Value::Null), Step::End],
+                ),
+            ];
+            for (name, steps) in out_of_place {
+                let (st, _fatal) = state(&id);
+                let clock = FakeClock::new();
+                let mut run = launch(&st, &clock, steps, false);
+                let read = read_all(&mut run).await;
+                run.task.await.unwrap();
+                assert_eq!(read.error().0, "stream_protocol", "{name}");
+                assert!(st.is_stopping(), "{name}");
+            }
+        }
+
         /// Whether each item queued for the client so far is `Failed`.
         fn queued(run: &mut Run) -> Vec<bool> {
             let mut items = Vec::new();
@@ -4158,6 +4988,7 @@ mod tests {
                         });
                         Body::new(RelayBody {
                             rx,
+                            first: None,
                             flow: Flow::Open,
                         })
                     }),
@@ -4241,6 +5072,7 @@ mod tests {
                         ));
                         Body::new(RelayBody {
                             rx,
+                            first: None,
                             flow: Flow::Open,
                         })
                     }
@@ -4562,7 +5394,7 @@ mod tests {
                     match out {
                         Out::Bytes(b) => frames.push(b.to_vec()),
                         Out::End => return (frames, true),
-                        Out::Last(_) | Out::Failed(_) => {
+                        Out::Last(_) | Out::Failed(_) | Out::Refused(_) => {
                             panic!("a sealed stream carries no item of the relay's")
                         }
                     }

@@ -1,10 +1,12 @@
 //! Which model family a `config.json` describes, and everything the engine
 //! needs to know about it: configuration, chat template, stop tokens.
 //!
-//! Read here: `qwen3`, `olmo2` and `olmo3` (fully open models from Ai2),
-//! `ministral3` (Mistral AI's Ministral 3, text only). x0ne Core
-//! ([`crate::core_backend`]) serves `qwen3`; the others run only on candle,
-//! the CPU reference of the tests (feature `candle-reference`).
+//! Read here: `qwen3`, `qwen3_moe` (Qwen3 with a mixture of experts in place
+//! of each feed-forward block), `olmo2` and `olmo3` (fully open models from
+//! Ai2), `ministral3` (Mistral AI's Ministral 3, text only). x0ne Core
+//! ([`crate::core_backend`]) takes `qwen3` and `qwen3_moe`; candle, the CPU
+//! reference of the tests (feature `candle-reference`), runs the others and
+//! `qwen3`, not `qwen3_moe`.
 //! Anything else is REFUSED at load with a sentence naming what was found:
 //! a model built with the wrong arithmetic produces fluent nonsense, not an error.
 
@@ -19,12 +21,14 @@ use crate::server::ChatMessage;
 #[serde(rename_all = "lowercase")]
 pub enum Architecture {
     Qwen3,
+    #[serde(rename = "qwen3_moe")]
+    Qwen3Moe,
     Olmo2,
     Olmo3,
     Ministral3,
 }
 
-pub const SUPPORTED: &str = "qwen3, olmo2, olmo3, ministral3";
+pub const SUPPORTED: &str = "qwen3, qwen3_moe, olmo2, olmo3, ministral3";
 
 /// Hugging Face's vision-language envelope of Mistral 3: the text model is
 /// `text_config`, its tensors under `language_model.`.
@@ -47,6 +51,7 @@ impl Architecture {
     pub fn name(self) -> &'static str {
         match self {
             Self::Qwen3 => "qwen3",
+            Self::Qwen3Moe => "qwen3_moe",
             Self::Olmo2 => "olmo2",
             Self::Olmo3 => "olmo3",
             Self::Ministral3 => "ministral3",
@@ -56,6 +61,7 @@ impl Architecture {
     fn from_model_type(t: &str) -> Option<Self> {
         match t {
             "qwen3" => Some(Self::Qwen3),
+            "qwen3_moe" => Some(Self::Qwen3Moe),
             "olmo2" => Some(Self::Olmo2),
             "olmo3" => Some(Self::Olmo3),
             "ministral3" => Some(Self::Ministral3),
@@ -66,6 +72,7 @@ impl Architecture {
     fn from_class(c: &str) -> Option<Self> {
         match c {
             "Qwen3ForCausalLM" => Some(Self::Qwen3),
+            "Qwen3MoeForCausalLM" => Some(Self::Qwen3Moe),
             "Olmo2ForCausalLM" => Some(Self::Olmo2),
             "Olmo3ForCausalLM" => Some(Self::Olmo3),
             "Ministral3ForCausalLM" => Some(Self::Ministral3),
@@ -147,7 +154,7 @@ impl Architecture {
     /// type it and forge a turn (refused since 2026-10-28).
     pub fn control_markers(self) -> &'static [&'static str] {
         match self {
-            Self::Qwen3 => &["<|im_start|>", "<|im_end|>"],
+            Self::Qwen3 | Self::Qwen3Moe => &["<|im_start|>", "<|im_end|>"],
             Self::Olmo2 => &["<|endoftext|>"],
             Self::Olmo3 => &["<|im_start|>", "<|im_end|>", "<|endoftext|>"],
             Self::Ministral3 => &[
@@ -178,7 +185,8 @@ impl Architecture {
         default_system: Option<&str>,
     ) -> Prompt {
         match self {
-            Self::Qwen3 => crate::server::chat_prompt(messages),
+            // Qwen3-MoE's template is Qwen3's, byte for byte.
+            Self::Qwen3 | Self::Qwen3Moe => crate::server::chat_prompt(messages),
             Self::Olmo2 => olmo2_chat(messages),
             Self::Olmo3 => olmo3_chat(messages),
             Self::Ministral3 => ministral3_chat(messages, default_system),
@@ -734,13 +742,18 @@ fn parse_rope(theta: f64, v: Option<&Value>, mscale: Mscale) -> anyhow::Result<R
 impl DecoderConfig {
     /// Any supported family. Qwen3 goes through [`crate::model_spec`]'s
     /// parser, candle's reading of it (proven in `candle_backend`'s tests),
-    /// so the two views of one config cannot disagree.
+    /// so the two views of one config cannot disagree. Qwen3-MoE is read the
+    /// same way: what it shares with Qwen3 (attention, norms, vocabulary,
+    /// positions); its expert block is [`crate::model_spec::MoeSpec`].
     pub fn parse(config_json: &[u8]) -> anyhow::Result<Self> {
         match Architecture::detect(config_json)? {
-            Architecture::Qwen3 => {
+            arch @ (Architecture::Qwen3 | Architecture::Qwen3Moe) => {
                 let c = crate::model_spec::parse_qwen3_config(config_json)?;
                 let v: Value = serde_json::from_slice(config_json)?;
-                Self::from_qwen3(&c, eos_ids(v.get("eos_token_id")))
+                Ok(Self {
+                    arch,
+                    ..Self::from_qwen3(&c, eos_ids(v.get("eos_token_id")))?
+                })
             }
             Architecture::Ministral3 => Self::parse_ministral3(config_json),
             arch => Self::parse_olmo(arch, config_json),
@@ -998,8 +1011,8 @@ impl DecoderConfig {
                     .collect::<anyhow::Result<Vec<_>>>()?;
                 (layers, vec![full, sliding])
             }
-            Architecture::Qwen3 | Architecture::Ministral3 => {
-                unreachable!("qwen3 and ministral3 have their own parsers")
+            Architecture::Qwen3 | Architecture::Qwen3Moe | Architecture::Ministral3 => {
+                unreachable!("qwen3, qwen3_moe and ministral3 have their own parsers")
             }
         };
         Ok(Self {

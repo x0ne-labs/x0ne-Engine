@@ -29,7 +29,9 @@ use crate::padding::{
     is_size, pad_json, padme, release_after, size_for, MAX_TICKS, MIN_TICKS, MIN_WHOLE_BYTES,
 };
 use crate::prompt::Prompt;
-use crate::prop_kit_tests::{cases, check, gen_schema, nasty_text, Named, Rng, ScriptedModel};
+use crate::prop_kit_tests::{
+    cases, check, gen_schema, nasty_text, set_shut, Named, Rng, ScriptedModel,
+};
 use crate::server::tests::{challenge_fixture, live_lease, proof};
 use crate::server::{app, Admission, ChatMessage, RawEvidence, ServerState, Serving};
 use crate::stream::FINAL_FRAME_BYTES;
@@ -266,6 +268,14 @@ impl Action {
     fn reaches_the_queue(&self) -> bool {
         !matches!(self.expected, Expected::Misdirected)
             && !matches!(self.caller, Caller::LeavesInTheHead(_))
+    }
+
+    /// Whether the request, once in the queue, is refused as it is read: a
+    /// body that stops half-way, or one the server refuses. None of them
+    /// names a stream, so each leaves at once and gives its place back.
+    fn is_refused_as_read(&self) -> bool {
+        matches!(self.expected, Expected::Refused(..))
+            || matches!(self.caller, Caller::LeavesInTheBody)
     }
 }
 
@@ -623,26 +633,34 @@ fn judge(expected: &Expected, a: &Answer, digest: &str) {
 /// the bound, requests the parser refuses, a `Host` the server does not
 /// answer. Each caller's request reaches the server before the next one's.
 ///
-/// Against the model: the first `waiting + 1` requests whose head was read
-/// take the places, whatever they turn out to be; the others are told 503
-/// with `Retry-After`, at once. An admitted request is answered what a second
-/// instance of the model answers it, text, finish and usage, whole or as a
-/// stream: never another caller's answer. Every refusal is OpenAI's error
+/// Against the model: a request whose head was read takes a place while
+/// one is free, whatever it turns out to be; the others are told 503 with
+/// `Retry-After`, at once. One refused as it is read leaves at once and
+/// gives its place back to the next caller. The model begins no generation
+/// before the burst is in: a whole answer leaves when it is ready and gives
+/// its place back then, which the model of admission does not count. An admitted
+/// request is answered what a second instance of the model answers it,
+/// text, finish and usage, whole or as a stream: never another caller's
+/// answer. Every refusal is OpenAI's error
 /// shape, padded as an answer. Once the burst is over no place is left taken
 /// and no stream left open, hang-ups included.
 #[tokio::test(start_paused = true)]
 async fn the_service_follows_the_model_of_admission_for_any_burst_of_callers() {
     let reference = ScriptedModel::new();
     let digest = reference.model_digest_hex();
-    let engines: Vec<Engine> = (0..3)
-        .map(|waiting| engine(Box::new(ScriptedModel::new()), waiting, CEILING))
+    let engines: Vec<_> = (0..3)
+        .map(|waiting| {
+            let model = ScriptedModel::new();
+            let shut = model.shut.clone();
+            (engine(Box::new(model), waiting, CEILING), shut)
+        })
         .collect();
     let mut frame_sizes = std::collections::BTreeSet::new();
     for (seed, size) in cases("http_admission", 36, 6) {
         let _named = Named("http_admission", seed, size);
         let mut rng = Rng::new(seed);
         let waiting = rng.below(engines.len());
-        let Engine { app, serving } = &engines[waiting];
+        let (Engine { app, serving }, shut) = &engines[waiting];
         let places = waiting + 1;
         for round in 0..rng.between(1, 3) {
             let burst: Vec<Action> = (0..rng.between(1, places + 3))
@@ -661,17 +679,23 @@ async fn the_service_follows_the_model_of_admission_for_any_burst_of_callers() {
                 .iter()
                 .map(|a| {
                     let taken = a.reaches_the_queue() && free > 0;
-                    free -= usize::from(taken);
+                    free -= usize::from(taken && !a.is_refused_as_read());
                     taken
                 })
                 .collect();
             let mut callers = Vec::new();
+            set_shut(shut, true);
             for a in &burst {
                 callers.push(tokio::spawn(call(a.clone(), connect(app))));
                 settle().await;
+                // Once more: a caller that leaves in its body has left, and
+                // the server has seen it, before the next one comes.
+                settle().await;
             }
+            let taken = serving.admission.in_flight();
+            set_shut(shut, false);
             assert_eq!(
-                serving.admission.in_flight(),
+                taken,
                 places - free,
                 "places taken within the instant of the burst"
             );
@@ -685,8 +709,9 @@ async fn the_service_follows_the_model_of_admission_for_any_burst_of_callers() {
                     assert_eq!(answer.status, 503, "{said}");
                     assert_eq!(answer.header("retry-after"), Some("5"), "{said}");
                     let v = answer.json();
-                    let message = is_an_error(&v)["message"].as_str().unwrap_or_default();
-                    assert!(message.contains("in flight"), "{message}");
+                    let error = is_an_error(&v);
+                    assert_eq!(error["code"], crate::server::BUSY_CODE, "{said}");
+                    assert_eq!(error["message"], crate::server::BUSY_MESSAGE, "{said}");
                     continue;
                 }
                 judge(&a.expected, &answer, &digest);
@@ -1002,7 +1027,7 @@ struct Plodding {
 impl LoadedModel for Plodding {
     fn generate(&self, prompt: &Prompt, max_tokens: usize) -> anyhow::Result<(String, (u32, u32))> {
         let c = self.generate_with(prompt, &GenerationParams::greedy(max_tokens))?;
-        Ok((c.text, (c.prompt_tokens, c.completion_tokens)))
+        Ok((c.text.clone(), (c.prompt_tokens, c.completion_tokens)))
     }
     fn generate_with(
         &self,
@@ -1148,6 +1173,39 @@ async fn a_caller_who_hangs_up_in_the_queue_is_never_generated_for() {
     assert_eq!(e.serving.admission.in_flight(), 0);
 }
 
+/// A full queue is refused in the same words whatever its size: the
+/// message names no count, so it reads right for the cloud TD's one place
+/// and for a local queue of eight. Until 2026-11-23 it said how many were
+/// in flight, "1 are" on the cloud TD. Code `busy` and `Retry-After: 5`
+/// stay.
+#[tokio::test(start_paused = true)]
+async fn a_full_queue_is_refused_in_the_same_words_whatever_its_size() {
+    let mut said = Vec::new();
+    for waiting in [0, 1, 8] {
+        let ran = Arc::new(AtomicUsize::new(0));
+        let e = engine(Box::new(Plodding { ran }), waiting, 4);
+        let held: Vec<_> = (0..=waiting)
+            .map(|_| e.serving.admission.try_enter().expect("a free place"))
+            .collect();
+        let mut io = connect(&e.app);
+        io.write_all(&whole(4)).await.expect("written");
+        let answer = read_answer(&mut io, None).await.expect("an answer");
+        assert_eq!(answer.status, 503, "waiting {waiting}");
+        assert_eq!(answer.header("retry-after"), Some("5"), "waiting {waiting}");
+        let v = answer.json();
+        let error = is_an_error(&v);
+        assert_eq!(error["code"], crate::server::BUSY_CODE, "{v}");
+        said.push(error["message"].as_str().unwrap_or_default().to_owned());
+        drop(held);
+    }
+    assert!(said.iter().all(|m| *m == said[0]), "{said:?}");
+    assert!(
+        !said[0].contains(|c: char| c.is_ascii_digit()),
+        "{}",
+        said[0]
+    );
+}
+
 /// [`Plodding`] with a prefill: 20 ms once the generation has started, before
 /// its first step, as the candle and Core loops read the prompt after
 /// `started()` and ask `alive()` only at the first token. `prefills`: the
@@ -1160,7 +1218,7 @@ struct Prefilling {
 impl LoadedModel for Prefilling {
     fn generate(&self, prompt: &Prompt, max_tokens: usize) -> anyhow::Result<(String, (u32, u32))> {
         let c = self.generate_with(prompt, &GenerationParams::greedy(max_tokens))?;
-        Ok((c.text, (c.prompt_tokens, c.completion_tokens)))
+        Ok((c.text.clone(), (c.prompt_tokens, c.completion_tokens)))
     }
     fn generate_with(
         &self,

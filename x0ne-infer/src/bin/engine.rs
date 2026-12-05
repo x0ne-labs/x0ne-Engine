@@ -56,6 +56,8 @@ fn pull_code(e: &PullError) -> u8 {
         PullError::Integrity(_) => 65,
         PullError::Network(_) => 69,
         PullError::Local(_) => 74,
+        // Not reached: this command's source downloads (`Source::new`).
+        PullError::Offline(_) => 1,
     }
 }
 

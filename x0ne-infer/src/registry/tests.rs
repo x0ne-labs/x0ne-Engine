@@ -8,10 +8,10 @@ use axum::response::{IntoResponse, Response};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
-const REV: &str = "c1899de289a04d12100db370d81485cdf75e47ca";
+pub(crate) const REV: &str = "c1899de289a04d12100db370d81485cdf75e47ca";
 
 #[derive(Clone, Copy, PartialEq)]
-enum Mode {
+pub(crate) enum Mode {
     Honest,
     /// Answers 200 with the whole file even when asked for a range.
     IgnoreRange,
@@ -29,24 +29,31 @@ enum Mode {
     TruncateOnce,
     /// 503 to a bounded range starting at this offset.
     Unavailable(usize),
+    /// Holds a bounded range starting at this offset 300 ms before answering,
+    /// so that the pieces after it arrive first.
+    Hold(usize),
+    /// Serves `model.safetensors` with the byte at this offset flipped.
+    Flip(usize),
 }
 
 #[derive(Default)]
-struct Seen {
+pub(crate) struct Seen {
     ranges: Vec<String>,
-    gets: usize,
+    pub(crate) gets: usize,
     /// GETs that reached a file's bytes, by file.
-    by_file: HashMap<String, usize>,
+    pub(crate) by_file: HashMap<String, usize>,
     /// Hits on `/resolve/`, by file.
     resolves: HashMap<String, usize>,
     in_flight: usize,
     max_in_flight: usize,
+    /// Bounded ranges by file and first byte, in the order they were answered.
+    answered: Vec<(String, usize)>,
 }
 
-struct Hub {
+pub(crate) struct Hub {
     files: HashMap<String, Vec<u8>>,
     mode: Mode,
-    seen: Mutex<Seen>,
+    pub(crate) seen: Mutex<Seen>,
     /// Held before each answer, so that concurrent requests overlap.
     delay: std::time::Duration,
     /// `/resolve/` answers 302 to `/cdn/`, as the Hub does for LFS files.
@@ -102,6 +109,15 @@ async fn answer(hub: Arc<Hub>, rev: String, file: String, headers: HeaderMap) ->
     if !hub.delay.is_zero() {
         tokio::time::sleep(hub.delay).await;
     }
+    if let Mode::Hold(from) = hub.mode {
+        let range = headers.get("range").and_then(|v| v.to_str().ok());
+        if range
+            .map(parse_range)
+            .is_some_and(|r| r.0 == from && r.1.is_some())
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        }
+    }
     let response = serve_bytes(&hub, &rev, &file, &headers);
     hub.seen.lock().unwrap().in_flight -= 1;
     response
@@ -119,6 +135,7 @@ fn serve_bytes(hub: &Hub, rev: &str, file: &str, headers: &HeaderMap) -> Respons
         Mode::Corrupt if file == "model.safetensors" => body[3] ^= 1,
         Mode::Oversize if file == "model.safetensors" => body = body.repeat(2),
         Mode::Short if file == "model.safetensors" => body.truncate(body.len() / 2),
+        Mode::Flip(at) if file == "model.safetensors" => body[at] ^= 1,
         _ => {}
     }
     let range = headers
@@ -140,6 +157,9 @@ fn serve_bytes(hub: &Hub, rev: &str, file: &str, headers: &HeaderMap) -> Respons
                 return StatusCode::SERVICE_UNAVAILABLE.into_response();
             }
             let last = to.unwrap_or(total - 1).min(total - 1);
+            if to.is_some() {
+                seen.answered.push((file.to_string(), from));
+            }
             let mut part = body[from..=last].to_vec();
             let cut = match m {
                 Mode::TruncateRange => to.is_some(),
@@ -187,7 +207,7 @@ async fn serve(hub: Arc<Hub>) -> String {
     format!("http://{addr}")
 }
 
-fn model_files() -> HashMap<String, Vec<u8>> {
+pub(crate) fn model_files() -> HashMap<String, Vec<u8>> {
     let mut m = HashMap::new();
     m.insert(
         "config.json".into(),
@@ -201,7 +221,7 @@ fn model_files() -> HashMap<String, Vec<u8>> {
     m
 }
 
-fn entry_for(files: &HashMap<String, Vec<u8>>, name: &str) -> Entry {
+pub(crate) fn entry_for(files: &HashMap<String, Vec<u8>>, name: &str) -> Entry {
     let mut paths: Vec<&String> = files.keys().collect();
     paths.sort();
     let specs: String = paths
@@ -221,14 +241,14 @@ fn entry_for(files: &HashMap<String, Vec<u8>>, name: &str) -> Entry {
     Catalog::parse(&toml).unwrap().models.remove(0)
 }
 
-struct Fixture {
+pub(crate) struct Fixture {
     _dir: tempfile::TempDir,
-    store: Store,
-    source: Source,
-    hub: Arc<Hub>,
+    pub(crate) store: Store,
+    pub(crate) source: Source,
+    pub(crate) hub: Arc<Hub>,
 }
 
-async fn fixture(files: HashMap<String, Vec<u8>>, mode: Mode) -> Fixture {
+pub(crate) async fn fixture(files: HashMap<String, Vec<u8>>, mode: Mode) -> Fixture {
     fixture_with(files, mode, Opts::default()).await
 }
 
@@ -323,6 +343,264 @@ async fn fetch_file_brings_one_url_to_a_verified_partial_and_once_only() {
     );
 }
 
+/// A complete, verified partial is served without the store lock and without
+/// network, so a read-only store (no lock can be made) still yields the file.
+/// `locks` is made a regular file, which fails any lock even for root.
+#[tokio::test]
+async fn fetch_file_serves_a_complete_partial_from_a_read_only_store() {
+    let files = model_files();
+    let bytes = files["model.safetensors"].clone();
+    let fx = fixture(files, Mode::Honest).await;
+    let url = format!("{}/o/n/resolve/{REV}/model.safetensors", fx.source.endpoint);
+    let spec = FileSpec {
+        path: "model.sealed".into(),
+        size: bytes.len() as u64,
+        sha256: sha256_hex(&bytes),
+    };
+    let path = fetch_file(&fx.store, &fx.source, "owner:1", &url, &spec, &mut Quiet)
+        .await
+        .unwrap();
+    let locks = fx.store.root.join("locks");
+    let _ = std::fs::remove_dir_all(&locks);
+    std::fs::write(&locks, b"not a directory").unwrap();
+    let gets = fx.hub.seen.lock().unwrap().gets;
+    let again = fetch_file(&fx.store, &fx.source, "owner:1", &url, &spec, &mut Quiet)
+        .await
+        .unwrap();
+    assert_eq!(again, path);
+    assert_eq!(fx.hub.seen.lock().unwrap().gets, gets, "no new request");
+    assert!(!fx.store.partial_ranges(&spec.sha256).exists());
+}
+
+/// Guard: a partial of the right size with other bytes is not served; the
+/// call goes to the lock path (which fails here, as `locks` is a file).
+#[tokio::test]
+async fn fetch_file_does_not_serve_a_partial_of_the_right_size_and_wrong_bytes() {
+    let files = model_files();
+    let bytes = files["model.safetensors"].clone();
+    let fx = fixture(files, Mode::Honest).await;
+    let url = format!("{}/o/n/resolve/{REV}/model.safetensors", fx.source.endpoint);
+    let spec = FileSpec {
+        path: "model.sealed".into(),
+        size: bytes.len() as u64,
+        sha256: sha256_hex(&bytes),
+    };
+    let path = fetch_file(&fx.store, &fx.source, "owner:1", &url, &spec, &mut Quiet)
+        .await
+        .unwrap();
+    let mut flipped = std::fs::read(&path).unwrap();
+    flipped[0] ^= 1;
+    std::fs::write(&path, flipped).unwrap();
+    let locks = fx.store.root.join("locks");
+    let _ = std::fs::remove_dir_all(&locks);
+    std::fs::write(&locks, b"not a directory").unwrap();
+    let err = fetch_file(&fx.store, &fx.source, "owner:1", &url, &spec, &mut Quiet)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&err, PullError::Local(m) if m.contains("locks")),
+        "{err}"
+    );
+}
+
+/// `locks` under `root` made a regular file: any lock taken there fails, even
+/// for root, so a call that returns without that failure took none.
+pub(crate) fn no_lock_possible(root: &std::path::Path) {
+    std::fs::create_dir_all(root).unwrap();
+    let locks = root.join("locks");
+    let _ = std::fs::remove_dir_all(&locks);
+    std::fs::write(&locks, b"not a directory").unwrap();
+}
+
+/// An offline source serves an installed, verified model as any source does:
+/// the same directory, no request, no lock.
+#[tokio::test]
+async fn offline_source_serves_an_installed_model_and_downloads_nothing() {
+    let files = model_files();
+    let e = entry_for(&files, "m:1");
+    let fx = fixture(files, Mode::Honest).await;
+    let first = pull(&fx.store, &fx.source, &e, &mut Quiet).await.unwrap();
+    no_lock_possible(&fx.store.root);
+    let gets = fx.hub.seen.lock().unwrap().gets;
+    let again = pull(&fx.store, &Source::offline(), &e, &mut Quiet)
+        .await
+        .unwrap();
+    assert!(again.already);
+    assert_eq!(again.installed.dir, first.installed.dir);
+    assert_eq!(fx.hub.seen.lock().unwrap().gets, gets, "no new request");
+}
+
+/// A model the store does not hold is refused by an offline source before any
+/// lock is taken, with the message that names `x0ne-infer fetch`.
+#[tokio::test]
+async fn offline_source_refuses_a_missing_model_before_any_lock() {
+    let e = entry_for(&model_files(), "m:1");
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::new(dir.path().join("cache"));
+    no_lock_possible(&store.root);
+    let err = pull(&store, &Source::offline(), &e, &mut Quiet)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&err, PullError::Offline(m) if m.contains("downloads nothing")),
+        "{err}"
+    );
+    assert!(!err.to_string().contains("locks"), "{err}");
+    assert!(err.to_string().contains("x0ne-infer fetch"), "{err}");
+    assert!(err.to_string().contains("m:1: not in the store"), "{err}");
+}
+
+/// An installed copy of another revision than the catalog's is not replaced
+/// by an offline source, and the refusal says which revision it holds.
+#[tokio::test]
+async fn offline_source_refuses_another_revision_and_says_so() {
+    let files = model_files();
+    let e = entry_for(&files, "m:1");
+    let fx = fixture(files, Mode::Honest).await;
+    pull(&fx.store, &fx.source, &e, &mut Quiet).await.unwrap();
+    no_lock_possible(&fx.store.root);
+    let newer = Entry {
+        revision: "0123456789abcdef0123456789abcdef01234567".into(),
+        ..e.clone()
+    };
+    let err = pull(&fx.store, &Source::offline(), &newer, &mut Quiet)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, PullError::Offline(_)), "{err}");
+    let said = err.to_string();
+    assert!(said.contains("downloads nothing"), "{said}");
+    assert!(
+        said.contains("installed revision c1899de289a0 differs from the catalog's 0123456789ab"),
+        "{said}"
+    );
+}
+
+/// An installed copy that no longer verifies is not replaced by an offline
+/// source: the same refusal, before any lock and without a request, through
+/// `pull` and the cloud intake alike.
+#[tokio::test]
+async fn offline_source_refuses_a_damaged_model_before_any_lock() {
+    let files = counted_files("offline-damaged");
+    let e = pinned(&files, "m:2");
+    let fx = fixture(files, Mode::Honest).await;
+    let p = pull(&fx.store, &fx.source, &e, &mut Quiet).await.unwrap();
+    let weights = p.installed.dir.join("model-00001-of-00002.safetensors");
+    let mut bytes = std::fs::read(&weights).unwrap();
+    let last = bytes.len() - 1;
+    bytes[last] ^= 1;
+    std::fs::write(&weights, &bytes).unwrap();
+    no_lock_possible(&fx.store.root);
+    let gets = fx.hub.seen.lock().unwrap().gets;
+    let err = pull(&fx.store, &Source::offline(), &e, &mut Quiet)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&err, PullError::Offline(m) if m.contains("downloads nothing")),
+        "{err}"
+    );
+    assert!(
+        err.to_string().contains("m:2: installed copy is damaged ("),
+        "{err}"
+    );
+    let Err((code, why)) = pull_served(&fx.store, &Source::offline(), &e, &mut Quiet).await else {
+        panic!("a damaged install was served");
+    };
+    assert_eq!(code, 96, "{why}");
+    assert!(why.contains("x0ne-infer fetch"), "{why}");
+    // Nothing was pulled: the message does not say "pull m:2: m:2: ...".
+    assert!(why.starts_with("m:2: installed copy is damaged ("), "{why}");
+    assert_eq!(fx.hub.seen.lock().unwrap().gets, gets, "no new request");
+    assert_eq!(std::fs::read(&weights).unwrap(), bytes, "left as it was");
+}
+
+/// The second line: the transfer code itself refuses an offline source (it
+/// has no HTTP client), for a whole entry and for one file, and creates
+/// nothing in the store.
+#[tokio::test]
+async fn an_offline_source_reaches_no_transfer() {
+    let files = model_files();
+    let e = entry_for(&files, "m:1");
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::new(dir.path().join("cache"));
+    let all = WeightHash::AtTheEnd;
+    let err = super::transfer::fetch_all(&store, &Source::offline(), &e, all, &mut Quiet)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&err, PullError::Offline(m) if m.contains("downloads nothing")),
+        "{err}"
+    );
+    let f = &e.files[0];
+    let err = super::transfer::fetch_one(
+        &store,
+        &Source::offline(),
+        "owner:1",
+        "http://127.0.0.1:9/f",
+        f,
+        &mut Quiet,
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(&err, PullError::Offline(m) if m.contains("downloads nothing")),
+        "{err}"
+    );
+    assert!(!store.root.exists(), "{:?}", files_under(&store.root));
+}
+
+/// The same for one file by its URL (`fetch_file`, the sealed file).
+#[tokio::test]
+async fn offline_source_refuses_a_missing_sealed_file_before_any_lock() {
+    let bytes = model_files()["model.safetensors"].clone();
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::new(dir.path().join("sealed"));
+    no_lock_possible(&store.root);
+    let spec = FileSpec {
+        path: "model.sealed".into(),
+        size: bytes.len() as u64,
+        sha256: sha256_hex(&bytes),
+    };
+    let url = "http://127.0.0.1:9/model.sealed";
+    let err = fetch_file(
+        &store,
+        &Source::offline(),
+        "owner:1",
+        url,
+        &spec,
+        &mut Quiet,
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(&err, PullError::Offline(m) if m.contains("downloads nothing")),
+        "{err}"
+    );
+    assert!(!err.to_string().contains("locks"), "{err}");
+    assert!(
+        err.to_string().contains("owner:1: not in the store"),
+        "{err}"
+    );
+    // A partial of the right name and other bytes: in the store, not served,
+    // and the refusal says so.
+    std::fs::create_dir_all(store.root.join("partial")).unwrap();
+    std::fs::write(store.partial(&spec.sha256), b"other bytes").unwrap();
+    let err = fetch_file(
+        &store,
+        &Source::offline(),
+        "owner:1",
+        url,
+        &spec,
+        &mut Quiet,
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("owner:1: in the store but incomplete or not the pinned bytes"),
+        "{err}"
+    );
+}
+
 /// SECURITY (altered sealed file): other bytes under the URL, or another
 /// size than the one named, are refused and nothing is kept on disk.
 #[tokio::test]
@@ -392,7 +670,7 @@ async fn the_sealed_file_is_fetched_against_the_configs_pin_or_refused() {
 
     let fx = fixture(files.clone(), Mode::Honest).await;
     let root = tempfile::tempdir().unwrap();
-    let got = crate::model_key::fetch_sealed(root.path(), &src(&fx), &cfg, "owner:1")
+    let got = crate::model_key::fetch_sealed(root.path(), &src(&fx), &cfg, "owner:1", false)
         .await
         .unwrap();
     assert_eq!(got, sealed);
@@ -400,9 +678,10 @@ async fn the_sealed_file_is_fetched_against_the_configs_pin_or_refused() {
 
     let fx = fixture(files, Mode::Corrupt).await;
     let root = tempfile::tempdir().unwrap();
-    let (code, why) = crate::model_key::fetch_sealed(root.path(), &src(&fx), &cfg, "owner:1")
-        .await
-        .unwrap_err();
+    let (code, why) =
+        crate::model_key::fetch_sealed(root.path(), &src(&fx), &cfg, "owner:1", false)
+            .await
+            .unwrap_err();
     assert_eq!(code, 77, "{why}");
     assert!(why.contains("does not match"), "{why}");
     assert!(kept(root.path()).is_empty(), "{:?}", kept(root.path()));
@@ -411,9 +690,10 @@ async fn the_sealed_file_is_fetched_against_the_configs_pin_or_refused() {
         url: "ftp://w.example/model.sealed".into(),
         size: 5,
     };
-    let (code, why) = crate::model_key::fetch_sealed(root.path(), &elsewhere, &cfg, "owner:1")
-        .await
-        .unwrap_err();
+    let (code, why) =
+        crate::model_key::fetch_sealed(root.path(), &elsewhere, &cfg, "owner:1", false)
+            .await
+            .unwrap_err();
     assert_eq!(code, 96, "{why}");
     assert!(why.contains("https only"), "{why}");
 }
@@ -1406,7 +1686,7 @@ async fn an_altered_sealed_file_leaves_nothing_on_disk_at_any_failure_point() {
             url: format!("{}/o/n/resolve/{REV}/model.safetensors", fx.source.endpoint),
             size: sealed.len() as u64,
         };
-        let (code, why) = crate::model_key::fetch_sealed(root.path(), &src, &cfg, "owner:1")
+        let (code, why) = crate::model_key::fetch_sealed(root.path(), &src, &cfg, "owner:1", false)
             .await
             .unwrap_err();
         assert_eq!(code, 77, "{name}: {why}");
@@ -1422,7 +1702,7 @@ async fn an_altered_sealed_file_leaves_nothing_on_disk_at_any_failure_point() {
             url: url.into(),
             size: sealed.len() as u64,
         };
-        let (code, why) = crate::model_key::fetch_sealed(root.path(), &src, &cfg, "owner:1")
+        let (code, why) = crate::model_key::fetch_sealed(root.path(), &src, &cfg, "owner:1", false)
             .await
             .unwrap_err();
         assert_eq!(code, 96, "{url}: {why}");
@@ -1479,7 +1759,7 @@ async fn a_pinned_file_that_is_not_an_envelope_is_refused() {
         url: format!("{}/o/n/resolve/{REV}/model.safetensors", fx.source.endpoint),
         size: plain.len() as u64,
     };
-    let (code, why) = crate::model_key::fetch_sealed(root.path(), &src, &cfg, "owner:1")
+    let (code, why) = crate::model_key::fetch_sealed(root.path(), &src, &cfg, "owner:1", false)
         .await
         .unwrap_err();
     assert_eq!(code, 77, "{why}");
@@ -1516,7 +1796,7 @@ async fn a_sealed_file_ended_early_by_a_clean_chunked_body_leaves_nothing() {
         url: format!("http://{addr}/model.sealed"),
         size: sealed.len() as u64,
     };
-    let (code, why) = crate::model_key::fetch_sealed(root.path(), &src, &cfg, "owner:1")
+    let (code, why) = crate::model_key::fetch_sealed(root.path(), &src, &cfg, "owner:1", false)
         .await
         .unwrap_err();
     assert_eq!(code, 77, "{why}");
@@ -1604,7 +1884,7 @@ async fn a_cut_or_refused_transfer_keeps_only_sealed_bytes_for_the_resume() {
         url: format!("http://{addr}/model.sealed"),
         size: total as u64,
     };
-    let (code, why) = crate::model_key::fetch_sealed(root.path(), &cut, &cfg, "owner:1")
+    let (code, why) = crate::model_key::fetch_sealed(root.path(), &cut, &cfg, "owner:1", false)
         .await
         .unwrap_err();
     assert_eq!(code, 96, "{why}");
@@ -1616,7 +1896,7 @@ async fn a_cut_or_refused_transfer_keeps_only_sealed_bytes_for_the_resume() {
         url: format!("{}/o/n/resolve/{REV}/model.safetensors", fx.source.endpoint),
         size: total as u64,
     };
-    let got = crate::model_key::fetch_sealed(root.path(), &honest, &cfg, "owner:1")
+    let got = crate::model_key::fetch_sealed(root.path(), &honest, &cfg, "owner:1", false)
         .await
         .unwrap();
     assert_eq!(got, sealed);
@@ -1721,7 +2001,7 @@ async fn a_source_on_a_non_public_address_or_a_metadata_name_is_refused() {
             url: url.into(),
             size: 5,
         };
-        let (code, why) = crate::model_key::fetch_sealed(root.path(), &src, &cfg, "owner:1")
+        let (code, why) = crate::model_key::fetch_sealed(root.path(), &src, &cfg, "owner:1", false)
             .await
             .unwrap_err();
         assert_eq!(code, 96, "{url}: {why}");
@@ -1758,7 +2038,7 @@ async fn no_source_message_carries_userinfo() {
             url: url.into(),
             size: 5,
         };
-        let (code, why) = crate::model_key::fetch_sealed(root.path(), &src, &cfg, "owner:1")
+        let (code, why) = crate::model_key::fetch_sealed(root.path(), &src, &cfg, "owner:1", false)
             .await
             .unwrap_err();
         assert_eq!(code, 96, "{url}: {why}");
@@ -1937,7 +2217,7 @@ fn a_redirect_is_judged_as_the_source_itself() {
 
 /// A served model nobody else hashes: two shards whose tensors come from `tag`,
 /// so `hash_passes` counts this test's passes only.
-fn counted_files(tag: &str) -> HashMap<String, Vec<u8>> {
+pub(crate) fn counted_files(tag: &str) -> HashMap<String, Vec<u8>> {
     use safetensors::tensor::TensorView;
     use safetensors::Dtype;
     let data = |n: u8| -> Vec<u8> {
@@ -1965,7 +2245,7 @@ fn counted_files(tag: &str) -> HashMap<String, Vec<u8>> {
     files
 }
 
-fn pinned(files: &HashMap<String, Vec<u8>>, name: &str) -> Entry {
+pub(crate) fn pinned(files: &HashMap<String, Vec<u8>>, name: &str) -> Entry {
     let mut e = entry_for(files, name);
     e.digest_sha256 = Some(e.catalog_digest().unwrap());
     e
@@ -2010,6 +2290,103 @@ async fn cloud_intake_hashes_downloaded_weights_once() {
         0
     );
     assert_eq!(std::fs::read_dir(fx.store.staging()).unwrap().count(), 0);
+}
+
+/// What a start-up timeline needs of the intake: `fetched` is told when the
+/// files are there and before any weight is hashed, so the pull and the hash
+/// pass are two stages. A download and an installed copy alike: once. An
+/// installed copy that fails its check and is replaced: twice, before the
+/// check that fails and after the download, and the timeline that hears
+/// both writes one `weight pull` line, the first.
+#[tokio::test]
+async fn the_intake_says_when_the_files_are_there_before_it_hashes_them() {
+    struct Seen {
+        entry: Entry,
+        passes_at_fetched: Vec<Vec<usize>>,
+    }
+    impl Progress for Seen {
+        fn fetched(&mut self) {
+            self.passes_at_fetched.push(weight_passes(&self.entry));
+        }
+    }
+    let files = counted_files("fetched-then-hashed");
+    let e = pinned(&files, "m:2");
+    let fx = fixture(files.clone(), Mode::Honest).await;
+    let mut seen = Seen {
+        entry: e.clone(),
+        passes_at_fetched: Vec::new(),
+    };
+    pull_served(&fx.store, &fx.source, &e, &mut seen)
+        .await
+        .unwrap();
+    assert_eq!(seen.passes_at_fetched, [[0, 0]], "a download");
+    assert_eq!(weight_passes(&e), [1, 1]);
+    pull_served(&fx.store, &Source::offline(), &e, &mut seen)
+        .await
+        .unwrap();
+    assert_eq!(
+        seen.passes_at_fetched,
+        [[0, 0], [1, 1]],
+        "an installed copy, offline"
+    );
+    assert_eq!(weight_passes(&e), [2, 2]);
+
+    // Damaged, then replaced from the source.
+    let shard = fx
+        .store
+        .model_dir("m", "2")
+        .join("model-00001-of-00002.safetensors");
+    let mut bytes = std::fs::read(&shard).unwrap();
+    let last = bytes.len() - 1;
+    bytes[last] ^= 1;
+    std::fs::write(&shard, &bytes).unwrap();
+    struct Marks {
+        seen: Seen,
+        timeline: crate::startup::Timeline,
+    }
+    impl Progress for Marks {
+        fn fetched(&mut self) {
+            self.seen.fetched();
+            self.timeline.mark(crate::startup::Stage::WeightPull);
+        }
+    }
+    let lines = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let kept = lines.clone();
+    seen.passes_at_fetched.clear();
+    let mut marks = Marks {
+        seen,
+        timeline: crate::startup::Timeline::with(
+            Box::new(|| crate::startup::Reading {
+                process: std::time::Duration::ZERO,
+                boot: None,
+            }),
+            Box::new(move |stage, took, at| {
+                kept.lock()
+                    .unwrap()
+                    .push(crate::startup::line(stage, took, at));
+                Ok(())
+            }),
+        ),
+    };
+    pull_served(&fx.store, &fx.source, &e, &mut marks)
+        .await
+        .unwrap();
+    assert_eq!(
+        std::fs::read(&shard).unwrap(),
+        files["model-00001-of-00002.safetensors"]
+    );
+    assert_eq!(
+        marks.seen.passes_at_fetched.len(),
+        2,
+        "the damaged copy found, then its replacement: {:?}",
+        marks.seen.passes_at_fetched
+    );
+    assert_eq!(marks.seen.passes_at_fetched[0], [2, 2], "before the check");
+    assert_eq!(
+        *lines.lock().unwrap(),
+        ["start-up: weight pull +0.000 s (0.000 s since the process began, boot clock unreadable)"],
+        "one line for the pull"
+    );
 }
 
 /// A restart over an installed model: one pass again, and no request.
@@ -2190,4 +2567,246 @@ async fn cloud_intake_never_serves_an_install_altered_since() {
             assert_eq!(*bytes, &files[*n][..], "{n}");
         }
     }
+}
+
+// `x0ne-infer fetch` (`fetch_served`): each weight file hashed in order while
+// its bytes arrive, never in a whole pass after the last one; otherwise the
+// checks of `pull_served`, and the store's rule unchanged.
+
+/// The in-order hashes so far over bytes of that sha256: for each, the bytes
+/// still to hash when the file's last byte was written.
+fn in_order(sha: &str) -> Vec<u64> {
+    transfer::in_order_passes::tails(sha)
+}
+
+/// `files` files and `connections` requests at once, in ranges of `chunk`.
+fn pieces(files: usize, connections: usize, chunk: u64, retries: u32) -> Transfer {
+    Transfer {
+        files,
+        connections,
+        chunk,
+        retries,
+        retry_delay: std::time::Duration::ZERO,
+    }
+}
+
+/// A one-file model whose `n` bytes of tensor come from `tag`, so that the
+/// counters of a test count its own bytes only.
+fn single_file(tag: &str, n: usize) -> HashMap<String, Vec<u8>> {
+    use safetensors::tensor::TensorView;
+    let data: Vec<u8> = (0..n.div_ceil(32))
+        .flat_map(|i| Sha256::digest(format!("{tag}/{i}")).to_vec())
+        .take(n)
+        .collect();
+    let view = TensorView::new(safetensors::Dtype::U8, vec![n], &data).unwrap();
+    let mut files = model_files();
+    files.insert(
+        "model.safetensors".into(),
+        safetensors::serialize([("w", view)], None).unwrap(),
+    );
+    files
+}
+
+/// The fetch hashes each weight file in order while it arrives: no whole pass
+/// (`hash_passes`, where the TD's intake counts its own, stays at 0), one
+/// in-order hash per file and, in ranges, at most the last piece left to hash
+/// when the last byte is written. The TD that serves then hashes the installed
+/// copy once, on its mappings, as before.
+#[tokio::test]
+async fn fetch_hashes_weights_in_order_with_no_whole_pass_after_the_last_byte() {
+    for ranged in [false, true] {
+        let files = counted_files(&format!("in-order-{ranged}"));
+        let e = pinned(&files, "m:2");
+        let opts = Opts {
+            delay: std::time::Duration::from_millis(if ranged { 100 } else { 0 }),
+            transfer: ranged.then(|| pieces(1, 1, 1024, 0)),
+            ..Opts::default()
+        };
+        let fx = fixture_with(files.clone(), Mode::Honest, opts).await;
+        fetch_served(&fx.store, &fx.source, &e, &mut Quiet)
+            .await
+            .unwrap();
+        assert_eq!(weight_passes(&e), [0, 0], "ranged {ranged}: a whole pass");
+        for w in e.weight_files() {
+            let tails = in_order(&w.sha256);
+            assert_eq!(tails.len(), 1, "ranged {ranged}, {}: {tails:?}", w.path);
+            if ranged {
+                assert!(w.size > 4 * 1024, "{}: five pieces at least", w.path);
+                assert!(
+                    tails[0] <= 1024,
+                    "{}: {} bytes left to hash after the last byte",
+                    w.path,
+                    tails[0]
+                );
+            }
+        }
+        let served = pull_served(&fx.store, &Source::offline(), &e, &mut Quiet)
+            .await
+            .unwrap();
+        assert_eq!(served.digest_hex, e.catalog_digest().unwrap());
+        assert_eq!(weight_passes(&e), [1, 1], "ranged {ranged}: the TD's pass");
+    }
+}
+
+/// Pieces that arrive out of order: the range at byte 1024 of each shard is
+/// held while those after it are written. The hash waits for it, then goes
+/// on; it is the file's, and no byte is hashed twice.
+#[tokio::test]
+async fn fetch_hashes_in_order_when_pieces_arrive_out_of_order() {
+    const S1: &str = "model-00001-of-00002.safetensors";
+    let files = counted_files("out-of-order");
+    let e = pinned(&files, "m:2");
+    let opts = Opts {
+        transfer: Some(pieces(2, 4, 1024, 0)),
+        ..Opts::default()
+    };
+    let fx = fixture_with(files.clone(), Mode::Hold(1024), opts).await;
+    fetch_served(&fx.store, &fx.source, &e, &mut Quiet)
+        .await
+        .unwrap();
+    let answered = fx.hub.seen.lock().unwrap().answered.clone();
+    let at = |from: usize| {
+        answered
+            .iter()
+            .position(|(f, a)| f == S1 && *a == from)
+            .unwrap_or_else(|| panic!("{S1} at {from}: {answered:?}"))
+    };
+    assert!(
+        at(2048) < at(1024) && at(3072) < at(1024),
+        "out of order: {answered:?}"
+    );
+    assert_eq!(weight_passes(&e), [0, 0]);
+    for w in e.weight_files() {
+        assert_eq!(in_order(&w.sha256).len(), 1, "{}", w.path);
+        let got = std::fs::read(fx.store.model_dir("m", "2").join(&w.path)).unwrap();
+        assert_eq!(got, files[&w.path], "{}", w.path);
+    }
+    let served = pull_served(&fx.store, &Source::offline(), &e, &mut Quiet)
+        .await
+        .unwrap();
+    assert_eq!(served.digest_hex, e.catalog_digest().unwrap());
+}
+
+/// A source that lies on one piece (the first, one in the middle, the last
+/// byte): the in-order hash finds other bytes, the fetch fails (96, the
+/// pull's integrity error), and nothing of that file is installed or kept.
+#[tokio::test]
+async fn a_lying_piece_fails_the_fetch_and_installs_nothing() {
+    for flip in [3usize, 4100, usize::MAX] {
+        let files = single_file(&format!("lying-{flip}"), 8192);
+        let flip = flip.min(files["model.safetensors"].len() - 1);
+        let e = pinned(&files, "m:1");
+        let w = e.weight_files().next().unwrap().clone();
+        let mut lie = files["model.safetensors"].clone();
+        lie[flip] ^= 1;
+        let opts = Opts {
+            transfer: Some(pieces(2, 4, 1024, 0)),
+            ..Opts::default()
+        };
+        let fx = fixture_with(files, Mode::Flip(flip), opts).await;
+        let (code, why) = fetch_served(&fx.store, &fx.source, &e, &mut Quiet)
+            .await
+            .unwrap_err();
+        assert_eq!(code, 96, "byte {flip}: {why}");
+        assert!(why.contains("does not match the catalog"), "{why}");
+        assert!(why.contains("the download was deleted"), "{why}");
+        let found = sha256_hex(&lie);
+        assert_eq!(in_order(&found).len(), 1, "byte {flip}: found in order");
+        assert_eq!(crate::hash_passes::of(&found), 0, "byte {flip}");
+        assert!(fx.store.list().is_empty(), "byte {flip}: installed");
+        assert!(!fx.store.model_dir("m", "1").exists());
+        assert!(!fx.store.partial(&w.sha256).exists(), "byte {flip}: kept");
+        assert!(!fx.store.partial_ranges(&w.sha256).exists());
+        assert_eq!(std::fs::read_dir(fx.store.staging()).unwrap().count(), 0);
+    }
+}
+
+/// A fetch cut at byte 4096 (503 there, one connection) keeps what it wrote,
+/// with its ranges, and installs nothing. The next asks for the rest only and
+/// hashes the file from byte 0, the first run's bytes read back from disk:
+/// it installs the file verified. Kept bytes altered between the two runs
+/// fail that hash: refused and deleted, and the fetch after starts clean.
+#[tokio::test]
+async fn an_interrupted_fetch_resumes_and_installs_verified() {
+    use std::os::unix::fs::FileExt;
+    for altered in [false, true] {
+        let files = single_file(&format!("resumed-{altered}"), 8192);
+        let e = pinned(&files, "m:1");
+        let w = e.weight_files().next().unwrap().clone();
+        let opts = || Opts {
+            transfer: Some(pieces(2, 1, 1024, 1)),
+            ..Opts::default()
+        };
+        let fx = fixture_with(files.clone(), Mode::Unavailable(4096), opts()).await;
+        let (code, why) = fetch_served(&fx.store, &fx.source, &e, &mut Quiet)
+            .await
+            .unwrap_err();
+        assert_eq!(code, 96, "{why}");
+        assert!(why.contains("503"), "{why}");
+        let part = fx.store.partial(&w.sha256);
+        assert!(part.exists(), "written ranges are kept");
+        assert!(fx.store.partial_ranges(&w.sha256).exists());
+        assert!(fx.store.list().is_empty());
+        if altered {
+            let f = std::fs::OpenOptions::new().write(true).open(&part).unwrap();
+            f.write_all_at(&[files["model.safetensors"][10] ^ 1], 10)
+                .unwrap();
+        }
+        let (hub, honest) = hub_with(files.clone(), Mode::Honest, &opts()).await;
+        let resumed = fetch_served(&fx.store, &honest, &e, &mut Quiet).await;
+        let asked: Vec<(usize, Option<usize>)> = (hub.seen.lock().unwrap().ranges.iter())
+            .map(|r| parse_range(r))
+            .collect();
+        assert!(!asked.is_empty(), "altered {altered}: nothing asked");
+        assert!(
+            asked.iter().all(|&(a, _)| a >= 4096),
+            "altered {altered}: {asked:?}"
+        );
+        if altered {
+            let (code, why) = resumed.unwrap_err();
+            assert_eq!(code, 96, "{why}");
+            assert!(why.contains("does not match the catalog"), "{why}");
+            assert!(!part.exists(), "altered bytes kept");
+            assert!(!fx.store.partial_ranges(&w.sha256).exists());
+            assert!(fx.store.list().is_empty());
+            fetch_served(&fx.store, &honest, &e, &mut Quiet)
+                .await
+                .unwrap();
+        } else {
+            resumed.unwrap();
+        }
+        let got = std::fs::read(fx.store.model_dir("m", "1").join("model.safetensors")).unwrap();
+        assert_eq!(got, files["model.safetensors"], "altered {altered}");
+        assert_eq!(in_order(&w.sha256).len(), 1, "altered {altered}");
+        assert_eq!(crate::hash_passes::of(&w.sha256), 0, "altered {altered}");
+    }
+}
+
+/// Ranges written, then a source that ignores ranges: the file restarts from
+/// byte 0 in one stream. Nothing was hashed when that is known (the hash
+/// starts once a first range came back as asked), so no byte hashed is
+/// written again; the stream is hashed in order and installs.
+#[tokio::test]
+async fn a_fetch_restarts_whole_from_a_source_that_ignores_ranges() {
+    let files = single_file("restarts-whole", 8192);
+    let e = pinned(&files, "m:1");
+    let w = e.weight_files().next().unwrap().clone();
+    let opts = || Opts {
+        transfer: Some(pieces(2, 1, 1024, 0)),
+        ..Opts::default()
+    };
+    let fx = fixture_with(files.clone(), Mode::Unavailable(3072), opts()).await;
+    fetch_served(&fx.store, &fx.source, &e, &mut Quiet)
+        .await
+        .unwrap_err();
+    assert!(fx.store.partial_ranges(&w.sha256).exists());
+    let (hub, plain) = hub_with(files.clone(), Mode::IgnoreRange, &opts()).await;
+    fetch_served(&fx.store, &plain, &e, &mut Quiet)
+        .await
+        .unwrap();
+    assert_eq!(hub.seen.lock().unwrap().by_file["model.safetensors"], 1);
+    let got = std::fs::read(fx.store.model_dir("m", "1").join("model.safetensors")).unwrap();
+    assert_eq!(got, files["model.safetensors"]);
+    assert_eq!(in_order(&w.sha256).len(), 1);
+    assert_eq!(crate::hash_passes::of(&w.sha256), 0);
 }

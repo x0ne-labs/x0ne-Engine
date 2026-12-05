@@ -28,7 +28,9 @@ use crate::hpke::{self, PrivateKey};
 use crate::ohttp::{self, KeyConfig, OhttpError, RESPONSE_NONCE_LEN};
 use crate::receipt::{self, Checked};
 use sha2::{Digest, Sha256, Sha512};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
+use std::sync::{Mutex, PoisonError};
+use std::time::Duration;
 use zeroize::Zeroizing;
 
 /// Domain of [`key_binding`]: no other x0ne `report_data` starts with it.
@@ -626,10 +628,12 @@ impl Gateway {
     /// The chat request, or why not: padded, `POST` [`CHAT_PATH`], a JSON
     /// object that does not ask to stream ([`Client::seal_chat`]'s rule), one
     /// valid `Date`. The caller then runs [`ReplayGuard::admit`] on
-    /// [`Responder::replay_id`] and [`Opened::sent_at`] before answering.
+    /// [`Responder::replay_id`] and [`Opened::sent_at`] before answering;
+    /// [`Self::open_once`] does both, and asks the guard first.
     pub fn open(&self, encapsulated: &[u8]) -> Result<(Opened, Responder), E2eError> {
         let (inner, responder) = ohttp::decapsulate_request(&self.sk, KEY_ID, encapsulated)?;
-        Ok((chat_opened(&inner, false)?, Responder(responder)))
+        let head = chat_head(&inner)?;
+        Ok((chat_body(&inner, head, false)?, Responder(responder)))
     }
 
     /// [`Self::open`] for a chunked request (`message/ohttp-chunked-req`):
@@ -639,21 +643,132 @@ impl Gateway {
     /// [`Client::seal_chat_stream`] seals them: a smaller one is refused
     /// before any chunk is opened, so at most 257 are.
     pub fn open_stream(&self, encapsulated: &[u8]) -> Result<(Opened, StreamResponder), E2eError> {
-        let (inner, responder) = ohttp::decapsulate_chunked_request_in(
+        let (inner, responder) = self.decrypt_stream(encapsulated, &mut false)?;
+        let head = chat_head(&inner)?;
+        Ok((chat_body(&inner, head, true)?, StreamResponder(responder)))
+    }
+
+    fn decrypt_stream(
+        &self,
+        encapsulated: &[u8],
+        authenticated: &mut bool,
+    ) -> Result<(Zeroizing<Vec<u8>>, ohttp::ChunkedServerResponse), OhttpError> {
+        ohttp::decapsulate_chunked_request_noting(
             &self.sk,
             KEY_ID,
             encapsulated,
             ohttp::MAX_CHUNK_DATA,
             MAX_PADDED,
-        )?;
-        Ok((chat_opened(&inner, true)?, StreamResponder(responder)))
+            authenticated,
+        )
+    }
+
+    /// [`Self::open`] with the replay memory in its path, as the TD runs it.
+    /// `replay` is asked for the request's encapsulated key before anything
+    /// is decrypted: a request it holds is refused unopened. It holds a
+    /// request from the moment any of it authenticates, whatever is refused
+    /// after, for two windows of both its clocks. Past them the bytes are
+    /// decrypted again, at most once per two windows; a request that was
+    /// admitted is then refused by its date before its body is read. A
+    /// request of which nothing authenticates leaves nothing behind. The
+    /// lock is not held while the request is decrypted.
+    ///
+    /// The date is judged on the control data and the header section, before
+    /// the content, its length or the padding is read. The padding scan
+    /// reads the whole message; the body's reading still follows its length,
+    /// once per request.
+    ///
+    /// # Errors
+    /// [`Self::open`]'s, and [`E2eError::Replay`].
+    pub fn open_once(
+        &self,
+        encapsulated: &[u8],
+        now: u64,
+        replay: &Mutex<ReplayGuard>,
+    ) -> Result<(Opened, Responder), E2eError> {
+        let (opened, responder) = once(replay, encapsulated, now, false, |authenticated| {
+            ohttp::decapsulate_request_noting(&self.sk, KEY_ID, encapsulated, authenticated)
+        })?;
+        Ok((opened, Responder(responder)))
+    }
+
+    /// [`Self::open_once`] for a chunked request, in the same memory. A
+    /// request cut after a chunk that opened is held as one that opened.
+    ///
+    /// # Errors
+    /// [`Self::open_stream`]'s, and [`E2eError::Replay`].
+    pub fn open_stream_once(
+        &self,
+        encapsulated: &[u8],
+        now: u64,
+        replay: &Mutex<ReplayGuard>,
+    ) -> Result<(Opened, StreamResponder), E2eError> {
+        let (opened, responder) = once(replay, encapsulated, now, true, |authenticated| {
+            self.decrypt_stream(encapsulated, authenticated)
+        })?;
+        Ok((opened, StreamResponder(responder)))
     }
 }
 
-/// The chat request inside an opened request, or why not.
-fn chat_opened(inner: &[u8], streamed: bool) -> Result<Opened, E2eError> {
+/// The encapsulated key of a sealed request, as its wire carries it.
+fn wire_enc(encapsulated: &[u8]) -> Option<[u8; 32]> {
+    encapsulated
+        .get(ohttp::HEADER_LEN..ohttp::HEADER_LEN + 32)?
+        .try_into()
+        .ok()
+}
+
+fn once<R>(
+    replay: &Mutex<ReplayGuard>,
+    encapsulated: &[u8],
+    now: u64,
+    streamed: bool,
+    decrypt: impl FnOnce(&mut bool) -> Result<(Zeroizing<Vec<u8>>, R), OhttpError>,
+) -> Result<(Opened, R), E2eError> {
+    let guard = || replay.lock().unwrap_or_else(PoisonError::into_inner);
+    let Some(id) = wire_enc(encapsulated) else {
+        // Shorter than a header and a key: refused by its length.
+        let (inner, responder) = decrypt(&mut false)?;
+        let head = chat_head(&inner)?;
+        return Ok((chat_body(&inner, head, streamed)?, responder));
+    };
+    let ticket = guard().reserve(id, now)?;
+    let mut authenticated = false;
+    let (inner, responder) = match decrypt(&mut authenticated) {
+        Ok(decrypted) => decrypted,
+        Err(e) => {
+            // Forgotten only if nothing opened under the request's key: its
+            // header, the decapsulation or its first chunk refused it.
+            if !authenticated {
+                guard().forget(id, ticket);
+            }
+            return Err(e.into());
+        }
+    };
+    // SECURITY: the date is judged before the content is read. A request
+    // decrypted again once its entry is dropped is stale by then, and is
+    // refused here in a time that does not follow what it holds.
+    let head = chat_head(&inner)?;
+    {
+        let mut guard = guard();
+        guard.settle(id, ticket, head.sent_at, now)?;
+        guard.bodies_read += 1;
+    }
+    Ok((chat_body(&inner, head, streamed)?, responder))
+}
+
+/// What of an opened request is read before its content: where the content
+/// starts, and the `Date` it was sealed at.
+struct ChatHead {
+    content_at: usize,
+    sent_at: u64,
+}
+
+/// The control data and the headers of the chat request inside an opened
+/// request, or why not. Nothing here reads the content or the padding.
+fn chat_head(inner: &[u8]) -> Result<ChatHead, E2eError> {
     check_padded(inner.len())?;
-    let req = bhttp::Request::decode(inner)?;
+    let (req, content_at) = bhttp::Request::decode_head(inner)?;
     if req.method != "POST" || req.path != CHAT_PATH {
         return Err(E2eError::Refused(format!(
             "{} {}: only POST {CHAT_PATH} is forwarded",
@@ -665,7 +780,6 @@ fn chat_opened(inner: &[u8], streamed: bool) -> Result<Opened, E2eError> {
             "content-type is not application/json".into(),
         ));
     }
-    check_chat_body(&req.content, streamed)?;
     let mut dates = req
         .headers
         .iter()
@@ -677,9 +791,20 @@ fn chat_opened(inner: &[u8], streamed: bool) -> Result<Opened, E2eError> {
         (None, _) => return Err(E2eError::Refused("no date: RFC 9458 §6.5.1".into())),
         (Some(_), Some(_)) => return Err(E2eError::Refused("more than one date".into())),
     };
-    Ok(Opened {
-        body: Zeroizing::new(req.content),
+    Ok(ChatHead {
+        content_at,
         sent_at,
+    })
+}
+
+/// The content of the chat request whose head is `head`: no trailers, padded
+/// with zeros, one JSON object ([`check_chat_body`]).
+fn chat_body(inner: &[u8], head: ChatHead, streamed: bool) -> Result<Opened, E2eError> {
+    let content = bhttp::Request::decode_content(inner, head.content_at)?;
+    check_chat_body(&content, streamed)?;
+    Ok(Opened {
+        body: Zeroizing::new(content),
+        sent_at: head.sent_at,
     })
 }
 
@@ -719,23 +844,61 @@ impl Responder {
     }
 }
 
-/// The gateway's memory of the requests it answered (RFC 9458 §6.5.1): a
+/// The gateway's memory of the requests it opened (RFC 9458 §6.5.1): a
 /// request is answered once, and only within `window` seconds of the
 /// gateway's clock. That clock is the TD's wall clock, which the host sets:
 /// the window's old edge follows the highest `now` the guard was given, a
 /// high-water mark as in IPsec's anti-replay window (RFC 4303 §3.4.3), so
-/// a clock set back reopens nothing. An entry is dropped only once its date
-/// is past that edge, where its date alone refuses it for good; a full table
-/// refuses new requests rather than forget one still in the window. The
-/// memory lives as long as the gateway's key, one boot: a request sealed to
-/// an earlier boot's key does not open.
+/// a clock set back reopens nothing. The memory lives as long as the
+/// gateway's key, one boot: a request sealed to an earlier boot's key does
+/// not open.
+///
+/// It is keyed by the request's encapsulated key, which the wire carries in
+/// the clear, so [`Gateway::open_once`] asks it before anything is
+/// decrypted: a key it holds is refused by one hash lookup, whatever the
+/// table's size. An entry is held for two windows of both clocks, counted
+/// from its reservation: the high-water one, and a monotonic clock that a
+/// step of the wall clock does not move. Past the first, every date the
+/// window admitted is stale: the high-water clock alone is what answers a
+/// request once. The second keeps a wall clock pushed forward from dropping
+/// an entry sooner than two windows of the monotonic clock. That clock's
+/// rate is not protected from the host on a TD whose kernel takes its clock
+/// calibration from the hypervisor (the paravirtual clock), which the
+/// image does as of 2026-12-04: there the host can make it run fast, and
+/// what falls is how often the same bytes are decrypted again, not what is
+/// answered nor what of a body is read. Entries past both are dropped when
+/// one is added, oldest first; a full table refuses new requests rather
+/// than forget one it holds.
 pub struct ReplayGuard {
     window: u64,
     capacity: usize,
-    /// The highest `now` [`Self::admit`] was given.
+    /// The highest `now` the guard was given.
     high: u64,
-    seen: HashMap<[u8; 32], u64>,
+    /// Time on the monotonic clock, since any fixed instant.
+    monotonic: Box<dyn Fn() -> Duration + Send>,
+    seen: HashMap<[u8; 32], Held>,
+    /// `seen` by ticket, the order the entries came in: what eviction reads
+    /// from its old end.
+    by_ticket: BTreeMap<u64, [u8; 32]>,
+    tickets: u64,
+    let_through: u64,
+    bodies_read: u64,
+    scanned: u64,
 }
+
+/// One entry: the reservation that wrote it, and the two clocks past which
+/// it is dropped.
+struct Held {
+    ticket: Ticket,
+    high_end: u64,
+    monotonic_end: Duration,
+}
+
+/// One reservation of one key: what [`ReplayGuard::forget`] and
+/// [`ReplayGuard::settle`] name, so that neither touches an entry another
+/// call wrote under the same key since.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Ticket(u64);
 
 impl Default for ReplayGuard {
     fn default() -> Self {
@@ -744,12 +907,37 @@ impl Default for ReplayGuard {
 }
 
 impl ReplayGuard {
+    /// The guard on the monotonic clock of the machine. Where there is
+    /// none (wasm32, where no gateway runs) that clock stands still, and an
+    /// entry is held for good.
     pub fn new(window: u64, capacity: usize) -> Self {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let start = std::time::Instant::now();
+            Self::with_monotonic(window, capacity, move || start.elapsed())
+        }
+        #[cfg(target_arch = "wasm32")]
+        Self::with_monotonic(window, capacity, || Duration::ZERO)
+    }
+
+    /// [`Self::new`] on a monotonic clock given, for the tests.
+    #[doc(hidden)]
+    pub fn with_monotonic(
+        window: u64,
+        capacity: usize,
+        monotonic: impl Fn() -> Duration + Send + 'static,
+    ) -> Self {
         Self {
             window,
             capacity,
             high: 0,
+            monotonic: Box::new(monotonic),
             seen: HashMap::new(),
+            by_ticket: BTreeMap::new(),
+            tickets: 0,
+            let_through: 0,
+            bodies_read: 0,
+            scanned: 0,
         }
     }
 
@@ -762,11 +950,124 @@ impl ReplayGuard {
         self.seen.is_empty()
     }
 
+    /// Requests the guard let through to decryption so far.
+    #[doc(hidden)]
+    pub fn let_through(&self) -> u64 {
+        self.let_through
+    }
+
+    /// Requests let through whose content was read so far: one refused by
+    /// its date is not among them.
+    #[doc(hidden)]
+    pub fn bodies_read(&self) -> u64 {
+        self.bodies_read
+    }
+
+    /// Entries eviction has read so far: a refused replay reads none.
+    #[doc(hidden)]
+    pub fn scanned(&self) -> u64 {
+        self.scanned
+    }
+
     /// Admit the request `id` sealed at `sent_at`, at the gateway's `now`:
     /// no older than the window before the highest `now` seen, no further
-    /// ahead of this `now` than the window, never admitted before.
+    /// ahead of this `now` than the window, not held by the guard.
     pub fn admit(&mut self, id: [u8; 32], sent_at: u64, now: u64) -> Result<(), E2eError> {
         self.high = self.high.max(now);
+        self.in_window(sent_at, now)?;
+        self.reserve(id, now).map(|_| ())
+    }
+
+    /// Before `id`'s request is decrypted: refused if the guard holds `id`,
+    /// by one lookup, or if the table is full; held from here on otherwise,
+    /// under the ticket returned.
+    pub(crate) fn reserve(&mut self, id: [u8; 32], now: u64) -> Result<Ticket, E2eError> {
+        self.high = self.high.max(now);
+        let (high, monotonic) = (self.high, (self.monotonic)());
+        let past = |held: &Held| held.high_end < high && held.monotonic_end <= monotonic;
+        if self.seen.get(&id).is_some_and(|held| !past(held)) {
+            return Err(E2eError::Replay("this request was opened already".into()));
+        }
+        // SECURITY: dropped only two windows past its reservation on both
+        // clocks. The high-water one never goes back: whatever date the
+        // window admitted then is refused from now on, and that alone is
+        // what answers a request once. The monotonic one is a clock that a
+        // step of the wall clock does not move: a push of the TD's clock
+        // drops no entry early. Its rate is the kernel's; where the kernel
+        // calibrates on the hypervisor's word, the host can speed it up.
+        //
+        // A ticket at the head whose entry is gone, or was written again
+        // under another ticket, names nothing to hold: it is dropped and the
+        // line moves on. Left there it would stop eviction for good, and the
+        // table would fill. It takes a monotonic clock that goes back to
+        // leave one: a request reserved anew past its hold while an older
+        // entry, held longer on that clock, still waits ahead of it.
+        while let Some((&ticket, old)) = self.by_ticket.first_key_value() {
+            self.scanned += 1;
+            let old = *old;
+            match self.seen.get(&old) {
+                Some(held) if held.ticket.0 == ticket => {
+                    if !past(held) {
+                        break;
+                    }
+                    self.seen.remove(&old);
+                }
+                _ => {}
+            }
+            self.by_ticket.remove(&ticket);
+        }
+        if self.seen.len() >= self.capacity {
+            return Err(E2eError::Replay(format!(
+                "{} requests held, the most this gateway remembers",
+                self.capacity
+            )));
+        }
+        self.let_through += 1;
+        self.tickets += 1;
+        let ticket = Ticket(self.tickets);
+        let hold = self.window.saturating_mul(2);
+        self.seen.insert(
+            id,
+            Held {
+                ticket,
+                high_end: high.saturating_add(hold),
+                monotonic_end: monotonic.saturating_add(Duration::from_secs(hold)),
+            },
+        );
+        self.by_ticket.insert(ticket.0, id);
+        Ok(ticket)
+    }
+
+    /// Drop the reservation `ticket` of `id`, whose request did not
+    /// authenticate: the request it was copied from still opens. An entry
+    /// another reservation wrote under `id` since is left as it is.
+    pub(crate) fn forget(&mut self, id: [u8; 32], ticket: Ticket) {
+        if self.seen.get(&id).is_some_and(|held| held.ticket == ticket) {
+            self.seen.remove(&id);
+            self.by_ticket.remove(&ticket.0);
+        }
+    }
+
+    /// The date of the request reserved under `ticket`, once it opened:
+    /// [`Self::admit`]'s window. Refused too if `id` is no longer held under
+    /// `ticket`: another copy of the request was let through since.
+    pub(crate) fn settle(
+        &mut self,
+        id: [u8; 32],
+        ticket: Ticket,
+        sent_at: u64,
+        now: u64,
+    ) -> Result<(), E2eError> {
+        self.high = self.high.max(now);
+        if !self.seen.get(&id).is_some_and(|held| held.ticket == ticket) {
+            return Err(E2eError::Replay(
+                "this request was opened again since".into(),
+            ));
+        }
+        self.in_window(sent_at, now)
+    }
+
+    fn in_window(&self, sent_at: u64, now: u64) -> Result<(), E2eError> {
         let high = self.high;
         if sent_at.saturating_add(self.window) < high {
             return Err(E2eError::Replay(format!(
@@ -782,20 +1083,49 @@ impl ReplayGuard {
                 self.window
             )));
         }
-        // SECURITY: dropped only past the high-water edge, which never goes
-        // back: a request dropped here is refused by its date from now on.
-        let floor = high.saturating_sub(self.window);
-        self.seen.retain(|_, t| *t >= floor);
-        if self.seen.contains_key(&id) {
-            return Err(E2eError::Replay("this request was answered already".into()));
-        }
-        if self.seen.len() >= self.capacity {
-            return Err(E2eError::Replay(format!(
-                "{} requests in the window, the most this gateway remembers",
-                self.capacity
-            )));
-        }
-        self.seen.insert(id, sent_at);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod replay_tickets {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::Arc;
+
+    const NOW: u64 = 1_800_000_000;
+
+    /// SECURITY: a copy of a request that is still being decrypted when its
+    /// reservation runs out, the clock pushed or its vCPU stalled, does not
+    /// undo what the next copy did. An altered copy that fails then forgets
+    /// nothing, where it removed the answered request's entry and the same
+    /// bytes were answered again; an honest copy that opens then is refused,
+    /// where it was a second answer. A failure is k slow copies giving k + 1
+    /// answers.
+    #[test]
+    fn a_late_copy_does_not_touch_the_entry_of_the_copy_let_through_after_it() {
+        let secs = Arc::new(AtomicU64::new(0));
+        let hand = secs.clone();
+        let mut guard = ReplayGuard::with_monotonic(120, 8, move || {
+            Duration::from_secs(hand.load(Ordering::SeqCst))
+        });
+        let id = [7; 32];
+        let slow = guard.reserve(id, NOW).unwrap();
+        secs.store(240, Ordering::SeqCst);
+        let later = NOW + 241;
+        let answered = guard.reserve(id, later).unwrap();
+        assert_ne!(slow, answered);
+        assert_eq!(guard.settle(id, answered, later, later), Ok(()));
+
+        guard.forget(id, slow);
+        assert_eq!(guard.len(), 1, "the late copy removed the answered entry");
+        assert!(matches!(guard.reserve(id, later), Err(E2eError::Replay(_))));
+        assert!(matches!(
+            guard.settle(id, slow, later, later),
+            Err(E2eError::Replay(_))
+        ));
+        // Its own reservation it does drop.
+        guard.forget(id, answered);
+        assert!(guard.is_empty());
     }
 }

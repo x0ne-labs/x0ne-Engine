@@ -42,6 +42,9 @@ use x0ne_sdk::attest::{self, Collateral, KeyDocument, Policy};
 use x0ne_sdk::e2e::{Client, Gateway, Pending};
 use x0ne_sdk::ohttp;
 
+/// Measures of what caps the sealed path, ignored.
+mod measure_sealed_rate;
+
 const MODEL: &str = "qwen3:0.6b";
 /// The machine type the image reference names and Google's vendored
 /// endorsement lists.
@@ -114,6 +117,14 @@ fn full_answer() -> String {
         .collect()
 }
 
+/// A question whose template takes [`LATE_TEMPLATE`], before its stream's
+/// clock is made, and whose generation then takes [`LATE_GENERATION`]: on
+/// the wall clock it ends after the 16th tick since its request; on its
+/// stream's clock, which started 7 ticks late, before the 16th chunk.
+const LATE_QUESTION: &str = "Which bridge of Lyon did the 1840 flood take first?";
+const LATE_TEMPLATE: Duration = Duration::from_millis(800);
+const LATE_GENERATION: Duration = Duration::from_millis(1_150);
+
 /// Questions that make [`Scripted`] panic: in its chat template, before
 /// the model's turn, or in its generation, during it.
 const PANIC_IN_TEMPLATE: &str = "scripted panic in the template";
@@ -161,6 +172,9 @@ impl LoadedModel for Scripted {
         sink: &mut dyn crate::backend::TokenSink,
     ) -> anyhow::Result<crate::backend::Completion> {
         let c = self.generate_with(prompt, params)?;
+        if prompt.as_str().contains(LATE_QUESTION) {
+            std::thread::sleep(LATE_GENERATION);
+        }
         if sink.started().is_break() || !sink.alive() {
             return Err(crate::backend::Cancelled.into());
         }
@@ -179,6 +193,9 @@ impl LoadedModel for Scripted {
                 .any(|m| m.content.contains(PANIC_IN_TEMPLATE)),
             "scripted panic"
         );
+        if messages.iter().any(|m| m.content.contains(LATE_QUESTION)) {
+            std::thread::sleep(LATE_TEMPLATE);
+        }
         crate::server::chat_prompt(messages)
     }
     fn model_digest_hex(&self) -> String {
@@ -270,6 +287,7 @@ impl Lab {
             root_crl_url: self.pcs.root_crl_url.clone(),
             snp: crate::snp::SnpAnchors::production(),
             snp_policy: crate::snp::SnpPolicy::default(),
+            egress: crate::nras_http::Egress::Direct,
         }
     }
 
@@ -341,6 +359,15 @@ struct Td {
 /// The TD `run_cloud` assembles, on `spec.td`'s synthetic evidence, serving
 /// `spec.model` under the catalog's name and digest for [`MODEL`].
 async fn start_td(lab: &Lab, spec: Spec) -> Td {
+    start_td_drawing(lab, spec, Arc::new(test_random)).await
+}
+
+/// [`start_td`] with the TD's salt source given.
+async fn start_td_drawing(
+    lab: &Lab,
+    spec: Spec,
+    salt_source: Arc<dyn Fn() -> [u8; 32] + Send + Sync>,
+) -> Td {
     let carrier_tls = TlsIdentity::generate("carrier").unwrap();
     let attest = if spec.gpu { "cpu+gpu" } else { "cpu" };
     // A day: a caller whose clock is an hour ahead still seals (the SDK
@@ -394,11 +421,13 @@ async fn start_td(lab: &Lab, spec: Spec) -> Td {
         loader,
         gpu_ready: Box::new(|| Some(cloud_serve::NVML_CC_ACCEPTING_CLIENT_REQUESTS_TRUE)),
         serving: crate::server::Serving {
-            admission: crate::server::Admission::new(8),
+            // As `main.rs`: no queue, a busy model is a 503 at once.
+            admission: crate::server::Admission::cloud(),
+            stream_head: crate::server::StreamHead::AtFirstTick,
             tick: lab.tick,
             ..crate::server::Serving::default()
         },
-        salt_source: Arc::new(test_random),
+        salt_source,
         clock: Arc::new(move || now().saturating_add_signed(skew.load(SeqCst))),
         quote_limits: spec.quote_limits,
         handshake_limits: cloud_serve::HandshakeLimits::default(),
@@ -408,6 +437,7 @@ async fn start_td(lab: &Lab, spec: Spec) -> Td {
         )),
         recipient: None,
         e2e,
+        timeline: Arc::new(crate::startup::Timeline::quiet()),
     });
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let endpoint = listener.local_addr().unwrap().to_string();
@@ -430,7 +460,7 @@ async fn ready_td(lab: &Lab, runs: &Arc<AtomicUsize>) -> Td {
             gpu: false,
             model: scripted(runs),
             max_completion_tokens: 64,
-            quote_limits: cloud_serve::QuoteLimits::for_queue(8),
+            quote_limits: cloud_serve::QuoteLimits::default(),
         },
     )
     .await;
@@ -503,7 +533,7 @@ async fn request(
     }
 }
 
-/// The floor of every refusal: a whole answer refused before its turn.
+/// The floor of a stream's refusal, which a whole answer's no longer waits.
 fn floor() -> Duration {
     crate::stream::TICK * u32::try_from(crate::padding::MIN_TICKS).unwrap()
 }
@@ -519,6 +549,13 @@ fn assert_cadence(took: Duration, what: &str) {
         took >= floor && took < floor + CADENCE_SLACK,
         "{what}: {took:?}, the floor is {floor:?}"
     );
+}
+
+/// `took` is under the floor: a refusal of a request not known to be a
+/// stream leaves at once, as a whole answer's error.
+fn assert_at_once(took: Duration, what: &str) {
+    let floor = floor();
+    assert!(took < floor, "{what}: {took:?}, held to the floor");
 }
 
 /// One request on a fresh connection to the TD.
@@ -787,25 +824,33 @@ async fn carried_collateral(State(c): State<Arc<CarrierState>>) -> Json<Collater
     let fmspc = attest::fmspc_hex(&quote).unwrap();
     let ca = attest::pck_crl_ca(&quote).unwrap();
     let fetch = crate::nras_http::fetch_pcs_collateral;
-    let (tcb_info, tcb_info_chain_pem) = fetch(&crate::tcb::pcs_tcb_url(&c.pcs, &fmspc))
+    let direct = crate::nras_http::Egress::Direct;
+    let (tcb_info, tcb_info_chain_pem) = fetch(&crate::tcb::pcs_tcb_url(&c.pcs, &fmspc), &direct)
         .await
         .unwrap();
-    let (qe_identity, qe_identity_chain_pem) = fetch(&crate::tcb::pcs_qe_identity_url(&c.pcs))
-        .await
-        .unwrap();
+    let (qe_identity, qe_identity_chain_pem) =
+        fetch(&crate::tcb::pcs_qe_identity_url(&c.pcs), &direct)
+            .await
+            .unwrap();
     let standard = crate::tcb::PcsUpdate::Standard;
-    let (tcb_info_standard, tcb_info_standard_chain_pem) =
-        fetch(&crate::tcb::pcs_tcb_url_for(&c.pcs, &fmspc, standard))
-            .await
-            .unwrap();
-    let (qe_identity_standard, qe_identity_standard_chain_pem) =
-        fetch(&crate::tcb::pcs_qe_identity_url_for(&c.pcs, standard))
-            .await
-            .unwrap();
-    let crl = crate::nras_http::fetch_pcs_der(&crate::tcb::pcs_pck_crl_url(&c.pcs, ca))
+    let (tcb_info_standard, tcb_info_standard_chain_pem) = fetch(
+        &crate::tcb::pcs_tcb_url_for(&c.pcs, &fmspc, standard),
+        &direct,
+    )
+    .await
+    .unwrap();
+    let (qe_identity_standard, qe_identity_standard_chain_pem) = fetch(
+        &crate::tcb::pcs_qe_identity_url_for(&c.pcs, standard),
+        &direct,
+    )
+    .await
+    .unwrap();
+    let crl = crate::nras_http::fetch_pcs_der(&crate::tcb::pcs_pck_crl_url(&c.pcs, ca), &direct)
         .await
         .unwrap();
-    let root_crl = crate::nras_http::fetch_pcs_der(&c.root_crl).await.unwrap();
+    let root_crl = crate::nras_http::fetch_pcs_der(&c.root_crl, &direct)
+        .await
+        .unwrap();
     let mirrored = attest::gce_endorsement_url(&quote).unwrap();
     let http = reqwest::Client::builder().no_proxy().build().unwrap();
     let from_bucket = |url: String| {
@@ -1216,7 +1261,7 @@ async fn the_caller_refuses_an_altered_proof_key_or_measurement() {
             gpu: false,
             model: scripted(&runs),
             max_completion_tokens: 64,
-            quote_limits: cloud_serve::QuoteLimits::for_queue(8),
+            quote_limits: cloud_serve::QuoteLimits::default(),
         },
     )
     .await;
@@ -1274,7 +1319,7 @@ async fn the_key_document_carries_the_event_log_the_relay_reads() {
 
 /// SECURITY (c): a carrier that flips a bit of the sealed request, replays
 /// it, sends it under another type, or one sealed an hour ago, gets one
-/// answer from the TD: 400, the same body, after the same second; the
+/// answer from the TD: 400, the same body, at once; the
 /// model never runs. The request it altered still opens afterwards.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_altered_replayed_or_stale_sealed_request_gets_one_uniform_refusal() {
@@ -1293,7 +1338,7 @@ async fn an_altered_replayed_or_stale_sealed_request_gets_one_uniform_refusal() 
         .send(request.clone(), ohttp::MEDIA_TYPE_REQUEST)
         .await;
     assert_eq!(status, 400);
-    assert_cadence(took, "flipped");
+    assert_at_once(took, "flipped");
     bodies.push(body);
     carrier.tamper(Tamper::None);
 
@@ -1309,25 +1354,25 @@ async fn an_altered_replayed_or_stale_sealed_request_gets_one_uniform_refusal() 
         .send(request.clone(), ohttp::MEDIA_TYPE_REQUEST)
         .await;
     assert_eq!(status, 400, "replayed");
-    assert_cadence(took, "replayed");
+    assert_at_once(took, "replayed");
     bodies.push(body);
 
     let (other, _) = caller.sealed(&client, QUESTION, now()).await;
     let (status, body, took) = caller.send(other, "application/json").await;
     assert_eq!(status, 400, "another type");
-    assert_cadence(took, "another type");
+    assert_at_once(took, "another type");
     bodies.push(body);
 
     let (stale, _) = caller.sealed(&client, QUESTION, now() - 3600).await;
     let (status, body, took) = caller.send(stale, ohttp::MEDIA_TYPE_REQUEST).await;
     assert_eq!(status, 400, "stale");
-    assert_cadence(took, "stale");
+    assert_at_once(took, "stale");
     bodies.push(body);
 
     let (ahead, _) = caller.sealed(&client, QUESTION, now() + 3600).await;
     let (status, body, took) = caller.send(ahead, ohttp::MEDIA_TYPE_REQUEST).await;
     assert_eq!(status, 400, "dated an hour ahead");
-    assert_cadence(took, "dated an hour ahead");
+    assert_at_once(took, "dated an hour ahead");
     bodies.push(body);
 
     let expected = serde_json::to_vec(&json!({ "error": REFUSED })).unwrap();
@@ -1370,7 +1415,7 @@ async fn a_request_replayed_after_the_host_set_the_tds_clock_back_gets_no_answer
     td.clock_skew.store(10, SeqCst);
     let (status, body, took) = caller.send(request, ohttp::MEDIA_TYPE_REQUEST).await;
     assert_eq!(status, 400, "replayed with the TD's clock set back");
-    assert_cadence(took, "replayed with the clock set back");
+    assert_at_once(took, "replayed with the clock set back");
     assert_eq!(
         body,
         serde_json::to_vec(&json!({ "error": REFUSED })).unwrap()
@@ -1383,10 +1428,10 @@ async fn a_request_replayed_after_the_host_set_the_tds_clock_back_gets_no_answer
 
 /// SECURITY: requests sealed to the TD's key, so
 /// past the AEAD, that are not a chat request the gateway forwards: each gets
-/// the route's one refusal, at the floor and no later, and the model does not
+/// the route's one refusal, at once, and the model does not
 /// run. Then an honest request is answered.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn opened_requests_that_are_no_chat_get_the_one_refusal_at_the_floor() {
+async fn opened_requests_that_are_no_chat_get_the_one_refusal() {
     use x0ne_sdk::bhttp;
     use x0ne_sdk::e2e::{chat_request, http_date, padded_len, CHAT_PATH, SENT_AT_HEADER};
     let lab = Lab::new().await;
@@ -1499,7 +1544,7 @@ async fn opened_requests_that_are_no_chat_get_the_one_refusal_at_the_floor() {
         .await;
         assert_eq!(r.status, 400, "{what}");
         assert_eq!(r.body, expected, "{what}");
-        assert_cadence(t.elapsed(), what);
+        assert_at_once(t.elapsed(), what);
     }
     let counts = &td.state.e2e.counts;
     assert_eq!(counts.refused_open.load(SeqCst), hostile.len() as u64);
@@ -1715,11 +1760,11 @@ async fn the_caller_refuses_an_altered_or_swapped_answer() {
 /// SECURITY: a model that panics on a question,
 /// in its template before its turn or in its generation during it, answers
 /// as a failed answer does: 200 sealed, an error padded to an answer's size
-/// inside, after the floor of a whole answer; never a 500 in clear at the
-/// instant of the panic, which would tell the carrier that this question
-/// broke the model, and when. The TD answers the next question.
+/// inside, when it is decided, as an answer leaves; never a 500 in clear,
+/// which would tell the carrier that this question broke the model. The TD
+/// answers the next question.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_panic_of_the_model_leaves_sealed_padded_and_at_the_cadence() {
+async fn a_panic_of_the_model_leaves_sealed_and_padded_as_an_answer() {
     let lab = Lab::new().await;
     let runs = Arc::new(AtomicUsize::new(0));
     let td = ready_td(&lab, &runs).await;
@@ -1740,7 +1785,7 @@ async fn a_panic_of_the_model_leaves_sealed_padded_and_at_the_cadence() {
             "{marker}: {}",
             String::from_utf8_lossy(&response)
         );
-        assert!(took >= floor, "{marker}: left after {took:?}");
+        assert!(took < floor, "{marker}: held, left after {took:?}");
         assert_eq!(
             response.len(),
             reference.len(),
@@ -1782,7 +1827,7 @@ async fn the_routes_wait_for_the_model_and_take_one_quote_per_connection() {
             gpu: false,
             model: scripted(&runs),
             max_completion_tokens: 64,
-            quote_limits: cloud_serve::QuoteLimits::for_queue(8),
+            quote_limits: cloud_serve::QuoteLimits::default(),
         },
     )
     .await;
@@ -1835,7 +1880,7 @@ async fn key_documents_that_empty_their_bucket_leave_v1_sessions_open() {
     let limits = cloud_serve::QuoteLimits {
         burst: 3,
         refill_every: Duration::from_secs(3600),
-        ..cloud_serve::QuoteLimits::for_queue(8)
+        ..cloud_serve::QuoteLimits::default()
     };
     let td = start_td(
         &lab,
@@ -1957,7 +2002,7 @@ async fn the_chat_route_reads_the_largest_sealed_request_and_no_byte_more() {
     let t = Instant::now();
     let r = call(&td, "POST", "/v2/e2e/chat", ctype, over).await;
     assert_eq!(r.status, 400);
-    assert!(t.elapsed() >= floor, "{:?}", t.elapsed());
+    assert!(t.elapsed() < floor, "held: {:?}", t.elapsed());
     assert_eq!(
         r.body,
         serde_json::to_vec(&json!({ "error": REFUSED })).unwrap()
@@ -2022,8 +2067,14 @@ async fn a_request_whose_body_does_not_come_gives_the_tds_queue_place_back() {
             .unwrap()
             .unwrap();
         let took = asked.elapsed();
+        // A stream's refusal waits its floor; any other leaves at once.
+        let held = if ctype == ohttp::MEDIA_TYPE_CHUNKED_REQUEST {
+            floor()
+        } else {
+            Duration::ZERO
+        };
         assert!(
-            took >= wait + floor() && took < wait + floor() + CADENCE_SLACK,
+            took >= wait + held && took < wait + held + CADENCE_SLACK,
             "{path} {ctype}: {took:?}"
         );
         let status = resp.status();
@@ -2047,6 +2098,167 @@ async fn a_request_whose_body_does_not_come_gives_the_tds_queue_place_back() {
     assert_eq!(counts.refused_open.load(SeqCst), 0, "not read, not opened");
     assert_eq!(counts.opened.load(SeqCst), 0);
     assert_eq!(runs.load(SeqCst), ran, "the model did not run");
+}
+
+/// What [`a_nonce_draw_that_panics`] saw, each time after its request.
+struct NoncePanic {
+    /// When the refusal of the same bytes left, the draw working.
+    refused_after: Duration,
+    /// When the panic's answer left.
+    took: Duration,
+    /// A stream's refusal floor in this configuration: it has no lanes, so
+    /// `padding::MIN_TICKS` of the lease's ticks after the request.
+    floor: Duration,
+    status: StatusCode,
+    head: HeaderMap,
+    body: Bytes,
+}
+
+/// What the TD's router gives bytes of `ctype` that do not open, the
+/// response nonce's draw working, then panicking as it does without
+/// `/dev/urandom`: the refusal's time, then the panic's time, status, head
+/// and body. The nonce is drawn before the request is opened, so without
+/// `/dev/urandom` every sealed request fails there. Paused clock, the TD's
+/// router called directly; the model never runs and no queue place is kept.
+async fn a_nonce_draw_that_panics(ctype: &'static str) -> NoncePanic {
+    use hyper::service::Service as _;
+    let lab = Lab::new().await;
+    let runs = Arc::new(AtomicUsize::new(0));
+    let no_urandom = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let gone = no_urandom.clone();
+    let td = start_td_drawing(
+        &lab,
+        Spec {
+            td: lab.honest(),
+            gpu: false,
+            model: scripted(&runs),
+            max_completion_tokens: 64,
+            quote_limits: cloud_serve::QuoteLimits::default(),
+        },
+        Arc::new(move || {
+            assert!(!gone.load(SeqCst), "urandom");
+            test_random()
+        }),
+    )
+    .await;
+    release_and_wait(&td).await;
+    let floor = {
+        let server = td.state.serving_state().unwrap();
+        assert!(!server.lease.on_edges(), "a configuration without lanes");
+        server.lease.tick().floor()
+    };
+    tokio::time::pause();
+    let ran = runs.load(SeqCst);
+    let post = || {
+        let svc =
+            hyper_util::service::TowerToHyperService::new(cloud_serve::router(td.state.clone()));
+        let req = axum::http::Request::builder()
+            .method("POST")
+            .uri("/v2/e2e/chat")
+            .header(header::CONTENT_TYPE, ctype)
+            .body(axum::body::Body::from(&b"not sealed to this key"[..]))
+            .unwrap();
+        async move {
+            let asked = tokio::time::Instant::now();
+            let resp = svc.call(req).await.unwrap();
+            let took = asked.elapsed();
+            let (head, body) = resp.into_parts();
+            let body = axum::body::to_bytes(body, 1 << 20).await.unwrap();
+            (head.status, head.headers, body, took)
+        }
+    };
+    // The route's refusal of bytes that do not open, and when it leaves.
+    let (status, _, refusal, refused_after) = post().await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{ctype}");
+    assert_eq!(
+        refusal,
+        serde_json::to_vec(&json!({ "error": REFUSED })).unwrap()
+    );
+    no_urandom.store(true, SeqCst);
+    let (status, head, body, took) = post().await;
+    no_urandom.store(false, SeqCst);
+    assert_eq!(runs.load(SeqCst), ran, "{ctype}: the model ran");
+    assert_eq!(td.state.serving.admission.in_flight(), 0, "{ctype}");
+    NoncePanic {
+        refused_after,
+        took,
+        floor,
+        status,
+        head,
+        body,
+    }
+}
+
+/// `server::error_padded`'s internal error, rendered directly: the status,
+/// the head and the body a panic of the nonce's draw is to leave with. The
+/// head is its headers and the `content-length` of its body, which the
+/// router writes for a body of a known size, as hyper does on the wire.
+async fn the_padded_internal_error() -> (StatusCode, HeaderMap, Bytes) {
+    let (head, body) = crate::server::error_padded((
+        StatusCode::INTERNAL_SERVER_ERROR,
+        crate::stream::INTERNAL.to_string(),
+    ))
+    .into_parts();
+    let body = axum::body::to_bytes(body, 1 << 20).await.unwrap();
+    let mut headers = head.headers;
+    headers.insert(header::CONTENT_LENGTH, body.len().into());
+    (head.status, headers, body)
+}
+
+/// SECURITY: a panic of the response nonce's draw on a whole request leaves
+/// when its refusal leaves, at the instant it was asked, as
+/// `server::error_padded`'s internal error: its status, head and body, the
+/// body padded to 16 KiB. A failure is the panic unwinding out of the
+/// handler: the 500 that answers it then is 134 bytes in clear.
+#[tokio::test]
+async fn a_panic_of_the_nonce_draw_on_a_whole_request_leaves_padded_at_once() {
+    let NoncePanic {
+        refused_after,
+        took,
+        status,
+        head,
+        body,
+        ..
+    } = a_nonce_draw_that_panics(ohttp::MEDIA_TYPE_REQUEST).await;
+    assert_eq!(refused_after, Duration::ZERO, "a whole request's 400");
+    assert_eq!(took, refused_after, "not when its refusal leaves");
+    let (want_status, want_head, want_body) = the_padded_internal_error().await;
+    assert_eq!(status, want_status);
+    assert_eq!(head, want_head, "not the padded error's head");
+    assert_eq!(body, want_body, "not the padded error's body");
+    assert_eq!(body.len() as u64, crate::padding::MIN_WHOLE_BYTES);
+}
+
+/// SECURITY: the same panic on a chunked request leaves at the floor its
+/// refusal waits (`padding::MIN_TICKS` ticks, one second at
+/// `stream::TICK`), with the same status, head and body. A failure is the
+/// panic unwinding out of the handler: its 500 leaves at once, under the
+/// floor of every other refusal of a stream, 134 bytes in clear.
+#[tokio::test]
+async fn a_panic_of_the_nonce_draw_on_a_chunked_request_leaves_padded_at_its_floor() {
+    let NoncePanic {
+        refused_after,
+        took,
+        floor,
+        status,
+        head,
+        body,
+    } = a_nonce_draw_that_panics(ohttp::MEDIA_TYPE_CHUNKED_REQUEST).await;
+    assert!(
+        refused_after > Duration::ZERO,
+        "a stream's 400, at its floor"
+    );
+    assert_eq!(took, refused_after, "not when its refusal leaves");
+    // The floor itself. The paused clock wakes a timer at the end of its
+    // millisecond (tokio rounds a deadline up to it): up to 1 ms later.
+    assert!(
+        took >= floor && took <= floor + Duration::from_millis(1),
+        "{took:?}, not at the floor of {floor:?}"
+    );
+    let (want_status, want_head, want_body) = the_padded_internal_error().await;
+    assert_eq!(status, want_status);
+    assert_eq!(head, want_head, "not the padded error's head");
+    assert_eq!(body, want_body, "not the padded error's body");
 }
 
 /// SECURITY: a question whose JSON holds a lone
@@ -2098,7 +2310,7 @@ async fn ready_gpu_td(lab: &Lab, td: FakeTd, runs: &Arc<AtomicUsize>) -> Td {
             gpu: true,
             model: scripted(runs),
             max_completion_tokens: 64,
-            quote_limits: cloud_serve::QuoteLimits::for_queue(8),
+            quote_limits: cloud_serve::QuoteLimits::default(),
         },
     )
     .await;
@@ -2256,7 +2468,7 @@ async fn a_gpu_td_without_gpu_evidence_serves_no_key_document() {
                 gpu: true,
                 model: scripted(&runs),
                 max_completion_tokens: 64,
-                quote_limits: cloud_serve::QuoteLimits::for_queue(8),
+                quote_limits: cloud_serve::QuoteLimits::default(),
             },
         )
         .await;
@@ -2449,7 +2661,7 @@ async fn qwen3_answers_a_sealed_question_through_the_carrier() {
             gpu: false,
             model,
             max_completion_tokens: 32,
-            quote_limits: cloud_serve::QuoteLimits::for_queue(8),
+            quote_limits: cloud_serve::QuoteLimits::default(),
         },
     )
     .await;
@@ -2941,7 +3153,7 @@ async fn lab_serving(model: Maker) -> (Lab, Td, Carrier, Client) {
             gpu: false,
             model,
             max_completion_tokens: 64,
-            quote_limits: cloud_serve::QuoteLimits::for_queue(8),
+            quote_limits: cloud_serve::QuoteLimits::default(),
         },
     )
     .await;
@@ -3206,6 +3418,8 @@ async fn two_streamed_answers_of_different_lengths_have_one_shape_on_the_wire() 
     assert!(long_answer().len() / ANSWER.len() >= 20);
     // CI test-all, 30/10, load 23 on 24 cores: 1 pair in 15 drifted 101 ms
     // apart, the long one late from its third tick on. Wall-clock: measured again.
+    // A loaded host can also give the short answer's text to several ticks: the
+    // chunks keep their sizes and ticks, and the pair is measured again too.
     let mut drifts = Vec::new();
     for _ in 0..3 {
         match one_pair_on_the_wire(&client, &carrier).await {
@@ -3213,7 +3427,7 @@ async fn two_streamed_answers_of_different_lengths_have_one_shape_on_the_wire() 
             Err(drift) => drifts.push(drift),
         }
     }
-    assert!(drifts.len() < 3, "every pair drifted: {drifts:?}");
+    assert!(drifts.len() < 3, "every pair drifted or split: {drifts:?}");
     assert_carried_blind(
         &carrier.seen,
         &[QUESTION_NEEDLE, ANSWER_NEEDLE, LONG_NEEDLE],
@@ -3222,9 +3436,11 @@ async fn two_streamed_answers_of_different_lengths_have_one_shape_on_the_wire() 
 
 /// A short then a long answer streamed: their texts, receipts and sizes
 /// asserted, and no chunk early; `Err` names the first chunk the two left
-/// a tick or more apart.
+/// a tick or more apart, or else a short answer that came in several
+/// deltas (its sizes and ticks asserted all the same).
 async fn one_pair_on_the_wire(client: &Client, carrier: &Carrier) -> Result<(), String> {
     let mut traces = Vec::new();
+    let mut split = None;
     for (q, a) in [
         (QUESTION, ANSWER.to_string()),
         (LONG_QUESTION, long_answer()),
@@ -3240,8 +3456,19 @@ async fn one_pair_on_the_wire(client: &Client, carrier: &Carrier) -> Result<(), 
         let (answer, checked) = pending.finish(&catalog_digest(), now()).unwrap();
         assert_eq!(answer.text, a);
         assert_eq!(deltas.concat(), a);
-        // One event of at most L bytes a tick: the long answer takes several.
-        assert_eq!(deltas.len() > 1, a.len() > 256, "{deltas:?}");
+        // One event of at most L bytes a tick: the long answer takes several,
+        // always. The short one takes one when the model wrote it all before
+        // the first tick, and more on a host too loaded for that: the text
+        // inside the chunks differs, not their sizes or ticks (below).
+        if a.len() > 256 {
+            assert!(deltas.len() > 1, "{deltas:?}");
+        } else if deltas.len() > 1 {
+            split = Some(format!(
+                "{} bytes in {} deltas: {deltas:?}",
+                a.len(),
+                deltas.len()
+            ));
+        }
         assert!(checked.is_some());
         // The head leaves with the first chunk: its time says nothing either.
         assert!(r.head >= Duration::from_millis(100), "{:?}", r.head);
@@ -3271,7 +3498,7 @@ async fn one_pair_on_the_wire(client: &Client, carrier: &Carrier) -> Result<(), 
             return Err(format!("chunk {k}: {:?} and {:?}", s.at, l.at));
         }
     }
-    Ok(())
+    split.map_or(Ok(()), Err)
 }
 
 /// SECURITY: an answer whose last event the TD queues at its 16th tick
@@ -3309,112 +3536,164 @@ async fn the_rest_of_an_answer_in_the_final_chunk_reaches_the_caller() {
     assert_carried_blind(&carrier.seen, &[FULL_NEEDLE]);
 }
 
-/// [`Scripted`], each generation's start noted, the second one held
-/// [`SECOND_GENERATION`] longer.
-struct Clocked(Scripted, Arc<Mutex<Vec<Instant>>>);
-
-// Its 20 ms alone flaked: a second request reaching the TD more than that after the first
-// ended at 16 chunks (1 run in 11, loaded machine; a 100 ms gap forces it, 2026-11-05). With
-// 800 ms a gap up to 700 ms passed and 900 ms failed: the measured margin.
-const SECOND_GENERATION: Duration = Duration::from_millis(800);
-
-impl LoadedModel for Clocked {
-    fn generate(
-        &self,
-        prompt: &crate::prompt::Prompt,
-        max_tokens: usize,
-    ) -> anyhow::Result<(String, (u32, u32))> {
-        self.0.generate(prompt, max_tokens)
-    }
-    fn generate_streaming(
-        &self,
-        prompt: &crate::prompt::Prompt,
-        params: &GenerationParams,
-        sink: &mut dyn crate::backend::TokenSink,
-    ) -> anyhow::Result<crate::backend::Completion> {
-        let nth = {
-            let mut starts = self.1.lock().unwrap();
-            starts.push(Instant::now());
-            starts.len()
-        };
-        if nth == 2 {
-            std::thread::sleep(SECOND_GENERATION);
-        }
-        self.0.generate_streaming(prompt, params, sink)
-    }
-    fn chat_prompt(&self, messages: &[crate::server::ChatMessage]) -> crate::prompt::Prompt {
-        self.0.chat_prompt(messages)
-    }
-    fn model_digest_hex(&self) -> String {
-        self.0.model_digest_hex()
-    }
-    fn compute_device(&self) -> String {
-        self.0.compute_device()
-    }
-    fn isolation(&self) -> crate::backend::Isolation {
-        self.0.isolation()
-    }
+/// What the carrier reads of a sealed stream's time: when its head came and
+/// when its last chunk came, after its request left, and its count of chunks.
+fn time_of(r: &Streamed) -> (Duration, Duration, usize) {
+    let chunks = r.chunks();
+    let last = chunks.last().map_or(Duration::ZERO, |c| c.at);
+    (r.head, last, chunks.len())
 }
 
-/// SECURITY: a sealed stream's turn, and the queue place it holds, end at
-/// a power of two of ticks after its request, as its chunks do: ended a
-/// Padme size after its generation (12 % at most), a host that probes the
-/// queue read the generation's time finer than the count of chunks tells
-/// it (an audit, 2026-10-30). Two streams asked together: the second's
-/// generation starts 16 ticks after the first's request, and the second
-/// ends at 32 chunks, not 16: the cost, printed. Measured 2026-10-30 before
-/// the change: generations at 48 ms and 1.05 s, 16 chunks each. A failure
-/// is a turn that ends before the 16th tick.
+/// The TD's answer to a question that finds the model taken: 503,
+/// `Retry-After: 5` and `code: "busy"`, before the first `tick`.
+fn assert_busy(r: &Streamed, tick: Duration, what: &str) {
+    assert_eq!(r.status, 503, "{what}");
+    let retry = r.headers.get(header::RETRY_AFTER).map(|v| v.as_bytes());
+    assert_eq!(retry, Some(&b"5"[..]), "{what}");
+    let said: Value = serde_json::from_slice(&r.bytes()).unwrap();
+    assert_eq!(
+        said["error"]["code"],
+        crate::server::BUSY_CODE,
+        "{what}: {said}"
+    );
+    assert!(r.head < tick, "{what}: busy after {:?}", r.head);
+}
+
+/// SECURITY: a sealed stream's head, end and count of chunks are its own.
+/// The cloud TD keeps no queue: a question that comes while a stream holds
+/// the model is refused at once (503, `Retry-After: 5`, `code: "busy"`,
+/// before its first tick) and never starts when the stream ends. A alone,
+/// then A with B sent 0, 50 and 100 ms after A took the model: A's head,
+/// last chunk and count of chunks are the same, the count exact, the
+/// instants within half a tick. A and B sent together: one is answered in
+/// 16 chunks, the other told busy; neither takes 32. Until 2026-11-23 the
+/// TD queued B behind A, and B ended at 32 chunks. A failure is a stream
+/// whose time another caller moves.
+///
+/// Wall-clock: on a loaded host a chunk built late moves the chunks after
+/// it (`stream::Clock`), whoever else asks. CI test-release, 27/11, load 18
+/// to 24 on 24 cores: A's last chunk came 52.6 ms later with B than alone.
+/// A pair whose head or end moved by half a tick is measured again, A alone
+/// first, three pairs at most: B moves A's time if it does in all three.
+/// The count of chunks and B's busy answer are asserted in every pair.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_sealed_streams_turn_ends_at_a_power_of_two_of_ticks() {
-    let starts = Arc::new(Mutex::new(Vec::new()));
-    let maker: Maker = {
-        let (starts, runs) = (starts.clone(), Arc::new(AtomicUsize::new(0)));
-        Arc::new(move |_| {
-            let model = Scripted { runs: runs.clone() };
-            Ok(Box::new(Clocked(model, starts.clone())) as Box<dyn LoadedModel>)
-        })
-    };
-    let (_lab, _td, carrier, client) = lab_serving(maker).await;
+async fn a_sealed_stream_ends_on_its_own_time_whoever_else_asks() {
+    let runs = Arc::new(AtomicUsize::new(0));
+    let (_lab, td, carrier, client) = lab_serving(scripted(&runs)).await;
+    let ran = runs.load(SeqCst);
+    let cadence = crate::e2e_stream::cadence_of(&td.state.config.config);
+    let tick = Duration::from_millis(u64::from(cadence.tick_ms));
+    let admission = &td.state.serving.admission;
+    let kind = ohttp::MEDIA_TYPE_CHUNKED_REQUEST;
     let ask = || {
         client
             .seal_chat_stream(&stream_question(QUESTION), &test_random(), now())
             .unwrap()
     };
+    // Until the model is taken (`taken`), or free again: a turn may end a
+    // moment after its last chunk is read.
+    let until = |taken: bool| async move {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while (admission.in_flight() == 1) != taken {
+            assert!(Instant::now() < deadline, "the model never became {taken}");
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    };
+    let mut streams = Vec::new();
+    // A alone, measured first, then again before each pair measured again.
+    let mut reference = None;
+    for offset in [0, 50, 100].map(Duration::from_millis) {
+        let what = format!("B {offset:?} after A");
+        let mut moved = Vec::new();
+        loop {
+            let alone = match reference {
+                Some(alone) => alone,
+                None => {
+                    until(false).await;
+                    let (a, pa) = ask();
+                    let r = carry_stream(&carrier.state, kind, a).await;
+                    let alone = time_of(&r);
+                    assert_eq!((r.status, alone.2), (200, 16), "{alone:?}");
+                    streams.push((r, pa));
+                    *reference.insert(alone)
+                }
+            };
+            until(false).await;
+            let ((a, pa), (b, _)) = (ask(), ask());
+            let later = async {
+                until(true).await;
+                tokio::time::sleep(offset).await;
+                carry_stream(&carrier.state, kind, b).await
+            };
+            let (ra, rb) = tokio::join!(carry_stream(&carrier.state, kind, a), later);
+            let with = time_of(&ra);
+            println!(
+                "{what}: A alone {alone:?}, with B {with:?}; B {} after {:?}",
+                rb.status, rb.head
+            );
+            assert_eq!((ra.status, with.2), (200, alone.2), "{what}: {with:?}");
+            assert_busy(&rb, tick, &what);
+            let gap = widest_gap(&ra);
+            streams.push((ra, pa));
+            if with.0.abs_diff(alone.0) < tick / 2 && with.1.abs_diff(alone.1) < tick / 2 {
+                break;
+            }
+            moved.push(format!(
+                "with {with:?} alone {alone:?}, widest gap {:?} before chunk {}",
+                gap.0, gap.1
+            ));
+            assert!(
+                moved.len() < 3,
+                "{what}: head or end moved in 3 pairs of 3: {moved:?}"
+            );
+            reference = None;
+        }
+    }
+    until(false).await;
     let ((a, pa), (b, pb)) = (ask(), ask());
-    let t0 = Instant::now();
-    let kind = ohttp::MEDIA_TYPE_CHUNKED_REQUEST;
     let (ra, rb) = tokio::join!(
         carry_stream(&carrier.state, kind, a),
         carry_stream(&carrier.state, kind, b)
     );
-    let starts: Vec<Duration> = starts
-        .lock()
-        .unwrap()
-        .iter()
-        .map(|s| s.duration_since(t0))
-        .collect();
-    let mut ends: Vec<(usize, Duration)> = [&ra, &rb]
-        .iter()
-        .map(|r| {
-            (
-                r.chunks().len(),
-                r.chunks().last().map_or(Duration::ZERO, |c| c.at),
-            )
-        })
-        .collect();
-    ends.sort();
-    println!("generations at {starts:?}; streams of (chunks, last chunk at) {ends:?}");
-    assert_eq!(starts.len(), 2);
-    assert!(starts[1] >= Duration::from_millis(1600), "{starts:?}");
-    assert_eq!((ends[0].0, ends[1].0), (16, 32), "{ends:?}");
-    for (r, mut p) in [(ra, pa), (rb, pb)] {
+    println!("together: statuses {} {}", ra.status, rb.status);
+    // Only a 200 is read as chunks: a 503 is a JSON body.
+    let (busy, answered) = if ra.status == 200 {
+        (rb, (ra, pa))
+    } else {
+        (ra, (rb, pb))
+    };
+    assert_eq!(answered.0.status, 200, "together");
+    let together = time_of(&answered.0);
+    println!("together: the one answered {together:?}");
+    assert_eq!(together.2, 16, "together: {together:?}");
+    assert_busy(&busy, tick, "together");
+    streams.push(answered);
+    // Each stream answered ran the model once; no busy question did.
+    let answered = streams.len();
+    for (r, mut p) in streams {
         for (_, frame) in &r.frames {
             p.push(frame).unwrap();
         }
         let (answer, checked) = p.finish(&catalog_digest(), now()).unwrap();
         assert_eq!((answer.text.as_str(), checked.is_some()), (ANSWER, true));
     }
+    assert_eq!(
+        runs.load(SeqCst),
+        ran + answered,
+        "a busy question never reached the model"
+    );
+}
+
+/// The widest gap between two of a stream's chunks as the carrier read
+/// them, and the chunk after it: a chunk built late moves the next ones
+/// (`stream::Clock`) and shows here.
+fn widest_gap(r: &Streamed) -> (Duration, usize) {
+    let at: Vec<Duration> = r.chunks().iter().map(|c| c.at).collect();
+    at.windows(2)
+        .enumerate()
+        .map(|(k, w)| (w[1].saturating_sub(w[0]), k + 1))
+        .max()
+        .unwrap_or_default()
 }
 
 /// Measure, `--ignored --nocapture`: how long the TD
@@ -3561,10 +3840,11 @@ async fn a_refused_or_failed_stream_has_the_shape_of_a_success() {
 
 /// SECURITY: the places a stream holds on the TD, which a host can probe
 /// with requests of its own (a full queue, a full set of open streams: a
-/// 503 each), are held as long for a refusal as for an answer: the queue
-/// place to the 16th tick (`e2e_stream::StreamTurn`), the open stream
-/// place to the body's end. A failure is a refusal a probe tells from an
-/// answer.
+/// 503 each), are held alike for a refusal and for an answer of 16 chunks:
+/// both taken at 0.5 s and 1.3 s, both free 100 ms after the last chunk
+/// was read. The queue place ends on the stream's clock
+/// (`e2e_stream::TurnEnd`), the open stream place with the body. A failure
+/// is a refusal a probe tells from an answer.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_refused_stream_holds_its_places_as_long_as_an_answer() {
     let (_lab, td, carrier, client, _) = stream_lab().await;
@@ -3684,7 +3964,12 @@ async fn the_paths_do_not_cross_and_the_chunked_route_reads_no_byte_more() {
             r.body,
             serde_json::to_vec(&json!({ "error": REFUSED })).unwrap()
         );
-        assert_cadence(t.elapsed(), ctype);
+        // The wire names a stream: its floor. A whole request: at once.
+        if ctype == ohttp::MEDIA_TYPE_CHUNKED_REQUEST {
+            assert_cadence(t.elapsed(), ctype);
+        } else {
+            assert_at_once(t.elapsed(), ctype);
+        }
     }
     assert_eq!(counts.opened.load(SeqCst), 0);
 
@@ -3719,6 +4004,48 @@ async fn the_paths_do_not_cross_and_the_chunked_route_reads_no_byte_more() {
         refused_before,
         "not read, not opened"
     );
+}
+
+/// A stream's queue place is back with its last chunk: a stream whose
+/// clock started late (its template took 8 ticks) and whose generation
+/// ended after the 16th tick since its request, before its 16th chunk, is
+/// 16 chunks, its queue place is free once the caller has read the last,
+/// and the request the caller sends next is let in. A failure is a turn
+/// counted to 32 ticks from the request while the stream counted 16 chunks
+/// from its first: the place stays taken past the end the caller read, and
+/// a free model answers 503.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_streams_queue_place_is_back_when_its_last_chunk_is_read() {
+    let (_lab, td, carrier, client, _) = stream_lab().await;
+    let admission = &td.state.serving.admission;
+    let (request, mut pending) = client
+        .seal_chat_stream(&stream_question(LATE_QUESTION), &test_random(), now())
+        .unwrap();
+    let r = carry_stream(&carrier.state, ohttp::MEDIA_TYPE_CHUNKED_REQUEST, request).await;
+    assert_eq!(admission.in_flight(), 0, "the place, as the end is read");
+    assert_eq!(r.status, 200);
+    assert!(
+        r.head >= LATE_TEMPLATE,
+        "the clock started late: {:?}",
+        r.head
+    );
+    assert_eq!(r.chunks().len(), 16);
+    for (_, frame) in &r.frames {
+        pending.push(frame).unwrap();
+    }
+    assert!(pending.finish(&catalog_digest(), now()).is_ok());
+    let (whole, _) = client
+        .seal_chat(&question(QUESTION), &test_random(), now())
+        .unwrap();
+    let next = call(
+        &td,
+        "POST",
+        "/v2/e2e/chat",
+        Some(ohttp::MEDIA_TYPE_REQUEST),
+        whole,
+    )
+    .await;
+    assert_eq!(next.status, 200, "{}", String::from_utf8_lossy(&next.body));
 }
 
 /// The cost of a stream at the default cadence, measured on the wire next
@@ -3915,7 +4242,7 @@ impl LoadedModel for Plodder {
         max_tokens: usize,
     ) -> anyhow::Result<(String, (u32, u32))> {
         let c = self.generate_with(prompt, &GenerationParams::greedy(max_tokens))?;
-        Ok((c.text, (c.prompt_tokens, c.completion_tokens)))
+        Ok((c.text.clone(), (c.prompt_tokens, c.completion_tokens)))
     }
     fn generate_with(
         &self,
@@ -4008,7 +4335,7 @@ async fn a_caller_who_hangs_up_on_a_sealed_answer_stops_its_generation() {
             gpu: false,
             model,
             max_completion_tokens: STEPS,
-            quote_limits: cloud_serve::QuoteLimits::for_queue(8),
+            quote_limits: cloud_serve::QuoteLimits::default(),
         },
     )
     .await;

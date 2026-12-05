@@ -555,7 +555,7 @@ pub async fn chats(client: Arc<TdClient>, body: serde_json::Value, parallel: usi
         let (c, b) = (client.clone(), body.clone());
         running.push(tokio::spawn(async move {
             let t = Instant::now();
-            let r = c.chat(&b).await;
+            let r = c.chat(&b, None).await;
             (r, t.elapsed().as_secs_f64())
         }));
     }

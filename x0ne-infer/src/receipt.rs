@@ -265,6 +265,61 @@ pub fn build_signed_decoding(
     tcb: Option<crate::tcb_disclosure::TcbDisclosure>,
     claims: DecodingClaims,
 ) -> Result<Signed, serde_json::Error> {
+    build_signed_decoding_judged(
+        proof,
+        identity,
+        salt,
+        model_digest_hex,
+        prompt,
+        output,
+        tokens,
+        compute_device,
+        isolation,
+        started_at_unix,
+        finished_at_unix,
+        tcb,
+        claims,
+        || Ok::<(), std::convert::Infallible>(()),
+    )
+    .map_err(|e| match e {
+        NotSigned::Serialize(e) => e,
+        NotSigned::Refused(never) => match never {},
+    })
+}
+
+/// Why [`build_signed_decoding_judged`] handed out no receipt.
+#[derive(Debug)]
+pub enum NotSigned<E> {
+    /// The receipt did not serialize: nothing was judged or signed.
+    Serialize(serde_json::Error),
+    /// The judgment refused, immediately before the signature or immediately
+    /// after it; a signature already made is dropped, never handed out.
+    Refused(E),
+}
+
+/// [`build_signed_decoding`], judged by `live` immediately before the
+/// signature and again immediately after it: a receipt is handed out only
+/// when both judgments passed. The arguments are evaluated, the commitments
+/// computed and the payload serialized before the first judgment; between
+/// it and the second there is only the signing call and the hex of its
+/// result. What happens past the second is not judged here.
+#[allow(clippy::too_many_arguments)]
+pub fn build_signed_decoding_judged<E>(
+    proof: &Attested,
+    identity: &SessionIdentity,
+    salt: [u8; 32],
+    model_digest_hex: &str,
+    prompt: &str,
+    output: &str,
+    tokens: (u32, u32),
+    compute_device: &str,
+    isolation: crate::backend::Isolation,
+    started_at_unix: u64,
+    finished_at_unix: u64,
+    tcb: Option<crate::tcb_disclosure::TcbDisclosure>,
+    claims: DecodingClaims,
+    live: impl Fn() -> Result<(), E>,
+) -> Result<Signed, NotSigned<E>> {
     let mut receipt = InferenceReceipt {
         execution: ExecutionReceipt {
             workload: proof.identity().name.clone(),
@@ -294,14 +349,17 @@ pub fn build_signed_decoding(
             .collect(),
         signature_hex: String::new(),
     };
-    let payload = signable_bytes(&receipt)?;
+    let payload = signable_bytes(&receipt).map_err(NotSigned::Serialize)?;
+    let opening = CommitmentOpening {
+        salt_hex: salt.iter().map(|b| format!("{b:02x}")).collect(),
+    };
+    live().map_err(NotSigned::Refused)?;
     let sig = identity.sign_receipt(&payload);
     receipt.signature_hex = sig.to_bytes().iter().map(|b| format!("{b:02x}")).collect();
+    live().map_err(NotSigned::Refused)?;
     Ok(Signed {
         receipt,
-        opening: CommitmentOpening {
-            salt_hex: salt.iter().map(|b| format!("{b:02x}")).collect(),
-        },
+        opening,
         payload,
     })
 }
@@ -450,6 +508,55 @@ mod tests {
         other.reference_hex = Some("3d".repeat(32));
         assert!(!verify_signed_payload(&named.payload, &other));
         assert!(!verify_signed(&other));
+    }
+
+    /// SECURITY: a judged receipt is handed out only when its judgment passed
+    /// immediately before the signature and again immediately after it. A
+    /// failure means a receipt leaves although the lease it is judged with
+    /// had ended by the time it was signed.
+    #[test]
+    fn a_judged_receipt_is_handed_out_only_when_live_on_both_sides_of_its_signature() {
+        let id = SessionIdentity::generate([11u8; 32], [13u8; 32]);
+        // `refuse_at`: the judgment (1st, 2nd) that refuses; the judgments made.
+        let build = |refuse_at: usize| {
+            let asked = std::cell::Cell::new(0usize);
+            let signed = build_signed_decoding_judged(
+                &proof(),
+                &id,
+                [5u8; 32],
+                "abcd",
+                "a prompt",
+                "an output",
+                (2, 2),
+                "cpu",
+                crate::backend::Isolation::NONE_OF_IT,
+                1_000,
+                1_001,
+                None,
+                DecodingClaims::default(),
+                || {
+                    asked.set(asked.get() + 1);
+                    if asked.get() == refuse_at {
+                        Err("ended")
+                    } else {
+                        Ok(())
+                    }
+                },
+            );
+            (signed, asked.get())
+        };
+        let (live, asked) = build(0);
+        let live = live.unwrap();
+        assert_eq!(asked, 2, "judged before and after the signature");
+        assert!(verify_signed_payload(&live.payload, &live.receipt));
+        for refuse_at in [1, 2] {
+            let (refused, asked) = build(refuse_at);
+            assert!(
+                matches!(refused, Err(NotSigned::Refused("ended"))),
+                "refused at judgment {refuse_at}: {refused:?}"
+            );
+            assert_eq!(asked, refuse_at);
+        }
     }
 
     /// SECURITY: a failure means anyone forges a receipt offline: the identity

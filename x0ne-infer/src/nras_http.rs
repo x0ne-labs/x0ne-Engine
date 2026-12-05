@@ -6,7 +6,8 @@
 //! the tests talk to a local mock and real hardware talks to
 //! `https://nras.attestation.nvidia.com`. A non-2xx answer is refused with
 //! the status and the first bytes of the body — NRAS's words, attributed to
-//! NRAS, never mistaken for a verification verdict of ours.
+//! NRAS, never mistaken for a verification verdict of ours. Each call leaves
+//! as its [`Egress`] says: direct, or through a Unix socket.
 
 use crate::nras_client::{split_attest_response, AttestRequest};
 
@@ -22,6 +23,9 @@ pub const MIN_KEY_BYTES: usize = 16;
 
 /// NRAS refused the key it was sent (401 or 403): a cause of its own, which
 /// the next call with the same key meets again (`attest_v2`, exit 103).
+/// Through a Unix socket ([`Egress::Socket`]) a 401 or 403 is this refusal
+/// whether or not a key is given here. A key given here is still sent, as a
+/// Bearer: the command line never gives a key together with a socket.
 #[derive(Debug)]
 pub struct KeyRefused(pub String);
 
@@ -33,6 +37,22 @@ impl std::fmt::Display for KeyRefused {
 
 impl std::error::Error for KeyRefused {}
 
+/// A call through the egress socket ([`Egress::Socket`]) that connected
+/// nowhere: nothing listens on the socket's path (ECONNREFUSED), or nothing
+/// is there (ENOENT). A cause of its own (`attest_v2`, exit 107). A reset
+/// after the connection, an answer of the process on the socket and any
+/// failure of the direct path are not this.
+#[derive(Debug)]
+pub struct EgressDown(pub String);
+
+impl std::fmt::Display for EgressDown {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for EgressDown {}
+
 /// An NVIDIA API key for NRAS. Its Debug says a key is there, never which.
 #[derive(Clone)]
 pub struct NrasKey(std::sync::Arc<zeroize::Zeroizing<String>>);
@@ -42,6 +62,9 @@ impl std::fmt::Debug for NrasKey {
         f.write_str("NrasKey(not printed)")
     }
 }
+
+/// What the key is replaced with, in a text or in bytes.
+const REDACTED: &str = "(key not printed)";
 
 impl NrasKey {
     /// One token of [`MIN_KEY_BYTES`] to [`MAX_KEY_BYTES`] visible ASCII
@@ -93,7 +116,29 @@ impl NrasKey {
 
     /// `text` with the key, wherever it appears, replaced.
     pub fn redact(&self, text: &str) -> String {
-        text.replace(self.0.as_str(), "(key not printed)")
+        text.replace(self.0.as_str(), REDACTED)
+    }
+
+    /// `bytes` with the key, wherever its bytes appear, replaced as
+    /// [`NrasKey::redact`] replaces it in a text; every other byte is left as
+    /// it was, UTF-8 or not. The key is never empty (`parse`).
+    pub(crate) fn redact_bytes(&self, bytes: &[u8]) -> Vec<u8> {
+        let key = self.0.as_bytes();
+        let mut out = Vec::with_capacity(bytes.len());
+        let mut rest = bytes;
+        while let Some(at) = rest.windows(key.len()).position(|window| window == key) {
+            out.extend_from_slice(&rest[..at]);
+            out.extend_from_slice(REDACTED.as_bytes());
+            rest = &rest[at + key.len()..];
+        }
+        out.extend_from_slice(rest);
+        out
+    }
+
+    /// `request` with the key as `Authorization: Bearer`. `bearer_auth`
+    /// marks the header sensitive: reqwest's Debug hides it.
+    pub(crate) fn bearer(&self, request: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
+        request.bearer_auth(self.0.as_str())
     }
 }
 
@@ -107,10 +152,85 @@ async fn read_body(resp: reqwest::Response, what: &str) -> anyhow::Result<Vec<u8
         .map_err(|e| anyhow::anyhow!("{what} body: {e}"))
 }
 
-fn client() -> anyhow::Result<reqwest::Client> {
-    Ok(reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(30))
-        .build()?)
+/// How the attestation calls (NRAS, Intel PCS and the root CA's CRL) leave
+/// the process.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum Egress {
+    /// Each call dials the host its URL names.
+    #[default]
+    Direct,
+    /// Each call goes to the process listening on this Unix socket, whatever
+    /// host its URL names: no name is resolved and no TCP connection is
+    /// opened from here. No proxy of the environment applies, and a redirect
+    /// is an answer, never followed.
+    Socket(std::sync::Arc<std::path::Path>),
+}
+
+impl Egress {
+    /// The calls through the Unix socket at `path`.
+    pub fn socket(path: impl Into<std::path::PathBuf>) -> Self {
+        Self::Socket(path.into().into())
+    }
+
+    /// Whether the calls go through a Unix socket.
+    pub fn is_socket(&self) -> bool {
+        matches!(self, Self::Socket(_))
+    }
+}
+
+// The attestation calls' URLs through a Unix socket (`Egress::Socket`): the
+// host is never resolved, and the path names the upstream call.
+
+/// NRAS's attest call.
+pub const EGRESS_NRAS_ATTEST_URL: &str = "http://x0ne-egress/nras/attest";
+/// NRAS's JWKS.
+pub const EGRESS_NRAS_JWKS_URL: &str = "http://x0ne-egress/nras/jwks";
+/// Intel PCS: tcbInfo, the QE identity and the PCK CRL under it.
+pub const EGRESS_PCS_URL: &str = "http://x0ne-egress/pcs";
+/// The CRL of Intel's root CA.
+pub const EGRESS_ROOT_CRL_URL: &str = "http://x0ne-egress/intel/root-crl";
+
+/// Every call's client, 30 s per call. Through a Unix socket every
+/// connection goes to the socket, no proxy of the environment applies (its
+/// credentials would reach the process on the socket), and a redirect is
+/// not followed.
+fn client(egress: &Egress) -> anyhow::Result<reqwest::Client> {
+    let builder = reqwest::Client::builder().timeout(std::time::Duration::from_secs(30));
+    let builder = match egress {
+        Egress::Direct => builder,
+        Egress::Socket(path) => builder
+            .unix_socket(path.clone())
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none()),
+    };
+    Ok(builder.build()?)
+}
+
+/// The error of the call `method` `url` that got no answer: [`EgressDown`]
+/// when it went to the egress socket and `e`'s causes hold an I/O error of
+/// kind ConnectionRefused or NotFound, its words otherwise.
+fn unanswered(method: &str, url: &str, e: &reqwest::Error, egress: &Egress) -> anyhow::Error {
+    let said = format!("{method} {url}: {e}");
+    let Egress::Socket(path) = egress else {
+        return anyhow::anyhow!(said);
+    };
+    let nowhere = std::iter::successors(Some(e as &(dyn std::error::Error + 'static)), |c| {
+        c.source()
+    })
+    .filter_map(|c| c.downcast_ref::<std::io::Error>())
+    .find(|io| {
+        matches!(
+            io.kind(),
+            std::io::ErrorKind::ConnectionRefused | std::io::ErrorKind::NotFound
+        )
+    });
+    match nowhere {
+        Some(io) => anyhow::Error::new(EgressDown(format!(
+            "{said}: the egress socket {} accepts no connection: {io}",
+            path.display()
+        ))),
+        None => anyhow::anyhow!(said),
+    }
 }
 
 /// POST the attest request; return (overall JWT, per-GPU JWTs).
@@ -118,16 +238,16 @@ pub async fn attest_gpu(
     url: &str,
     req: &AttestRequest,
     key: Option<&NrasKey>,
+    egress: &Egress,
 ) -> anyhow::Result<(String, Vec<(String, String)>)> {
-    let mut post = client()?.post(url).json(req);
-    // `bearer_auth` marks the header sensitive: reqwest's Debug hides it.
+    let mut post = client(egress)?.post(url).json(req);
     if let Some(key) = key {
-        post = post.bearer_auth(key.0.as_str());
+        post = key.bearer(post);
     }
     let resp = post
         .send()
         .await
-        .map_err(|e| anyhow::anyhow!("POST {url}: {e}"))?;
+        .map_err(|e| unanswered("POST", url, &e, egress))?;
     let status = resp.status();
     let body = String::from_utf8_lossy(&read_body(resp, "NRAS").await?).into_owned();
     if !status.is_success() {
@@ -137,7 +257,7 @@ pub async fn attest_gpu(
             "NRAS answered {status}: {}",
             body.chars().take(BODY_EXCERPT).collect::<String>()
         );
-        if key.is_some() && matches!(status.as_u16(), 401 | 403) {
+        if matches!(status.as_u16(), 401 | 403) && (key.is_some() || egress.is_socket()) {
             return Err(anyhow::Error::new(KeyRefused(said)));
         }
         anyhow::bail!(said);
@@ -150,12 +270,12 @@ pub async fn attest_gpu(
 /// GET the JWKS the token will be verified against. An empty key set is
 /// refused here: `verify_nras_token` would refuse it too, but with a message
 /// about the token, when the problem is the key fetch.
-pub async fn fetch_jwks(url: &str) -> anyhow::Result<serde_json::Value> {
-    let resp = client()?
+pub async fn fetch_jwks(url: &str, egress: &Egress) -> anyhow::Result<serde_json::Value> {
+    let resp = client(egress)?
         .get(url)
         .send()
         .await
-        .map_err(|e| anyhow::anyhow!("GET {url}: {e}"))?;
+        .map_err(|e| unanswered("GET", url, &e, egress))?;
     let status = resp.status();
     if !status.is_success() {
         anyhow::bail!("JWKS endpoint answered {status}");
@@ -173,12 +293,12 @@ pub async fn fetch_jwks(url: &str) -> anyhow::Result<serde_json::Value> {
 /// chain that PCS returns URL-encoded in a response header
 /// (`TCB-Info-Issuer-Chain` for tcbInfo, `SGX-Enclave-Identity-Issuer-Chain`
 /// for the QE identity — both accepted here, by name).
-pub async fn fetch_pcs_collateral(url: &str) -> anyhow::Result<(String, String)> {
-    let resp = client()?
+pub async fn fetch_pcs_collateral(url: &str, egress: &Egress) -> anyhow::Result<(String, String)> {
+    let resp = client(egress)?
         .get(url)
         .send()
         .await
-        .map_err(|e| anyhow::anyhow!("GET {url}: {e}"))?;
+        .map_err(|e| unanswered("GET", url, &e, egress))?;
     let status = resp.status();
     if !status.is_success() {
         anyhow::bail!("PCS answered {status} for {url}");
@@ -197,12 +317,12 @@ pub async fn fetch_pcs_collateral(url: &str) -> anyhow::Result<(String, String)>
 }
 
 /// GET Intel's PCK CRL (DER), at most 4 MiB.
-pub async fn fetch_pcs_der(url: &str) -> anyhow::Result<Vec<u8>> {
-    let resp = client()?
+pub async fn fetch_pcs_der(url: &str, egress: &Egress) -> anyhow::Result<Vec<u8>> {
+    let resp = client(egress)?
         .get(url)
         .send()
         .await
-        .map_err(|e| anyhow::anyhow!("GET {url}: {e}"))?;
+        .map_err(|e| unanswered("GET", url, &e, egress))?;
     let status = resp.status();
     if !status.is_success() {
         anyhow::bail!("PCS answered {status} for {url}");
@@ -272,9 +392,14 @@ mod tests {
             "HOPPER",
         )
         .unwrap();
-        let (overall, per_gpu) = attest_gpu(&format!("{base}/v4/attest/gpu"), &req, None)
-            .await
-            .unwrap();
+        let (overall, per_gpu) = attest_gpu(
+            &format!("{base}/v4/attest/gpu"),
+            &req,
+            None,
+            &Egress::Direct,
+        )
+        .await
+        .unwrap();
         assert_eq!(overall, "overall.jwt.here");
         assert_eq!(per_gpu, vec![("GPU-0".into(), "gpu0.jwt.here".into())]);
     }
@@ -297,10 +422,15 @@ mod tests {
             "HOPPER",
         )
         .unwrap();
-        let err = attest_gpu(&format!("{base}/v4/attest/gpu"), &req, None)
-            .await
-            .unwrap_err()
-            .to_string();
+        let err = attest_gpu(
+            &format!("{base}/v4/attest/gpu"),
+            &req,
+            None,
+            &Egress::Direct,
+        )
+        .await
+        .unwrap_err()
+        .to_string();
         assert!(err.contains("422"), "{err}");
         assert!(err.contains("bad evidence"), "{err}");
     }
@@ -327,13 +457,15 @@ mod tests {
                 .route("/bare", get(|| async { "{}" })),
         )
         .await;
-        let (body, chain) = fetch_pcs_collateral(&format!("{base}/tcb")).await.unwrap();
+        let (body, chain) = fetch_pcs_collateral(&format!("{base}/tcb"), &Egress::Direct)
+            .await
+            .unwrap();
         assert_eq!(body, "{\"tcbInfo\":{}}");
         assert!(
             chain.starts_with("-----BEGIN CERTIFICATE-----\nabc"),
             "{chain}"
         );
-        let err = fetch_pcs_collateral(&format!("{base}/bare"))
+        let err = fetch_pcs_collateral(&format!("{base}/bare"), &Egress::Direct)
             .await
             .unwrap_err()
             .to_string();
@@ -360,17 +492,19 @@ mod tests {
                 ),
         )
         .await;
-        assert!(fetch_jwks(&format!("{base}/empty"))
+        assert!(fetch_jwks(&format!("{base}/empty"), &Egress::Direct)
             .await
             .unwrap_err()
             .to_string()
             .contains("zero keys"));
-        assert!(fetch_jwks(&format!("{base}/absent"))
+        assert!(fetch_jwks(&format!("{base}/absent"), &Egress::Direct)
             .await
             .unwrap_err()
             .to_string()
             .contains("no \"keys\""));
-        assert!(fetch_jwks(&format!("{base}/good")).await.is_ok());
+        assert!(fetch_jwks(&format!("{base}/good"), &Egress::Direct)
+            .await
+            .is_ok());
     }
 
     /// Shaped like an NGC key (`nvapi-` and 64 characters); a canary.
@@ -421,12 +555,12 @@ mod tests {
         let base = nras_requiring(seen.clone()).await;
         let key = NrasKey::parse(KEY.as_bytes()).unwrap();
         let url = format!("{base}/v4/attest/gpu");
-        let (overall, per_gpu) = attest_gpu(&url, &one_gpu_request(), Some(&key))
+        let (overall, per_gpu) = attest_gpu(&url, &one_gpu_request(), Some(&key), &Egress::Direct)
             .await
             .unwrap();
         assert_eq!(overall, "o.j.t");
         assert_eq!(per_gpu, vec![("GPU-0".into(), "g.j.t".into())]);
-        let err = attest_gpu(&url, &one_gpu_request(), None)
+        let err = attest_gpu(&url, &one_gpu_request(), None, &Egress::Direct)
             .await
             .unwrap_err();
         assert!(format!("{err:#}").contains("401"), "{err:#}");
@@ -444,7 +578,7 @@ mod tests {
         let base = nras_requiring(seen).await;
         let wrong = NrasKey::parse(b"nvapi-WRONG0123456789").unwrap();
         let url = format!("{base}/v4/attest/gpu");
-        let err = attest_gpu(&url, &one_gpu_request(), Some(&wrong))
+        let err = attest_gpu(&url, &one_gpu_request(), Some(&wrong), &Egress::Direct)
             .await
             .unwrap_err();
         for text in [err.to_string(), format!("{err:#}"), format!("{err:?}")] {
@@ -460,6 +594,26 @@ mod tests {
         assert_eq!(
             key.redact(&format!("a{KEY}b{KEY}")),
             "a(key not printed)b(key not printed)"
+        );
+    }
+
+    /// The key's bytes are replaced wherever they appear, at either end and
+    /// back to back, as `redact` does in a text; every other byte, a part of
+    /// the key and bytes that are not UTF-8 included, is left as it was.
+    #[test]
+    fn redact_bytes_changes_the_keys_bytes_and_nothing_else() {
+        let key = NrasKey::parse(KEY.as_bytes()).unwrap();
+        let (k, out) = (KEY.as_bytes(), &b"(key not printed)"[..]);
+        let part = &k[..20];
+        let bytes = [k, b"\xff", k, k, b"\x80", part, k].concat();
+        let want = [out, b"\xff", out, out, b"\x80", part, out].concat();
+        assert_eq!(key.redact_bytes(&bytes), want);
+        assert_eq!(key.redact_bytes(b"\xff\xfe"), b"\xff\xfe");
+        assert_eq!(key.redact_bytes(b""), b"");
+        let text = format!("a{KEY}b{KEY}");
+        assert_eq!(
+            key.redact_bytes(text.as_bytes()),
+            key.redact(&text).as_bytes()
         );
     }
 
@@ -540,5 +694,293 @@ mod tests {
             assert!(e.contains(says), "{}: {e}", p.display());
             assert!(!e.contains("CANARY"), "{}: {e}", p.display());
         }
+    }
+
+    use crate::attest_v2::fixtures::{counting_decoy, serve_unix};
+    use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+    use std::sync::Arc;
+
+    /// SECURITY: through a Unix socket, each of the four calls reaches the
+    /// process on the socket and dials no host of its URL: the URLs name a
+    /// listening decoy, which counts no connection.
+    #[tokio::test]
+    async fn egress_socket_fetchers_never_dial_the_url_host() {
+        let answered = Arc::new(AtomicUsize::new(0));
+        let count = answered.clone();
+        let app = axum::Router::new()
+            .route(
+                "/v4/attest/gpu",
+                post(|| async {
+                    axum::Json(serde_json::json!([["JWT", "o.o.o"], {"GPU-0": "g.g.g"}]))
+                }),
+            )
+            .route(
+                "/.well-known/jwks.json",
+                get(|| async { axum::Json(serde_json::json!({"keys": [{"kty": "EC"}]})) }),
+            )
+            .route(
+                "/pcs/collateral",
+                get(|| async { ([("TCB-Info-Issuer-Chain", "a%20b")], "{}") }),
+            )
+            .route("/pcs/der", get(|| async { vec![0x30u8, 0x01, 0x00] }))
+            .layer(axum::middleware::from_fn(
+                move |req: axum::extract::Request, next: axum::middleware::Next| {
+                    count.fetch_add(1, SeqCst);
+                    next.run(req)
+                },
+            ));
+        let (_dir, path) = serve_unix(app);
+        let (decoy, dialed) = counting_decoy();
+        let egress = Egress::socket(&path);
+        let (overall, per_gpu) = attest_gpu(
+            &format!("{decoy}/v4/attest/gpu"),
+            &one_gpu_request(),
+            None,
+            &egress,
+        )
+        .await
+        .unwrap();
+        assert_eq!(overall, "o.o.o");
+        assert_eq!(per_gpu, vec![("GPU-0".into(), "g.g.g".into())]);
+        let jwks = fetch_jwks(&format!("{decoy}/.well-known/jwks.json"), &egress)
+            .await
+            .unwrap();
+        assert_eq!(jwks["keys"][0]["kty"], "EC");
+        let collateral = fetch_pcs_collateral(&format!("{decoy}/pcs/collateral"), &egress)
+            .await
+            .unwrap();
+        assert_eq!(collateral, ("{}".to_string(), "a b".to_string()));
+        let der = fetch_pcs_der(&format!("{decoy}/pcs/der"), &egress)
+            .await
+            .unwrap();
+        assert_eq!(der, vec![0x30, 0x01, 0x00]);
+        assert_eq!(dialed.load(SeqCst), 0, "connections to the URL host");
+        assert_eq!(answered.load(SeqCst), 4, "requests on the socket");
+    }
+
+    /// Through a Unix socket the key is added at the other end: a 401 or a
+    /// 403 there is a refused key without one here. Direct, without a key,
+    /// a 401 stays an ordinary refusal.
+    #[tokio::test]
+    async fn egress_socket_401_403_are_key_refused_without_a_local_key() {
+        let refusing = || {
+            axum::Router::new().route(
+                "/{status}",
+                post(
+                    |axum::extract::Path(status): axum::extract::Path<u16>| async move {
+                        (
+                            axum::http::StatusCode::from_u16(status).unwrap(),
+                            "NRAS's own words",
+                        )
+                    },
+                ),
+            )
+        };
+        let (_dir, path) = serve_unix(refusing());
+        let (decoy, dialed) = counting_decoy();
+        for status in [401, 403] {
+            let err = attest_gpu(
+                &format!("{decoy}/{status}"),
+                &one_gpu_request(),
+                None,
+                &Egress::socket(&path),
+            )
+            .await
+            .unwrap_err();
+            assert!(err.downcast_ref::<KeyRefused>().is_some(), "{err:#}");
+            assert!(format!("{err:#}").contains(&status.to_string()), "{err:#}");
+        }
+        assert_eq!(dialed.load(SeqCst), 0);
+        let base = serve(refusing()).await;
+        let err = attest_gpu(
+            &format!("{base}/401"),
+            &one_gpu_request(),
+            None,
+            &Egress::Direct,
+        )
+        .await
+        .unwrap_err();
+        assert!(format!("{err:#}").contains("401"), "{err:#}");
+        assert!(err.downcast_ref::<KeyRefused>().is_none(), "{err:#}");
+    }
+
+    /// SECURITY: a socket that is not there fails each call; none falls
+    /// back to the host its URL names.
+    #[tokio::test]
+    async fn egress_socket_absent_fails_and_dials_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let egress = Egress::socket(dir.path().join("s"));
+        let (decoy, dialed) = counting_decoy();
+        let attest = attest_gpu(
+            &format!("{decoy}/v4/attest/gpu"),
+            &one_gpu_request(),
+            None,
+            &egress,
+        )
+        .await;
+        assert!(attest.is_err());
+        let jwks = fetch_jwks(&format!("{decoy}/.well-known/jwks.json"), &egress).await;
+        assert!(jwks.is_err());
+        let collateral = fetch_pcs_collateral(&format!("{decoy}/pcs/collateral"), &egress).await;
+        assert!(collateral.is_err());
+        let der = fetch_pcs_der(&format!("{decoy}/pcs/der"), &egress).await;
+        assert!(der.is_err());
+        assert_eq!(dialed.load(SeqCst), 0, "connections to the URL host");
+    }
+
+    /// A path where nothing listens: a Unix socket bound, then closed, its
+    /// file left in place, as systemd leaves the path of a socket unit that
+    /// failed.
+    fn unheard_socket(dir: &std::path::Path) -> std::path::PathBuf {
+        let path = dir.join("closed");
+        drop(std::os::unix::net::UnixListener::bind(&path).unwrap());
+        assert!(path.exists(), "the socket's file stays");
+        path
+    }
+
+    /// Each of the four calls through an egress socket that accepts no
+    /// connection, nothing listening on its path or nothing there, fails
+    /// with [`EgressDown`], which names the socket, and dials no host of its
+    /// URL.
+    #[tokio::test]
+    async fn egress_socket_accepting_no_connection_is_egress_down() {
+        let dir = tempfile::tempdir().unwrap();
+        let (decoy, dialed) = counting_decoy();
+        for path in [unheard_socket(dir.path()), dir.path().join("absent")] {
+            let egress = Egress::socket(&path);
+            let failures = [
+                attest_gpu(
+                    &format!("{decoy}/v4/attest/gpu"),
+                    &one_gpu_request(),
+                    None,
+                    &egress,
+                )
+                .await
+                .map(drop),
+                fetch_jwks(&format!("{decoy}/.well-known/jwks.json"), &egress)
+                    .await
+                    .map(drop),
+                fetch_pcs_collateral(&format!("{decoy}/pcs/collateral"), &egress)
+                    .await
+                    .map(drop),
+                fetch_pcs_der(&format!("{decoy}/pcs/der"), &egress)
+                    .await
+                    .map(drop),
+            ];
+            for (call, failure) in failures.into_iter().enumerate() {
+                let err = failure.unwrap_err();
+                let said = format!("{err:#}");
+                assert!(
+                    err.downcast_ref::<EgressDown>().is_some(),
+                    "{}, call {call}: {said}",
+                    path.display()
+                );
+                assert!(
+                    said.contains(&path.display().to_string()),
+                    "call {call}: {said}"
+                );
+            }
+        }
+        assert_eq!(dialed.load(SeqCst), 0, "connections to the URL host");
+    }
+
+    /// Not [`EgressDown`]: an answer of the process on the socket (a 502),
+    /// a connection the process on the socket closes unanswered, a socket
+    /// whose backlog is full, and a refused connection on the direct path.
+    /// A full backlog, measured: the non-blocking connect fails with EAGAIN
+    /// (`WouldBlock`), never ECONNREFUSED.
+    #[tokio::test]
+    async fn only_a_socket_accepting_no_connection_is_egress_down() {
+        let (decoy, dialed) = counting_decoy();
+        let answering = axum::Router::new().fallback(|| async {
+            (
+                axum::http::StatusCode::BAD_GATEWAY,
+                "the upstream did not answer",
+            )
+        });
+        let (_dir, path) = serve_unix(answering);
+        let egress = Egress::socket(&path);
+        let attest = attest_gpu(
+            &format!("{decoy}/v4/attest/gpu"),
+            &one_gpu_request(),
+            None,
+            &egress,
+        )
+        .await
+        .unwrap_err();
+        let jwks = fetch_jwks(&format!("{decoy}/.well-known/jwks.json"), &egress)
+            .await
+            .unwrap_err();
+        for err in [attest, jwks] {
+            assert!(err.downcast_ref::<EgressDown>().is_none(), "{err:#}");
+            assert!(format!("{err:#}").contains("502"), "{err:#}");
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        // The connection accepted, then closed before any answer.
+        let closing = dir.path().join("closing");
+        let listener = tokio::net::UnixListener::bind(&closing).unwrap();
+        let closer = tokio::spawn(async move {
+            while let Ok((conn, _)) = listener.accept().await {
+                drop(conn);
+            }
+        });
+        let err = fetch_jwks(EGRESS_NRAS_JWKS_URL, &Egress::socket(&closing))
+            .await
+            .unwrap_err();
+        assert!(err.downcast_ref::<EgressDown>().is_none(), "{err:#}");
+        closer.abort();
+
+        let full = dir.path().join("full");
+        let socket = tokio::net::UnixSocket::new_stream().unwrap();
+        socket.bind(&full).unwrap();
+        // A backlog of 0 holds one connection; nothing accepts it.
+        let _listening = socket.listen(0).unwrap();
+        let _waiting = std::os::unix::net::UnixStream::connect(&full).unwrap();
+        let connect = tokio::net::UnixStream::connect(&full).await.unwrap_err();
+        assert_eq!(connect.kind(), std::io::ErrorKind::WouldBlock, "{connect}");
+        assert_eq!(connect.raw_os_error(), Some(libc::EAGAIN), "{connect}");
+        let err = fetch_jwks(EGRESS_NRAS_JWKS_URL, &Egress::socket(&full))
+            .await
+            .unwrap_err();
+        assert!(err.downcast_ref::<EgressDown>().is_none(), "{err:#}");
+
+        let closed = {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            format!("http://{}", l.local_addr().unwrap())
+        };
+        let err = fetch_jwks(&format!("{closed}/.well-known/jwks.json"), &Egress::Direct)
+            .await
+            .unwrap_err();
+        assert!(err.downcast_ref::<EgressDown>().is_none(), "{err:#}");
+        assert_eq!(dialed.load(SeqCst), 0, "connections to the URL host");
+    }
+
+    /// Through a Unix socket a redirect is an answer, not a new request.
+    #[tokio::test]
+    async fn egress_socket_follows_no_redirect() {
+        let (decoy, dialed) = counting_decoy();
+        let location = format!("{decoy}/x");
+        let app = axum::Router::new().route(
+            "/.well-known/jwks.json",
+            get(move || async move {
+                (
+                    axum::http::StatusCode::FOUND,
+                    [(axum::http::header::LOCATION, location)],
+                )
+            }),
+        );
+        let (_dir, path) = serve_unix(app);
+        let err = fetch_jwks(
+            &format!("{decoy}/.well-known/jwks.json"),
+            &Egress::socket(&path),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("JWKS endpoint answered 302"),
+            "{err:#}"
+        );
+        assert_eq!(dialed.load(SeqCst), 0);
     }
 }

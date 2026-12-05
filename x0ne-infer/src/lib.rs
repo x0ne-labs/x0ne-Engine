@@ -65,6 +65,9 @@ mod cloud_config_types;
 /// The simulated end to end and the refusal table.
 #[cfg(test)]
 mod cloud_e2e_tests;
+/// `x0ne-infer fetch`: the model a cloud config names, brought into the store
+/// before the engine starts.
+pub mod cloud_fetch;
 /// The real-hardware run's measuring client; tests and `--features probe`.
 #[cfg(any(test, feature = "probe"))]
 pub mod cloud_probe;
@@ -79,6 +82,8 @@ pub mod context;
 pub mod conversation;
 /// x0ne Core as the backend `core`; Core itself is linked with `cuda`.
 pub mod core_backend;
+/// The blind batch: requests served together in steps of one public shape.
+pub mod core_batch;
 /// Token ids to streamed text, stop sequences held back: every backend's.
 pub mod decode_stream;
 /// The decoder behind the OLMo families (candle), for the tests.
@@ -97,6 +102,8 @@ pub mod e2e_stream;
 /// The TD's `/v2/e2e/*` routes through a recording carrier, on one host.
 #[cfg(test)]
 mod e2e_td_tests;
+/// `x0ne-infer egress`: the attestation calls of `--egress-socket`, on fixed routes.
+pub mod egress;
 pub mod evidence;
 /// Model and config files: regular files only, capped.
 pub mod fsread;
@@ -210,6 +217,8 @@ pub mod snp_launch;
 pub mod snp_reference;
 /// The strict reader of server-sent events: the relay's, on a TD stream.
 pub mod sse;
+/// The start-up timeline: one journal line per stage, times only.
+pub mod startup;
 pub mod stepped;
 /// A streamed answer's body: fixed-size frames at a fixed cadence.
 pub mod stream;
@@ -233,3 +242,5 @@ pub mod tls;
 /// The log of image references this build pins, and its check.
 pub mod transparency;
 pub mod verify;
+/// The Engine's buffers of a client's text, zeroed when dropped or grown.
+pub mod wiped;

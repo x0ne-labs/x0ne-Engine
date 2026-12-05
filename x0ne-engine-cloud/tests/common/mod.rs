@@ -1440,6 +1440,15 @@ pub enum Relay {
     Proof,
     /// On connect: refused with this code, exit with it.
     Refuse(u8),
+    /// On connect: progress, verified, the key released and accepted
+    /// (`releasing`, `loading`), then refused with this code as the real
+    /// relay does for a TD whose `/v2/ready` says `failed`; exits with it.
+    /// Its refusal names an evidence file, which the real relay does not
+    /// attach there today.
+    LoadFailed(u8),
+    /// On connect: `releasing` with no verdict before it, then refused with
+    /// this code; exits with it. No real relay does that.
+    ReleasingUnverified(u8),
     /// On connect: exits with this code, no event.
     CrashAfterConnect(u8),
     /// Serving, then exits with this code 300 ms later.
@@ -1484,6 +1493,8 @@ impl Relay {
             Relay::Serve => ("serve", 0),
             Relay::Proof => ("proof", 0),
             Relay::Refuse(c) => ("refuse", c),
+            Relay::LoadFailed(c) => ("load-failed", c),
+            Relay::ReleasingUnverified(c) => ("releasing-unverified", c),
             Relay::CrashAfterConnect(c) => ("crash-after-connect", c),
             Relay::CrashWhileServing(c) => ("crash-while-serving", c),
             Relay::Hang => ("hang", 0),
@@ -1620,6 +1631,10 @@ case "$MODE" in
     say "REFUSED ($CODE): RTMR2 does not match the reference (fake)"
     printf '{{"v":1,"event":"refused","code":%s,"reason":"RTMR2 does not match the reference (fake)","evidence_file":"/fake/evidence.json"}}\n' "$CODE"
     exit "$CODE";;
+  releasing-unverified)
+    printf '{{"v":1,"event":"progress","stage":"releasing","detail":"sending the session key (fake, no verdict)"}}\n'
+    printf '{{"v":1,"event":"refused","code":%s,"reason":"refused with no verdict (fake)","evidence_file":null}}\n' "$CODE"
+    exit "$CODE";;
   crash-after-connect)
     exit "$CODE";;
   hang)
@@ -1654,6 +1669,13 @@ case "$MODE" in
       say '  CPU   fake verdict'
       say '  GPU   fake verdict'
       printf '{{"v":1,"event":"verified","verdict":{{"lines":["CPU   fake verdict","GPU   fake verdict"]}},"limitations":["fake relay: nothing was verified"]}}\n'
+    fi
+    if [ "$MODE" = load-failed ]; then
+      printf '{{"v":1,"event":"progress","stage":"releasing","detail":"verdict VERIFIED; sending the session key over the attested channel"}}\n'
+      printf '{{"v":1,"event":"progress","stage":"loading","detail":"key accepted; waiting for the TD to load the model"}}\n'
+      say "REFUSED ($CODE): the TD failed to load: model load failed: out of GPU memory (fake)"
+      printf '{{"v":1,"event":"refused","code":%s,"reason":"the TD failed to load: model load failed: out of GPU memory (fake)","evidence_file":"/fake/load-evidence.json"}}\n' "$CODE"
+      exit "$CODE"
     fi
     say 'releasing: model loaded (fake)'
     printf '{{"v":1,"event":"progress","stage":"releasing","detail":"model loaded (fake)"}}\n'

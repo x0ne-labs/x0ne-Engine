@@ -3,13 +3,16 @@
 # install.sh in disposable containers (make install-check): ci/tests/installer.sh as an
 # ordinary user, without network, in Debian 13, Ubuntu 24.04 LTS, Fedora 43, and Alpine 3,
 # where the release binaries cannot start (no glibc loader) and only the refusal is tested.
-# The Debian container also runs shellcheck on the installer and its tests.
+# The Debian container also runs it as root, for the cases that need chown (a directory or a
+# program of another account), and shellcheck on the installer and its tests.
 #
 #   ci/install-matrix.sh [debian13|ubuntu2404|fedora43|alpine3 ...]     default: all four
 #
 # ENGINE_ARCHIVE=<x0ne-engine-x86_64-unknown-linux-gnu.tar.gz>: the good release serves that
 # archive, so the real binaries are installed and run. ENGINE_DEB=<.deb>: also dpkg -i it as
-# root in Debian and Ubuntu, run its three binaries, dpkg -r it. CONTAINER: podman (default)
+# root in Debian and Ubuntu, run its four binaries (each an ELF program; x0ne --version names
+# x0ne, x0ne-engine's line and the two programs not installed; x0ne list is x0ne-engine list,
+# output and exit status), dpkg -r it. CONTAINER: podman (default)
 # or docker (GitHub Actions). CI_CGROUP_PARENT: with podman, the cgroup of every container.
 # The client images (ci/Containerfile.install) are built once per base, with network.
 set -euo pipefail
@@ -32,7 +35,9 @@ done
 opts=(--rm --network=none)
 if [ "$RUN" = podman ] && [ -n "${CI_CGROUP_PARENT:-}" ]; then opts+=(--cgroup-parent="$CI_CGROUP_PARENT"); fi
 mounts=(-v "$SRC:/src:ro")
-envs=()
+# The cases that need bash under en_US.UTF-8 fail without them, never skip (Alpine has
+# neither, and stops before them: no glibc loader).
+envs=(-e X0NE_REQUIRE_CI_TOOLS=1)
 if [ -n "${ENGINE_ARCHIVE:-}" ]; then
   mounts+=(-v "$(realpath "$ENGINE_ARCHIVE"):/release/archive.tar.gz:ro")
   envs+=(-e ENGINE_ARCHIVE=/release/archive.tar.gz)
@@ -63,6 +68,8 @@ for d in "${distros[@]}"; do
   step "$d: install.sh" "$RUN" run "${opts[@]}" --name "$name" "${mounts[@]}" "${envs[@]}" "$img" \
     sh /src/ci/tests/installer.sh
   if [ "$d" = debian13 ]; then
+    step "$d: install.sh as root" "$RUN" run "${opts[@]}" --name "$name-root" --user 0 "${mounts[@]}" "${envs[@]}" "$img" \
+      sh /src/ci/tests/installer.sh
     step "$d: shellcheck" "$RUN" run "${opts[@]}" --name "$name-shellcheck" "${mounts[@]}" "$img" sh -euc '
       shellcheck --version | sed -n 2p
       shellcheck --shell=sh /src/install.sh /src/ci/tests/installer.sh
@@ -73,10 +80,27 @@ for d in "${distros[@]}"; do
     step "$d: dpkg -i the .deb" "$RUN" run "${opts[@]}" --name "$name-deb" --user 0 "${mounts[@]}" "$img" sh -euc '
       dpkg -i /release/x0ne-engine.deb >/tmp/dpkg.log 2>&1 || { cat /tmp/dpkg.log; exit 3; }
       dpkg -s x0ne-engine | grep -E "^(Status|Version):"
-      for b in x0ne-engine x0ne-engine-cloud x0ne-engine-proxy; do "/usr/bin/$b" --version; done
+      for b in x0ne x0ne-engine x0ne-engine-cloud x0ne-engine-proxy; do
+        [ "$(od -An -tx1 -N4 "/usr/bin/$b" | tr -d " \n")" = 7f454c46 ] || { echo "/usr/bin/$b is not an ELF program"; exit 5; }
+        "/usr/bin/$b" --version
+      done
       cat /usr/share/x0ne-engine/x0ne-engine.version
+      # x0ne --version: x0ne at the version of x0ne-engine, its line, then the two programs not installed.
+      e=$(x0ne-engine --version | head -n 1)
+      v=$(x0ne --version)
+      want=$(printf "x0ne %s\n%s\nx0ne-run: not installed\nx0ne-code: not installed" "${e#x0ne-engine }" "$e")
+      [ "$v" = "$want" ] || { printf "x0ne --version printed:\n%s\nnot:\n%s\n" "$v" "$want"; exit 5; }
+      echo "x0ne --version: the 4 lines expected"
+      rc1=0; l1=$(x0ne list 2>&1) || rc1=$?
+      rc2=0; l2=$(x0ne-engine list 2>&1) || rc2=$?
+      if [ "$l1" != "$l2" ] || [ "$rc1" != "$rc2" ]; then
+        printf "x0ne list (exit %s):\n%s\nx0ne-engine list (exit %s):\n%s\n" "$rc1" "$l1" "$rc2" "$l2"; exit 5
+      fi
+      echo "x0ne list: what x0ne-engine list prints, exit $rc1"
       dpkg -r x0ne-engine >/dev/null
-      if [ -e /usr/bin/x0ne-engine ]; then echo "dpkg -r left /usr/bin/x0ne-engine"; exit 4; fi
+      for b in x0ne x0ne-engine; do
+        if [ -e "/usr/bin/$b" ]; then echo "dpkg -r left /usr/bin/$b"; exit 4; fi
+      done
       echo "installed, ran, removed"'
   fi
 done

@@ -194,8 +194,8 @@ Outside a confidential VM, the engine refuses to serve
 -- none key key+log: the feature's record in FEATURES.toml; the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
 Off a TDX VM the engine stops (64) before any port opens; a release with nothing to pin stops too (87).
 
--- none key key+log: the feature's record in FEATURES.toml (ci/release-refusal.sh; x0ne-infer/src/main.rs stops with 64 off a TDX VM); the x0ne OS file it cites is not public yet, as it says, and cannot be read from this tree; no pin changes it: the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
-CHANGELOG 2026-09-19 (exits 64 outside an enclave), 0.2.0-beta.3 (evidence before pull), 2026-10-13 (exit 87); ci/release-refusal.sh (22 refusals on each release binary, make ci, 2026-11-04); README; x0ne-OS (not public yet) README (exit 64 on the Google VM of 2026-10-17 without the boot log)
+-- none key key+log: the feature's record in FEATURES.toml (ci/release-refusal.sh, docs/hardware-runs.md); the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+CHANGELOG 2026-09-19 (exits 64 outside an enclave), 0.2.0-beta.3 (evidence before pull), 2026-10-13 (exit 87); ci/release-refusal.sh (22 refusals on each release binary, make ci, 2026-11-04); README; docs/hardware-runs.md 2026-11-04 (exit 64 on a VM with confidential computing off, port 443 never opened)
 
 -- none key key+log: the feature's record in FEATURES.toml; the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
 The OS image's engine exited 64 on 2026-10-17 without the boot log: a refusal, as designed.
@@ -208,6 +208,9 @@ A hardware proof whose debug flag is set is refused by the VM, by your machine a
 
 -- none key key+log: the feature's record in FEATURES.toml (docs/limitations.md); the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
 CHANGELOG 2026-09-23 (debug TDs refused); docs/limitations.md (TD attributes)
+
+-- none key key+log: x0ne-infer/src/cloud_serve.rs fixes QuoteLimits (8 waiting, a burst of 10) since 2026-11-23, and x0ne-infer/src/main.rs refuses --max-queue above 0 in the cloud VM; no pin changes it: the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+Eight simultaneous local requests against --max-queue 2 lost the session on 2026-10-22, before the relay's 503 fix. Since 2026-11-23 the proof limits are fixed (8 waiting, a burst of 10) and no longer follow --max-queue, which the cloud VM refuses above 0.
 
 -- none key key+log: x0ne-infer/src/main.rs refuses those variables in a release build with 73, and ci/release-refusal.sh plays it (CHANGELOG 0.2.0-beta.7); no pin changes it: the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log; a release relay or build here: one built without debug assertions and without test-archive-key (Anchor::production needs both to pin the TEST key)
 CHANGELOG 2026-10-13 (harden::process, harden::SecretBytes, measured on the real binary); CHANGELOG 0.2.0-beta.7 (LD_PRELOAD exit 73, 2026-10-23; a release build also refuses LD_LIBRARY_PATH, CUDA_INJECTION64_PATH and NVTX_INJECTION64_PATH, exit 73, 2026-11-04, played by ci/release-refusal.sh)
@@ -248,8 +251,8 @@ Not wired to any host or guest image; the guest side is built, never executed on
 -- none key key+log: the feature's record in FEATURES.toml; the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
 The relay requires a transparency-log proof for the image reference; a forked, stale or unreachable log is refused.
 
--- none key: before the log pin transparency::RELEASE is None: the relay pins no public log and docs/pinning.md says x0ne runs none; scripts/pin-transparency-log.sh rewrites this proof to "no public log has been read" when it pins one; the x0ne OS file it cites is not public yet, as it says, and cannot be read from this tree
-CHANGELOG 0.2.0-beta.7 (tlog-proof, 2026-10-22; tests/tlog_http.rs); docs/pinning.md (no public log); x0ne-OS (not public yet) README (make verify-dist)
+-- none key: before the log pin transparency::RELEASE is None: the relay pins no public log and docs/pinning.md says x0ne runs none; scripts/pin-transparency-log.sh rewrites this proof to "no public log has been read" when it pins one
+CHANGELOG 0.2.0-beta.7 (tlog-proof, 2026-10-22; tests/tlog_http.rs); docs/pinning.md (no public log)
 
 -- none key: before the log pin transparency::RELEASE is None: the only log the tests read is the TEST log (x0ne-infer/src/transparency.rs `test`, tests/tlog_http.rs) and none is public; the relay keeps its state directory (transparency::remember, state_file) and reads tiles (TileSource); the SDK's checkpoint memory is the caller's (sdk-log-memory); the log pin rewrites this limit
 TEST log only, no public log; the relay compares with its state directory and reads the log's tiles; the SDK's memory is the caller's (sdk-log-memory).
@@ -308,8 +311,8 @@ CHANGELOG 2026-10-13 (digest_sha256 pin), 0.2.0-beta.5 (registry::pull_served), 
 -- none key key+log: the feature's record in FEATURES.toml; the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
 The first reference accepted any well-hashed partition table and the boot image twice; refused by name since beta.5.
 
--- none key key+log: the feature's record in FEATURES.toml; the x0ne OS file it cites is not public yet, as it says, and cannot be read from this tree; the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
-CHANGELOG 0.2.0-beta.5 (v1 refused: proxy 89, image import and up 2); x0ne-OS (not public yet) README (reference-v1.json not published)
+-- none key key+log: the feature's record in FEATURES.toml; the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+CHANGELOG 0.2.0-beta.5 (v1 refused: proxy 89, image import and up 2)
 
 -- key key+log: docs/hardware-runs.md and bench/results: every recorded relay pinned the TEST key or predates the signature check; the records of docs/hardware-runs.md: the relays of 2026-10-14 (the apt package) and 2026-10-17 (built --release) predate the reference signature check, from 2026-10-18 the relays pinned the TEST archive key (debug assertions and test-archive-key), from 2026-10-25 the TEST log too (2026-10-18 and 2026-10-22 predate the log check)
 The relays of 2026-10-14 (the apt package) and 10-17 (built --release) predate the reference signature check and took their reference unsigned; from 10-18 on the relay pinned the TEST archive key (debug assertions and test-archive-key), and from 10-25 on the TEST log too (10-18 and 10-22 predate the log check). No relay that pins the release archive key has run on real hardware, no published image. Not confidential against the host, which still sees timing, sizes and the model name.
@@ -335,8 +338,8 @@ README (What is left); CHANGELOG (the archive key pinned on <pin date>); docs/cl
 -- key+log: transparency::RELEASE, written on that date by scripts/pin-transparency-log.sh; no image is published; archive_key::RELEASE written on 2026-10-24 by scripts/pin-archive-key.sh; Anchor::production pins the TEST key only with test-archive-key under debug assertions, Anchor::test only with test-anchor
 This source tree pins the x0ne archive key since <pin date> (docs/cloud.md, The image reference). It pins the transparency log since <pin date> (docs/cloud.md, The transparency log); no image is published. Debug builds with test-archive-key and SDK builds with test-anchor pin the TEST key.
 
--- key+log: written by the log pin: transparency::RELEASE then names a log, and no run or test reads it (the tests read the TEST log only, tests/tlog_http.rs; docs/hardware-runs.md records no read of a public log); the x0ne OS file it cites is not public yet, as it says, and cannot be read from this tree
-CHANGELOG 0.2.0-beta.7 (tlog-proof, 2026-10-22; tests/tlog_http.rs); docs/pinning.md (no public log has been read); x0ne-OS (not public yet) README (make verify-dist)
+-- key+log: written by the log pin: transparency::RELEASE then names a log, and no run or test reads it (the tests read the TEST log only, tests/tlog_http.rs; docs/hardware-runs.md records no read of a public log)
+CHANGELOG 0.2.0-beta.7 (tlog-proof, 2026-10-22; tests/tlog_http.rs); docs/pinning.md (no public log has been read)
 
 -- key+log: written by the log pin: the tests read the TEST log only (transparency.rs `test`, tests/tlog_http.rs) and no run read the pinned log (docs/hardware-runs.md); the relay keeps its state directory (transparency::remember, state_file) and reads tiles (TileSource); the SDK's memory is the caller's (sdk-log-memory)
 Tested on a TEST log only, no public log has been read; the relay compares with its state directory and reads the log's tiles; the SDK's memory is the caller's (sdk-log-memory).

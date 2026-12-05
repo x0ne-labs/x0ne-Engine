@@ -603,6 +603,168 @@ async fn a_question_crosses_sealed_and_its_answer_comes_back_with_a_checked_rece
     assert_eq!(carried[1].len(), ohttp::RESPONSE_NONCE_LEN + bucket + 16);
 }
 
+/// Answers "ok"; a prompt that says PANIC panics, one that says BIG gets
+/// 5 MiB of text, more than a sealed answer holds.
+struct Trouble;
+impl crate::backend::LoadedModel for Trouble {
+    fn generate(
+        &self,
+        prompt: &crate::prompt::Prompt,
+        _max_tokens: usize,
+    ) -> anyhow::Result<(String, (u32, u32))> {
+        assert!(!prompt.contains("PANIC"), "cannot serve this");
+        if prompt.contains("BIG") {
+            return Ok(("x".repeat(5 << 20), (3, 2)));
+        }
+        Ok(("ok".into(), (3, 2)))
+    }
+    fn model_digest_hex(&self) -> String {
+        "deadbeef".into()
+    }
+    fn compute_device(&self) -> String {
+        "cpu".into()
+    }
+    fn isolation(&self) -> crate::backend::Isolation {
+        crate::backend::Isolation::NONE_OF_IT
+    }
+}
+
+/// An error of a sealed whole answer leaves when it is decided, sealed and
+/// of an answer's size: one decided in the turn (the model panics), one
+/// after an answer that ran (5 MiB, more than a sealed answer holds), and a
+/// request that does not open, through the TD's own `e2e_gateway::answer`.
+/// The clock is paused once the key is checked: each has left at the instant
+/// it was asked, where each was held a second. A failure is an error whose
+/// time or size tells it from an answer.
+#[tokio::test]
+async fn a_sealed_whole_answer_s_error_leaves_when_it_is_decided() {
+    let r = bench_with(Lie::None, &[], Some(Box::new(Trouble))).await;
+    let client = verified(&r, [0x52; 32]).await.expect("an honest TD's key");
+    tokio::time::pause();
+    let mut sizes = Vec::new();
+    for (n, (said, status)) in [("hi", 200), ("PANIC", 500), ("BIG", 500)]
+        .into_iter()
+        .enumerate()
+    {
+        let body = serde_json::to_vec(&json!({
+            "messages": [{ "role": "user", "content": said }],
+        }))
+        .unwrap();
+        let (request, pending) = client
+            .seal_chat(&body, &[0x70 + n as u8; 32], now())
+            .unwrap();
+        let mut nonce = [0u8; ohttp::RESPONSE_NONCE_LEN];
+        nonce[0] = 0x80 + n as u8;
+        let asked = tokio::time::Instant::now();
+        let response = crate::e2e_gateway::answer(
+            &r.bench.td.e2e,
+            r.bench.chat.clone(),
+            None,
+            &request,
+            &r.bench.served,
+            nonce,
+            now(),
+            asked,
+            None,
+        )
+        .await;
+        assert_eq!(asked.elapsed(), std::time::Duration::ZERO, "{said}");
+        assert_eq!(response.status(), StatusCode::OK, "{said}: sealed");
+        let sealed = axum::body::to_bytes(response.into_body(), 8 << 20)
+            .await
+            .unwrap();
+        let answer = pending.open(&sealed).expect("it opens");
+        assert_eq!(answer.status, status, "{said}");
+        if said == "BIG" {
+            let shown: Value = serde_json::from_slice(&answer.body).unwrap();
+            assert_eq!(shown["error"]["message"], crate::e2e_gateway::UNSEALED);
+        }
+        sizes.push(sealed.len());
+    }
+    assert!(sizes.iter().all(|&n| n == sizes[0]), "{sizes:?}");
+
+    let asked = tokio::time::Instant::now();
+    let response = crate::e2e_gateway::answer(
+        &r.bench.td.e2e,
+        r.bench.chat.clone(),
+        None,
+        b"not sealed to this key",
+        &r.bench.served,
+        [0x90; ohttp::RESPONSE_NONCE_LEN],
+        now(),
+        asked,
+        None,
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(asked.elapsed(), std::time::Duration::ZERO, "does not open");
+}
+
+/// SECURITY: a sealed request is decrypted once. Sent again after its
+/// answer, after the refusal of a reference it does not name, or after the
+/// refusal of its stale date, it gets the route's refusal on its
+/// encapsulated key, and the gateway decrypts nothing: the time of that
+/// refusal says nothing of what was sealed. A failure is a request a
+/// carrier can have opened and parsed again by sending it again.
+#[tokio::test]
+async fn a_sealed_request_sent_again_is_refused_before_it_is_decrypted() {
+    let r = bench(Lie::None, &[]).await;
+    let client = verified(&r, [0x53; 32]).await.expect("an honest TD's key");
+    let e2e = &r.bench.td.e2e;
+    let ask = |request: Vec<u8>, reference: Option<[u8; 32]>| {
+        let (chat, served) = (r.bench.chat.clone(), r.bench.served.clone());
+        async move {
+            crate::e2e_gateway::answer(
+                e2e,
+                chat,
+                None,
+                &request,
+                &served,
+                [0x91; ohttp::RESPONSE_NONCE_LEN],
+                now(),
+                tokio::time::Instant::now(),
+                reference,
+            )
+            .await
+            .status()
+        }
+    };
+    let (honest, _) = client.seal_chat(&question(), &[0x74; 32], now()).unwrap();
+    let named = serde_json::to_vec(&json!({
+        "messages": [{ "role": "user", "content": "hi" }],
+        "x0ne": { "reference": "00".repeat(32) },
+    }))
+    .unwrap();
+    let (other_reference, _) = client.seal_chat(&named, &[0x75; 32], now()).unwrap();
+    let (stale, _) = client
+        .seal_chat(&question(), &[0x76; 32], now() - 3600)
+        .unwrap();
+    let cases = [
+        (honest, None, StatusCode::OK),
+        (other_reference, Some([0x3c; 32]), StatusCode::BAD_REQUEST),
+        (stale, None, StatusCode::BAD_REQUEST),
+    ];
+    for (n, (request, reference, first)) in cases.into_iter().enumerate() {
+        assert_eq!(ask(request.clone(), reference).await, first, "case {n}");
+        assert_eq!(e2e.decrypted(), n as u64 + 1, "case {n}");
+        let replays = e2e.counts.refused_replay.load(Ordering::SeqCst);
+        for _ in 0..2 {
+            assert_eq!(ask(request.clone(), reference).await, 400, "case {n}");
+        }
+        assert_eq!(
+            e2e.decrypted(),
+            n as u64 + 1,
+            "case {n} was decrypted again"
+        );
+        assert_eq!(
+            e2e.counts.refused_replay.load(Ordering::SeqCst),
+            replays + 2,
+            "case {n}"
+        );
+    }
+    assert_eq!(e2e.counts.opened.load(Ordering::SeqCst), 2);
+}
+
 /// SECURITY: a carrier that holds no key bills on the usage record. A
 /// failure means the record does not verify under the bound key, names other
 /// counts than the receipt sealed inside, or a reference the receipt does
@@ -1506,6 +1668,33 @@ fn a_session_config_that_attests_other_than_the_policy_is_refused() {
     let e = attest::verify_key(&doc, &col, &p, &nonce, now()).unwrap_err();
     assert_eq!(e.step, "session", "{e}");
     assert!(e.reason.contains("attest=cpu+gpu"), "{e}");
+}
+
+/// A TD whose quote binds a session config that sets `batch` stops at
+/// `session`, the field named: no caller of this SDK can ask for a batch
+/// yet. The same TD without it verifies. A failure is a caller whose
+/// requests are sealed to a batched TD it never chose.
+#[test]
+fn a_session_config_with_a_batch_stops_at_session() {
+    let nonce = [0x63; 32];
+    let config = CloudConfig::new(MODEL, RELAY_SPKI, [0x43; 32], now() + 3600, "cpu", 443, 64);
+    let (doc, col, p) = session_case(&config.to_loaded().unwrap(), nonce);
+    attest::verify_key(&doc, &col, &p, &nonce, now()).expect("control");
+    let batched = CloudConfig {
+        batch: Some(crate::cloud_config::Batch {
+            slots: 4,
+            class: 4096,
+            chunk: 512,
+            cadence: 4,
+            host_rows: 4,
+            host_window_ms: 3,
+        }),
+        ..config
+    };
+    let (doc, col, p) = session_case(&batched.to_loaded().unwrap(), nonce);
+    let e = attest::verify_key(&doc, &col, &p, &nonce, now()).unwrap_err();
+    assert_eq!((e.step, e.code), ("session", 88), "{e}");
+    assert!(e.reason.contains("`batch`"), "{e}");
 }
 
 #[tokio::test]

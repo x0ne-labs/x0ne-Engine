@@ -279,6 +279,10 @@ enum Shape {
     /// checked: on the TD it is a race (`stream::SseBody::prepare` drops what
     /// a failure finds pending, the role chunk included).
     FailedStream { obfuscation: bool },
+    /// No chunk, then the refusal found in the model's turn as the one event,
+    /// `{"error": {...OpenAI's four keys}, "x0ne_status": <this status>}`,
+    /// `code` null (`server::StreamHead::AtFirstTick`).
+    RefusedInTurn(u16),
     /// OpenAI's shape: `{"error": {"message", "type": "x0ne_engine",
     /// "param", "code"}}`, `param` a string or null, `code` this one or null.
     Api(Option<&'static str>),
@@ -335,6 +339,13 @@ fn failed_stream(obfuscation: bool, says: &'static str) -> Expect {
         Shape::FailedStream { obfuscation },
         says,
     )
+}
+
+/// A 200, then the refusal found in the turn as the stream's one event,
+/// saying `says`: the cloud TD sends its 200 a tick after the request,
+/// whether or not the generation has started.
+fn refused_in_turn(status: u16, says: &'static str) -> Expect {
+    expect(200, Ct::EventStream, Shape::RefusedInTurn(status), says)
 }
 
 /// An error in OpenAI's shape, as the TD and the relay send it.
@@ -594,15 +605,16 @@ fn rows() -> Vec<Row> {
             cloud: api_error(400, "x0ne.adapter").padded(),
             relay: api_error(400, "x0ne.adapter"),
         },
-        // A full queue is a JSON 503 with Retry-After on every router; the
-        // relay passes its Retry-After on.
+        // A full queue, or on the cloud TD a model taken, is a JSON 503 with
+        // Retry-After and code busy on every router; the relay sends the
+        // request again for its wait, then passes both on.
         Row {
             name: "a full queue",
             when: When::Full,
             asked: chat(json!({})),
-            td: api_error(503, "busy").retry_after("5"),
-            cloud: api_error(503, "busy").retry_after("5"),
-            relay: api_error(503, "busy").retry_after("5"),
+            td: api_error(503, "busy").coded("busy").retry_after("5"),
+            cloud: api_error(503, "busy").coded("busy").retry_after("5"),
+            relay: api_error(503, "busy").coded("busy").retry_after("5"),
         },
         // A stream refused before its 200 gets the status a whole answer gets,
         // unpadded.
@@ -610,9 +622,9 @@ fn rows() -> Vec<Row> {
             name: "a full queue, streamed",
             when: When::Full,
             asked: chat(json!({"stream": true})),
-            td: api_error(503, "busy").retry_after("5"),
-            cloud: api_error(503, "busy").retry_after("5"),
-            relay: api_error(503, "busy").retry_after("5"),
+            td: api_error(503, "busy").coded("busy").retry_after("5"),
+            cloud: api_error(503, "busy").coded("busy").retry_after("5"),
+            relay: api_error(503, "busy").coded("busy").retry_after("5"),
         },
         // A panic's payload is quoted by no router, and the relay says not to
         // retry. Padded on the TD as any whole failure.
@@ -625,13 +637,15 @@ fn rows() -> Vec<Row> {
             relay: api_error(500, "internal error: this request failed").no_retry(),
         },
         // Before the first token: a 500, not a 200, padded on the TD as a
-        // whole refusal once its turn began.
+        // whole refusal once its turn began. The cloud TD's 200 left a tick
+        // after the request: the 500 is its stream's one event, which the
+        // relay answers as the status.
         Row {
             name: "a panic in the generation, streamed",
             when: When::Panicking,
             asked: chat(json!({"stream": true})),
             td: api_error(500, "internal error: this request failed").padded(),
-            cloud: api_error(500, "internal error: this request failed").padded(),
+            cloud: refused_in_turn(500, "internal error: this request failed"),
             relay: api_error(500, "internal error: this request failed").no_retry(),
         },
         // After the 200, the error event ends the body with a fixed message;
@@ -928,6 +942,9 @@ impl Expect {
         if let Shape::FailedStream { obfuscation } = self.shape {
             return check_failed_stream(a, obfuscation, self.says);
         }
+        if let Shape::RefusedInTurn(status) = self.shape {
+            return check_refused_in_turn(a, status, self.says);
+        }
         let v: Value = serde_json::from_slice(&a.body).map_err(|e| format!("not JSON: {e}"))?;
         match self.shape {
             Shape::Completion(x0ne) => {
@@ -980,7 +997,7 @@ impl Expect {
                 exactly("the error", &v, &["error"])?;
                 openai_error(&v["error"], code, self.says)
             }
-            Shape::Chunks { .. } | Shape::FailedStream { .. } => {
+            Shape::Chunks { .. } | Shape::FailedStream { .. } | Shape::RefusedInTurn(_) => {
                 unreachable!("checked above")
             }
         }
@@ -1101,6 +1118,26 @@ fn check_failed_stream(a: &Answer, obfuscation: bool, says: &str) -> Result<(), 
     obfuscated(&chunks, obfuscation)
 }
 
+/// No chunk, then the refusal as the one event: OpenAI's error saying
+/// `says`, `code` null, beside `x0ne_status`, `status`.
+fn check_refused_in_turn(a: &Answer, status: u16, says: &str) -> Result<(), String> {
+    let (chunks, last) = read_stream(a)?;
+    if !chunks.is_empty() {
+        return Err(format!("{} chunks before the refusal", chunks.len()));
+    }
+    let crate::sse::Data::Json(event) = last else {
+        return Err("[DONE] last".into());
+    };
+    exactly("the last event", &event, &["error", "x0ne_status"])?;
+    if event["x0ne_status"] != status {
+        return Err(format!(
+            "x0ne_status {}, not {status}",
+            event["x0ne_status"]
+        ));
+    }
+    openai_error(&event["error"], None, says)
+}
+
 /// Every row of [`rows`] against `s`; one failure lists every row that differs.
 async fn play(s: &Surface) {
     let rows = rows();
@@ -1174,8 +1211,10 @@ async fn the_td_served_directly_answers_the_table() {
     .await;
 }
 
-/// The relay and its TD on the CPU product, ready and with one queue place
-/// that a held question takes (through the TD's routes, not the relay).
+/// The relay and its TD on the CPU product, ready and with its model taken
+/// by a held question (through the TD's routes, not the relay): the cloud TD
+/// keeps no queue. The full pair's relay waits 300 ms for the model before
+/// it passes the TD's busy 503 on.
 async fn cloud_pair(
     tick: crate::padding::Tick,
 ) -> (
@@ -1184,9 +1223,14 @@ async fn cloud_pair(
     OpensOnDrop,
 ) {
     use crate::cloud_e2e_tests::contract_up;
-    let ready = contract_up(tick, Scripted::default().maker(), None).await;
+    let ready = contract_up(
+        tick,
+        Scripted::default().maker(),
+        crate::local_api::TD_BUSY_WAIT_AT_MOST,
+    )
+    .await;
     let held = Scripted::default();
-    let full = contract_up(tick, held.maker(), Some(0)).await;
+    let full = contract_up(tick, held.maker(), Duration::from_millis(300)).await;
     let routes = full.td.clone();
     let hold = raw("").without_content_type();
     tokio::spawn(async move {
@@ -1304,7 +1348,7 @@ fn floor() -> Duration {
 
 /// A whole answer the validator refuses, or one naming a model the TD does
 /// not serve, leaves as an answer does: the body of a 200's size,
-/// a head of a 200's length, a second after the request at the earliest.
+/// a head of a 200's length, when it is decided, held to no floor.
 /// `server.rs`'s own test covers the refusals made after the validator
 /// (empty messages, `x0ne.adapter`, the 404) and the 500. A failure is a
 /// refusal the host tells from an answer by its size or time.
@@ -1353,7 +1397,7 @@ async fn a_whole_answer_the_validator_refuses_is_padded_as_an_answer() {
         );
         assert_eq!(got.head, ok.head, "{body}: a head of its own length");
         assert!(got.pad_header, "{body}: no x0ne-pad");
-        assert!(got.took >= floor(), "{body}: left after {:?}", got.took);
+        assert!(got.took < floor(), "{body}: held {:?}", got.took);
         let error: Value = serde_json::from_slice(&got.body).unwrap();
         assert!(
             error["error"]["message"]
@@ -1398,21 +1442,19 @@ async fn a_body_the_extractor_rejects_leaves_the_td_as_a_whole_refusal() {
             got.head, ok.head,
             "{content_type:?}: a head of its own length"
         );
-        assert!(
-            got.took >= floor(),
-            "{content_type:?}: left after {:?}",
-            got.took
-        );
+        assert!(got.took < floor(), "{content_type:?}: held {:?}", got.took);
     }
 }
 
 /// A refusal that names part of the request, a field
 /// the validator does not know in a stream or where the extractor found the
 /// JSON broken, leaves the TD as a whole answer's refusal, on both TD
-/// routers: its status and text kept, padded to a size, at the floor; so
-/// does a body without a JSON content type. They left at once, unpadded,
-/// their size the length of the name they quote. A failure is a refusal
-/// whose size or time follows the request.
+/// routers: its status and text kept, padded to a size; so does a body
+/// without a JSON content type. A stream's leaves at the floor; one of a
+/// request that names no stream at once, as a whole answer's error. They
+/// left unpadded, their size the length of the name they quote. A failure
+/// is a refusal whose size follows the request, a stream's off its floor,
+/// or another held to it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_refusal_naming_part_of_the_request_leaves_as_a_whole_refusal() {
     let addr =
@@ -1421,7 +1463,7 @@ async fn a_refusal_naming_part_of_the_request_leaves_as_a_whole_refusal() {
     let cloud = crate::cloud_e2e_tests::contract_up(
         crate::padding::Tick::PRODUCTION,
         Scripted::default().maker(),
-        None,
+        crate::local_api::TD_BUSY_WAIT_AT_MOST,
     )
     .await;
     let json = Some("application/json");
@@ -1443,6 +1485,7 @@ async fn a_refusal_naming_part_of_the_request_leaves_as_a_whole_refusal() {
     cases.push((says("hi").to_string(), None, 415, typed, 0));
     let mut failed = Vec::new();
     for (body, content_type, status, says_, n) in cases {
+        let streamed = body.contains(r#""stream":true"#);
         let td = post_td(addr, &body, content_type).await;
         let asked = chat(json!({}));
         let asked = if content_type.is_some() {
@@ -1477,10 +1520,10 @@ async fn a_refusal_naming_part_of_the_request_leaves_as_a_whole_refusal() {
         if td.body.len() != ok.body.len()
             || td.head != ok.head
             || !td.pad_header
-            || td.took < floor()
+            || (td.took >= floor()) != streamed
             || routed.body.len() != ok.body.len()
             || !routed.pad_header
-            || routed_took < floor()
+            || (routed_took >= floor()) != streamed
         {
             failed.push(format!("{status} {says_:.40} ({n})"));
         }
@@ -1502,7 +1545,7 @@ async fn a_name_past_16_kib_is_quoted_cut_and_leaves_at_one_size() {
     let cloud = crate::cloud_e2e_tests::contract_up(
         crate::padding::Tick::SHORT,
         Scripted::default().maker(),
-        None,
+        crate::local_api::TD_BUSY_WAIT_AT_MOST,
     )
     .await;
     let json = Some("application/json");

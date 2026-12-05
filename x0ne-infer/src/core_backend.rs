@@ -6,8 +6,8 @@
 //! ([`crate::stepped::DevicePick::Greedy`]): the host reads 4 bytes per token
 //! instead of a row of logits, and gets the same token.
 //!
-//! Qwen3 dense, bf16, `head_dim` 128, on GPU 0 only; anything else is refused
-//! at load. The context is the model's `max_position_embeddings`; a model
+//! Qwen3 dense and Qwen3-MoE configs are taken, bf16, `head_dim` 128, on GPU 0
+//! only; anything else is refused at load. The context is the model's `max_position_embeddings`; a model
 //! whose arena does not fit the GPU is refused at load. Core's crates are
 //! `x0ne-core/` (its `PROVENANCE.md`), linked with the `cuda` feature only:
 //! their kernels are compiled by nvcc. What reads a config or a device name
@@ -20,16 +20,18 @@ use crate::model_spec::ModelSpec;
 
 /// The fingerprint `x0ne-core/PROVENANCE.md` gives the copy of Core's files.
 pub const CORE_COPY_SHA256: &str =
-    "10d4c8ea7890870c4239ed9981f367265458e63433ae8c43e15e98b035fafa8b";
+    "44ccdf6ebfc73bdbd940813633ef5f249da9433667bd32005103f1f347941c7e";
 
-/// `config.json` for Core's strict reader: a Qwen3 dense config, read first by
-/// Engine's parser; `rope_theta` nested under `rope_parameters` (recent
-/// `transformers`) is lifted to the top, any other RoPE type is refused.
+/// `config.json` for Core's strict reader: a Qwen3 dense or Qwen3-MoE config,
+/// read first by Engine's parser; `rope_theta` nested under `rope_parameters`
+/// (recent `transformers`) is lifted to the top, any other RoPE type is
+/// refused. Nothing else is changed: which Qwen3-MoE variants are served is
+/// Core's reader's to say.
 pub fn core_config(config_json: &[u8]) -> anyhow::Result<String> {
     let spec = ModelSpec::parse(config_json)?;
-    if spec.arch != Architecture::Qwen3 {
+    if !matches!(spec.arch, Architecture::Qwen3 | Architecture::Qwen3Moe) {
         anyhow::bail!(
-            "--backend core serves Qwen3 dense only, not {}",
+            "--backend core serves Qwen3 dense and Qwen3-MoE only, not {}",
             spec.arch.name()
         );
     }
@@ -62,8 +64,81 @@ pub fn check_device(device: &str) -> anyhow::Result<()> {
     }
 }
 
+/// Which engine a cloud config asks of Core: one answer at a time, the
+/// default, or the blind batch its `batch` field shapes. Off unless the
+/// config names a batch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CoreEngine {
+    /// One answer at a time, on one lane.
+    One,
+    /// Answers served together in steps of `shape`
+    /// ([`crate::core_batch::CoreBatchModel`]), one step every `window`, on
+    /// a fixed grid.
+    Batch {
+        shape: crate::core_batch::BatchShape,
+        window: std::time::Duration,
+    },
+}
+
+impl CoreEngine {
+    /// The engine `batch` asks for: none is [`CoreEngine::One`].
+    pub fn of(batch: Option<&crate::cloud_config::Batch>) -> Self {
+        batch.map_or(Self::One, |b| Self::Batch {
+            shape: crate::core_batch::BatchShape::of(b),
+            window: std::time::Duration::from_millis(u64::from(b.host_window_ms)),
+        })
+    }
+
+    /// The turns that run at once, one per slot; none for one at a time.
+    pub fn lanes(&self) -> Option<usize> {
+        match self {
+            Self::One => None,
+            Self::Batch { shape, .. } => Some(shape.slots),
+        }
+    }
+
+    /// Whether this build can serve it: the batch needs a step of Core's
+    /// that no build links yet, so a config that names one is refused
+    /// before anything is served.
+    pub fn linked(&self) -> Result<(), String> {
+        match self {
+            Self::One => Ok(()),
+            Self::Batch { .. } => Err(
+                "the cloud config names a batch, and this build links no engine that steps one"
+                    .into(),
+            ),
+        }
+    }
+
+    /// Whether a loaded model is the one this engine asks for: a batch
+    /// declares requests batched across clients, and one at a time does not.
+    pub fn serves(&self, isolation: crate::backend::Isolation) -> Result<(), String> {
+        let batched = isolation.requests_batched_across_clients;
+        match (self, batched) {
+            (Self::One, false) | (Self::Batch { .. }, true) => Ok(()),
+            (Self::One, true) => Err(
+                "the model batches requests across clients, and the config names no batch".into(),
+            ),
+            (Self::Batch { .. }, false) => {
+                Err("the config names a batch, and the model serves one request at a time".into())
+            }
+        }
+    }
+}
+
 #[cfg(feature = "cuda")]
 pub use linked::{CoreBackend, CoreEntry, CoreModel, EngineFacts, PREFILL_CHUNK};
+
+// x0ne Core's fault hooks (calls that make the driver's next zeroings, stream
+// synchronizations or event records fail, or a request panic) are for Core's tests. A
+// build of x0ne-infer with `cuda`, the only one whose code calls x0ne Core, does not
+// compile if it also turns the runtime's `fault-hooks` feature on, even from the command
+// line (`--features cuda,x0ne-core-runtime/fault-hooks`).
+#[cfg(feature = "cuda")]
+const _: () = assert!(
+    !x0ne_core_runtime::FAULT_HOOKS,
+    "x0ne-infer is not built with x0ne Core's fault hooks (x0ne-core-runtime/fault-hooks)"
+);
 
 #[cfg(feature = "cuda")]
 mod linked {
@@ -240,8 +315,11 @@ mod linked {
             prompt: &Prompt,
             max_tokens: usize,
         ) -> anyhow::Result<(String, (u32, u32))> {
-            let c = self.generate_with(prompt, &GenerationParams::greedy(max_tokens))?;
-            Ok((c.text, (c.prompt_tokens, c.completion_tokens)))
+            let mut c = self.generate_with(prompt, &GenerationParams::greedy(max_tokens))?;
+            Ok((
+                std::mem::take(&mut c.text),
+                (c.prompt_tokens, c.completion_tokens),
+            ))
         }
         fn generate_with(
             &self,
@@ -275,9 +353,9 @@ mod linked {
             let table = self
                 .token_table
                 .get(&self.tokenizer, &self.eos_ids, params)?;
-            // A panic under this lock dropped its session, and that drop cleared
-            // the client bytes; when the clear fails Core poisons the engine and
-            // `session` retries it before any prefill.
+            // A panic under this lock dropped its session: that drop zeroed the
+            // client bytes and poisoned the engine, as a failed zeroing does, and
+            // `session` zeroes again before any prefill.
             let mut guard = self.engine.lock().unwrap_or_else(PoisonError::into_inner);
             let engine: &mut Engine = &mut guard;
             stepped::run_with_table(

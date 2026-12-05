@@ -1,0 +1,1 @@
+{"v":1,"event":"config","config_b64":"e30=","config_sha256":"44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a","image":{"gcp_image":"x0ne-cvm-0-2-4","disk_tar_sha256":"abababababababababababababababababababababababababababababababab"},"tcb_policy":{"mode":"strict"}}

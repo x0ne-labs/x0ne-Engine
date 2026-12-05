@@ -45,7 +45,7 @@ workspace; tag `vX.Y.Z` equals it. Pre-releases: `-alpha.N`, `-beta.N`, `-rc.N`.
    refuses dots: `chore/release-0-2-0-beta-7`); `cargo release version X.Y.Z --execute`.
    Set `VERSION="X.Y.Z"` in `install.sh`, `Version: X.Y.Z` (Debian form:
    `0.2.0-beta.7` gives `0.2.0~beta.7`) in `ci/deb/x0ne-engine.ctl`, and the
-   tag in the README's Install section: the release workflow refuses a tag
+   tag in the two blocks of [install.md](install.md): the release workflow refuses a tag
    that `install.sh` or the control file does not name.
 2. Move `## [Unreleased]` to `## [X.Y.Z] - YYYY-MM-DD` in `CHANGELOG.md`
    ([Keep a Changelog](https://keepachangelog.com/en/1.1.0/)); update `CITATION.cff` if present.
@@ -67,7 +67,7 @@ workspace; tag `vX.Y.Z` equals it. Pre-releases: `-alpha.N`, `-beta.N`, `-rc.N`.
    (`gh release edit --notes-file`), and check the artifacts download and verify.
 7. Sign the checksum list with the release key, the one that signs the tag
    (`install.sh` pins its public half), and upload the signature to the draft.
-   `install.sh` and the README's `.deb` steps refuse a release without
+   `install.sh` and the `.deb` steps of [install.md](install.md) refuse a release without
    `SHA256SUMS.sig`. Whoever can change the draft's assets could put another
    list there, with the right first line: the signature must go only on a
    list the release workflow attested. So the block below, in one subshell

@@ -2113,3 +2113,107 @@ fn two_down_at_once_end_one_session_and_both_say_so() {
     assert_eq!(gcp.count_containing("DELETE", "/instances/"), 1);
     nothing_left(&gcp);
 }
+
+/// Whether the kernel shows `run` stopped (state `T` of `/proc/<pid>/stat`).
+fn is_stopped(run: &Run) -> bool {
+    std::fs::read_to_string(format!("/proc/{}/stat", run.pid()))
+        .ok()
+        .and_then(|s| s.rsplit_once(") ").map(|(_, rest)| rest.starts_with('T')))
+        .unwrap_or(false)
+}
+
+/// Whether another process holds the session lock of `env`.
+fn lock_is_held(env: &Env) -> bool {
+    use std::os::fd::AsRawFd as _;
+    let f = std::fs::File::open(env.runtime.join("x0ne-engine/cloud-session.lock")).unwrap();
+    // SAFETY: flock on a descriptor we own; closing it gives the lock back.
+    unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) != 0 }
+}
+
+/// A second `down` that finds the `up` at its very end: the state says
+/// deleted, the control socket is removed, the lock is still held. It was
+/// told that another process was preparing a session, with exit 91.
+///
+/// The window is held open: a connection that says nothing keeps `up` in the
+/// 2 s it gives its control socket's handlers, and SIGSTOP freezes it there.
+#[test]
+fn a_down_that_meets_an_up_at_its_end_waits_and_says_the_session_is_over() {
+    use std::io::{BufRead as _, Write as _};
+    use std::os::unix::net::UnixStream;
+    let _slot = slot();
+    let gcp = FakeGcp::start(Cloud {
+        hold_vm_delete: true,
+        ..Cloud::default()
+    });
+    let env = Env::new(Some(Relay::Ok));
+    let mut up = serving(&gcp, &env, "up");
+    let until = Instant::now() + LIMIT;
+    let mut cmd = env.command(&gcp.base, &["down"]);
+    let mut first = spawn(&env, &mut cmd, None, "down-a", None);
+    assert!(
+        reach(&mut first, until, |_| {
+            gcp.count_containing("DELETE", "/instances/") > 0
+        }),
+        "the first down never reached the deletion: {}",
+        first.stderr()
+    );
+    // `up` waits for Google. One connection stays silent; the session id
+    // answered on the next one says the silent one was accepted before it.
+    let sock = env.runtime.join("x0ne-engine/cloud.sock");
+    let silent = UnixStream::connect(&sock).unwrap();
+    let mut asked = UnixStream::connect(&sock).unwrap();
+    asked.write_all(b"{\"cmd\":\"session\"}\n").unwrap();
+    let mut line = String::new();
+    std::io::BufReader::new(&asked)
+        .read_line(&mut line)
+        .unwrap();
+    assert!(line.contains("session_id"), "{line}");
+    gcp.with(|c| c.hold_vm_delete = false);
+    assert!(
+        reach(&mut up, until, |_| !sock.exists()),
+        "up kept its control socket: {}",
+        up.stderr()
+    );
+    up.signal(libc::SIGSTOP);
+    assert!(
+        reach(&mut up, until, is_stopped),
+        "up ended before it could be stopped at its end: {}",
+        up.stderr()
+    );
+    let resumed = |up: Run| {
+        up.signal(libc::SIGCONT);
+        end(up, until)
+    };
+    let phase = env.session_state().map(|s| s["phase"].clone());
+    if phase != Some(json!("deleted")) || sock.exists() || !lock_is_held(&env) {
+        let e = resumed(up);
+        panic!("up was not stopped at its end ({phase:?}): {}", e.err);
+    }
+    let mut cmd = env.command(&gcp.base, &["down"]);
+    let mut second = spawn(&env, &mut cmd, None, "down-b", None);
+    // While `up` holds the session, the second down has nothing true to say yet.
+    reach(
+        &mut second,
+        Instant::now() + Duration::from_millis(500),
+        |_| false,
+    );
+    if let Ok(Some(st)) = second.child.try_wait() {
+        let _ = resumed(up);
+        panic!(
+            "the second down did not wait for the up that was ending: exit {}: {}",
+            code_of(st),
+            second.stderr()
+        );
+    }
+    let e = resumed(up);
+    drop(silent);
+    assert_eq!(e.code, Some(0), "{}", e.err);
+    let d = end(second, until);
+    assert_eq!(d.code, Some(0), "{}", d.err);
+    assert!(d.err.contains("no session to stop"), "{}", d.err);
+    assert!(!d.err.contains("preparing"), "{}", d.err);
+    let d = end(first, until);
+    assert_eq!(d.code, Some(0), "{}", d.err);
+    assert_eq!(gcp.count_containing("DELETE", "/instances/"), 1);
+    nothing_left(&gcp);
+}

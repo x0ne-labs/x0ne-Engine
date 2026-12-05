@@ -1,0 +1,86 @@
+name: Fuzz
+
+# Coverage-guided fuzzing (cargo-fuzz, libFuzzer) of the parsers that read bytes
+# from the network: fuzz/README.md. A short pass of five of the twelve targets,
+# those of the matrix below, on each pull request and push to main, a longer one
+# every night; the seven others run by hand. fuzz/ is a workspace of its own
+# (fuzz/Cargo.lock); the root's builds and lock file do not see it.
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  schedule:
+    # Nightly: 30 minutes a target, from the corpus the repository holds.
+    - cron: "41 2 * * *"
+
+# No token permission unless a job asks for it.
+permissions: {}
+
+# A new push to a PR cancels the run it supersedes; runs on main always finish.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+  # cargo-fuzz builds with -Zsanitizer=address: a nightly compiler, pinned by date.
+  FUZZ_TOOLCHAIN: nightly-2026-11-01
+  CARGO_FUZZ_VERSION: 0.13.2
+
+jobs:
+  fuzz:
+    name: fuzz (${{ matrix.target }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        # The longest input of each target: its largest seed, with room to grow.
+        include:
+          - target: chat_request
+            max_len: 16384
+          - target: sealed_request
+            max_len: 65536
+          - target: prompt_tokens
+            max_len: 16384
+          - target: attestation
+            max_len: 40000
+          - target: answer_stream
+            max_len: 32768
+    env:
+      TARGET: ${{ matrix.target }}
+      MAX_LEN: ${{ matrix.max_len }}
+      # Seconds of fuzzing: 2 minutes on a pull request or a push, 30 at night.
+      FUZZ_SECONDS: ${{ github.event_name == 'schedule' && 1800 || 120 }}
+    steps:
+      - uses: step-security/harden-runner@e14015d583714f6e62063499dc959a02595150a1 # v2.21.1
+        with:
+          egress-policy: audit
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install "$FUZZ_TOOLCHAIN" --profile minimal --no-self-update
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        with:
+          workspaces: fuzz
+      - run: cargo +"$FUZZ_TOOLCHAIN" install cargo-fuzz --version "$CARGO_FUZZ_VERSION" --locked
+      - name: build
+        run: cargo +"$FUZZ_TOOLCHAIN" fuzz build "$TARGET"
+      # A crash, a panic, a timeout or an allocation over the limits fails the job; the
+      # input that did it is uploaded below.
+      - name: fuzz
+        run: |
+          cargo +"$FUZZ_TOOLCHAIN" fuzz run "$TARGET" -- \
+            -max_total_time="$FUZZ_SECONDS" -max_len="$MAX_LEN" -timeout=30 \
+            -rss_limit_mb=2048 -malloc_limit_mb=2048 -print_final_stats=1
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        if: failure()
+        with:
+          name: fuzz-${{ matrix.target }}
+          path: fuzz/artifacts/${{ matrix.target }}/
+          if-no-files-found: ignore
+          retention-days: 30

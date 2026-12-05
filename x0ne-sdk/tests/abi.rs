@@ -85,6 +85,7 @@ fn session_config() -> Vec<u8> {
         max_completion_tokens: 64,
         sealed: None,
         e2e_stream: None,
+        batch: None,
     })
     .unwrap()
 }
@@ -144,6 +145,42 @@ fn a_document_of_another_schema_is_refused_at_schema() {
     assert!(
         error(&control).starts_with("refused at quote:"),
         "{control}"
+    );
+}
+
+/// A session config that carries a blind batch is read by this SDK, the
+/// batch as the relay wrote it: the document gets past `key` to `quote`, as
+/// one without (it stops later, at `session`: `attest.rs`). Half a batch is
+/// no session config: refused at `key`. A failure is an SDK that cannot
+/// read the field, or fills in what it lacks.
+#[test]
+fn a_session_config_with_a_batch_is_read() {
+    let batch = x0ne_sdk::attest::Batch {
+        slots: 4,
+        class: 4096,
+        chunk: 512,
+        cadence: 4,
+        host_rows: 4,
+        host_window_ms: 3,
+    };
+    let mut config: CloudConfig = serde_json::from_slice(&session_config()).unwrap();
+    config.batch = Some(batch);
+    let bytes = serde_json::to_vec(&config).unwrap();
+    let text = String::from_utf8(bytes.clone()).unwrap();
+    assert!(text.ends_with(r#""host_window_ms":3}}"#), "{text}");
+    let back: CloudConfig = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(back.batch, Some(batch));
+    let mut doc = document(KEY_SCHEMA, &a_point());
+    doc["session_config_b64"] = json!(b64(&bytes));
+    let out = verify(doc, policy());
+    assert!(error(&out).starts_with("refused at quote:"), "{out}");
+    let half = text.replace(r#","cadence":4"#, "");
+    let mut doc = document(KEY_SCHEMA, &a_point());
+    doc["session_config_b64"] = json!(b64(half.as_bytes()));
+    let out = verify(doc, policy());
+    assert!(
+        error(&out).starts_with("refused at key: session_config_b64: not a session config"),
+        "{out}"
     );
 }
 

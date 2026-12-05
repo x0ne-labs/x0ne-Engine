@@ -2099,6 +2099,118 @@ struct Conn {
     task: tokio::task::AbortHandle,
 }
 
+impl Conn {
+    /// Hands `req` to the connection once it is ready, unless `by` refuses
+    /// then ([`HandOver::refused`]): its caller gone ([`TdError::Left`]) or
+    /// its `not_after` passed ([`TdError::Late`]), nothing handed over. That
+    /// look at the caller and the clock is the last statement before
+    /// `send_request`, with no `.await` between them, and `send_request`
+    /// queues the request for the connection's task at once: nothing is
+    /// handed over past `not_after`, or for a caller seen gone. The task
+    /// writes the first byte as soon as it runs, and nothing here cuts a
+    /// request handed over, a caller who leaves then included; the call
+    /// timeout of [`CHAT_TIMEOUT`] (15 minutes), applied by the callers,
+    /// still ends it.
+    async fn send_by(
+        &mut self,
+        req: axum::http::Request<axum::body::Body>,
+        by: Option<HandOver<'_>>,
+        what: &str,
+    ) -> Result<axum::http::Response<hyper::body::Incoming>, TdError> {
+        self.send
+            .ready()
+            .await
+            .map_err(|e| TdError::Failed(format!("{what}: {e}")))?;
+        if let Some(refused) = by.and_then(|by| by.refused()) {
+            return Err(refused);
+        }
+        let answered = self.send.send_request(req);
+        answered
+            .await
+            .map_err(|e| TdError::Failed(format!("{what}: {e}")))
+    }
+}
+
+/// Whether a connection goes back to the pool after `out`: after an
+/// answer, or a request never handed to it ([`TdError::Late`],
+/// [`TdError::Left`]).
+fn keeps_conn<T>(out: &Result<T, TdError>) -> bool {
+    matches!(out, Ok(_) | Err(TdError::Late | TdError::Left))
+}
+
+/// Until when, and for whom, a request may be handed to a connection to the
+/// TD: before `not_after`, and while its `caller`, when it has one, still
+/// waits for the answer. Looked at while a connection is awaited
+/// (`TdClient::checked_by`) and last right before the request is handed
+/// over (`Conn::send_by`); never after, so neither the wait's end nor the
+/// caller leaving cuts a request handed over.
+#[derive(Clone, Copy)]
+pub struct HandOver<'a> {
+    not_after: tokio::time::Instant,
+    caller: Option<&'a crate::server::Caller>,
+}
+
+impl<'a> HandOver<'a> {
+    /// How often the caller is looked at while a connection is awaited.
+    pub const LOOK_EVERY: std::time::Duration = crate::local_api::TD_BUSY_RETRY_EVERY;
+
+    /// Before `not_after`, whoever asked.
+    pub fn before(not_after: tokio::time::Instant) -> Self {
+        Self {
+            not_after,
+            caller: None,
+        }
+    }
+
+    /// Only while `caller`, when given, still waits.
+    #[must_use]
+    pub fn asked_by(self, caller: Option<&'a crate::server::Caller>) -> Self {
+        Self { caller, ..self }
+    }
+
+    /// The instant past which nothing is handed over.
+    pub fn not_after(&self) -> tokio::time::Instant {
+        self.not_after
+    }
+
+    /// Why the request is not handed over now, if it is not: its caller
+    /// gone ([`TdError::Left`]), or `not_after` reached ([`TdError::Late`]).
+    fn refused(&self) -> Option<TdError> {
+        if self.caller.is_some_and(crate::server::Caller::gone) {
+            Some(TdError::Left)
+        } else if tokio::time::Instant::now() >= self.not_after {
+            Some(TdError::Late)
+        } else {
+            None
+        }
+    }
+
+    /// What `ready` gives, awaited while the request may still be handed
+    /// over: dropped at `not_after`, or once the caller is seen gone, which
+    /// is looked at every [`Self::LOOK_EVERY`] as nothing wakes for it.
+    async fn awaits<F: std::future::Future>(
+        &self,
+        mut ready: std::pin::Pin<&mut F>,
+    ) -> Result<F::Output, TdError> {
+        loop {
+            let look = if self.caller.is_some() {
+                self.not_after
+                    .min(tokio::time::Instant::now() + Self::LOOK_EVERY)
+            } else {
+                self.not_after
+            };
+            tokio::select! {
+                biased;
+                out = &mut ready => return Ok(out),
+                () = tokio::time::sleep_until(look) => {}
+            }
+            if let Some(refused) = self.refused() {
+                return Err(refused);
+            }
+        }
+    }
+}
+
 /// A connection dropped is closed, never left to hyper: a stream's TD then
 /// sees its reader leave and stops generating.
 impl Drop for Conn {
@@ -2224,8 +2336,18 @@ fn json_or_error(bytes: &[u8]) -> serde_json::Value {
 pub enum TdError {
     /// The TD's quote limits turned a new connection away (429, or 503
     /// `busy`): it answered over the pinned channel and is at its limit.
-    /// Nothing else was sent on that connection.
-    Busy(String),
+    /// Nothing else was sent on that connection. `retry_after`: the
+    /// refusal's `Retry-After`, in seconds.
+    Busy {
+        why: String,
+        retry_after: Option<u32>,
+    },
+    /// The request's `not_after` came before it was handed to a connection
+    /// (`Conn::send_by`): nothing of it was sent.
+    Late,
+    /// The request's caller left before it was handed to a connection
+    /// (`Conn::send_by`): nothing of it was sent.
+    Left,
     /// No answer, or one the session cannot go on with.
     Failed(String),
 }
@@ -2233,7 +2355,13 @@ pub enum TdError {
 impl std::fmt::Display for TdError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Busy(why) | Self::Failed(why) => f.write_str(why),
+            Self::Busy { why, .. } | Self::Failed(why) => f.write_str(why),
+            Self::Late => {
+                f.write_str("its wait ran out before it was handed over: nothing was sent")
+            }
+            Self::Left => {
+                f.write_str("its caller left before it was handed over: nothing was sent")
+            }
         }
     }
 }
@@ -2364,9 +2492,26 @@ impl TdClient {
         body: Option<Vec<u8>>,
         timeout: std::time::Duration,
     ) -> Result<TdAnswer, String> {
+        self.exchange_by(conn, method, path, body, timeout, None)
+            .await
+            .map_err(|e| e.to_string())
+    }
+
+    /// [`Self::exchange`], handed to the connection only as `by` lets it
+    /// when given ([`Conn::send_by`]).
+    async fn exchange_by(
+        &self,
+        conn: &mut Conn,
+        method: axum::http::Method,
+        path: &str,
+        body: Option<Vec<u8>>,
+        timeout: std::time::Duration,
+        by: Option<HandOver<'_>>,
+    ) -> Result<TdAnswer, TdError> {
         let body = body.map(|b| ("application/json", b));
-        let (status, retry_after, bytes) =
-            self.exchange_raw(conn, method, path, body, timeout).await?;
+        let (status, retry_after, bytes) = self
+            .exchange_capped_by(conn, method, path, body, timeout, MAX_BODY_BYTES, by)
+            .await?;
         Ok(TdAnswer {
             status,
             body: json_or_error(&bytes),
@@ -2399,6 +2544,24 @@ impl TdClient {
         timeout: std::time::Duration,
         cap: usize,
     ) -> Result<(axum::http::StatusCode, Option<u32>, hyper::body::Bytes), String> {
+        self.exchange_capped_by(conn, method, path, body, timeout, cap, None)
+            .await
+            .map_err(|e| e.to_string())
+    }
+
+    /// [`Self::exchange_capped`], handed to the connection only as
+    /// `by` lets it when given ([`Conn::send_by`]).
+    #[allow(clippy::too_many_arguments)]
+    async fn exchange_capped_by(
+        &self,
+        conn: &mut Conn,
+        method: axum::http::Method,
+        path: &str,
+        body: Option<(&'static str, Vec<u8>)>,
+        timeout: std::time::Duration,
+        cap: usize,
+        by: Option<HandOver<'_>>,
+    ) -> Result<(axum::http::StatusCode, Option<u32>, hyper::body::Bytes), TdError> {
         let what = format!("{method} {path}");
         let mut req = axum::http::Request::builder()
             .method(method)
@@ -2415,21 +2578,13 @@ impl TdClient {
             .body(axum::body::Body::from(body))
             .map_err(|e| format!("{what}: {e}"))?;
         let exchange = async {
-            conn.send
-                .ready()
-                .await
-                .map_err(|e| format!("{what}: {e}"))?;
-            let resp = conn
-                .send
-                .send_request(req)
-                .await
-                .map_err(|e| format!("{what}: {e}"))?;
+            let resp = conn.send_by(req, by, &what).await?;
             let status = resp.status();
             let retry_after = retry_after_secs(resp.headers());
             let bytes = axum::body::to_bytes(axum::body::Body::new(resp.into_body()), cap)
                 .await
                 .map_err(|e| format!("{what}: {e}"))?;
-            Ok::<_, String>((status, retry_after, bytes))
+            Ok::<_, TdError>((status, retry_after, bytes))
         };
         tokio::time::timeout(timeout, exchange)
             .await
@@ -2463,29 +2618,33 @@ impl TdClient {
     }
 
     /// `POST /v2/e2e/chat` for an SDK: its sealed request, carried as it
-    /// came, on a checked connection; the sealed answer as it came, with the
+    /// came, on a checked connection, handed to it only as `by` lets it
+    /// when given (`Conn::send_by`); the sealed answer as it came, with the
     /// TD's `Retry-After`. Nothing here can open either.
     pub async fn e2e_chat(
         &self,
         sealed: Vec<u8>,
+        by: Option<HandOver<'_>>,
     ) -> Result<(axum::http::StatusCode, Option<u32>, hyper::body::Bytes), TdError> {
-        let mut conn = self.checked().await?;
+        let mut conn = self.checked_by(by).await?;
         let out = self
-            .exchange_raw(
+            .exchange_capped_by(
                 &mut conn,
                 axum::http::Method::POST,
                 "/v2/e2e/chat",
                 Some((x0ne_sdk::ohttp::MEDIA_TYPE_REQUEST, sealed)),
                 CHAT_TIMEOUT,
+                MAX_BODY_BYTES,
+                by,
             )
             .await;
-        if out.is_ok() {
+        if keeps_conn(&out) {
             self.idle
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .push(conn);
         }
-        out.map_err(TdError::Failed)
+        out
     }
 
     /// [`Self::e2e_chat`] with the carrier's `reference`
@@ -2496,6 +2655,7 @@ impl TdClient {
         &self,
         sealed: Vec<u8>,
         reference: &str,
+        by: Option<HandOver<'_>>,
     ) -> Result<
         (
             axum::http::StatusCode,
@@ -2506,7 +2666,7 @@ impl TdClient {
         TdError,
     > {
         let what = "POST /v2/e2e/chat";
-        let mut conn = self.checked().await?;
+        let mut conn = self.checked_by(by).await?;
         let req = axum::http::Request::builder()
             .method(axum::http::Method::POST)
             .uri("/v2/e2e/chat")
@@ -2519,15 +2679,7 @@ impl TdClient {
             .body(axum::body::Body::from(sealed))
             .map_err(|e| TdError::Failed(format!("{what}: {e}")))?;
         let exchange = async {
-            conn.send
-                .ready()
-                .await
-                .map_err(|e| format!("{what}: {e}"))?;
-            let resp = conn
-                .send
-                .send_request(req)
-                .await
-                .map_err(|e| format!("{what}: {e}"))?;
+            let resp = conn.send_by(req, by, what).await?;
             let status = resp.status();
             let retry_after = retry_after_secs(resp.headers());
             let record = resp
@@ -2539,33 +2691,35 @@ impl TdClient {
                 axum::body::to_bytes(axum::body::Body::new(resp.into_body()), MAX_BODY_BYTES)
                     .await
                     .map_err(|e| format!("{what}: {e}"))?;
-            Ok::<_, String>((status, retry_after, bytes, record))
+            Ok::<_, TdError>((status, retry_after, bytes, record))
         };
         let out = tokio::time::timeout(CHAT_TIMEOUT, exchange)
             .await
-            .map_err(|_| format!("{what}: timed out"))
+            .map_err(|_| TdError::Failed(format!("{what}: timed out")))
             .and_then(|r| r);
-        if out.is_ok() {
+        if keeps_conn(&out) {
             self.idle
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .push(conn);
         }
-        out.map_err(TdError::Failed)
+        out
     }
 
     /// `POST /v2/e2e/chat` for an SDK's chunked request
     /// (`message/ohttp-chunked-req`), carried as it came, on a checked
-    /// connection; the TD's head by `deadline`. A 2xx hands the body over
-    /// unread, frame by frame: its connection returns to the pool only
-    /// through [`FrameSource::keep`]. Nothing here can open either side.
+    /// connection, handed to it only as `by` lets it when given
+    /// (`Conn::send_by`); the TD's head by `deadline`. A 2xx hands the
+    /// body over unread, frame by frame: its connection returns to the pool
+    /// only through [`FrameSource::keep`]. Nothing here can open either side.
     pub async fn e2e_chat_stream(
         &self,
         sealed: Vec<u8>,
         deadline: tokio::time::Instant,
+        by: Option<HandOver<'_>>,
     ) -> Result<SealedStream, TdError> {
         let what = "POST /v2/e2e/chat";
-        let mut conn = self.checked().await?;
+        let mut conn = self.checked_by(by).await?;
         let req = axum::http::Request::builder()
             .method(axum::http::Method::POST)
             .uri("/v2/e2e/chat")
@@ -2576,19 +2730,19 @@ impl TdClient {
             )
             .body(axum::body::Body::from(sealed))
             .map_err(|e| format!("{what}: {e}"))?;
-        let sent = async {
-            conn.send
-                .ready()
-                .await
-                .map_err(|e| format!("{what}: {e}"))?;
-            conn.send
-                .send_request(req)
-                .await
-                .map_err(|e| format!("{what}: {e}"))
+        let sent = tokio::time::timeout_at(deadline, conn.send_by(req, by, what)).await;
+        let resp = match sent {
+            Ok(Ok(resp)) => resp,
+            Ok(Err(unsent @ (TdError::Late | TdError::Left))) => {
+                self.idle
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push(conn);
+                return Err(unsent);
+            }
+            Ok(Err(e)) => return Err(e),
+            Err(_) => return Err(format!("{what}: timed out").into()),
         };
-        let resp = tokio::time::timeout_at(deadline, sent)
-            .await
-            .map_err(|_| format!("{what}: timed out"))??;
         let status = resp.status();
         if !status.is_success() {
             let retry_after = retry_after_secs(resp.headers());
@@ -2628,7 +2782,7 @@ impl TdClient {
         let TdAnswer {
             status,
             body: value,
-            ..
+            retry_after,
         } = self
             .exchange(
                 conn,
@@ -2646,7 +2800,7 @@ impl TdClient {
                 || (status == axum::http::StatusCode::SERVICE_UNAVAILABLE
                     && value["error"] == "busy");
             return Err(if limited {
-                TdError::Busy(why)
+                TdError::Busy { why, retry_after }
             } else {
                 TdError::Failed(why)
             });
@@ -2746,6 +2900,37 @@ impl TdClient {
         }
     }
 
+    /// [`Self::checked`], waited for while `by` lets the request be handed
+    /// over ([`HandOver::awaits`]), ready then to take a request: until its
+    /// `not_after` at most ([`TdError::Late`]), and no longer than its
+    /// caller waits ([`TdError::Left`], seen within
+    /// [`HandOver::LOOK_EVERY`]). A new connection's handshake and session
+    /// quote are cut there, as nothing was handed to it yet. Whoever sends
+    /// on it looks at `by` once more, last, right before handing the request
+    /// over ([`Conn::send_by`]).
+    async fn checked_by(&self, by: Option<HandOver<'_>>) -> Result<Conn, TdError> {
+        let checked = std::pin::pin!(self.checked());
+        let Some(by) = by else {
+            return checked.await;
+        };
+        let mut conn = by.awaits(checked).await??;
+        // Its error, if any, is the send's own, met again where it sends.
+        let ready = {
+            let ready = std::pin::pin!(conn.send.ready());
+            by.awaits(ready).await
+        };
+        if let Err(refused) = ready {
+            if !conn.send.is_closed() {
+                self.idle
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push(conn);
+            }
+            return Err(refused);
+        }
+        Ok(conn)
+    }
+
     async fn request(
         &self,
         method: axum::http::Method,
@@ -2753,15 +2938,30 @@ impl TdClient {
         body: Option<Vec<u8>>,
         timeout: std::time::Duration,
     ) -> Result<TdAnswer, TdError> {
-        let mut conn = self.checked().await?;
-        let out = self.exchange(&mut conn, method, path, body, timeout).await;
-        if out.is_ok() {
+        self.request_by(method, path, body, timeout, None).await
+    }
+
+    /// [`Self::request`], handed to a connection only as `by` lets it
+    /// when given ([`Self::checked_by`], [`Conn::send_by`]).
+    async fn request_by(
+        &self,
+        method: axum::http::Method,
+        path: &str,
+        body: Option<Vec<u8>>,
+        timeout: std::time::Duration,
+        by: Option<HandOver<'_>>,
+    ) -> Result<TdAnswer, TdError> {
+        let mut conn = self.checked_by(by).await?;
+        let out = self
+            .exchange_by(&mut conn, method, path, body, timeout, by)
+            .await;
+        if keeps_conn(&out) {
             self.idle
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .push(conn);
         }
-        out.map_err(TdError::Failed)
+        out
     }
 
     pub async fn post_key(&self, key: &[u8]) -> Result<(), String> {
@@ -2912,28 +3112,37 @@ impl TdClient {
         serde_json::from_value(value).map_err(|e| format!("/v2/ready: {e}"))
     }
 
-    pub async fn chat(&self, body: &serde_json::Value) -> Result<TdAnswer, TdError> {
+    /// `body`, handed to a connection only as `by` lets it when given
+    /// (`Conn::send_by`).
+    pub async fn chat(
+        &self,
+        body: &serde_json::Value,
+        by: Option<HandOver<'_>>,
+    ) -> Result<TdAnswer, TdError> {
         let bytes = serde_json::to_vec(body).map_err(|e| format!("chat body: {e}"))?;
-        self.request(
+        self.request_by(
             axum::http::Method::POST,
             "/v1/chat/completions",
             Some(bytes),
             CHAT_TIMEOUT,
+            by,
         )
         .await
     }
 
-    /// `body` with `stream: true`, on a checked connection; the headers by
+    /// `body` with `stream: true`, on a checked connection, handed to it
+    /// only as `by` lets it when given (`Conn::send_by`); the headers by
     /// `deadline`. A 2xx hands the body over unread: its connection returns
     /// to the pool only through [`FrameSource::keep`].
     pub async fn chat_stream(
         &self,
         body: &serde_json::Value,
         deadline: tokio::time::Instant,
+        by: Option<HandOver<'_>>,
     ) -> Result<ChatStream, TdError> {
         let what = "POST /v1/chat/completions";
         let bytes = serde_json::to_vec(body).map_err(|e| format!("chat body: {e}"))?;
-        let mut conn = self.checked().await?;
+        let mut conn = self.checked_by(by).await?;
         let req = axum::http::Request::builder()
             .method(axum::http::Method::POST)
             .uri("/v1/chat/completions")
@@ -2941,19 +3150,19 @@ impl TdClient {
             .header(axum::http::header::CONTENT_TYPE, "application/json")
             .body(axum::body::Body::from(bytes))
             .map_err(|e| format!("{what}: {e}"))?;
-        let sent = async {
-            conn.send
-                .ready()
-                .await
-                .map_err(|e| format!("{what}: {e}"))?;
-            conn.send
-                .send_request(req)
-                .await
-                .map_err(|e| format!("{what}: {e}"))
+        let sent = tokio::time::timeout_at(deadline, conn.send_by(req, by, what)).await;
+        let resp = match sent {
+            Ok(Ok(resp)) => resp,
+            Ok(Err(unsent @ (TdError::Late | TdError::Left))) => {
+                self.idle
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push(conn);
+                return Err(unsent);
+            }
+            Ok(Err(e)) => return Err(e),
+            Err(_) => return Err(format!("{what}: timed out").into()),
         };
-        let resp = tokio::time::timeout_at(deadline, sent)
-            .await
-            .map_err(|_| format!("{what}: timed out"))??;
         let status = resp.status();
         if !status.is_success() {
             let retry_after = retry_after_secs(resp.headers());
@@ -3541,5 +3750,290 @@ mod tests {
         let e = c.verify(&snp_session(&p), &[0x33; 32]).unwrap_err();
         // Refused by the written floor before the comparison: still refused.
         assert!(matches!(e.code, 65 | 88), "{e}");
+    }
+
+    /// Nothing is handed to a connection once the request's `not_after` has
+    /// passed. Over an in-memory pipe whose HTTP driver is held back, so that
+    /// the connection is not ready: a chat request with `not_after` 200 ms
+    /// on gets [`TdError::Late`] at 200 ms ([`TdClient::checked_by`]).
+    /// Driven, so that it is ready at once: with a `not_after` already
+    /// reached, each send of the relay (whole and streamed chat, whole,
+    /// referenced and chunked sealed chat) gets [`TdError::Late`] from its
+    /// last look at the clock ([`Conn::send_by`]). Each time the connection
+    /// stays in the pool, and the TD's end of the pipe reads no byte.
+    #[tokio::test]
+    async fn nothing_is_handed_to_a_connection_once_the_deadline_has_passed() {
+        use std::time::Duration;
+        use tokio::io::AsyncReadExt as _;
+        use tokio::time::{timeout, Instant};
+        let identity = TlsIdentity::generate("relay").unwrap();
+        let client = TdClient::new(&identity, "td.invalid:443", [7; 32]).unwrap();
+        let (ours, mut theirs) = tokio::io::duplex(64 * 1024);
+        let (send, driver) =
+            hyper::client::conn::http1::handshake(hyper_util::rt::TokioIo::new(ours))
+                .await
+                .unwrap();
+        let (go, held) = tokio::sync::oneshot::channel::<()>();
+        let task = tokio::spawn(async move {
+            let _ = held.await;
+            let _ = driver.await;
+        })
+        .abort_handle();
+        client.idle.lock().unwrap().push(Conn {
+            send,
+            exporter: [0; 32],
+            task,
+        });
+        let kept = || client.idle.lock().unwrap().len();
+        let body = serde_json::json!({ "messages": [{ "role": "user", "content": "hi" }] });
+        let in_time = Duration::from_secs(5);
+        let late = Some(&TdError::Late);
+
+        let asked = Instant::now();
+        let not_after = asked + Duration::from_millis(200);
+        let got = timeout(
+            in_time,
+            client.chat(&body, Some(HandOver::before(not_after))),
+        )
+        .await
+        .expect("not ready: Late at its deadline");
+        assert_eq!(got.as_ref().err(), late);
+        let took = asked.elapsed();
+        assert!(took >= Duration::from_millis(200), "{took:?}");
+        assert!(took < Duration::from_secs(1), "{took:?}");
+        assert_eq!(kept(), 1, "the connection is kept");
+
+        go.send(()).unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let got = timeout(
+            in_time,
+            client.chat(&body, Some(HandOver::before(Instant::now()))),
+        )
+        .await
+        .expect("whole chat, past its deadline: Late");
+        assert_eq!(got.as_ref().err(), late);
+        assert_eq!(kept(), 1, "the connection is kept");
+        let far = Instant::now() + Duration::from_secs(60);
+        let got = timeout(
+            in_time,
+            client.chat_stream(&body, far, Some(HandOver::before(Instant::now()))),
+        )
+        .await
+        .expect("streamed chat, past its deadline: Late");
+        assert_eq!(got.as_ref().err(), late);
+        assert_eq!(kept(), 1, "the connection is kept");
+        let sealed = vec![0x5a; 64];
+        let got = timeout(
+            in_time,
+            client.e2e_chat(sealed.clone(), Some(HandOver::before(Instant::now()))),
+        )
+        .await
+        .expect("whole sealed chat, past its deadline: Late");
+        assert_eq!(got.as_ref().err(), late);
+        assert_eq!(kept(), 1, "the connection is kept");
+        let reference = "ab".repeat(32);
+        let got = timeout(
+            in_time,
+            client.e2e_chat_referenced(
+                sealed.clone(),
+                &reference,
+                Some(HandOver::before(Instant::now())),
+            ),
+        )
+        .await
+        .expect("referenced sealed chat, past its deadline: Late");
+        assert_eq!(got.as_ref().err(), late);
+        assert_eq!(kept(), 1, "the connection is kept");
+        let got = timeout(
+            in_time,
+            client.e2e_chat_stream(sealed, far, Some(HandOver::before(Instant::now()))),
+        )
+        .await
+        .expect("chunked sealed chat, past its deadline: Late");
+        assert_eq!(got.as_ref().err(), late);
+        assert_eq!(kept(), 1, "the connection is kept");
+
+        // Dropped, the pool's connection aborts its driver: the pipe closes.
+        drop(client);
+        let mut seen = Vec::new();
+        timeout(in_time, theirs.read_to_end(&mut seen))
+            .await
+            .expect("the pipe closes")
+            .unwrap();
+        assert!(seen.is_empty(), "{} bytes reached the TD", seen.len());
+    }
+
+    /// A client with one connection in its pool, over an in-memory pipe of
+    /// `pipe` bytes: the TD's end of the pipe, and what lets the
+    /// connection's HTTP driver run, held back until then so that the
+    /// connection is not ready.
+    async fn piped(
+        pipe: usize,
+    ) -> (
+        TdClient,
+        tokio::io::DuplexStream,
+        tokio::sync::oneshot::Sender<()>,
+    ) {
+        let identity = TlsIdentity::generate("relay").unwrap();
+        let client = TdClient::new(&identity, "td.invalid:443", [7; 32]).unwrap();
+        let (ours, theirs) = tokio::io::duplex(pipe);
+        let (send, driver) =
+            hyper::client::conn::http1::handshake(hyper_util::rt::TokioIo::new(ours))
+                .await
+                .unwrap();
+        let (go, held) = tokio::sync::oneshot::channel::<()>();
+        let task = tokio::spawn(async move {
+            let _ = held.await;
+            let _ = driver.await;
+        })
+        .abort_handle();
+        client.idle.lock().unwrap().push(Conn {
+            send,
+            exporter: [0; 32],
+            task,
+        });
+        (client, theirs, go)
+    }
+
+    /// Nothing is handed to a connection for a caller who has left, its
+    /// deadline 60 s away. Over an in-memory pipe whose HTTP driver is held
+    /// back, so that the connection is not ready, as one still in its
+    /// handshake: a chat request whose caller leaves 250 ms on gets
+    /// [`TdError::Left`] within 150 ms of that ([`TdClient::checked_by`]
+    /// looks every 100 ms). Driven, so that it is ready at once: for a
+    /// caller already gone, each send of the relay (whole and streamed chat,
+    /// whole, referenced and chunked sealed chat) gets [`TdError::Left`]
+    /// from its last look ([`Conn::send_by`]). Each time the connection
+    /// stays in the pool, and the TD's end of the pipe reads no byte.
+    #[tokio::test]
+    async fn nothing_is_handed_to_a_connection_once_the_caller_has_left() {
+        use std::time::Duration;
+        use tokio::io::AsyncReadExt as _;
+        use tokio::time::{timeout, Instant};
+        let (client, mut theirs, go) = piped(64 * 1024).await;
+        let kept = || client.idle.lock().unwrap().len();
+        let body = serde_json::json!({ "messages": [{ "role": "user", "content": "hi" }] });
+        let in_time = Duration::from_secs(5);
+        let left = Some(&TdError::Left);
+        let far = Instant::now() + Duration::from_secs(60);
+
+        let caller = crate::server::Caller::default();
+        let by = || Some(HandOver::before(far).asked_by(Some(&caller)));
+        let asked = Instant::now();
+        let leaving = {
+            let caller = caller.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(250)).await;
+                caller.leaves();
+            })
+        };
+        let got = timeout(in_time, client.chat(&body, by()))
+            .await
+            .expect("not ready, its caller gone: Left");
+        assert_eq!(got.as_ref().err(), left);
+        let took = asked.elapsed();
+        assert!(took >= Duration::from_millis(250), "{took:?}");
+        assert!(took < Duration::from_millis(400), "{took:?}");
+        assert_eq!(kept(), 1, "the connection is kept");
+        leaving.await.unwrap();
+
+        go.send(()).unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let got = timeout(in_time, client.chat(&body, by()))
+            .await
+            .expect("whole chat, its caller gone: Left");
+        assert_eq!(got.as_ref().err(), left);
+        assert_eq!(kept(), 1, "the connection is kept");
+        let got = timeout(in_time, client.chat_stream(&body, far, by()))
+            .await
+            .expect("streamed chat, its caller gone: Left");
+        assert_eq!(got.as_ref().err(), left);
+        assert_eq!(kept(), 1, "the connection is kept");
+        let sealed = vec![0x5a; 64];
+        let got = timeout(in_time, client.e2e_chat(sealed.clone(), by()))
+            .await
+            .expect("whole sealed chat, its caller gone: Left");
+        assert_eq!(got.as_ref().err(), left);
+        assert_eq!(kept(), 1, "the connection is kept");
+        let reference = "ab".repeat(32);
+        let got = timeout(
+            in_time,
+            client.e2e_chat_referenced(sealed.clone(), &reference, by()),
+        )
+        .await
+        .expect("referenced sealed chat, its caller gone: Left");
+        assert_eq!(got.as_ref().err(), left);
+        assert_eq!(kept(), 1, "the connection is kept");
+        let got = timeout(in_time, client.e2e_chat_stream(sealed, far, by()))
+            .await
+            .expect("chunked sealed chat, its caller gone: Left");
+        assert_eq!(got.as_ref().err(), left);
+        assert_eq!(kept(), 1, "the connection is kept");
+
+        // Dropped, the pool's connection aborts its driver: the pipe closes.
+        drop(client);
+        let mut seen = Vec::new();
+        timeout(in_time, theirs.read_to_end(&mut seen))
+            .await
+            .expect("the pipe closes")
+            .unwrap();
+        assert!(seen.is_empty(), "{} bytes reached the TD", seen.len());
+    }
+
+    /// A request handed to its connection goes out whole when its caller
+    /// leaves during the write. Over an in-memory pipe of 16 KiB, a chat
+    /// request of 1 MiB: once the TD's end has read its first bytes the
+    /// caller leaves, and the TD's end still reads the whole request, head
+    /// and body.
+    #[tokio::test]
+    async fn a_request_handed_over_goes_out_whole_when_its_caller_leaves() {
+        use std::time::Duration;
+        use tokio::io::AsyncReadExt as _;
+        use tokio::time::{timeout, Instant};
+        let (client, mut theirs, go) = piped(16 * 1024).await;
+        go.send(()).unwrap();
+        let text = "a".repeat(1 << 20);
+        let body = serde_json::json!({ "messages": [{ "role": "user", "content": text }] });
+        let len = serde_json::to_vec(&body).unwrap().len();
+        let caller = crate::server::Caller::default();
+        let far = Instant::now() + Duration::from_secs(60);
+        let sending = {
+            let caller = caller.clone();
+            tokio::spawn(async move {
+                let by = HandOver::before(far).asked_by(Some(&caller));
+                client.chat(&body, Some(by)).await
+            })
+        };
+        let mut seen = vec![0u8; 4096];
+        let mut got = timeout(Duration::from_secs(5), theirs.read(&mut seen))
+            .await
+            .expect("the first bytes")
+            .unwrap();
+        seen.truncate(got);
+        assert!(got > 0 && got < len, "{got} of {len} bytes at first");
+        caller.leaves();
+        tokio::time::sleep(HandOver::LOOK_EVERY * 3).await;
+        let head_end = loop {
+            if let Some(at) = seen.windows(4).position(|w| w == b"\r\n\r\n") {
+                break at + 4;
+            }
+            let mut more = [0u8; 4096];
+            let n = theirs.read(&mut more).await.unwrap();
+            assert!(n > 0, "the pipe closed in the head");
+            seen.extend_from_slice(&more[..n]);
+        };
+        got = seen.len();
+        let mut more = vec![0u8; 64 * 1024];
+        while got < head_end + len {
+            let n = timeout(Duration::from_secs(5), theirs.read(&mut more))
+                .await
+                .expect("the rest of the request")
+                .unwrap();
+            assert!(n > 0, "cut at {got} of {} bytes", head_end + len);
+            got += n;
+        }
+        assert_eq!(got, head_end + len);
+        assert!(!sending.is_finished(), "it waits for the TD's answer");
+        sending.abort();
     }
 }

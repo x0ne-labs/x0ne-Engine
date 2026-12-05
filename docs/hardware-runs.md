@@ -1,13 +1,70 @@
 # Runs on real hardware
 
+## What is protected, and measured
+
+- **The attested relay path.** On your machine, the relay
+  (`x0ne-engine-proxy`) checks the TD's proof before it releases a key or
+  sends a question: the TDX quote against Intel's collateral fetched live,
+  the event log replayed to the image reference, NVIDIA's token for the GPU,
+  the model digest. Questions then go over mutual TLS 1.3 bound to that
+  quote, and each answer carries a receipt signed in the TD. Verdict VERIFIED
+  on Google Cloud `a3-highgpu-1g` VMs, Intel TDX with one H100 in CC mode: on
+  2026-10-18 the TD served `qwen3:32b` on the H100, on 2026-10-25
+  `qwen3:0.6b`, its host's TCB judged on Intel's collateral of evaluation 22
+  or later, and on 2026-10-28 `ministral3:14b` under the transparent TCB
+  policy, which accepted a host that Intel's latest collateral rates
+  OutOfDate and named the advisories Intel lists for it. Every run, the
+  refused ones too, is in
+  [the list below](#proven-on-hardware-versus-merely-implemented); the relay of these runs was
+  a test build ([What is left](../README.md#what-is-left)). Those runs served their model
+  on the engine before x0ne Core. This Engine on x0ne Core, from a pre-release
+  commit (CHANGELOG, 0.2.0-beta.7): on 2026-11-04
+  `up` refused the run's relay, a test build, before the token (exit 95, no
+  VM created). Later that day, with the `up` of an earlier build (sources of
+  2026-10-31), the image booted in a TD on an H100 in CC mode: verdict
+  VERIFIED under the transparent TCB policy, RTMR1 and RTMR2 as predicted;
+  the SDK sealed one question and verified the answer's receipt
+  ([the list below](#proven-on-hardware-versus-merely-implemented), 2026-11-04); 36 answers
+  streamed through the relay, every receipt verified by it
+  ([results](../bench/results/2026-11-04-h100-tdx-cc-core-e2e/)). A TEST
+  measurement, the relay pinning a TEST key for the image reference and a
+  TEST transparency log, not a release measurement
+  ([the list below](#proven-on-hardware-versus-merely-implemented), [What is left](../README.md#what-is-left)).
+- **The client-sealed path.** With `x0ne-sdk`, the caller checks the TD's
+  quote itself, in the relay's order, and seals its request to a key that
+  quote binds (HPKE, framed as Oblivious HTTP); the TD serves the routes for
+  it, `/v2/e2e/key` and `/v2/e2e/chat`, and the relay passes them on sealed.
+  Run on such a VM on 2026-10-28, on 2026-10-30 with a key document of
+  schema v2, on 2026-10-31 with RTMR0 pinned by the image reference, and on
+  2026-11-01 with the answer also streamed sealed through the relay:
+  the SDK, built for wasm32 and run in Node, verified the TD's key document
+  itself (its TDX quote, and NVIDIA's verdict on the GPU, which the
+  document carries), sealed one question, opened the answer and verified
+  its receipt; a sealed request with one bit changed got 400, and under the
+  strict TCB policy the SDK refused that host (76), as the relay does. On
+  each of those days, a word written only in the question was in none of
+  the bytes the SDK exchanged with the relay, nor in the relay's logs or
+  state. Each run took its image reference under a test key and a test log,
+  through a relay built for tests ([What is left](../README.md#what-is-left)). Before
+  them, tested from the SDK through the TD's own server code, on synthetic
+  TDX evidence, with a carrier that records every byte it moves: neither the
+  question nor the answer is in any of them, where the same recorder finds
+  both on the plain route, and a changed quote, key, image or event log is
+  refused at its step. The SDK's quote check also accepts the real quote of
+  the 2026-10-18 run, replayed offline with that run's event log and
+  reference, and refuses each part of it altered
+  ([docs/sdk-e2e.md](sdk-e2e.md)).
+
 ## Proven on hardware, versus merely implemented
 
 These are not the same claim, and the difference is usually where products
 lie. The runs up to 2026-11-01 served their model on the engine before x0ne
 Core, which this version replaces, and `ministral3:14b`, served from
 2026-10-28 to 2026-11-01, is no longer in the catalog
-([CHANGELOG](../CHANGELOG.md), 2026-11-04). Recorded in this repository,
-except what an item says is kept outside it:
+([CHANGELOG](../CHANGELOG.md), 2026-11-04). Each item below is the account
+of a run as its operator observed it. An item names the files of the run
+that are in this repository; nothing else of a run is published, so what an
+item says without naming a file rests on this account alone:
 
 - 2026-10-14, GCP `a3-highgpu-1g` spot with TDX and an H100 in CC mode,
   0.2.0-beta.2, the attested channel. On the operator's machine the relay
@@ -31,9 +88,10 @@ except what an item says is kept outside it:
   (RTMR1 and RTMR2 matched the reference, RTMR3 empty; Intel TDX and one GPU
   in CC mode; model digest `d750e7af…`), key released, chat and OpenAI API
   through the relay with receipts verified, VM deleted from the chat,
-  estimated cost 1.38 USD. From the run's responses, kept outside this
-  repository: 256 tokens took 6.13 to 6.14 s (three requests, one after the
-  other), and each of the ten responses kept carries a receipt the relay
+  estimated cost 1.38 USD.
+  Observed in the run: 256 tokens took 6.13 to 6.14 s (three requests, one
+  after the other), and each of the ten responses looked at carried a receipt
+  the relay
   verified that names `cuda:0` as the processor that ran the arithmetic, in
   an environment of Intel TDX with the GPU in CC mode: the TD's inference
   ran on the H100. The model was served before shards were
@@ -41,16 +99,16 @@ except what an item says is kept outside it:
   That client predates the reference signature check: it took
   the v1 reference unsigned (`x0ne-infer/tests/reference/x0ne-cvm-0.2-v1.json`).
   Kept here: its event log and TD report (`x0ne-infer/tests/ccel/*2026-10-17*`)
-  and its RTMR1/RTMR2 (`measurements/0.2.0-beta.5.json`); the recording and
-  the responses are not in this repository.
+  and its RTMR1/RTMR2 (`measurements/0.2.0-beta.5.json`); nothing else of
+  the run is published.
 - 2026-10-18, GCP `a3-highgpu-1g` spot in us-central1-a, TDX and an H100 in
   CC mode, client and TD at 0.2.0-beta.7, image x0ne-cvm 0.2.3
   (disk tar `9537364d…`), `qwen3:32b`: verdict VERIFIED (RTMR1 and RTMR2
   matched the reference, RTMR3 empty; one GPU in CC mode; model digest
   `745f026c…`), 17 shards served as published, estimated cost 1.66 USD.
-  From the run's responses, kept outside this repository: 256 tokens took
+  Observed in the run: 256 tokens took
   13.84 to 13.91 s (three requests, one after the other), and each of the
-  thirteen responses kept carries a receipt the relay verified that names
+  thirteen responses looked at carried a receipt the relay verified that names
   `cuda:0`, in an environment of Intel TDX with the GPU in CC mode. The
   relay was built `--release`
   with debug assertions and `test-archive-key`: it pinned the TEST archive
@@ -61,8 +119,8 @@ except what an item says is kept outside it:
   (`x0ne-infer/tests/reference/x0ne-cvm-0.2.3.json`), its whole quote and
   the reference's signature (`x0ne-infer/tests/run_fixtures/`) and its
   RTMR1/RTMR2 (named by `measurements/0.2.0-beta.7.json` until 2026-10-25,
-  provenance TEST); the recording and the responses are not in this
-  repository.
+  provenance TEST); nothing else of
+  the run is published.
 - 2026-10-22, GCP `a3-highgpu-1g` spot in us-central1-a, TDX and an H100 in
   CC mode, a rehearsal of the release run: client, relay and TD built from
   the 0.2.0-beta.7 sources of that day, image x0ne-cvm labelled 0.2.3 but
@@ -74,16 +132,15 @@ except what an item says is kept outside it:
   was built `--release` with debug assertions and `test-archive-key`: it
   pinned the TEST archive key, which signed that reference, and predates
   the transparency-log check. RTMR1 and RTMR2 equal what x0ne OS (not public yet)
-  `cvm/predict_measurements.py` computed for that image. From the run's
-  responses, kept outside this repository: 49 requests, 41 non-streamed and
+  `cvm/predict_measurements.py` computed for that image.
+  Observed in the run: 49 requests, 41 non-streamed and
   8 streamed, each with a receipt the relay verified that names `cuda:0`,
   in an environment of Intel TDX with the GPU in CC mode; 256 tokens took
   3.70 to 3.75 s (ten non-streamed requests); streamed prompts of 16,021
   and 32,021 tokens gave their first content after 7.77 and 27.62 s; three
-  streams sent at once gave theirs after 0.22, 2.04 and 4.16 s. Its event
-  log, TD report, quote and reference are not in this repository, nor are
-  its RTMR1/RTMR2 in `measurements/`; its record, attestation document
-  (quote and event log), responses and serial console are kept outside it.
+  streams sent at once gave theirs after 0.22, 2.04 and 4.16 s.
+  No file of this run is in this repository, and its RTMR1/RTMR2 are
+  not in `measurements/`.
 - 2026-10-25, GCP `a3-highgpu-1g` spot in us-central1-a, TDX and an H100 in
   CC mode, client and TD built from the 0.2.0-beta.7 sources of that day
   that brought the one release recipe (`docs/ci-local.md`), image
@@ -95,8 +152,8 @@ except what an item says is kept outside it:
   assertions and `test-archive-key`: it pinned the TEST archive key, which
   signed that reference, and the TEST transparency log, which held the
   reference at index 0 of a log of size 1. RTMR1 and RTMR2 equal what x0ne
-  OS `cvm/predict_measurements.py` computed for that image. From the run's
-  responses, kept outside this repository: two requests (2 and 32 tokens,
+  OS `cvm/predict_measurements.py` computed for that image.
+  Observed in the run: two requests (2 and 32 tokens,
   1.24 and 1.22 s), each with a receipt the relay verified that names
   `cuda:0`, in an environment of Intel TDX with the GPU in CC mode. Kept
   here: its event log and TD report (`x0ne-infer/tests/ccel/*2026-10-25*`),
@@ -110,7 +167,7 @@ except what an item says is kept outside it:
   model was served. The client was still waiting for the TD when the
   operator deleted the VM, about seven minutes after its creation; estimated
   cost 0.82 USD. Which component of that host's TCB was below the level was
-  not read. Its serial console is kept outside this repository.
+  not read.
 - 2026-10-25, a third VM of the same type, zone and image for `qwen3:32b`,
   the client built from later sources of the same day (`x0ne-engine cloud up`
   reads the serial console until the verdict; the relay built as above), the
@@ -122,14 +179,14 @@ except what an item says is kept outside it:
   operations: created at 18:06:34 UTC, RUNNING 34 s later, its deletion
   asked 133 s after creation and done 201 s after it; on the operator's
   machine the refusal was printed 95 s after RUNNING. Estimated cost
-  0.40 USD. Its serial console is kept outside this repository.
+  0.40 USD.
 - 2026-10-25, a fourth VM, five minutes later, same type, zone, image,
   client, TD and model: the same refusal (FMSPC `00806f050000`
   OutOfDate, exit 76 at each start), nothing sent or served, and the same
   end: `up` read the block at 61 s of uptime and exited 97. Created at
   18:11:48 UTC, RUNNING 34 s later, its deletion asked 132 s after creation
   and done 199 s after it; refusal printed 95 s after RUNNING. Estimated
-  cost 0.40 USD. Its serial console is kept outside this repository.
+  cost 0.40 USD.
 - 2026-10-28, GCP `a3-highgpu-1g` spot in us-east5-a, TDX and an H100 in
   CC mode, under the transparent TCB policy (15:16 to 15:24 UTC): client,
   relay and TD built from the 0.2.0-beta.7 sources of that day, image
@@ -141,10 +198,10 @@ except what an item says is kept outside it:
   RTMR2 matched the reference, RTMR3 empty; one GPU in CC mode; model
   digest `ba565c1c…`). The same attestation document, judged again on the
   operator's machine by the relay's verification code under `strict` (a
-  tool outside this repository), was refused with 76: "TCB status
+  tool that is not published), was refused with 76: "TCB status
   OutOfDate for FMSPC 00806f050000 is not accepted (level dated
-  2026-02-11T00:00:00Z)". From the run's responses, kept outside this
-  repository: six prompts at temperature 0, five outputs identical to a
+  2026-02-11T00:00:00Z)".
+  Observed in the run: six prompts at temperature 0, five outputs identical to a
   reference recorded before the run and one differing from its 176th
   character; 19 responses, each with a receipt the relay verified and the
   TCB disclosure (`x0ne-infer/tcb-disclosure/v1`) naming the same
@@ -157,9 +214,9 @@ except what an item says is kept outside it:
   which signed that reference, and the TEST transparency log, which held it
   at index 0 of a log of size 1. RTMR1 and RTMR2 equal what x0ne OS (not public yet)
   `cvm/predict_measurements.py` computed for that image. RTMR0 was reported,
-  not pinned; the OCSP of NVIDIA's chain was not checked. Its event log,
-  quote and reference are not in this repository, nor are its RTMR1/RTMR2
-  in `measurements/`; its record is kept outside it.
+  not pinned; the OCSP of NVIDIA's chain was not checked. No file
+  of this run is in this repository, and its RTMR1/RTMR2 are not in
+  `measurements/`.
 - 2026-10-28, a second VM of the same type and zone, for the caller-sealed
   path (20:13 to 20:21 UTC): client, relay, TD and x0ne-sdk built from later
   sources of the same day, image x0ne-cvm 0.2.5.3 (disk tar `55ff982a…`),
@@ -187,8 +244,8 @@ except what an item says is kept outside it:
   held, not what the host could read. Estimated cost 0.43 USD. One run and
   one sealed question; the relay was built as above, pinning the TEST
   archive key and the TEST log; RTMR0 was reported, not pinned; the OCSP of
-  NVIDIA's chain was not checked. Its event log, quote, key document and
-  reference are not in this repository; its record is kept outside it.
+  NVIDIA's chain was not checked. No file of this run is in this
+  repository.
 - 2026-10-30, GCP `a3-highgpu-1g` spot in us-east5-a, TDX and an H100 in
   CC mode, under the transparent TCB policy (18:22 to 18:28 UTC): client,
   relay, TD and x0ne-sdk built from the 0.2.0-beta.7 sources of that day,
@@ -229,9 +286,8 @@ except what an item says is kept outside it:
   key, which signed that reference, and the TEST transparency log, which
   held it at index 0 of a log of size 1. RTMR0 was reported, not pinned;
   the OCSP of NVIDIA's chain was not checked. One sealed question, answered
-  whole: no sealed answer was streamed. Its event log, quote, key documents
-  and reference are not in this repository; its record and serial console
-  are kept outside it.
+  whole: no sealed answer was streamed. No file of this run is in this
+  repository.
 - 2026-10-30, a second VM of the same type, zone, image and client, for
   `qwen3:0.6b`, the relay under `strict` (18:28 to 18:32 UTC): the relay
   refused the TD's attestation document with 76, "TCB status OutOfDate for
@@ -304,9 +360,9 @@ except what an item says is kept outside it:
   with debug assertions and `test-archive-key`: it pinned the TEST archive
   key, which signed that reference, and the TEST transparency log, which
   held it at index 0 of a log of size 1. The OCSP of NVIDIA's chain was
-  not checked. One sealed question, answered whole. Its event log, quote,
-  key document, reference, responses and serial console are not in this
-  repository; its record is kept outside it.
+  not checked. One sealed question, answered whole.
+  No file of this run is in this
+  repository.
 - 2026-10-31, a third VM of the same type, zone, image and client, for
   `qwen3:0.6b`, the relay under `strict` (07:47 to 07:51 UTC): the relay
   refused the TD's attestation document with 76, "live Intel TCB: TCB
@@ -362,9 +418,8 @@ except what an item says is kept outside it:
   assertions and `test-archive-key`: it pinned the TEST archive key and the
   TEST transparency log. The OCSP of NVIDIA's chain was not checked. One
   sealed question, answered whole and then streamed, from Node and not from
-  a browser tab. Its event log, quote, key document, reference, responses
-  and serial console are not in this repository; its record is kept
-  outside it.
+  a browser tab. No file of this run is in this
+  repository.
 - 2026-11-03, GCP `a3-highgpu-1g` spot in us-east5-a, TDX and an H100 in
   CC mode, x0ne Core alone as of that day (the copy in `x0ne-core/` adds
   greedy decoding on the device), not the Engine: no relay, no receipt, no
@@ -382,8 +437,7 @@ except what an item says is kept outside it:
   byte for byte. 14 minutes of VM, estimated 1.32 USD, at most 0.02 USD
   more for the bench image's import and its transit bucket. Its rows:
   [`bench/results/2026-11-03-h100-tdx-cc-core/`](../bench/results/2026-11-03-h100-tdx-cc-core/);
-  its quote, manifest, `dmesg`, journal and log are kept outside this
-  repository.
+  nothing else of the run is published.
 - 2026-11-04, GCP, us-east5-a, the first attempt of the Engine on x0ne Core,
   which did not run (03:20 to 03:24 UTC). The image x0ne-cvm 0.2.9 (disk
   tar `1ebd1348…`, 0.79 GiB, matching its reference; not published, and a
@@ -414,8 +468,8 @@ except what an item says is kept outside it:
   `x0ne-infer.service` with `MemoryDenyWriteExecute=yes`, generated 64 tokens
   and exited 0. No speed figure of this VM is published: the figures of this
   repository are of runs in CC mode. 5.1 minutes of VM, estimated 0.45 USD,
-  at most 0.02 USD more for the bench image's import. Its records are kept
-  outside this repository.
+  at most 0.02 USD more for the bench image's import. No file of
+  this run is in this repository.
 - 2026-11-04, the same zone, GCP `a3-highgpu-1g` spot, TDX and an H100 in CC
   mode, under the transparent TCB policy, this Engine on x0ne Core (the VM from
   15:20 to 15:31 UTC): a TEST measurement, VERIFIED with the TEST archive key
@@ -450,8 +504,7 @@ except what an item says is kept outside it:
   its transit bucket and the egress. No OCSP response about NVIDIA's chain was
   stapled. Its rows:
   [`bench/results/2026-11-04-h100-tdx-cc-core-e2e/`](../bench/results/2026-11-04-h100-tdx-cc-core-e2e/);
-  its event log, quote, reference, receipts and serial console are kept outside
-  this repository.
+  nothing else of the run is published.
 - 2026-11-04, the same zone, GCP `a3-highgpu-1g` spot, TDX and an H100 in CC
   mode, x0ne Core alone on the bench image of 2026-11-03, not the Engine: no
   relay, no receipt, no model key (the VM from 16:27 to 16:52 UTC). The TD
@@ -470,7 +523,7 @@ except what an item says is kept outside it:
   most with the image's import and its transit bucket; the VM served other
   measurements too, not published. Its rows:
   [`bench/results/2026-11-04-h100-tdx-cc-core-bench/`](../bench/results/2026-11-04-h100-tdx-cc-core-bench/);
-  its quote, manifest, serial console and log are not in this repository.
+  nothing else of the run is published.
 - The DCAP and collateral verifiers against a genuine TD Quote v4 and
   in x0ne-sdk's build too, offline, on the quote of the 2026-10-18 run
   (`x0ne-sdk/tests/real_quote_2026_10_18.rs`). That quote binds the relay's
@@ -481,9 +534,9 @@ The speed side of the H100 runs in CC mode of 2026-10-17, 2026-10-18,
 2026-11-04, and this Engine on x0ne Core on 2026-11-04, with their rows:
 [benchmarks.md](benchmarks.md).
 
-Reported, with no record in this repository: a run on 2026-08-21 with the
+Reported, with no file of them in this repository: a run on 2026-08-21 with the
 live Intel PCS check and CUDA inference on the H100; a turn of the
-wake-ask-verify-sleep client, its time and cost not kept here.
+wake-ask-verify-sleep client, its time and cost not noted.
 
 No hardware run recorded for: a release build of this Engine on x0ne Core
 (2026-11-04: `up` refused the run's test relay before any VM; the run after
@@ -510,3 +563,17 @@ check against a log other than the TEST one (no public log or witness is
 pinned).
 Where a [limitation](limitations.md) says "not yet", it means not yet,
 not "probably fine".
+
+## The session the README shows
+
+The README shows the abridged output of the 2026-10-18 run on Google Cloud
+(`a3-highgpu-1g`, one H100), as the client printed it: the project id is
+withheld, the line naming the VM's address, the key's path and the lines
+after the API's address are left out, and the lines over 100 characters are
+cut at "…" ([the run](#proven-on-hardware-versus-merely-implemented)). The
+two lines under `[3/5]` are given as this version prints them; that run
+printed "Nothing has been sent yet", which was wrong: the VM's metadata
+already held the session config (and, with `--nras-key-file`, the NRAS key).
+That run used a test build: the cloud path does not start from this tree yet
+([Status](../README.md#status)). It served the model on the engine before
+x0ne Core ([CHANGELOG](../CHANGELOG.md)).

@@ -225,6 +225,7 @@ impl Scene {
             &self.quote(),
             &self.pcs,
             &self.root_crl_url(),
+            &crate::nras_http::Egress::Direct,
             &self.lab.intel.anchor(),
             &crate::tcb::TcbPolicy::production(),
             now(),

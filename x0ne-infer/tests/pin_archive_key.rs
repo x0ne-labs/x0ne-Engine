@@ -1753,6 +1753,25 @@ fn a_pin_that_cannot_write_one_file_writes_none() {
     assert!(out.contains(&format!("pinned: {RING}")), "{out}");
 }
 
+/// The tests' git starts no maintenance in the background. From git 2.55, the
+/// maintenance a commit starts holds `.git/objects/maintenance.lock` for a
+/// moment after the commit returns, so a walk of the tree just after it can
+/// list the lock and find it gone: `owner_only_dirs` failed that way on
+/// git 2.56.1 (2026-12-02).
+#[test]
+fn the_tests_git_starts_no_maintenance_in_the_background() {
+    let t = tempfile::tempdir().unwrap();
+    pinned_tree::git(t.path(), &["init", "-q"]);
+    assert_eq!(
+        pinned_tree::git(t.path(), &["config", "--get", "maintenance.auto"]),
+        "false"
+    );
+    assert_eq!(
+        pinned_tree::git(t.path(), &["config", "--get", "gc.auto"]),
+        "0"
+    );
+}
+
 /// A tree for the tests of write_files: `d/a` and `d/c` tracked and
 /// committed, closed to group and others.
 fn tree_of_two_tracked_files() -> (tempfile::TempDir, PathBuf) {

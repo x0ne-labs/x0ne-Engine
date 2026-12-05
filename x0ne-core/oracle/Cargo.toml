@@ -13,7 +13,10 @@ half.workspace = true
 safetensors.workspace = true
 serde_json.workspace = true
 x0ne-core-kernels = { path = "../kernels" }
-x0ne-core-runtime = { path = "../runtime" }
+# The runtime's fault hooks (`fault-hooks`: calls that make the driver's next zeroings,
+# synchronizations or event records fail, or a request panic) for the tests of the copy; no
+# build of x0ne-infer resolves this dev-dependency (x0ne-infer/tests/served_build.rs).
+x0ne-core-runtime = { path = "../runtime", features = ["fault-hooks"] }
 
 # The core tier of make bench (scripts/bench.sh); its unit tests run with the oracle's.
 [[example]]

@@ -63,13 +63,16 @@ must be executable and must not be writable by group or others.
 
 ## Building
 
-Each GitHub release, from v0.2.0-beta.7, carries the three client binaries
-prebuilt, for Linux on x86_64 with glibc ([Install](../README.md#install)); no
-VM image is published. They also build from this tree into one directory,
-where `x0ne-engine` finds the other two:
+Each GitHub release, from v0.2.0-beta.7, carries the client binaries
+prebuilt, for Linux on x86_64 with glibc ([Install](../README.md#install)):
+`x0ne-engine`, `x0ne-engine-cloud` and `x0ne-engine-proxy`, and `x0ne` in a
+release built from this tree (v0.2.0-beta.7 and the releases before it have
+no `x0ne`); no VM image is published. They also build from this tree into one
+directory, where `x0ne-engine` finds the other two, and `x0ne` the programs it
+runs:
 
 ```sh
-cargo build --locked --release -p x0ne-infer --bin x0ne-engine --bin x0ne-engine-proxy -p x0ne-engine-cloud --bin x0ne-engine-cloud
+cargo build --locked --release -p x0ne-infer --bin x0ne-engine --bin x0ne-engine-proxy -p x0ne-engine-cloud --bin x0ne-engine-cloud -p x0ne-cli --bin x0ne
 target/release/x0ne-engine cloud --help
 ```
 
@@ -258,6 +261,9 @@ After "yes":
      a panic of x0ne-infer also ends with 101) and 103 (NRAS refused the
      key): the same image, configuration and machine give the same refusal
      at every start;
+   - 107, an attestation call through the egress socket (`--egress-socket`)
+     connected nowhere: the socket's unit failed, and only a new boot of the
+     VM brings it back;
    - 76 only when the line is Intel's rating of the host: a TCB status not
      accepted, SVNs or a TDX module below every published level, a module
      tcbInfo has no identity for, an evaluation under the floor. 76 also
@@ -274,8 +280,41 @@ After "yes":
    codes it lists; systemd's start limit prints the same fields (systemd
    257.13, `Result=exit-code`, 2026-10-30), which the unit's 10 s between
    starts cannot reach under the default of 5 starts in 10 s. For a code the
-   list does not name, `up` prints the restarts and the last exit. The
-   console is unverified text: the VM writes it, and the host can rewrite
+   list does not name, `up` prints the restarts and the last exit. An image
+   whose unit lists the model's codes there (71, 72, 77, 96) ends the wait
+   on them the same way, and `up` prints what the list says of the code. For
+   96: the catalog does not serve the model in cloud mode, the store does
+   not hold it as pinned on a TD that downloads nothing itself (missing,
+   incomplete, damaged or another revision), or sealed weights cannot be
+   served (their source refused or failed, or a guest that is not Intel
+   TDX); on a TD that pulls the model itself, also a pull that failed. For
+   72: the model's index and shards disagree, as read from the store. 72
+   has a second source that no block shows, a load that fails after the key
+   release (step 9).
+
+   A status block may also carry `fetch=`: systemd's account of the model
+   download (`x0ne-infer fetch`) on an image that runs it before x0ne-infer
+   starts, with the same fields. A failed download is started again, so
+   x0ne-infer may not have started for a long time. `up` prints the
+   download's state when it changes: running, done, or retrying with its
+   restarts and what its last exit code means (2, 71, 72, 77, 95, 96, as
+   `x0ne-infer fetch` numbers them). A download that keeps retrying is
+   printed again each time its restarts have doubled, and the wait goes on
+   to the boot timeout as before. A download systemd gave up on
+   (`ActiveState=failed SubState=failed`) ends the wait, since x0ne-infer
+   requires it and will not start: `up` prints the exit code and what it
+   means, or that there is none when systemd's result is not an exit code
+   (a signal or a timeout, for instance), saves the console, deletes the VM
+   and exits 97. A status block without `fetch=` is read as before. A block
+   may also carry `egress_socket=`: systemd's account of the socket
+   x0ne-infer's attestation calls go through, on an image whose x0ne-infer
+   starts only while that socket listens (x0ne-OS, `Requisite=`). Nothing
+   starts a failed socket again before a new boot, and x0ne-infer's restart
+   then fails on it without a new exit, so x0ne-infer's own fields end no
+   wait. A block whose socket is `ActiveState=failed SubState=failed` ends
+   it: `up` prints systemd's result for the socket, saves the console,
+   deletes the VM and exits 97. A block without `egress_socket=` is read as
+   before. The console is unverified text: the VM writes it, and the host can rewrite
    it. It can end the wait and nothing else; it never
    accepts a VM, shortens a check or gives a value to the relay. A forged
    refusal ends the session, which the host can already do by stopping the
@@ -285,7 +324,16 @@ After "yes":
    `roles/compute.instanceAdmin.v1` and `roles/compute.admin` include
    (Google's IAM roles reference for Compute Engine, read on 2026-10-25); the
    boot timeout used it before, to save the console.
-9. `[4/5]` The relay releases the session key to the verified VM.
+9. `[4/5]` The relay releases the session key to the verified VM, then asks
+   the TD's `/v2/ready` every 3 s until the model is loaded. A load or a
+   warm-up generation that fails in the TD ends no process there:
+   x0ne-infer stays up and answers `state: failed` with its code (72; 77 a
+   loaded digest other than the one promised; 79 a GPU not accepting client
+   requests) and its own line. The relay ends the session with that code
+   and that line, and `up` prints them, says that this came after the
+   verdict and that no question was sent, deletes the VM and exits with the
+   code. The serial console plays no part here: it is read until the
+   verdict only, and the status block does not carry that state.
 10. `[5/5]` The API is served on `--listen`. Under that line, `Context: N
     tokens, prompt and answer together.` gives the TD's bound: the model's
     context, cut to what fits in the GPU memory left once the weights are
@@ -524,8 +572,9 @@ cannot: the VM then stays until `--max-run`, or until `down`.
 | a token `up` cannot renew leaves less than the boot timeout plus 5 min, before the quote or after "yes", or tokeninfo gives no expiry | 91 | nothing |
 | Ctrl-C before serving | 130 | nothing; during the creation, the deletion waits for the creation call to return |
 | the relay refuses the proof | its code, 64–87 | nothing; its evidence file, if it wrote one |
+| the TD refuses the key, or fails to load the model after taking it (its `/v2/ready` says `failed`, read by the relay) | the relay's code: 70 key refused, 72 load or warm-up failed or not ready in time, 77, 79 | nothing |
 | the model owner's key policy (`--key-policy`) refuses the verified TD, or the session before anything is created | 102 | nothing; after the verdict, its evidence file, if it wrote one |
-| x0ne-infer in the VM exits on a final refusal, read on the serial console before the verdict | 97 | the VM's serial console, saved (see [Files](#files)) |
+| x0ne-infer in the VM exits on a final refusal, or the model download it requires fails and is not started again, read on the serial console before the verdict | 97 | the VM's serial console, saved (see [Files](#files)) |
 | the relay was built without an archive key or a transparency log, or pins the TEST ones (`pins`, before the token) | 95 | nothing |
 | the relay crashes or breaks the protocol | 95 | nothing |
 | spot preemption | 93 | nothing |
@@ -1093,7 +1142,7 @@ line says "TEST key, not for release". `x0ne-engine-proxy pins` says
 | `…/cloud-session.json` | 0600 | the session state, with no secret: VM name, zone, project, phase, times, price, verdict |
 | `…/cloud-session.lock` | 0600 | one session per machine |
 | `…/cloud.sock` | 0600 | control socket: `stop` for `down`, and the session id of the `up` serving it, which `chat`, `status`, `down` and `sweep` compare with the state's (`chat` the pid too); the peer's uid must be ours |
-| `$XDG_STATE_HOME/x0ne-engine/serial-<vm>-<time>.txt` | 0600 | the VM's serial console after a boot timeout or a final refusal of x0ne-infer (97); text from the VM, kept for review and not printed, save the one cleaned line of that refusal |
+| `$XDG_STATE_HOME/x0ne-engine/serial-<vm>-<time>.txt` | 0600 | the VM's serial console after a boot timeout, a final refusal of x0ne-infer or a model download that is not started again (97); text from the VM, kept for review and not printed, save the one cleaned line of that refusal |
 
 `$XDG_STATE_HOME` defaults to `~/.local/state`. The lifecycle writes nothing
 else. The relay writes its own files, such as the local API key and evidence.
@@ -1161,7 +1210,7 @@ relay failure. The VM is deleted.
 | 94 | **deletion not confirmed**: run the commands printed |
 | 95 | the relay failed, or refused before its config: image reference unusable (its 89), not signed by the pinned archive key (its 99), not shown in the pinned transparency log (its 100), or reporting RTMR0 instead of pinning it (its 104: `rtmr0.policy` must be `gce-endorsed`); a relay built without an archive key or a log is refused before the token |
 | 96 | `run`'s chat failed; the VM is deleted |
-| 97 | x0ne-infer in the VM refused to serve, a refusal its restarts will not change, read on the serial console before the verdict; the VM is deleted |
+| 97 | x0ne-infer in the VM refused to serve, a refusal its restarts will not change, or the model download it requires failed and is not started again; read on the serial console before the verdict; the VM is deleted |
 | 102 | the model owner's key policy (`--model-key`, `--key-policy`) refused the TD or the session, or its files are unusable: the relay's 102; what was created is deleted |
 | 130 | interrupted before serving; what was created is deleted |
 
@@ -1249,7 +1298,7 @@ and the application speaks plain HTTP to the relay.
 | the application you type into (`x0ne-engine cloud chat`, Open WebUI, a script) and its machine | the question, the answer, and the history if the application keeps one | you, the machine's administrator, software running as you | `remote_verify::LIMITATIONS`, first line |
 | the local API, `http://127.0.0.1:8478/v1` | requests and responses, plain HTTP on the loopback | a process holding the Bearer (`$XDG_RUNTIME_DIR/x0ne-engine/local.key`, mode 0600), which software running as you can read; root | THREAT_MODEL, row "Local software on the user's machine": not a boundary against the same user's processes |
 | the relay, `x0ne-engine-proxy` | the question, the answer, the client key | root and the kernel of your machine (the relay is not dumpable, which keeps `ptrace` and `/proc/<pid>/mem` from other processes of your user) | THREAT_MODEL, same row |
-| the network from your machine to the TD | not the text: TLS 1.3, mutual, each connection's exporter quoted by the TD (binding v3). In clear: the TD's address, when connections open, each request's size, each whole answer's size, a stream's start and end, so its duration, and its frame size class, which follows the model name | anyone on the path, the cloud provider | THREAT_MODEL, rows "Holder of the TD's TLS private key" and "Host reading a stream's record sizes and timing"; [api.md](api.md), "What the API honours, and what it refuses" |
+| the network from your machine to the TD | not the text: TLS 1.3, mutual, each connection's exporter quoted by the TD (binding v3). In clear: the TD's address, when connections open, each request's size, each whole answer's size and, since 2026-12-04, the time it took, which follows the prompt's length and the answer's ([limitations.md](limitations.md#a-whole-answers-time-is-not-padded)), a stream's start and end, so its duration, and its frame size class, which follows the model name | anyone on the path, the cloud provider | THREAT_MODEL, rows "Holder of the TD's TLS private key" and "Host reading a stream's record sizes and timing"; [api.md](api.md), "What the API honours, and what it refuses" |
 | the cloud project | the session's configuration, the model's name included (instance metadata `x0ne-config`), the NRAS key given by `--nras-key-file` (instance metadata `x0ne-nras-key`), the model download the TD makes from Hugging Face, the bill | the cloud provider, anyone with access to the project | [What `up` does](#what-up-does), steps 6 and 7 |
 | inside the TD: its memory, then the H100's | the question, the answer, the session key, the model | the code of the image the signed reference names (signed by the x0ne archive key, pinned since 2026-12-02); the host through side channels (TDXRay reads the tokenizer's accesses); the operator with physical access to the host (TEE.fail, DDRop forge the proof itself) | THREAT_MODEL, "Explicitly OUT" and "Known attacks as of 2026-10-22" |
 

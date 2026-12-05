@@ -7,7 +7,8 @@ Maintainer: x0ne <dev@x0ne.co>
 Architecture: amd64
 Depends: libc6 (>= 2.36), libstdc++6, libgcc-s1, ca-certificates
 Suggests: x0ne-gcloud-repo
-Files: /out/bin/x0ne-engine /usr/bin/
+Files: /out/bin/x0ne /usr/bin/
+ /out/bin/x0ne-engine /usr/bin/
  /out/bin/x0ne-engine-cloud /usr/bin/
  /out/bin/x0ne-engine-proxy /usr/bin/
  /out/bin/x0ne-engine.version /usr/share/x0ne-engine/
@@ -21,5 +22,8 @@ Description: x0ne Engine client: verified models and cloud sessions
  server, x0ne-infer, runs in that VM and ships in its image only:
  nothing here installs it, and no server runs on this machine
  (x0ne-engine run is refused and points to x0ne-engine cloud run).
+ x0ne, the front command, runs the x0ne-engine next to it with the same
+ command line (x0ne list is x0ne-engine list); x0ne --version names x0ne
+ and each program it would run.
  Built from the x0ne-Engine commit written in
  /usr/share/x0ne-engine/x0ne-engine.version.

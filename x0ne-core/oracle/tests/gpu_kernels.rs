@@ -392,6 +392,114 @@ fn gemv_is_the_reference_on_random_shapes() {
     }
 }
 
+/// Worst error over bound, the outputs over it and the first of them, for Y `[n][rows]` in bf16
+/// against an f64 dot product, with the bound of `assert_gemv` for a rounded result. The
+/// reference runs on 8 threads: the largest case is 3.2e9 products.
+fn gemm_errors(
+    w: &[f32],
+    rows: usize,
+    cols: usize,
+    x: &[f32],
+    n: usize,
+    got: &[f32],
+) -> (f64, usize, Option<String>) {
+    let per = rows.div_ceil(8);
+    let parts: Vec<(f64, usize, Option<String>)> = std::thread::scope(|s| {
+        let handles: Vec<_> = (0..rows)
+            .step_by(per)
+            .map(|r0| {
+                s.spawn(move || {
+                    let (mut worst, mut over, mut first) = (0f64, 0usize, None);
+                    for r in r0..(r0 + per).min(rows) {
+                        let wr = &w[r * cols..(r + 1) * cols];
+                        for t in 0..n {
+                            let (mut sum, mut mag) = (0f64, 0f64);
+                            for (a, b) in wr.iter().zip(&x[t * cols..(t + 1) * cols]) {
+                                let p = *a as f64 * *b as f64;
+                                sum += p;
+                                mag += p.abs();
+                            }
+                            let want = sum as f32;
+                            let g = got[t * rows + r];
+                            let bound =
+                                F32_RTOL * mag + BF16_RTOL * (want as f64).abs() + BF16_ATOL;
+                            let err = (g as f64 - want as f64).abs();
+                            worst = worst.max(err / bound);
+                            // A NaN is over the bound.
+                            let within = err <= bound;
+                            if !within {
+                                over += 1;
+                                first.get_or_insert_with(|| {
+                                    format!(
+                                        "x row {t}, W row {r}: got {g} want {want} (bound {bound:e})"
+                                    )
+                                });
+                            }
+                        }
+                    }
+                    (worst, over, first)
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|h| h.join().expect("gemm reference worker"))
+            .collect()
+    });
+    parts.into_iter().fold((0.0, 0, None), |a, p| {
+        (a.0.max(p.0), a.1 + p.1, a.2.or(p.2))
+    })
+}
+
+/// The projections of a prefill chunk: n rows through one GEMM, bf16 out. cuBLAS may split such
+/// a product along K, and it adds the parts in the output type unless its math mode forbids
+/// it: a partial sum rounded to bf16 costs a bf16 step of the partial sum, not of the result,
+/// many steps of a row whose sum cancels. The shapes are the bf16 projections of Qwen3-0.6B,
+/// Qwen3-8B and Qwen3-30B-A3B, at chunk sizes where outputs over the bound were measured with
+/// cuBLAS 13.4.0 on sm_120 in the default mode. That a split is their cause is deduced from the
+/// vendor's documentation and from the flag that removes them. The test guards only where the
+/// cuBLAS version in use splits these shapes: with another version it can pass without the flag.
+#[test]
+#[ignore = "needs the GPU"]
+fn gemm_is_the_reference_on_prefill_chunks_of_served_shapes() {
+    let k = kernels();
+    let mut rng = Rng::new(14);
+    let mut bad = Vec::new();
+    // (rows, cols, n): 0.6B o, down; 8B qkv, o, gate_up, down; 30B-A3B qkv, o.
+    for (rows, cols, n) in [
+        (1024, 2048, 32),
+        (1024, 3072, 2),
+        (1024, 3072, 32),
+        (6144, 4096, 32),
+        (6144, 4096, 512),
+        (4096, 4096, 32),
+        (24576, 4096, 32),
+        (4096, 12288, 2),
+        (4096, 12288, 32),
+        (5120, 2048, 257),
+        (2048, 4096, 32),
+    ] {
+        let w = rng.bf16s(rows * cols, 0.05);
+        let x = rng.bf16s(n * cols, 1.0);
+        let got = k
+            .gemm_bf16_out(&to_half(&w), rows, cols, &to_half(&x), n)
+            .expect("gemm bf16");
+        assert_eq!(got.len(), n * rows, "gemm {rows}x{cols} on {n} rows");
+        let (worst, over, first) = gemm_errors(&w, rows, cols, &x, n, &from_half(&got));
+        eprintln!(
+            "MEASURE gemm {rows}x{cols} on {n} rows: worst ratio {worst:.4}, {over} of {} over",
+            n * rows
+        );
+        if let Some(first) = first {
+            bad.push(format!(
+                "{rows}x{cols} on {n} rows: {over} of {} over the bound, first {first}",
+                n * rows
+            ));
+        }
+    }
+    assert!(bad.is_empty(), "gemm: {}", bad.join("; "));
+}
+
 /// A NaN or an infinity in x reaches every row it has a weight in, and no other.
 #[test]
 #[ignore = "needs the GPU"]

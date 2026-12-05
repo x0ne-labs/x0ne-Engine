@@ -16,6 +16,9 @@
 //! chunk (the receipt), the usage chunk when asked, and `[DONE]`; an error
 //! after the 200 is one error event of that same last size, then the body's
 //! end, as after a success: the event, never the end, says the stream failed.
+//! A body begun before the generation starts (`SseBody::before_start`)
+//! pads with comments until it does; a refusal before that start is its one
+//! event, OpenAI's error and `x0ne_status`, in that same last frame.
 //!
 //! No log macro in this file: it handles the text of the answer.
 
@@ -32,6 +35,8 @@ use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 use tokio::time::Instant;
 
 use crate::backend::{Cancelled, Completion, TokenSink};
+use crate::openai::error::ApiError;
+use crate::wiped;
 
 /// One frame per tick.
 pub const TICK: Duration = Duration::from_millis(100);
@@ -56,20 +61,24 @@ pub const RECEIPT_TOO_LARGE: &str = "the receipt did not fit the last frame";
 pub const TOO_LONG: &str = "the answer would end past the 15 minutes the relay waits";
 
 /// What the generation side tells the body, in order.
+#[derive(Clone)]
 pub enum Event {
-    /// Every refusal is past: the 200 may go.
+    /// Every refusal is past: the 200 may go, or the role chunk of a body
+    /// begun before it ([`SseBody::before_start`]).
     Started,
-    /// Final text, never empty.
-    Delta(String),
+    /// Final text, never empty. Zeroed when dropped ([`crate::wiped`]).
+    Delta(crate::wiped::Text),
     /// The signed end.
     Final(Box<Finale>),
-    /// A refusal before `Started`: an HTTP status, never a stream.
+    /// A refusal before `Started`: an HTTP status, or the last event of a
+    /// body begun before it ([`SseBody::before_start`]).
     Failed(StatusCode, String),
     /// A failure after `Started`, by its fixed message.
     Error(&'static str),
 }
 
 /// The end of a stream that went well.
+#[derive(Clone)]
 pub struct Finale {
     pub finish_reason: &'static str,
     pub prompt_tokens: u32,
@@ -104,7 +113,8 @@ pub fn failure_after_start(e: &anyhow::Error) -> &'static str {
 pub struct ChannelSink {
     tx: UnboundedSender<Event>,
     /// Every delta sent, for the check against the completion ([`outcome`]).
-    pub text: String,
+    /// Zeroed when dropped and when it grows ([`crate::wiped`]).
+    pub text: wiped::Text,
     pub started: bool,
 }
 
@@ -112,7 +122,7 @@ impl ChannelSink {
     pub fn new(tx: UnboundedSender<Event>) -> Self {
         Self {
             tx,
-            text: String::new(),
+            text: wiped::Text::default(),
             started: false,
         }
     }
@@ -131,8 +141,8 @@ impl TokenSink for ChannelSink {
         self.send(Event::Started)
     }
     fn delta(&mut self, text: &str) -> ControlFlow<()> {
-        self.text.push_str(text);
-        self.send(Event::Delta(text.to_string()))
+        wiped::push_str(&mut self.text, text);
+        self.send(Event::Delta(wiped::text(text)))
     }
     fn alive(&self) -> bool {
         !self.tx.is_closed()
@@ -167,11 +177,23 @@ pub trait Cadence: Send + Unpin + 'static {
     fn poll_prepare(&mut self, cx: &mut Context<'_>) -> Poll<Instant>;
     /// Ready when the frame built last may be written.
     fn poll_release(&mut self, cx: &mut Context<'_>) -> Poll<()>;
+    /// When the next frame is to be built, for a cadence that knows.
+    fn next_build(&self) -> Option<Instant> {
+        None
+    }
 }
+
+/// A frame built later than this past its time moves the next frames as
+/// late: tokio's `MissedTickBehavior::Delay`, past the 5 ms its `Interval`
+/// lets a tick be late by.
+const LATE: Duration = Duration::from_millis(5);
 
 /// The production cadence: built every [`TICK`], written [`PREPARE_AHEAD`] later.
 pub struct Clock {
-    ticks: tokio::time::Interval,
+    period: Duration,
+    /// When the next frame is built.
+    next: Instant,
+    build: Pin<Box<tokio::time::Sleep>>,
     release: Pin<Box<tokio::time::Sleep>>,
 }
 
@@ -188,13 +210,15 @@ impl Clock {
     }
 
     /// Frames built at `first`, then every `period`, each written
-    /// [`PREPARE_AHEAD`] after it is built. Within a tokio runtime.
+    /// [`PREPARE_AHEAD`] after its time; a frame built more than 5 ms past
+    /// its time moves the next ones as late, a whole `period` after it.
+    /// Within a tokio runtime; `period` is not zero.
     pub fn every(first: Instant, period: Duration) -> Self {
-        let mut ticks = tokio::time::interval_at(first, period);
-        // Burst, the default, would write late frames back to back.
-        ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        debug_assert!(period > Duration::ZERO, "a clock that never ticks");
         Self {
-            ticks,
+            period,
+            next: first,
+            build: Box::pin(tokio::time::sleep_until(first)),
             release: Box::pin(tokio::time::sleep(Duration::ZERO)),
         }
     }
@@ -202,12 +226,24 @@ impl Clock {
 
 impl Cadence for Clock {
     fn poll_prepare(&mut self, cx: &mut Context<'_>) -> Poll<Instant> {
-        let tick = std::task::ready!(self.ticks.poll_tick(cx));
-        self.release.as_mut().reset(tick + PREPARE_AHEAD);
-        Poll::Ready(Instant::now())
+        std::task::ready!(self.build.as_mut().poll(cx));
+        let (at, now) = (self.next, Instant::now());
+        // Late frames keep a whole period between them: kept on time, they
+        // would be written back to back.
+        self.next = if now > at + LATE {
+            now + self.period
+        } else {
+            at + self.period
+        };
+        self.build.as_mut().reset(self.next);
+        self.release.as_mut().reset(at + PREPARE_AHEAD);
+        Poll::Ready(now)
     }
     fn poll_release(&mut self, cx: &mut Context<'_>) -> Poll<()> {
         self.release.as_mut().poll(cx)
+    }
+    fn next_build(&self) -> Option<Instant> {
+        Some(self.next)
     }
 }
 
@@ -221,10 +257,15 @@ pub struct SseBody<C: Cadence> {
     rx: UnboundedReceiver<Event>,
     cadence: C,
     frames: Frames,
-    pending: String,
+    /// Text not yet framed: zeroed when dropped and when it grows.
+    pending: wiped::Text,
     role_sent: bool,
     finale: Option<Box<Finale>>,
     failure: Option<&'static str>,
+    /// Whether the generation has started: until then, padding comments.
+    started: bool,
+    /// A refusal before the start: the stream's last event, with its status.
+    refused: Option<ApiError>,
     heard: Instant,
     /// The next frame, and whether it is the last.
     prepared: Option<(Bytes, bool)>,
@@ -244,16 +285,37 @@ impl<C: Cadence> SseBody<C> {
             rx,
             cadence,
             frames: Frames::new(&shape),
-            pending: String::new(),
+            pending: wiped::Text::default(),
             role_sent: false,
             finale: None,
             failure: None,
+            started: true,
+            refused: None,
             heard: now,
             prepared: None,
             built: 0,
             last: None,
             ended: false,
             _place: None,
+        }
+    }
+
+    /// `rx` before its `Started`, for a 200 sent a tick after the request,
+    /// whether or not the generation has started
+    /// (`crate::server::StreamHead::AtFirstTick`). Until it starts,
+    /// the frames are padding comments. A refusal before it, the backend's
+    /// status or a failure's 500, is the stream's last event
+    /// (`Frames::refusal`), at a frame number that is a size, as an error
+    /// after the start.
+    pub fn before_start(
+        rx: UnboundedReceiver<Event>,
+        shape: Shape,
+        cadence: C,
+        now: Instant,
+    ) -> Self {
+        Self {
+            started: false,
+            ..Self::new(rx, shape, cadence, now)
         }
     }
 
@@ -277,16 +339,23 @@ impl<C: Cadence> SseBody<C> {
                 Ok(event) => {
                     self.heard = now;
                     match event {
-                        Event::Delta(text) => self.pending.push_str(&text),
+                        Event::Delta(text) => wiped::push_str(&mut self.pending, &text),
                         Event::Final(finale) => self.finale = Some(finale),
                         Event::Error(message) => self.failure = Some(message),
-                        Event::Started => {}
+                        Event::Started => self.started = true,
+                        Event::Failed(status, message) if !self.started => {
+                            self.refused = Some(ApiError::new(status, message));
+                        }
                         Event::Failed(..) => self.failure = Some(INTERNAL),
                     }
                 }
                 Err(TryRecvError::Empty) => return,
                 Err(TryRecvError::Disconnected) => {
-                    if self.finale.is_none() && self.last.is_none() && self.failure.is_none() {
+                    if self.finale.is_none()
+                        && self.last.is_none()
+                        && self.failure.is_none()
+                        && self.refused.is_none()
+                    {
                         self.failure = Some(INTERNAL);
                     }
                     return;
@@ -298,12 +367,15 @@ impl<C: Cadence> SseBody<C> {
     /// The next frame, and whether it is the last. A failure drops the text
     /// still pending: nothing follows an error event but the body's end. The
     /// last frame, final or error, goes out only as a frame whose number is a
-    /// size; padding comments fill the frames before it.
+    /// size; padding comments fill the frames before it. Before the start, a
+    /// failure is a refusal: a 500 and the sentence of one, as an HTTP status
+    /// said it when the 200 waited for the start.
     fn prepare(&mut self, now: Instant) -> (Bytes, bool) {
         self.drain(now);
         self.built = self.built.saturating_add(1);
         let may_end = crate::padding::is_size(self.built, crate::padding::MIN_TICKS);
         if self.failure.is_none()
+            && self.refused.is_none()
             && self.finale.is_none()
             && self.last.is_none()
             && now.saturating_duration_since(self.heard) >= STALL
@@ -324,13 +396,28 @@ impl<C: Cadence> SseBody<C> {
         {
             self.failure = Some(TOO_LONG);
         }
+        if !self.started && self.failure.take().is_some() && self.refused.is_none() {
+            self.refused = Some(ApiError::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                crate::openai::error::INTERNAL,
+            ));
+        }
+        if let Some(refused) = &self.refused {
+            return if may_end {
+                (self.frames.refusal(refused), true)
+            } else {
+                (self.frames.comment.clone(), false)
+            };
+        }
         if self.failure.is_none() {
             if may_end {
                 if let Some(frame) = self.last.take() {
                     return (frame, true);
                 }
             }
-            let built = if !self.role_sent {
+            let built = if !self.started {
+                Some(self.frames.comment.clone())
+            } else if !self.role_sent {
                 self.role_sent = true;
                 self.frames.role()
             } else if !self.pending.is_empty() {
@@ -390,7 +477,7 @@ fn escaped_len(c: char) -> usize {
 
 /// The longest run of whole characters of `pending` whose escaped form fits
 /// `room` bytes, taken off its front.
-pub(crate) fn take_fitting(pending: &mut String, room: usize) -> String {
+pub(crate) fn take_fitting(pending: &mut wiped::Text, room: usize) -> wiped::Text {
     let mut used = 0;
     let mut cut = pending.len();
     for (at, c) in pending.char_indices() {
@@ -401,8 +488,11 @@ pub(crate) fn take_fitting(pending: &mut String, room: usize) -> String {
         }
         used += n;
     }
-    let rest = pending.split_off(cut);
-    std::mem::replace(pending, rest)
+    let taken = wiped::text(&pending[..cut]);
+    // The rest moves to the front of the same buffer, which is zeroed whole
+    // (its spare capacity too) when it is dropped or grows.
+    pending.replace_range(..cut, "");
+    taken
 }
 
 fn json(s: &str) -> Option<String> {
@@ -467,9 +557,22 @@ impl Frames {
         padded(&before, CLOSE_PAD, self.size)
     }
 
+    /// SECURITY: written in one buffer of the frame's size, zeroed when the
+    /// frame's last reference drops ([`crate::wiped`]). The copies hyper and
+    /// TLS make of it are theirs.
     fn content(&self, text: &str) -> Option<Bytes> {
-        let before = format!("{}{CONTENT_OPEN}{}}}{OPEN_PAD}", self.head, json(text)?);
-        padded(&before, CLOSE_PAD, self.size)
+        let mut frame = wiped::Buf::new(Vec::with_capacity(self.size));
+        wiped::extend(&mut frame, self.head.as_bytes());
+        wiped::extend(&mut frame, CONTENT_OPEN.as_bytes());
+        serde_json::to_writer(wiped::Writer(&mut frame), text).ok()?;
+        wiped::extend(&mut frame, b"}");
+        wiped::extend(&mut frame, OPEN_PAD.as_bytes());
+        let pad = self.size.checked_sub(frame.len() + CLOSE_PAD.len())?;
+        for _ in 0..pad {
+            wiped::push(&mut frame, b'_');
+        }
+        wiped::extend(&mut frame, CLOSE_PAD.as_bytes());
+        (frame.len() == self.size).then(|| Bytes::from_owner(frame))
     }
 
     /// Final chunk, usage chunk if asked, `[DONE]`: [`FINAL_FRAME_BYTES`] in all.
@@ -498,14 +601,38 @@ impl Frames {
             "data: {{\"error\":{{\"message\":{},\"type\":\"x0ne_engine\",\"code\":\"generation_failed\"}}}}\n\n",
             json(message).unwrap_or_else(|| "\"\"".into())
         );
-        let mut frame = String::with_capacity(FINAL_FRAME_BYTES);
-        frame.push(':');
-        let room = FINAL_FRAME_BYTES.saturating_sub(event.len() + 3);
-        frame.extend(std::iter::repeat_n(' ', room));
-        frame.push_str("\n\n");
-        frame.push_str(&event);
-        Bytes::from(frame)
+        closing(&event)
     }
+
+    /// An SSE comment, then the refusal's event: OpenAI's error, as the
+    /// status would have carried it, and `x0ne_status`, that status;
+    /// [`FINAL_FRAME_BYTES`] in all, the message cut to fit.
+    fn refusal(&self, refused: &ApiError) -> Bytes {
+        let event = |message: String| {
+            let mut body = ApiError {
+                message,
+                ..refused.clone()
+            }
+            .body();
+            body["x0ne_status"] = refused.status.as_u16().into();
+            format!("data: {body}\n\n")
+        };
+        let room = FINAL_FRAME_BYTES.saturating_sub(event(String::new()).len() + 3);
+        let mut message = wiped::text(&refused.message);
+        closing(&event(take_fitting(&mut message, room).as_str().to_owned()))
+    }
+}
+
+/// `event` after an SSE comment: [`FINAL_FRAME_BYTES`] in all, or `event`
+/// alone if it is longer.
+fn closing(event: &str) -> Bytes {
+    let mut frame = String::with_capacity(FINAL_FRAME_BYTES);
+    frame.push(':');
+    let room = FINAL_FRAME_BYTES.saturating_sub(event.len() + 3);
+    frame.extend(std::iter::repeat_n(' ', room));
+    frame.push_str("\n\n");
+    frame.push_str(event);
+    Bytes::from(frame)
 }
 
 /// The last frame a stream of `shape` would end with, for size checks.
@@ -647,7 +774,7 @@ pub(crate) mod tests {
             assert!((512..=768).contains(&size), "{model}: {size}");
             assert!(poll_once(&mut h.body).is_pending(), "no tick, no frame");
             for piece in nasty.split_inclusive('é') {
-                h.send(Event::Delta(piece.to_string()));
+                h.send(Event::Delta(crate::wiped::text(piece)));
             }
             h.send(Event::Final(Box::new(Finale {
                 finish_reason: "stop",
@@ -782,7 +909,7 @@ pub(crate) mod tests {
         let t0 = Instant::now();
         let mut h = Harness::new(&model, true, t0);
         let over = room(&shape(&model, true)) + 1;
-        h.send(Event::Delta("a".into()));
+        h.send(Event::Delta(crate::wiped::text("a")));
         h.send(Event::Final(Box::new(finale(over))));
         h.hang_up();
         let frames = to_the_end(&mut h, t0);
@@ -817,7 +944,7 @@ pub(crate) mod tests {
             panic!("the role frame")
         };
         assert_eq!(role.len(), size);
-        h.send(Event::Delta("a".into()));
+        h.send(Event::Delta(crate::wiped::text("a")));
         let heard = t0 + Duration::from_secs(1);
         let Poll::Ready(Some(Ok(text))) = h.tick(heard) else {
             panic!("the text frame")
@@ -841,7 +968,7 @@ pub(crate) mod tests {
         // A generation side gone without an end is the same, at the floor.
         let mut h = Harness::new("m", false, t0);
         let _role = h.tick(t0);
-        h.send(Event::Delta("b".into()));
+        h.send(Event::Delta(crate::wiped::text("b")));
         h.hang_up();
         let mut rest = to_the_end(&mut h, t0);
         let error = rest.pop().unwrap();
@@ -884,7 +1011,7 @@ pub(crate) mod tests {
         let t0 = Instant::now();
         let mut h = Harness::new("m", true, t0);
         if len > 0 {
-            h.send(Event::Delta("x".repeat(len)));
+            h.send(Event::Delta("x".repeat(len).into()));
         }
         h.send(Event::Final(Box::new(Finale {
             finish_reason: "stop",
@@ -949,7 +1076,7 @@ pub(crate) mod tests {
             let t0 = Instant::now();
             let mut h = Harness::new("m", false, t0);
             let size = h.body.frame_size();
-            h.send(Event::Delta("y".repeat(k * room)));
+            h.send(Event::Delta("y".repeat(k * room).into()));
             let mut frames = Vec::new();
             for n in 0..=k {
                 let Poll::Ready(Some(Ok(frame))) = h.tick(t0 + TICK * n as u32) else {
@@ -958,7 +1085,7 @@ pub(crate) mod tests {
                 frames.push(frame);
             }
             h.send(Event::Error(GENERATION_FAILED));
-            h.send(Event::Delta("z".repeat(room)));
+            h.send(Event::Delta("z".repeat(room).into()));
             frames.extend(to_the_end(&mut h, t0 + TICK * k as u32));
             let n = frames.len() as u64;
             assert!(
@@ -978,6 +1105,124 @@ pub(crate) mod tests {
                 "{k}: no text after the failure"
             );
         }
+    }
+
+    /// A body begun before the generation starts pads with comments of its
+    /// one size until it does, then streams as one begun at the start. A refusal before the start, the backend's status, a
+    /// failure's 500, or a stall's, is its one event at a size of frames:
+    /// OpenAI's error and `x0ne_status` in [`FINAL_FRAME_BYTES`], the
+    /// message cut to fit. A refusal after the start is an error event.
+    #[test]
+    fn a_body_begun_before_the_start_pads_until_it_and_ends_a_refusal_on_a_size() {
+        let before = |t0: Instant| {
+            let (events, rx) = unbounded_channel();
+            let (ticks, by_hand) = unbounded_channel();
+            Harness {
+                body: SseBody::before_start(rx, shape("m", true), ByHand(by_hand), t0),
+                events: Some(events),
+                ticks,
+            }
+        };
+        // Padding until the start, then the role and the text.
+        let t0 = Instant::now();
+        let mut h = before(t0);
+        let size = h.body.frame_size();
+        for n in 0..3u32 {
+            let Poll::Ready(Some(Ok(frame))) = h.tick(t0 + TICK * n) else {
+                panic!("frame {n}");
+            };
+            assert!(frame.starts_with(b":") && frame.len() == size, "{n}");
+        }
+        h.send(Event::Started);
+        h.send(Event::Delta(crate::wiped::text("hi")));
+        let Poll::Ready(Some(Ok(role))) = h.tick(t0 + TICK * 3) else {
+            panic!("the role");
+        };
+        assert_eq!(
+            data_of(&role)[0]["choices"][0]["delta"]["role"],
+            "assistant"
+        );
+        let Poll::Ready(Some(Ok(text))) = h.tick(t0 + TICK * 4) else {
+            panic!("the text");
+        };
+        assert_eq!(data_of(&text)[0]["choices"][0]["delta"]["content"], "hi");
+
+        let long = "\u{1}\"é".repeat(20_000);
+        let refusals: [(&str, Option<Event>, u16, String); 5] = [
+            (
+                "status",
+                Some(Event::Failed(
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    "too long".into(),
+                )),
+                413,
+                "too long".into(),
+            ),
+            (
+                "long",
+                Some(Event::Failed(StatusCode::BAD_REQUEST, long.clone())),
+                400,
+                long,
+            ),
+            (
+                "failure",
+                Some(Event::Error(GENERATION_FAILED)),
+                500,
+                crate::openai::error::INTERNAL.into(),
+            ),
+            ("gone", None, 500, crate::openai::error::INTERNAL.into()),
+            (
+                "stall",
+                Some(Event::Delta(crate::wiped::Text::default())),
+                500,
+                crate::openai::error::INTERNAL.into(),
+            ),
+        ];
+        for (name, event, status, message) in refusals {
+            let t0 = Instant::now();
+            let mut h = before(t0);
+            let size = h.body.frame_size();
+            let mut from = t0;
+            match event {
+                // Nothing for longer than STALL: the empty delta is never sent.
+                Some(Event::Delta(_)) => from += STALL,
+                Some(event) => h.send(event),
+                None => h.hang_up(),
+            }
+            let frames = to_the_end(&mut h, from);
+            let n = frames.len() as u64;
+            assert!(
+                crate::padding::is_size(n, crate::padding::MIN_TICKS),
+                "{name}: {n}"
+            );
+            let (last, rest) = frames.split_last().unwrap();
+            assert!(
+                rest.iter().all(|f| f.starts_with(b":") && f.len() == size),
+                "{name}"
+            );
+            assert_eq!(last.len(), FINAL_FRAME_BYTES, "{name}");
+            let [event] = data_of(last).try_into().unwrap();
+            assert_eq!(event["x0ne_status"], status, "{name}");
+            let error = event["error"].as_object().unwrap();
+            assert_eq!(error.len(), 4, "{name}: OpenAI's four keys");
+            assert_eq!(error["type"], crate::openai::error::TYPE, "{name}");
+            let said = error["message"].as_str().unwrap();
+            assert!(!said.is_empty() && message.starts_with(said), "{name}");
+            assert_eq!(said == message, name != "long", "{name}");
+        }
+
+        // After the start, a refusal is no longer one: an error event.
+        let t0 = Instant::now();
+        let mut h = before(t0);
+        h.send(Event::Started);
+        h.send(Event::Failed(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "too long".into(),
+        ));
+        let frames = to_the_end(&mut h, t0);
+        let event = &data_of(frames.last().unwrap())[0];
+        assert_eq!(event["error"]["message"], INTERNAL, "{event}");
+        assert!(event.get("x0ne_status").is_none(), "{event}");
     }
 
     /// Length padding: the frames between the last text and the final, at most, stay
@@ -1021,7 +1266,7 @@ pub(crate) mod tests {
             let mut now = t0;
             let ended = |f: &Bytes| f.len() == FINAL_FRAME_BYTES;
             for n in 0..=text_frames {
-                h.send(Event::Delta("x".into()));
+                h.send(Event::Delta(crate::wiped::text("x")));
                 let Poll::Ready(Some(Ok(frame))) = h.tick(now) else {
                     panic!("{text_frames}: frame {n}");
                 };

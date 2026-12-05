@@ -2,8 +2,9 @@
 # The check of make deb (ci/ci.sh deb_verify, in the packaging image, no network): each .deb of
 # <work dir>/debs ships exactly its binaries, by name and sha256: x0ne-engine, those of
 # bin/SHA256SUMS.engine; no other package, no usr/bin/x0ne-infer (the TD's server ships in the
-# CVM image only, 2026-11-04), no binary in a subdirectory of usr/bin, and no
-# ELF, executable or symlink outside usr/bin. Tested by ci/tests/deb-verify.sh.
+# CVM image only, 2026-11-04), no binary in a subdirectory of usr/bin, each one in usr/bin an
+# ELF program (a script there is refused, even listed), and no ELF, executable or symlink
+# outside usr/bin. Tested by ci/tests/deb-verify.sh.
 #
 #   ci/deb-verify.sh <work dir>
 #
@@ -29,6 +30,7 @@ for d in "$w"/debs/*.deb; do
       ./usr/bin/*/*) echo "IN A SUBDIRECTORY OF usr/bin: $p ${f#.}"; exit 1 ;;
       ./usr/bin/x0ne-infer) echo "THE SERVER IN A .deb: $p ships ${f#.}"; exit 1 ;;
       ./usr/bin/*) if [ -L "$f" ] || [ ! -f "$f" ]; then echo "NOT A REGULAR FILE: $p ${f#.}"; exit 1; fi
+                   [ -n "$elf" ] || { echo "NOT AN ELF PROGRAM: $p ${f#.}"; exit 1; }
                    got="$got$(sha256sum < "$f" | cut -c1-64)  ${f##*/}"$'\n' ;;
       *) if [ -L "$f" ] || [ -n "$elf" ] || { [ -f "$f" ] && [ -x "$f" ]; }; then echo "OUTSIDE usr/bin: $p ${f#.}"; exit 1; fi ;;
     esac

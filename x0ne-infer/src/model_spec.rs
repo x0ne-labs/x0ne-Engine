@@ -97,12 +97,24 @@ pub fn parse_qwen3_config(config_json: &[u8]) -> anyhow::Result<Qwen3Config> {
     serde_json::from_value(v).map_err(|e| anyhow::anyhow!("config.json: {e}"))
 }
 
+/// The expert block of a Qwen3-MoE `config.json`, as written. Which variants
+/// are served is x0ne Core's reading of the same config, not a choice made here.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+pub struct MoeSpec {
+    pub num_experts: usize,
+    pub num_experts_per_tok: usize,
+    pub moe_intermediate_size: usize,
+}
+
 /// What a config.json describes, parsed once: the family, the Qwen3 config
-/// when it is one, and the decoder's view of it.
+/// when it is one, the expert block of a Qwen3-MoE, and the decoder's view of
+/// it.
 #[derive(Clone)]
 pub struct ModelSpec {
     pub arch: Architecture,
     qwen3: Option<Qwen3Config>,
+    /// `Some` for Qwen3-MoE only.
+    pub moe: Option<MoeSpec>,
     pub decoder: DecoderConfig,
     /// The release's default system message ([`Self::served_as`]).
     pub default_system: Option<&'static str>,
@@ -115,16 +127,24 @@ impl ModelSpec {
             Architecture::Qwen3 => Some(parse_qwen3_config(config_json)?),
             _ => None,
         };
+        let moe = match arch {
+            Architecture::Qwen3Moe => Some(
+                serde_json::from_slice(config_json)
+                    .map_err(|e| anyhow::anyhow!("config.json: qwen3_moe: {e}"))?,
+            ),
+            _ => None,
+        };
         let decoder = DecoderConfig::parse(config_json)?;
         Ok(Self {
             arch,
             qwen3,
+            moe,
             decoder,
             default_system: None,
         })
     }
 
-    /// The Qwen3 config, for a Qwen3 model.
+    /// The Qwen3 config, for a Qwen3 dense model.
     pub fn qwen3(&self) -> Option<&Qwen3Config> {
         self.qwen3.as_ref()
     }

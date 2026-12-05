@@ -18,10 +18,14 @@ use std::ops::{Deref, Range};
 
 use tokenizers::{Encoding, Token, Tokenizer};
 
+use crate::wiped;
+
 /// A prompt: its text, and which byte ranges of it are control markers.
+/// The text is zeroed when the prompt is dropped and when it grows
+/// ([`crate::wiped`]); `Debug` does not print it.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Prompt {
-    text: String,
+    text: wiped::Text,
     /// In order, disjoint, never empty.
     controls: Vec<Range<usize>>,
     /// The template wrote the tokens the post-processor would add (a BOS).
@@ -45,7 +49,8 @@ impl Prompt {
     /// A prompt of text only: nothing in it becomes a control token.
     pub fn text(s: impl Into<String>) -> Self {
         Self {
-            text: s.into(),
+            // The string's own allocation, kept: no copy is left behind.
+            text: wiped::Text::new(s.into()),
             controls: Vec::new(),
             specials_written: false,
         }
@@ -69,20 +74,20 @@ impl Prompt {
             return;
         }
         let start = self.text.len();
-        self.text.push_str(marker);
+        wiped::push_str(&mut self.text, marker);
         self.controls.push(start..self.text.len());
     }
 
     /// Appends text.
     pub fn push_text(&mut self, s: &str) {
-        self.text.push_str(s);
+        wiped::push_str(&mut self.text, s);
     }
 
     /// Appends another prompt, its markers kept; `self`'s
     /// [`Self::specials_written`] is the whole's.
     pub fn push_prompt(&mut self, other: &Prompt) {
         let shift = self.text.len();
-        self.text.push_str(&other.text);
+        wiped::push_str(&mut self.text, &other.text);
         self.controls.extend(
             other
                 .controls
@@ -151,13 +156,13 @@ impl From<String> for Prompt {
 
 impl PartialEq<str> for Prompt {
     fn eq(&self, other: &str) -> bool {
-        self.text == other
+        self.text.as_str() == other
     }
 }
 
 impl PartialEq<&str> for Prompt {
     fn eq(&self, other: &&str) -> bool {
-        self.text == *other
+        self.text.as_str() == *other
     }
 }
 
@@ -183,7 +188,9 @@ pub fn encode(tokenizer: &Tokenizer, prompt: &Prompt) -> anyhow::Result<Vec<u32>
     );
     let special = special_ids(tokenizer);
     let mut pieces = Vec::new();
-    let mut run = String::new();
+    // The text between two markers, zeroed as it grows and once dropped. The
+    // tokenizer's own copies (its encodings, their tokens) are out of reach.
+    let mut run = wiped::Text::default();
     // Errors name no text: a message may hold anything.
     let text = |run: &str| {
         tokenizer
@@ -201,9 +208,9 @@ pub fn encode(tokenizer: &Tokenizer, prompt: &Prompt) -> anyhow::Result<Vec<u32>
                     let token = Token::new(id, marker.into(), (0, marker.len()));
                     pieces.push(Encoding::from_tokens(vec![token], 0));
                 }
-                None => run.push_str(marker),
+                None => wiped::push_str(&mut run, marker),
             },
-            Part::Text(t) => run.push_str(t),
+            Part::Text(t) => wiped::push_str(&mut run, t),
         }
     }
     if !run.is_empty() {

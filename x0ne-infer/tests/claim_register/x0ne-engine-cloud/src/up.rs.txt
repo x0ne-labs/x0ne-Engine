@@ -29,6 +29,12 @@ relay config refused: {e}; nothing was created
 -- none key key+log: a message x0ne-engine-cloud/src/up.rs prints as written; the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
 the relay refused ({said}): {reason}{tail}
 
+-- none key key+log: the line x0ne-engine-cloud/src/up.rs prints when the relay ends a session after the key release (CHANGELOG 2026-11-26); no pin changes it: the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+This came after the verdict, once the key release had started: it is not a refusal of the proof.
+
+-- none key key+log: a message x0ne-engine-cloud/src/up.rs prints as written; the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+the relay refused: {reason}
+
 -- none key key+log: a message x0ne-engine-cloud/src/up.rs prints as written; the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
 proof refused: {reason}
 
@@ -37,6 +43,9 @@ REFUSED by x0ne-infer in the VM (exit {}, {} restarts): {reason}
 
 -- none key key+log: a message x0ne-engine-cloud/src/up.rs prints as written, about x0ne-infer; the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
 x0ne-infer in the VM refused to serve (exit {}, {} restarts); {where}
+
+-- none key key+log: a message x0ne-engine-cloud/src/up.rs prints as written; the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+REFUSED by the model download in the VM ({ended}): {}
 
 -- key key+log: archive_key::RELEASE; reference::load (99); a revocation needs a new pin
 the image reference: the relay takes one only with a signature by the x0ne archive key pinned in its build, primary <fingerprint>; whoever holds the signing subkey can sign any image, and a revocation reaches you only with a new release;

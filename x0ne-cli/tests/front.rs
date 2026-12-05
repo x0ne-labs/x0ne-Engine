@@ -1,0 +1,1923 @@
+//! The `x0ne` front, run as a user runs it: the built binary copied into an install
+//! directory of its own, next to fake siblings that record how they were started: their
+//! arguments, their PID, their environment and their stdin. The fakes are the ELF program of
+//! tests/fake_sibling.rs, copied under the siblings' names, since x0ne runs nothing else.
+//!
+//! Every x0ne is started by the launcher (`LAUNCH`), with each signal at its default and
+//! none blocked unless the test says otherwise: the tests do not depend on how `cargo test`
+//! was started (nohup, `&`, a CI runner).
+//!
+//! A failure means that `x0ne` ran another program than the one of its own directory, gave
+//! it other arguments, another environment or another signal state, ran one it should have
+//! refused, or left a process of its own between the user and the program, or behind it.
+
+use std::collections::BTreeSet;
+use std::ffi::{OsStr, OsString};
+use std::fmt;
+use std::fs;
+use std::io::{Read, Write};
+use std::os::fd::AsRawFd;
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
+use std::os::unix::fs::{symlink, PermissionsExt};
+use std::os::unix::process::{CommandExt, ExitStatusExt};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Output, Stdio};
+use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
+use std::time::{Duration, Instant, SystemTime};
+
+/// The commands x0ne hands to x0ne-engine with the whole command line (`argv[1..]`).
+const ENGINE_COMMANDS: [&str; 8] = [
+    "pull", "list", "ls", "catalog", "verify", "rm", "path", "cloud",
+];
+/// The siblings, in the order `x0ne --version` lists them.
+const SIBLINGS: [&str; 3] = ["x0ne-engine", "x0ne-run", "x0ne-code"];
+/// One command line per sibling.
+const CASES: [(&str, [&str; 2]); 3] = [
+    ("x0ne-engine", ["pull", "m"]),
+    ("x0ne-run", ["run", "m"]),
+    ("x0ne-code", ["code", "m"]),
+];
+/// What every fake prints after its name, on stdout.
+const FAKE_VERSION: &str = "9.9.9-test";
+/// The PATH every test gives x0ne, unless it says otherwise.
+const PATH: &str = "/usr/bin:/bin";
+/// What x0ne advises for a directory that chmod should not touch.
+const MOVE: &str = "move x0ne and its programs to a directory only you can write";
+/// The signals that end x0ne, which must end the probe of `x0ne --version` too.
+const SIGHUP: i32 = 1;
+const SIGINT: i32 = 2;
+const SIGQUIT: i32 = 3;
+const SIGTERM: i32 = 15;
+const SIGUSR1: i32 = 10;
+const SIGUSR2: i32 = 12;
+const SIGPIPE: i32 = 13;
+const SIGCHLD: i32 = 17;
+/// The signal state of x0ne's caller where a test sets one: SIGHUP, which x0ne catches while
+/// it probes, and SIGUSR1 ignored; SIGINT, which it catches too, and SIGUSR2 blocked.
+const IGNORED: [i32; 2] = [SIGHUP, SIGUSR1];
+const BLOCKED: [i32; 2] = [SIGINT, SIGUSR2];
+/// argv[0] that makes the fake the launcher of every x0ne the tests start (fake_sibling.rs):
+/// each signal at its default and none blocked, then those a test names ignored or blocked.
+const LAUNCH: &str = "x0ne-test-launch";
+/// e_machine of another processor than the tests': aarch64 (183) on x86_64, x86_64 (62) on
+/// aarch64.
+const OTHER_MACHINE: u16 = if cfg!(target_arch = "x86_64") {
+    183
+} else {
+    62
+};
+
+// To signal x0ne as a terminal or a supervisor would, and to know whether the tests run as
+// root. No pointer.
+unsafe extern "C" {
+    safe fn kill(pid: i32, signal: i32) -> i32;
+    safe fn geteuid() -> u32;
+}
+
+/// Held while a test writes a file that a test will run, and while it starts a process. A
+/// process forked by another test holds, until its exec, every descriptor open at that
+/// moment: a file still open for writing in it cannot be run (ETXTBSY, "Text file busy").
+static FILES: Mutex<()> = Mutex::new(());
+
+fn files() -> MutexGuard<'static, ()> {
+    FILES.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// The fake sibling, built by cargo next to this test binary (the test target `fake_sibling`):
+/// the newest `fake_sibling-<hash>` of this profile's `deps`, which must be newer than its
+/// source. `cargo test -p x0ne-cli --test front` alone does not build it.
+fn fake_program() -> &'static Path {
+    static FAKE: OnceLock<PathBuf> = OnceLock::new();
+    FAKE.get_or_init(|| {
+        let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fake_sibling.rs");
+        let written = fs::metadata(&source).and_then(|m| m.modified()).unwrap();
+        let deps = std::env::current_exe()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .to_path_buf();
+        let newest = fs::read_dir(&deps)
+            .unwrap()
+            .filter_map(|e| {
+                let e = e.ok()?;
+                let name = e.file_name().into_string().ok()?;
+                let built = name.starts_with("fake_sibling-") && !name.contains('.');
+                built.then(|| {
+                    let at = e.metadata().and_then(|m| m.modified());
+                    (at.unwrap_or(SystemTime::UNIX_EPOCH), e.path())
+                })
+            })
+            .max();
+        match newest {
+            Some((built, path)) if built >= written => path,
+            _ => panic!(
+                "no fake_sibling-* in {} newer than {}: run `cargo test -p x0ne-cli`, \
+                 which builds every test target",
+                deps.display(),
+                source.display()
+            ),
+        }
+    })
+}
+
+fn chmod(path: &Path, mode: u32) {
+    fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+}
+
+fn mkdir(path: &Path) -> PathBuf {
+    fs::create_dir(path).unwrap();
+    chmod(path, 0o755);
+    path.to_path_buf()
+}
+
+/// `bytes` as the file `path`, mode 0755.
+fn write_exe(path: &Path, bytes: &[u8]) -> PathBuf {
+    {
+        let _g = files();
+        fs::write(path, bytes).unwrap();
+    }
+    chmod(path, 0o755);
+    path.to_path_buf()
+}
+
+/// `from` copied to `to`, mode 0755.
+fn copy_exe(from: &Path, to: &Path) -> PathBuf {
+    {
+        let _g = files();
+        fs::copy(from, to).unwrap();
+    }
+    chmod(to, 0o755);
+    to.to_path_buf()
+}
+
+/// `path` as x0ne names it in a message: Rust's Debug quoting, which is what the test checks.
+#[allow(clippy::unnecessary_debug_formatting)]
+fn q(path: &Path) -> String {
+    format!("{path:?}")
+}
+
+/// The first 20 bytes of the fake: the ELF header of a program for this processor
+/// (identification, type, machine).
+fn native_header() -> Vec<u8> {
+    let mut head = vec![0; 20];
+    fs::File::open(fake_program())
+        .unwrap()
+        .read_exact(&mut head)
+        .unwrap();
+    head
+}
+
+/// The fake as `to`, mode 0755, its bytes at `at` replaced by `bytes`: an ELF header changed.
+fn patched_fake(to: &Path, at: usize, bytes: &[u8]) -> PathBuf {
+    let mut elf = fs::read(fake_program()).unwrap();
+    elf[at..at + bytes.len()].copy_from_slice(bytes);
+    let _ = fs::remove_file(to);
+    write_exe(to, &elf)
+}
+
+/// A signal state, as /proc/<pid>/status shows it (bit n-1 for signal n), but signals 32
+/// and 33 (`GLIBC_OWN`).
+#[derive(PartialEq, Eq)]
+struct Signals {
+    blocked: u64,
+    ignored: u64,
+    caught: u64,
+}
+
+impl fmt::Debug for Signals {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "blocked {:#x}, ignored {:#x}, caught {:#x}",
+            self.blocked, self.ignored, self.caught
+        )
+    }
+}
+
+impl Signals {
+    /// From the SigBlk, SigIgn and SigCgt lines of `status`, signals 32 and 33 left out.
+    fn parse(status: &str) -> Signals {
+        let field = |key: &str| {
+            status
+                .lines()
+                .find_map(|l| l.strip_prefix(key))
+                .and_then(|v| u64::from_str_radix(v.trim(), 16).ok())
+                .map(|mask| mask & !GLIBC_OWN)
+                .unwrap_or_else(|| panic!("no {key} in {status:?}"))
+        };
+        Signals {
+            blocked: field("SigBlk:"),
+            ignored: field("SigIgn:"),
+            caught: field("SigCgt:"),
+        }
+    }
+
+    /// The state of the process `pid` now.
+    fn of(pid: u32) -> Signals {
+        Signals::parse(&fs::read_to_string(format!("/proc/{pid}/status")).unwrap())
+    }
+}
+
+/// The bits of `signals` in a mask.
+fn bits(signals: &[i32]) -> u64 {
+    signals.iter().fold(0, |mask, &s| mask | 1 << (s - 1))
+}
+
+/// Signals 32 and 33, glibc's own, which the tests leave out: neither the launcher nor x0ne can
+/// set them through glibc (its signal() refuses them, its pthread_sigmask() never blocks them),
+/// and its posix_spawn gives a child SIG_IGN for each one its parent handles. Measured in the
+/// CI container: the test thread has 32 ignored and 33 caught; the fakes start with both
+/// ignored.
+const GLIBC_OWN: u64 = 0b11 << 31;
+
+/// The signal state the launcher gives x0ne with `ignore` ignored and `block` blocked, which a
+/// sibling or a probe must start with too: nothing caught, as no handler survives execve.
+fn launched(ignore: &[i32], block: &[i32]) -> Signals {
+    Signals {
+        blocked: bits(block),
+        ignored: bits(ignore),
+        caught: 0,
+    }
+}
+
+/// Whether the tests run as root, which can read any file: a test of a permission x0ne lacks
+/// then proves nothing, and says so on stderr, past the test harness's capture.
+fn skipped_as_root(test: &str) -> bool {
+    let root = geteuid() == 0;
+    if root {
+        let _ = writeln!(
+            std::io::stderr(),
+            "{test}: skipped: the tests run as root (effective UID 0), \
+             which reads a file of mode 0111"
+        );
+    }
+    root
+}
+
+/// A program of the system, root's on this machine: the first of /usr/bin/true and /bin/true.
+fn system_program() -> &'static Path {
+    ["/usr/bin/true", "/bin/true"]
+        .into_iter()
+        .map(Path::new)
+        .find(|p| p.is_file())
+        .expect("no /usr/bin/true nor /bin/true")
+}
+
+/// The UID a user namespace shows for an account it does not map.
+fn overflow_uid() -> String {
+    fs::read_to_string("/proc/sys/kernel/overflowuid")
+        .expect("/proc/sys/kernel/overflowuid")
+        .trim()
+        .to_string()
+}
+
+/// Whether the tests can stage a file of another account: in a user and mount namespace of
+/// their own (`unshare -rm`), which maps their account alone, to root, every other account,
+/// root's included, shows as the overflow UID, and a bind mount puts such a file in place.
+/// Not as root (root's files would show as its own), nor where the namespace or the mount
+/// is refused (a CI runner's AppArmor): the test is then skipped, said on stderr.
+fn namespaced(test: &str) -> bool {
+    static CAN: OnceLock<bool> = OnceLock::new();
+    let can = *CAN.get_or_init(|| {
+        let program = system_program();
+        let mut c = Command::new("unshare");
+        c.args(["-rm", "--", "mount", "--bind"])
+            .arg(program)
+            .arg(program)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        geteuid() != 0 && run(c).status.success()
+    });
+    if !can {
+        let _ = writeln!(
+            std::io::stderr(),
+            "{test}: skipped: no user and mount namespace here (unshare -rm), or run as root"
+        );
+    }
+    can
+}
+
+/// How a fake was started.
+struct Record {
+    args: Vec<OsString>,
+    pid: u32,
+    environ: BTreeSet<Vec<u8>>,
+    stdin: String,
+}
+
+/// An install directory with x0ne in it, in a temporary directory of its own.
+struct Install {
+    _tmp: tempfile::TempDir,
+    /// The temporary directory, for other directories a test needs.
+    root: PathBuf,
+    /// The install directory: x0ne and its siblings.
+    dir: PathBuf,
+    /// Where the fakes write.
+    records: PathBuf,
+}
+
+impl Install {
+    /// x0ne and the three fake siblings, labelled "real".
+    fn new() -> Install {
+        let i = Install::bare();
+        i.fakes();
+        i
+    }
+
+    /// x0ne alone, in a directory `bin` of mode 0755.
+    fn bare() -> Install {
+        Install::bare_in(OsStr::new("bin"))
+    }
+
+    /// x0ne alone, in a directory of mode 0755 named `name`.
+    fn bare_in(name: &OsStr) -> Install {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().to_path_buf();
+        let dir = mkdir(&root.join(name));
+        let records = mkdir(&root.join("records"));
+        copy_exe(Path::new(env!("CARGO_BIN_EXE_x0ne")), &dir.join("x0ne"));
+        Install {
+            _tmp: tmp,
+            root,
+            dir,
+            records,
+        }
+    }
+
+    /// The three fake siblings in the install directory, labelled "real", answering.
+    fn fakes(&self) {
+        for name in SIBLINGS {
+            self.fake(&self.dir, name, "real");
+        }
+    }
+
+    /// A fake `name` in `dir`, which records under `label` and answers.
+    fn fake(&self, dir: &Path, name: &str, label: &str) -> PathBuf {
+        self.fake_acting(dir, name, label, "answer")
+    }
+
+    /// A fake `name` in `dir`, which records under `label` and does `act` (fake_sibling.rs).
+    fn fake_acting(&self, dir: &Path, name: &str, label: &str, act: &str) -> PathBuf {
+        let path = dir.join(name);
+        let _ = fs::remove_file(&path);
+        copy_exe(fake_program(), &path);
+        let prefix = self.records.join(format!("{label}.{name}"));
+        let mut conf = path.clone().into_os_string();
+        conf.push(".fake");
+        fs::write(conf, format!("record={}\nact={act}\n", prefix.display())).unwrap();
+        path
+    }
+
+    fn x0ne(&self) -> PathBuf {
+        self.dir.join("x0ne")
+    }
+
+    /// `program args`, started by the launcher with each signal at its default and none
+    /// blocked, a known environment, stdin on /dev/null, in the temporary directory: a file
+    /// handed to /bin/sh by mistake writes nothing in the source tree.
+    fn command<S: AsRef<OsStr>>(&self, program: &Path, args: &[S]) -> Command {
+        self.command_with(&[], &[], program, args)
+    }
+
+    /// `command`, the signals `ignore` ignored and `block` blocked.
+    fn command_with<S: AsRef<OsStr>>(
+        &self,
+        ignore: &[i32],
+        block: &[i32],
+        program: &Path,
+        args: &[S],
+    ) -> Command {
+        let mut c = Command::new(fake_program());
+        c.arg0(LAUNCH)
+            .args(ignore.iter().map(|s| format!("ignore={s}")))
+            .args(block.iter().map(|s| format!("block={s}")))
+            .arg("--")
+            .arg(program)
+            .args(args)
+            .current_dir(&self.root)
+            .env_clear()
+            .env("PATH", PATH)
+            .env("X0NE_FRONT_TEST", "from-the-test")
+            .stdin(Stdio::null());
+        if let Some(profile) = profile_file() {
+            c.env("LLVM_PROFILE_FILE", profile);
+        }
+        c
+    }
+
+    fn run<S: AsRef<OsStr>>(&self, args: &[S]) -> Output {
+        run(self.command(&self.x0ne(), args))
+    }
+
+    /// `program args` in a user and mount namespace of its own (`namespaced`), after each
+    /// `(from, over)` is bind-mounted: `from` shows at `over`, owner included. The environment
+    /// and directory of `command`; no launcher, the signal state does not matter here.
+    fn in_namespace(&self, mounts: &[(&Path, &Path)], program: &Path, args: &[&str]) -> Command {
+        let mut script = String::from("set -e");
+        for k in 0..mounts.len() {
+            script.push_str(&format!(
+                "; mount --bind \"${}\" \"${}\"",
+                2 * k + 1,
+                2 * k + 2
+            ));
+        }
+        script.push_str(&format!("; shift {}; exec \"$@\"", 2 * mounts.len()));
+        let mut c = Command::new("unshare");
+        c.args(["-rm", "--", "sh", "-c", &script, "sh"]);
+        for (from, over) in mounts {
+            c.arg(from).arg(over);
+        }
+        c.arg(program)
+            .args(args)
+            .current_dir(&self.root)
+            .env_clear()
+            .env("PATH", PATH)
+            .env("X0NE_FRONT_TEST", "from-the-test")
+            .stdin(Stdio::null());
+        if let Some(profile) = profile_file() {
+            c.env("LLVM_PROFILE_FILE", profile);
+        }
+        c
+    }
+
+    /// The fakes that ran, as "<label>.<name>".
+    fn ran(&self) -> BTreeSet<String> {
+        fs::read_dir(&self.records)
+            .unwrap()
+            .filter_map(|e| {
+                let name = e.unwrap().file_name().to_string_lossy().into_owned();
+                name.strip_suffix(".pid").map(str::to_string)
+            })
+            .collect()
+    }
+
+    /// Forgets what the fakes recorded.
+    fn clear(&self) {
+        for e in fs::read_dir(&self.records).unwrap() {
+            fs::remove_file(e.unwrap().path()).unwrap();
+        }
+    }
+
+    /// The signal state the fake `name` labelled `label` started with; it must have run.
+    fn signals(&self, label: &str, name: &str) -> Signals {
+        let p = self.records.join(format!("{label}.{name}.signals"));
+        Signals::parse(&fs::read_to_string(&p).unwrap_or_else(|e| panic!("{}: {e}", p.display())))
+    }
+
+    /// What the fake `name` labelled `label` recorded; it must have run.
+    fn record(&self, label: &str, name: &str) -> Record {
+        let read = |ext: &str| {
+            let p = self.records.join(format!("{label}.{name}.{ext}"));
+            fs::read(&p).unwrap_or_else(|e| panic!("{}: {e}", p.display()))
+        };
+        let mut args: Vec<OsString> = read("args")
+            .split(|&b| b == b'\n')
+            .map(|a| OsString::from_vec(a.to_vec()))
+            .collect();
+        args.pop(); // after the last newline
+        let environ = read("environ")
+            .split(|&b| b == 0)
+            .filter(|e| !e.is_empty())
+            .map(<[u8]>::to_vec)
+            .collect();
+        Record {
+            args,
+            pid: String::from_utf8(read("pid"))
+                .unwrap()
+                .trim()
+                .parse()
+                .unwrap(),
+            environ,
+            stdin: String::from_utf8(read("stdin")).unwrap().trim().to_string(),
+        }
+    }
+}
+
+/// Starts `c` under the lock (see FILES).
+fn spawn(c: &mut Command) -> Child {
+    let _g = files();
+    c.spawn().unwrap()
+}
+
+/// The PID the fake `name` labelled `label` records when it starts, waited for up to 4 s.
+fn started(i: &Install, label: &str, name: &str) -> String {
+    let at = i.records.join(format!("{label}.{name}.pid"));
+    let t0 = Instant::now();
+    loop {
+        if let Some(pid) = fs::read_to_string(&at).ok().filter(|s| s.ends_with('\n')) {
+            return pid.trim().to_string();
+        }
+        assert!(
+            t0.elapsed() < Duration::from_secs(4),
+            "{name} did not start"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// Starts `c` (under the lock: see FILES) and waits for it, stdout and stderr captured.
+fn run(mut c: Command) -> Output {
+    c.stdout(Stdio::piped()).stderr(Stdio::piped());
+    let child = {
+        let _g = files();
+        c.spawn().unwrap()
+    };
+    child.wait_with_output().unwrap()
+}
+
+/// `run`, but `c` is killed if it has not exited within `limit`: then Err, what it printed.
+fn run_within(mut c: Command, limit: Duration) -> Result<Output, Output> {
+    c.stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut child = {
+        let _g = files();
+        c.spawn().unwrap()
+    };
+    let t0 = Instant::now();
+    while child.try_wait().unwrap().is_none() {
+        if t0.elapsed() > limit {
+            let _ = child.kill();
+            return Err(child.wait_with_output().unwrap());
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    Ok(child.wait_with_output().unwrap())
+}
+
+fn os(args: &[&str]) -> Vec<OsString> {
+    args.iter().map(OsString::from).collect()
+}
+
+fn set<const N: usize>(items: [&str; N]) -> BTreeSet<String> {
+    items.iter().map(|s| (*s).to_string()).collect()
+}
+
+fn stdout(out: &Output) -> String {
+    String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+fn stderr(out: &Output) -> String {
+    String::from_utf8_lossy(&out.stderr).into_owned()
+}
+
+fn code(out: &Output) -> i32 {
+    out.status
+        .code()
+        .unwrap_or_else(|| panic!("killed: {:?}, stderr {}", out.status, stderr(out)))
+}
+
+/// Exit 0, nothing on stderr.
+fn assert_ok(out: &Output, what: &str) {
+    assert_eq!(code(out), 0, "{what}: stderr {}", stderr(out));
+    assert_eq!(stderr(out), "", "{what}");
+}
+
+/// A refusal: exit `want`, nothing on stdout, one line on stderr that holds each of `holds`.
+fn assert_refused(out: &Output, want: i32, holds: &[&str], what: &str) {
+    let err = stderr(out);
+    assert_eq!(code(out), want, "{what}: stderr {err}");
+    assert_eq!(stdout(out), "", "{what}");
+    assert_eq!(err.lines().count(), 1, "{what}: not one line: {err}");
+    assert!(err.starts_with("x0ne: "), "{what}: {err}");
+    for h in holds {
+        assert!(err.contains(h), "{what}: {err:?} does not hold {h:?}");
+    }
+}
+
+/// Whether the process `pid` still runs a program whose command line holds `what`: not
+/// gone, not a zombie.
+fn runs(pid: &str, what: &str) -> bool {
+    let Ok(stat) = fs::read_to_string(format!("/proc/{pid}/stat")) else {
+        return false;
+    };
+    let zombie = stat
+        .rsplit_once(") ")
+        .is_some_and(|(_, rest)| rest.starts_with('Z'));
+    let cmdline = fs::read(format!("/proc/{pid}/cmdline")).unwrap_or_default();
+    !zombie && String::from_utf8_lossy(&cmdline).contains(what)
+}
+
+/// Whether `pid` still runs `what` after up to 2 s: a SIGKILL takes effect when the process
+/// is next scheduled.
+fn still_runs(pid: &str, what: &str) -> bool {
+    let t0 = Instant::now();
+    while runs(pid, what) {
+        if t0.elapsed() > Duration::from_secs(2) {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    false
+}
+
+/// The PIDs of the processes whose program is a file of `dir`.
+fn running_from(dir: &Path) -> Vec<String> {
+    fs::read_dir("/proc")
+        .unwrap()
+        .filter_map(|e| {
+            let e = e.ok()?;
+            let pid = e.file_name().into_string().ok()?;
+            pid.parse::<u32>().ok()?;
+            let exe = fs::read_link(e.path().join("exe")).ok()?;
+            exe.starts_with(dir).then_some(pid)
+        })
+        .collect()
+}
+
+// 1. Each of the 8 commands of the engine runs x0ne-engine with argv[1..], exactly.
+#[test]
+fn each_engine_command_runs_x0ne_engine_with_the_whole_command_line() {
+    let i = Install::new();
+    for cmd in ENGINE_COMMANDS {
+        i.clear();
+        let args = [cmd, "a", "--b", "c d", ""];
+        let out = i.run(&args);
+        assert_ok(&out, cmd);
+        assert_eq!(i.ran(), set(["real.x0ne-engine"]), "{cmd}");
+        assert_eq!(i.record("real", "x0ne-engine").args, os(&args), "{cmd}");
+        // The sibling's stdout is x0ne's.
+        assert_eq!(
+            stdout(&out),
+            format!("x0ne-engine {FAKE_VERSION}\n"),
+            "{cmd}"
+        );
+    }
+}
+
+// 2. `run` and `code` run their sibling with argv[2..].
+#[test]
+fn run_and_code_run_their_sibling_with_what_follows_them() {
+    let cases: [(&[&str], &str, &[&str]); 6] = [
+        (&["run", "a", "b"], "x0ne-run", &["a", "b"]),
+        (&["code", "a"], "x0ne-code", &["a"]),
+        (&["run"], "x0ne-run", &[]),
+        (&["code"], "x0ne-code", &[]),
+        // A command name after `run` is an argument of x0ne-run.
+        (&["run", "pull", "--help"], "x0ne-run", &["pull", "--help"]),
+        (&["code", "--version"], "x0ne-code", &["--version"]),
+    ];
+    let i = Install::new();
+    for (args, name, want) in cases {
+        i.clear();
+        let out = i.run(args);
+        assert_ok(&out, &format!("{args:?}"));
+        assert_eq!(i.ran(), set([&*format!("real.{name}")]), "{args:?}");
+        assert_eq!(i.record("real", name).args, os(want), "{args:?}");
+    }
+}
+
+// 3. The sibling has the PID of the process the test started: an exec, not a fork.
+#[test]
+fn the_sibling_takes_over_the_process_of_x0ne() {
+    let i = Install::new();
+    for (name, args) in CASES {
+        let mut c = i.command(&i.x0ne(), &args);
+        c.stdout(Stdio::piped()).stderr(Stdio::piped());
+        let child = {
+            let _g = files();
+            c.spawn().unwrap()
+        };
+        let pid = child.id();
+        let out = child.wait_with_output().unwrap();
+        assert_ok(&out, name);
+        assert_eq!(i.record("real", name).pid, pid, "{name}");
+    }
+}
+
+// 3 bis. With an exec, the sibling's exit code is x0ne's, whatever it is.
+#[test]
+fn the_exit_code_of_the_sibling_is_the_exit_code_of_x0ne() {
+    let i = Install::bare();
+    for name in SIBLINGS {
+        i.fake_acting(&i.dir, name, "real", "exit:42");
+    }
+    for (name, args) in CASES {
+        let out = i.run(&args);
+        assert_eq!(code(&out), 42, "{name}");
+        assert_eq!(stderr(&out), "its own words\n", "{name}");
+    }
+}
+
+// 4. The environment reaches the sibling unchanged: the same entries, a value that is not
+// UTF-8 and an empty one included, and none added.
+#[test]
+fn the_environment_reaches_the_sibling_unchanged() {
+    let i = Install::new();
+    for (name, args) in CASES {
+        let mut c = i.command(&i.x0ne(), &args);
+        c.env("X0NE_ODD", OsStr::from_bytes(b"caf\xe9 \x01"))
+            .env("X0NE_EMPTY", "");
+        let out = run(c);
+        assert_ok(&out, name);
+        let mut want: BTreeSet<Vec<u8>> = [
+            &b"PATH=/usr/bin:/bin"[..],
+            b"X0NE_FRONT_TEST=from-the-test",
+            b"X0NE_ODD=caf\xe9 \x01",
+            b"X0NE_EMPTY=",
+        ]
+        .iter()
+        .map(|e| e.to_vec())
+        .collect();
+        if let Some(profile) = profile_file() {
+            want.insert([&b"LLVM_PROFILE_FILE="[..], profile.as_bytes()].concat());
+        }
+        let mut environ = i.record("real", name).environ;
+        if instrumented(&i.x0ne()) {
+            environ.remove(PROFILE_RT_ENTRY);
+        }
+        assert_eq!(environ, want, "{name}");
+    }
+}
+
+/// Where a coverage build writes its profiles, when the tests run under one: the one variable
+/// of the test's own environment that every x0ne they start gets too. Without it, x0ne's
+/// profiles land in the temporary directory of the test, removed after it, and the coverage of
+/// the crate counts its unit tests alone.
+fn profile_file() -> Option<OsString> {
+    std::env::var_os("LLVM_PROFILE_FILE")
+}
+
+/// The entry LLVM's profile runtime adds to the environment of a program built with
+/// `-C instrument-coverage` when it starts (compiler-rt, lib/profile/InstrProfilingFile.c,
+/// truncateCurrentFile): the runtime's, not x0ne's, so test 4 leaves it out of a measured
+/// build, and of that build only.
+const PROFILE_RT_ENTRY: &[u8] = b"__LLVM_PROFILE_RT_INIT_ONCE=__LLVM_PROFILE_RT_INIT_ONCE";
+
+/// Whether `program` carries LLVM's profile runtime: the name of that entry is in its file.
+fn instrumented(program: &Path) -> bool {
+    let name = &PROFILE_RT_ENTRY[..PROFILE_RT_ENTRY.iter().position(|&b| b == b'=').unwrap()];
+    fs::read(program)
+        .unwrap()
+        .windows(name.len())
+        .any(|w| w == name)
+}
+
+// 5. A fake x0ne-engine, x0ne-run or x0ne-code earlier in PATH is never run.
+#[test]
+fn a_sibling_earlier_in_path_is_never_run() {
+    let i = Install::new();
+    let path_dir = mkdir(&i.root.join("path"));
+    for name in SIBLINGS {
+        i.fake(&path_dir, name, "path");
+    }
+    for (name, args) in CASES {
+        let mut c = i.command(&i.x0ne(), &args);
+        c.env("PATH", format!("{}:{PATH}", path_dir.display()));
+        assert_ok(&run(c), name);
+    }
+    assert_eq!(
+        i.ran(),
+        set(["real.x0ne-engine", "real.x0ne-run", "real.x0ne-code"])
+    );
+}
+
+// 6. A symbolic link to x0ne, in a directory with fakes of its own: only the siblings of
+// x0ne's real directory run, whether the link is run by its path or by its name through PATH.
+#[test]
+fn a_symbolic_link_to_x0ne_runs_the_siblings_of_its_real_directory() {
+    let i = Install::new();
+    let other = mkdir(&i.root.join("other"));
+    symlink(i.x0ne(), other.join("x0ne")).unwrap();
+    for name in SIBLINGS {
+        i.fake(&other, name, "link");
+    }
+    for (name, args) in CASES {
+        assert_ok(&run(i.command(&other.join("x0ne"), &args)), name);
+        // By name, as a shell finds it: argv[0] is then "x0ne" alone.
+        let mut c = i.command(Path::new("x0ne"), &args);
+        c.env("PATH", format!("{}:{PATH}", other.display()));
+        assert_ok(&run(c), name);
+    }
+    assert_eq!(
+        i.ran(),
+        set(["real.x0ne-engine", "real.x0ne-run", "real.x0ne-code"])
+    );
+}
+
+// 7. A sibling that group or others can write is refused, and nothing runs.
+#[test]
+fn a_sibling_writable_by_group_or_others_is_refused() {
+    let i = Install::new();
+    for mode in [0o775, 0o757, 0o777, 0o4757] {
+        for (name, args) in CASES {
+            let path = i.dir.join(name);
+            chmod(&path, mode);
+            let what = format!("{name} {mode:o}");
+            let advice = format!("run chmod go-w '{}'", path.display());
+            assert_refused(&i.run(&args), 126, &[&q(&path), &advice], &what);
+            assert!(i.ran().is_empty(), "{what}: {:?}", i.ran());
+            chmod(&path, 0o755);
+        }
+    }
+}
+
+// 7. The directory of x0ne and its siblings, writable by group or others: refused, nothing
+// runs. chmod is the advice for the user's own directory; for a sticky one, as /tmp is, it
+// is to move.
+#[test]
+fn a_directory_writable_by_group_or_others_is_refused() {
+    let i = Install::new();
+    let advice = format!("run chmod go-w '{}'", i.dir.display());
+    for (mode, advice) in [
+        (0o775, &*advice),
+        (0o757, &*advice),
+        (0o777, &*advice),
+        (0o1777, MOVE),
+    ] {
+        for (name, args) in CASES {
+            chmod(&i.dir, mode);
+            let what = format!("{name} {mode:o}");
+            let out = i.run(&args);
+            chmod(&i.dir, 0o755);
+            assert_refused(&out, 126, &[&q(&i.dir), advice], &what);
+            if advice == MOVE {
+                assert!(!stderr(&out).contains("chmod"), "{what}: {}", stderr(&out));
+            }
+            assert!(i.ran().is_empty(), "{what}: {:?}", i.ran());
+        }
+    }
+}
+
+// 7. A sibling, or its directory, that belongs to an account other than the user's and
+// root's: refused, by a command and by --version, nothing run. A group member who planted a
+// program in a directory group could write, before its owner took that right back, owns it.
+// Staged in a namespace (`namespaced`): a program of the system bind-mounted over a sibling;
+// x0ne bind-mounted over a program of the system, whose directory holds its siblings.
+#[test]
+fn a_sibling_or_a_directory_of_another_account_is_refused() {
+    if !namespaced("a_sibling_or_a_directory_of_another_account_is_refused") {
+        return;
+    }
+    let i = Install::new();
+    let other = format!("belongs to UID {}, neither you nor root", overflow_uid());
+    for (name, args) in CASES {
+        let path = i.dir.join(name);
+        let out = run(i.in_namespace(&[(system_program(), &path)], &i.x0ne(), &args));
+        let advice = "remove it and install the program yourself";
+        assert_refused(
+            &out,
+            126,
+            &[&q(&path), &format!("it {other}"), advice],
+            name,
+        );
+        assert!(i.ran().is_empty(), "{name}: {:?}", i.ran());
+    }
+    let run_path = i.dir.join("x0ne-run");
+    let out = run(i.in_namespace(&[(system_program(), &run_path)], &i.x0ne(), &["--version"]));
+    assert_ok(&out, "--version");
+    let text = stdout(&out);
+    let lines: Vec<&str> = text.lines().collect();
+    assert_eq!(lines.len(), 4, "{lines:?}");
+    assert_eq!(lines[1], format!("x0ne-engine {FAKE_VERSION}"));
+    assert!(
+        lines[2].starts_with(&format!("x0ne-run: refused (it {other};")),
+        "{lines:?}"
+    );
+    assert_eq!(lines[3], format!("x0ne-code {FAKE_VERSION}"));
+    assert_eq!(i.ran(), set(["real.x0ne-engine", "real.x0ne-code"]));
+
+    // x0ne in a directory of the system: the directory of its siblings is another account's.
+    let program = system_program();
+    let sys_dir = program.parent().unwrap();
+    let what = format!("x0ne as {}", program.display());
+    let out = run(i.in_namespace(&[(&i.x0ne(), program)], program, &["list"]));
+    let engine = q(&sys_dir.join("x0ne-engine"));
+    let owner = format!("{} {other}", q(sys_dir));
+    assert_refused(&out, 126, &[&engine, &owner, MOVE], &what);
+    let out = run(i.in_namespace(&[(&i.x0ne(), program)], program, &["--version"]));
+    assert_ok(&out, &what);
+    let text = stdout(&out);
+    let lines: Vec<&str> = text.lines().collect();
+    assert_eq!(lines.len(), 4, "{what}: {lines:?}");
+    for (n, line) in SIBLINGS.iter().zip(&lines[1..]) {
+        assert!(
+            line.starts_with(&format!("{n}: refused ({owner};")),
+            "{what}: {lines:?}"
+        );
+    }
+}
+
+// 7. A sibling that is a symbolic link (even to a file that would pass), or a directory:
+// refused, nothing runs.
+#[test]
+fn a_sibling_that_is_a_symbolic_link_or_a_directory_is_refused() {
+    let i = Install::new();
+    let elsewhere = mkdir(&i.root.join("elsewhere"));
+    for (name, args) in CASES {
+        let target = i.fake(&elsewhere, name, "target");
+        let path = i.dir.join(name);
+        fs::remove_file(&path).unwrap();
+        symlink(&target, &path).unwrap();
+        assert_refused(&i.run(&args), 126, &[&q(&path), "symbolic link"], name);
+        assert!(i.ran().is_empty(), "{name}: {:?}", i.ran());
+
+        fs::remove_file(&path).unwrap();
+        mkdir(&path);
+        assert_refused(&i.run(&args), 126, &[&q(&path), "directory"], name);
+        assert!(i.ran().is_empty(), "{name}: {:?}", i.ran());
+        fs::remove_dir(&path).unwrap();
+        i.fake(&i.dir, name, "real");
+    }
+}
+
+// A sibling that is not an ELF program is refused and never run: a script, whose
+// interpreter (`#!/usr/bin/env X`) would be found where x0ne does not look, a file with no
+// `#!`, which glibc's execvp would hand to /bin/sh, and the ELF magic with no ELF header after
+// it. The same before a --version probe.
+#[test]
+fn a_sibling_that_is_not_an_elf_program_is_refused_and_never_run() {
+    let i = Install::new();
+    let ran = i.records.join("not-elf.ran");
+    let touch = format!("touch '{}'\n", ran.display());
+    for (text, kind) in [
+        (format!("#!/bin/sh\n{touch}"), "a script"),
+        (touch.clone(), "no #!"),
+        (format!("\x7fELF\n{touch}"), "the ELF magic alone"),
+    ] {
+        for (name, args) in CASES {
+            let path = write_exe(&i.dir.join(name), text.as_bytes());
+            let what = format!("{name}, {kind}");
+            assert_refused(
+                &i.run(&args),
+                126,
+                &[&q(&path), "not an ELF program"],
+                &what,
+            );
+            assert!(!ran.exists(), "{what}: it ran");
+        }
+        let lines = version_lines(&i);
+        assert_eq!(lines.len(), 4, "{kind}: {lines:?}");
+        for (n, line) in SIBLINGS.iter().zip(&lines[1..]) {
+            assert!(
+                line.starts_with(&format!("{n}: refused (")) && line.contains("not an ELF program"),
+                "{kind}: {lines:?}"
+            );
+        }
+        assert!(!ran.exists(), "{kind}: it ran under --version");
+    }
+    assert!(i.ran().is_empty(), "{:?}", i.ran());
+}
+
+// A sibling the system cannot execute (no x bit): 126, the path named.
+#[test]
+fn a_sibling_that_cannot_be_executed_exits_126() {
+    let i = Install::new();
+    for (name, args) in CASES {
+        let path = i.dir.join(name);
+        chmod(&path, 0o644);
+        assert_refused(&i.run(&args), 126, &[&q(&path)], name);
+        assert!(i.ran().is_empty(), "{name}: {:?}", i.ran());
+        chmod(&path, 0o755);
+    }
+}
+
+// 8. A missing sibling: 127, one sentence that names it and its path; a fake of the same
+// name in PATH is not run instead.
+#[test]
+fn a_missing_sibling_exits_127_with_one_sentence_that_names_it() {
+    let i = Install::new();
+    let path_dir = mkdir(&i.root.join("path"));
+    for name in SIBLINGS {
+        i.fake(&path_dir, name, "path");
+    }
+    for (name, args) in CASES {
+        let path = i.dir.join(name);
+        fs::remove_file(&path).unwrap();
+        let mut c = i.command(&i.x0ne(), &args);
+        c.env("PATH", format!("{}:{PATH}", path_dir.display()));
+        assert_refused(&run(c), 127, &[name, &q(&path)], name);
+        assert!(i.ran().is_empty(), "{name}: {:?}", i.ran());
+        i.fake(&i.dir, name, "real");
+    }
+}
+
+// 9. An unknown command: 2, nothing runs, the command not printed (9b). No command: 2, the
+// list on stderr.
+#[test]
+fn an_unknown_command_or_none_exits_2_and_runs_nothing() {
+    let i = Install::new();
+    for cmd in [
+        "foo",
+        "--foo",
+        "serve",
+        "version",
+        "-V",
+        "help",
+        "",
+        "RUN",
+        "pull2",
+        " pull",
+        "-",
+        // The siblings' own names, and paths: no command names a program.
+        "x0ne-engine",
+        "x0ne-run",
+        "x0ne-code",
+        "../x0ne-run",
+        "/bin/sh",
+    ] {
+        let out = i.run(&[cmd, "x"]);
+        if cmd == "--foo" {
+            assert_refused(&out, 2, &["\"--foo\"", "x0ne --help"], cmd);
+        } else {
+            let not_printed = "(not printed: not a --flag, it may be a secret)";
+            assert_refused(&out, 2, &[not_printed, "x0ne --help"], cmd);
+            assert!(!stderr(&out).contains(&format!("{cmd:?}")), "{cmd}");
+        }
+    }
+    let out = i.run(&[OsStr::from_bytes(b"pu\xffll")]);
+    assert_refused(&out, 2, &["(not printed: not a --flag"], "not UTF-8");
+
+    let none = i.run::<&str>(&[]);
+    assert_eq!(code(&none), 2);
+    assert_eq!(stdout(&none), "");
+    let help = i.run(&["--help"]);
+    assert_eq!(
+        stderr(&none),
+        stdout(&help),
+        "no command: the list of --help, on stderr"
+    );
+    assert!(i.ran().is_empty(), "{:?}", i.ran());
+}
+
+// 9b. An unknown command is not printed, as every program of the Engine treats an unknown
+// argument: it may be a secret typed in the wrong place. A --flag is named, a --flag=value by
+// its name only; anything else, a flag name longer than 32 characters or one that is not
+// UTF-8 too, is not printed at all.
+#[test]
+fn an_unknown_command_is_named_only_if_it_is_a_flag() {
+    let i = Install::new();
+    // A stand-in for a key typed in the wrong place, built here: no key-shaped text in the source.
+    let secret = format!("sk-{}", "0123456789abcdef".repeat(2));
+    let not_printed = "(not printed: not a --flag, it may be a secret)";
+    let cases: [(Vec<u8>, &str); 7] = [
+        (secret.clone().into_bytes(), not_printed),
+        (
+            format!("--token={secret}").into(),
+            "\"--token=\" (value not printed)",
+        ),
+        (format!("--{secret}").into(), not_printed),
+        (format!("-{secret}").into(), not_printed),
+        (format!("--Token={secret}").into(), not_printed),
+        (format!("--to\u{202e}ken={secret}").into(), not_printed),
+        ("--foo-2".into(), "\"--foo-2\""),
+    ];
+    for (arg, shown) in cases {
+        let what = String::from_utf8_lossy(&arg).into_owned();
+        let out = i.run(&[OsStr::from_bytes(&arg)]);
+        assert_refused(&out, 2, &[shown, "x0ne --help"], &what);
+        assert!(
+            !stderr(&out).contains("0123456789"),
+            "{what}: {}",
+            stderr(&out)
+        );
+    }
+    let out = i.run(&[OsStr::from_bytes(b"--fo\xffo=0123456789")]);
+    assert_refused(&out, 2, &[not_printed], "not UTF-8");
+    assert!(!stderr(&out).contains("0123456789"), "{}", stderr(&out));
+    assert!(i.ran().is_empty(), "{:?}", i.ran());
+}
+
+// 10. --help and -h: 0, the 10 commands listed, one per line.
+#[test]
+fn help_lists_the_ten_commands() {
+    let i = Install::new();
+    for flag in ["--help", "-h"] {
+        let out = i.run(&[flag]);
+        assert_ok(&out, flag);
+        let text = stdout(&out);
+        for cmd in ENGINE_COMMANDS.iter().chain(&["run", "code"]) {
+            assert!(
+                text.lines()
+                    .any(|l| l.split_whitespace().next() == Some(*cmd)),
+                "{flag}: {cmd} is not listed:\n{text}"
+            );
+        }
+    }
+    assert!(i.ran().is_empty(), "{:?}", i.ran());
+}
+
+/// The lines of `x0ne --version`, after its exit code 0 and an empty stderr were checked.
+fn version_lines(i: &Install) -> Vec<String> {
+    let out = i.run(&["--version"]);
+    assert_ok(&out, "--version");
+    stdout(&out).lines().map(str::to_string).collect()
+}
+
+/// `x0ne <version of the workspace>`, with the commit when the build was given one.
+fn assert_x0ne_line(line: &str) {
+    let want = format!("x0ne {}", env!("CARGO_PKG_VERSION"));
+    assert!(
+        line == want || line.starts_with(&format!("{want} (git ")),
+        "{line:?} is not {want:?}"
+    );
+}
+
+// 11. --version: x0ne's line, then one line per sibling, `not installed` for a missing one.
+#[test]
+fn version_names_x0ne_then_each_sibling() {
+    let i = Install::new();
+    fs::remove_file(i.dir.join("x0ne-code")).unwrap();
+    let lines = version_lines(&i);
+    assert_eq!(lines.len(), 4, "{lines:?}");
+    assert_x0ne_line(&lines[0]);
+    assert_eq!(lines[1], format!("x0ne-engine {FAKE_VERSION}"));
+    assert_eq!(lines[2], format!("x0ne-run {FAKE_VERSION}"));
+    assert_eq!(lines[3], "x0ne-code: not installed");
+}
+
+// 11 and 8. --version of x0ne alone: each sibling `not installed`, and none of the fakes
+// of PATH is run instead.
+#[test]
+fn version_of_x0ne_alone_runs_nothing_from_path() {
+    let i = Install::bare();
+    let path_dir = mkdir(&i.root.join("path"));
+    for name in SIBLINGS {
+        i.fake(&path_dir, name, "path");
+    }
+    let mut c = i.command(&i.x0ne(), &["--version"]);
+    c.env("PATH", format!("{}:{PATH}", path_dir.display()));
+    let out = run(c);
+    assert_ok(&out, "--version");
+    let text = stdout(&out);
+    let lines: Vec<&str> = text.lines().collect();
+    assert_x0ne_line(lines[0]);
+    assert_eq!(
+        lines[1..],
+        SIBLINGS.map(|n| format!("{n}: not installed")),
+        "{lines:?}"
+    );
+    assert!(i.ran().is_empty(), "{:?}", i.ran());
+}
+
+// 11. --version runs each sibling with "--version" alone, whatever follows on x0ne's command
+// line, with stdin on /dev/null, not x0ne's, and with X0NE_VERSION_PROBE=1 added to its
+// environment, by which an x0ne installed under a sibling's name answers with its own line
+// and runs nothing; the exec of a command adds nothing (test 4).
+#[test]
+fn version_runs_each_sibling_with_one_argument_and_no_stdin() {
+    let i = Install::new();
+    let mut c = i.command(&i.x0ne(), &["--version", "extra", "--help"]);
+    c.stdin(Stdio::piped());
+    let out = run(c);
+    assert_ok(&out, "--version");
+    for name in SIBLINGS {
+        let r = i.record("real", name);
+        assert_eq!(r.args, os(&["--version"]), "{name}");
+        assert_eq!(r.stdin, "/dev/null", "{name}");
+        assert!(
+            r.environ.contains(&b"X0NE_VERSION_PROBE=1"[..]),
+            "{name}: no X0NE_VERSION_PROBE=1"
+        );
+    }
+}
+
+// 11. --version holds each sibling to the checks a command does: a refused one is named with
+// its reason and never run.
+#[test]
+fn version_never_runs_a_sibling_it_would_refuse() {
+    let i = Install::new();
+    chmod(&i.dir.join("x0ne-run"), 0o775);
+    let elsewhere = mkdir(&i.root.join("elsewhere"));
+    let target = i.fake(&elsewhere, "x0ne-code", "target");
+    fs::remove_file(i.dir.join("x0ne-code")).unwrap();
+    symlink(&target, i.dir.join("x0ne-code")).unwrap();
+    let lines = version_lines(&i);
+    assert_eq!(lines.len(), 4, "{lines:?}");
+    assert_eq!(lines[1], format!("x0ne-engine {FAKE_VERSION}"));
+    let run_path = i.dir.join("x0ne-run").display().to_string();
+    assert!(
+        lines[2].starts_with("x0ne-run: refused (")
+            && lines[2].contains(&format!("chmod go-w '{run_path}'")),
+        "{lines:?}"
+    );
+    assert!(
+        lines[3].starts_with("x0ne-code: refused (") && lines[3].contains("symbolic link"),
+        "{lines:?}"
+    );
+    assert_eq!(i.ran(), set(["real.x0ne-engine"]));
+
+    // A directory that group or others can write: every sibling refused, none run.
+    let i = Install::new();
+    chmod(&i.dir, 0o775);
+    let lines = version_lines(&i);
+    assert_x0ne_line(&lines[0]);
+    for (n, line) in SIBLINGS.iter().zip(&lines[1..]) {
+        assert!(line.starts_with(&format!("{n}: refused (")), "{lines:?}");
+    }
+    assert!(i.ran().is_empty(), "{:?}", i.ran());
+}
+
+// 11. --version runs the very files it checked, by their descriptors, as a command does: once
+// x0ne has checked its siblings, their directory renamed away and another put in its place,
+// with siblings of its own, changes nothing it probes.
+#[test]
+fn version_probes_the_files_it_checked_even_if_their_directory_is_swapped() {
+    let i = Install::new();
+    i.fake_acting(&i.dir, "x0ne-engine", "real", "wait-go");
+    let mut c = i.command(&i.x0ne(), &["--version"]);
+    c.stdout(Stdio::piped()).stderr(Stdio::piped());
+    let x0ne = spawn(&mut c);
+    started(&i, "real", "x0ne-engine");
+    fs::rename(&i.dir, i.root.join("bin-checked")).unwrap();
+    let swapped = mkdir(&i.dir);
+    for name in SIBLINGS {
+        i.fake(&swapped, name, "swapped");
+    }
+    fs::write(i.records.join("real.x0ne-engine.go"), "").unwrap();
+    let out = x0ne.wait_with_output().unwrap();
+    assert_ok(&out, "--version");
+    let text = stdout(&out);
+    let lines: Vec<&str> = text.lines().collect();
+    assert_eq!(lines.len(), 4, "{lines:?}");
+    for (n, line) in SIBLINGS.iter().zip(&lines[1..]) {
+        assert_eq!(*line, format!("{n} {FAKE_VERSION}"));
+    }
+    assert_eq!(
+        i.ran(),
+        set(["real.x0ne-engine", "real.x0ne-run", "real.x0ne-code"])
+    );
+}
+
+// 11. A sibling whose --version fails or prints nothing: named, x0ne still exits 0.
+#[test]
+fn version_names_a_sibling_that_gives_no_version() {
+    let i = Install::new();
+    i.fake_acting(&i.dir, "x0ne-engine", "real", "print:3:");
+    i.fake_acting(&i.dir, "x0ne-run", "real", "print:1:x0ne-run 1.0");
+    let lines = version_lines(&i);
+    assert_eq!(lines.len(), 4, "{lines:?}");
+    assert!(
+        lines[1].starts_with("x0ne-engine: no version ("),
+        "{lines:?}"
+    );
+    assert!(lines[2].starts_with("x0ne-run: no version ("), "{lines:?}");
+    assert_eq!(lines[3], format!("x0ne-code {FAKE_VERSION}"));
+}
+
+// A sibling's line is taken only if it starts with "<its name> " and is printable ASCII;
+// another line is shown, escaped, as unexpected: nothing a sibling prints reaches the
+// terminal raw, no control, bidi or zero-width character.
+#[test]
+fn version_takes_only_a_line_that_starts_with_the_siblings_name() {
+    let cases = [
+        ("x0ne-engine", "x0ne-run 1.0", r#""x0ne-run 1.0""#),
+        ("x0ne-run", "x0ne-runner 1.0", r#""x0ne-runner 1.0""#),
+        (
+            "x0ne-code",
+            "x0ne-code\u{1b}[2J 1.0",
+            r#""x0ne-code\u{1b}[2J 1.0""#,
+        ),
+        (
+            "x0ne-code",
+            "x0ne-code 1.0\u{202e}",
+            r#""x0ne-code 1.0\u{202e}""#,
+        ),
+        (
+            "x0ne-code",
+            "x0ne-code 1.0\u{200b}",
+            r#""x0ne-code 1.0\u{200b}""#,
+        ),
+        (
+            "x0ne-code",
+            "x0ne-code 1.0 \u{e9}",
+            "\"x0ne-code 1.0 \u{e9}\"",
+        ),
+    ];
+    let i = Install::new();
+    for (name, line, shown) in cases {
+        i.fakes();
+        i.fake_acting(&i.dir, name, "real", &format!("print:0:{line}"));
+        let lines = version_lines(&i);
+        assert_eq!(lines.len(), 4, "{line:?}: {lines:?}");
+        let k = 1 + SIBLINGS.iter().position(|n| *n == name).unwrap();
+        assert_eq!(
+            lines[k],
+            format!("{name}: unexpected version line {shown}"),
+            "{line:?}"
+        );
+    }
+}
+
+// x0ne never runs itself. A hard link to x0ne's own file under a program's name is the file
+// x0ne runs from: refused before any exec, 126, one sentence. Run, it would replace x0ne with
+// x0ne and the same command line, on the same PID, without end.
+#[test]
+fn a_hard_link_to_x0ne_under_a_program_s_name_is_refused() {
+    let i = Install::new();
+    let link = i.dir.join("x0ne-engine");
+    fs::remove_file(&link).unwrap();
+    {
+        let _g = files();
+        fs::hard_link(i.x0ne(), &link).unwrap();
+    }
+    let out = run_within(i.command(&i.x0ne(), &["list"]), Duration::from_secs(5))
+        .unwrap_or_else(|o| panic!("still running after 5 s, stderr {:?}", stderr(&o)));
+    assert_eq!(code(&out), 126, "{}", stderr(&out));
+    assert_eq!(
+        stderr(&out),
+        format!(
+            "x0ne: refused to run {}: it is x0ne's own file, which would run itself again; \
+             install the program itself there.\n",
+            q(&link)
+        )
+    );
+    assert!(stdout(&out).is_empty());
+    assert!(i.ran().is_empty(), "{:?}", i.ran());
+}
+
+// A copy of x0ne installed under a program's name never runs itself without end: given a
+// command, it refuses before it looks for one, 126, one sentence. Started by x0ne for that
+// command, it would look for itself under that name and run itself, without end. Its
+// --version still answers (test below).
+#[test]
+fn a_copy_of_x0ne_under_a_program_s_name_never_runs_itself() {
+    let i = Install::new();
+    for (sibling, args) in [
+        ("x0ne-engine", ["list", "--all"]),
+        ("x0ne-run", ["run", "run"]),
+        ("x0ne-code", ["code", "code"]),
+    ] {
+        let copy = copy_exe(&i.x0ne(), &i.dir.join(sibling));
+        let out =
+            run_within(i.command(&i.x0ne(), &args), Duration::from_secs(5)).unwrap_or_else(|o| {
+                panic!(
+                    "{sibling}: still running after 5 s, stderr {:?}",
+                    stderr(&o)
+                )
+            });
+        assert_eq!(code(&out), 126, "{sibling}: {}", stderr(&out));
+        assert_eq!(
+            stderr(&out),
+            format!(
+                "x0ne: refused: its own file {} has the name of a program x0ne runs, \
+                 so it would run itself; install x0ne as {} and the program itself there.\n",
+                q(&copy),
+                q(&i.x0ne())
+            ),
+            "{sibling}"
+        );
+        assert!(i.ran().is_empty(), "{sibling}: {:?}", i.ran());
+        i.fake(&i.dir, sibling, "real");
+    }
+}
+
+// x0ne installed under a sibling's name (a copy; a hard link is the same): its --version
+// answers with its own line and probes nothing, so --version ends at once and leaves no
+// process behind.
+#[test]
+fn version_does_not_recurse_into_a_copy_of_x0ne() {
+    let i = Install::new();
+    copy_exe(&i.x0ne(), &i.dir.join("x0ne-code"));
+    let t0 = Instant::now();
+    let lines = version_lines(&i);
+    let took = t0.elapsed();
+    assert!(took < Duration::from_secs(10), "took {took:?}");
+    assert_eq!(lines.len(), 4, "{lines:?}");
+    assert_x0ne_line(&lines[0]);
+    assert_eq!(lines[1], format!("x0ne-engine {FAKE_VERSION}"));
+    assert_eq!(lines[2], format!("x0ne-run {FAKE_VERSION}"));
+    assert!(
+        lines[3].starts_with("x0ne-code: unexpected version line \"x0ne "),
+        "{lines:?}"
+    );
+    let left = running_from(&i.dir);
+    assert!(left.is_empty(), "still running from the install: {left:?}");
+}
+
+// 11. A sibling that does not answer --version within 5 s is killed, and x0ne goes on.
+#[test]
+fn version_kills_a_sibling_that_does_not_answer_within_5_s() {
+    let i = Install::new();
+    i.fake_acting(&i.dir, "x0ne-run", "real", "sleep");
+    let t0 = Instant::now();
+    let lines = version_lines(&i);
+    let took = t0.elapsed();
+    assert!(
+        (Duration::from_secs(5)..Duration::from_secs(20)).contains(&took),
+        "took {took:?}"
+    );
+    assert_eq!(lines.len(), 4, "{lines:?}");
+    assert_eq!(lines[1], format!("x0ne-engine {FAKE_VERSION}"));
+    assert_eq!(lines[2], "x0ne-run: no answer to --version within 5 s");
+    assert_eq!(lines[3], format!("x0ne-code {FAKE_VERSION}"));
+    let pid = i.record("real", "x0ne-run").pid.to_string();
+    let cmdline = fs::read(format!("/proc/{pid}/cmdline")).unwrap_or_default();
+    assert!(
+        !String::from_utf8_lossy(&cmdline).contains("x0ne-run"),
+        "the sibling {pid} still runs"
+    );
+}
+
+// The kill at 5 s reaches what the sibling started: each probe is a process group.
+#[test]
+fn version_kills_what_a_sibling_started_with_it() {
+    let i = Install::new();
+    i.fake_acting(&i.dir, "x0ne-run", "real", "fork-sleep");
+    let lines = version_lines(&i);
+    assert_eq!(lines[2], "x0ne-run: no answer to --version within 5 s");
+    let child = fs::read_to_string(i.records.join("real.x0ne-run.child")).unwrap();
+    assert!(
+        !still_runs(child.trim(), "sleep"),
+        "the sibling's child {} still runs",
+        child.trim()
+    );
+}
+
+// An x0ne whose file was deleted while it ran (/proc/self/exe ends in " (deleted)"):
+// refused before any sibling is looked for, exit 126; --version names each refused.
+#[test]
+fn an_x0ne_deleted_while_it_runs_is_refused_and_runs_nothing() {
+    let i = Install::new();
+    let file = fs::File::open(i.x0ne()).unwrap();
+    fs::remove_file(i.x0ne()).unwrap();
+    // The kernel runs the deleted file through the test's descriptor.
+    let via_fd = PathBuf::from(format!(
+        "/proc/{}/fd/{}",
+        std::process::id(),
+        file.as_raw_fd()
+    ));
+    for (name, args) in CASES {
+        let out = run(i.command(&via_fd, &args));
+        assert_refused(&out, 126, &["(deleted)", "run x0ne again"], name);
+    }
+    let out = run(i.command(&via_fd, &["--version"]));
+    assert_ok(&out, "--version");
+    let text = stdout(&out);
+    let lines: Vec<&str> = text.lines().collect();
+    assert_eq!(lines.len(), 4, "{lines:?}");
+    assert_x0ne_line(lines[0]);
+    for (n, line) in SIBLINGS.iter().zip(&lines[1..]) {
+        assert!(
+            line.starts_with(&format!("{n}: refused (")) && line.contains("(deleted)"),
+            "{lines:?}"
+        );
+    }
+    assert!(i.ran().is_empty(), "{:?}", i.ran());
+    drop(file);
+}
+
+// A path is escaped in a message as the unknown command is: a directory name with a
+// newline and an escape sequence keeps the refusal on one line, and the chmod advice, which
+// a shell could not take on one line, becomes words.
+#[test]
+fn a_refusal_stays_one_line_whatever_the_path() {
+    let i = Install::bare_in(OsStr::from_bytes(b"in\nst\x1b[31mall"));
+    i.fakes();
+    let path = i.dir.join("x0ne-run");
+    chmod(&path, 0o775);
+    let out = i.run(&["run", "m"]);
+    assert_refused(
+        &out,
+        126,
+        &[
+            "in\\nst\\u{1b}[31mall",
+            "remove the write permission of group and others",
+        ],
+        "odd directory",
+    );
+    assert!(!out.stderr.contains(&0x1b), "{:?}", stderr(&out));
+    assert!(!stderr(&out).contains("chmod"), "{:?}", stderr(&out));
+    assert!(i.ran().is_empty(), "{:?}", i.ran());
+}
+
+// The chmod advice is quoted for a POSIX shell: a space and a single quote survive.
+#[test]
+fn the_chmod_advice_is_quoted_for_a_shell() {
+    let i = Install::bare_in(OsStr::new("it's my dir"));
+    i.fakes();
+    let quoted = |p: &Path| format!("'{}'", p.display().to_string().replace('\'', r"'\''"));
+    let path = i.dir.join("x0ne-run");
+    chmod(&path, 0o775);
+    let advice = format!("run chmod go-w {}", quoted(&path));
+    assert_refused(&i.run(&["run", "m"]), 126, &[&advice], "file");
+    chmod(&path, 0o755);
+    chmod(&i.dir, 0o775);
+    let advice = format!("run chmod go-w {}", quoted(&i.dir));
+    let out = i.run(&["run", "m"]);
+    chmod(&i.dir, 0o755);
+    assert_refused(&out, 126, &[&advice], "directory");
+    assert!(i.ran().is_empty(), "{:?}", i.ran());
+}
+
+// 12. An argument that is not UTF-8 passes byte for byte.
+#[test]
+fn an_argument_that_is_not_utf8_passes_byte_for_byte() {
+    let odd: [&OsStr; 3] = [
+        OsStr::from_bytes(b"caf\xe9"),
+        OsStr::from_bytes(b"\xff\xfe-\x01"),
+        OsStr::new("ok"),
+    ];
+    let i = Install::new();
+    for (name, [cmd, _]) in CASES {
+        let mut args: Vec<&OsStr> = vec![OsStr::new(cmd)];
+        args.extend(odd);
+        let out = i.run(&args);
+        assert_ok(&out, name);
+        let want: Vec<OsString> = if name == "x0ne-engine" {
+            &args[..]
+        } else {
+            &args[1..]
+        }
+        .iter()
+        .map(|a| a.to_os_string())
+        .collect();
+        assert_eq!(i.record("real", name).args, want, "{name}");
+    }
+}
+
+// A sibling with the ELF header of a program for this processor, but that the kernel will
+// not run (here: a shell line after the 20 bytes, no program header) is never handed to
+// /bin/sh, as glibc's execvp would: 126, the errno named, the line never run. By command and
+// by --version.
+#[test]
+fn a_sibling_the_kernel_will_not_run_never_reaches_a_shell() {
+    let i = Install::new();
+    let marker = i.root.join("shell-ran");
+    let mut text = native_header();
+    text.extend_from_slice(format!("\ntouch '{}'\n", marker.display()).as_bytes());
+    for (name, args) in CASES {
+        let path = write_exe(&i.dir.join(name), &text);
+        let out = i.run(&args);
+        assert_refused(&out, 126, &[&q(&path), "Exec format error"], name);
+        assert!(!marker.exists(), "{name}: a shell ran it");
+    }
+    let lines = version_lines(&i);
+    assert_eq!(lines.len(), 4, "{lines:?}");
+    for (n, line) in SIBLINGS.iter().zip(&lines[1..]) {
+        assert!(
+            line.starts_with(&format!("{n}: cannot run it ("))
+                && line.contains("Exec format error"),
+            "{lines:?}"
+        );
+    }
+    assert!(!marker.exists(), "--version: a shell ran it");
+    assert!(i.ran().is_empty(), "{:?}", i.ran());
+}
+
+/// crt1.o of the C library: a real ELF object file, which the Rust linker needs too.
+fn object_file() -> PathBuf {
+    let candidates = [
+        format!("/usr/lib/{}-linux-gnu/crt1.o", std::env::consts::ARCH),
+        "/usr/lib64/crt1.o".to_string(),
+        "/usr/lib/crt1.o".to_string(),
+    ];
+    candidates
+        .iter()
+        .map(PathBuf::from)
+        .find(|p| p.is_file())
+        .unwrap_or_else(|| panic!("no crt1.o in {candidates:?}"))
+}
+
+// An ELF file for this processor that is not a program (e_type neither ET_EXEC nor
+// ET_DYN): a real object file, crt1.o, and the fake made ET_REL. Refused before any exec: 126,
+// one sentence; the same under --version.
+#[test]
+fn an_elf_object_file_as_a_sibling_is_refused() {
+    let i = Install::new();
+    let object = object_file();
+    for kind in ["crt1.o", "ET_REL"] {
+        for (name, args) in CASES {
+            let to = i.dir.join(name);
+            let path = if kind == "crt1.o" {
+                let _ = fs::remove_file(&to);
+                copy_exe(&object, &to)
+            } else {
+                patched_fake(&to, 16, &1u16.to_le_bytes())
+            };
+            let what = format!("{name}, {kind}");
+            assert_refused(
+                &i.run(&args),
+                126,
+                &[&q(&path), "an ELF file but not a program"],
+                &what,
+            );
+        }
+        let lines = version_lines(&i);
+        assert_eq!(lines.len(), 4, "{kind}: {lines:?}");
+        for (n, line) in SIBLINGS.iter().zip(&lines[1..]) {
+            assert!(
+                line.starts_with(&format!("{n}: refused ("))
+                    && line.contains("an ELF file but not a program"),
+                "{kind}: {lines:?}"
+            );
+        }
+    }
+    assert!(i.ran().is_empty(), "{:?}", i.ran());
+}
+
+// A sibling whose ELF header is for another processor (another machine, 32-bit,
+// big-endian) is refused before any exec: 126 and one sentence, the same under --version. No
+// sibling reaches an emulator through binfmt_misc, on either path.
+#[test]
+fn a_sibling_built_for_another_processor_is_refused() {
+    let machine = OTHER_MACHINE.to_le_bytes();
+    let cases: [(&str, usize, &[u8]); 3] = [
+        ("another machine", 18, &machine),
+        ("32-bit", 4, &[1]),
+        ("big-endian", 5, &[2]),
+    ];
+    let i = Install::new();
+    for (kind, at, bytes) in cases {
+        for (name, args) in CASES {
+            let path = patched_fake(&i.dir.join(name), at, bytes);
+            let what = format!("{name}, {kind}");
+            let install = format!("install the {} build of {name}", std::env::consts::ARCH);
+            assert_refused(
+                &i.run(&args),
+                126,
+                &[&q(&path), "built for another processor", &install],
+                &what,
+            );
+        }
+        let lines = version_lines(&i);
+        assert_eq!(lines.len(), 4, "{kind}: {lines:?}");
+        assert_eq!(
+            lines[1..],
+            SIBLINGS.map(|n| format!("{n}: refused (built for another processor)")),
+            "{kind}"
+        );
+        assert!(i.ran().is_empty(), "{kind}: {:?}", i.ran());
+    }
+}
+
+// A probe that left its process group (here: for x0ne's own) is still killed at 5 s.
+#[test]
+fn version_kills_a_probe_that_left_its_group() {
+    let i = Install::new();
+    i.fake_acting(&i.dir, "x0ne-run", "real", "leave-group");
+    let t0 = Instant::now();
+    let lines = version_lines(&i);
+    let took = t0.elapsed();
+    assert!(took < Duration::from_secs(20), "took {took:?}");
+    assert_eq!(lines.len(), 4, "{lines:?}");
+    assert_eq!(lines[2], "x0ne-run: no answer to --version within 5 s");
+    let pid = i.record("real", "x0ne-run").pid.to_string();
+    assert!(!still_runs(&pid, "x0ne-run"), "the probe {pid} still runs");
+}
+
+// While a probe hangs, x0ne catches SIGHUP, SIGINT, SIGQUIT and SIGTERM (SigCgt);
+// ended by SIGHUP, SIGINT or SIGTERM, it ends the probe too, and ends by that signal. SIGQUIT
+// goes to the same handler but is never sent: it would dump core, a record in the host's
+// journal for each run.
+#[test]
+fn a_signal_that_ends_x0ne_during_version_ends_the_probe() {
+    let i = Install::new();
+    i.fake_acting(&i.dir, "x0ne-engine", "real", "sleep");
+    let ending = bits(&[SIGHUP, SIGINT, SIGQUIT, SIGTERM]);
+    let mut wrong = Vec::new();
+    for sig in [SIGHUP, SIGINT, SIGTERM] {
+        i.clear();
+        let mut c = i.command(&i.x0ne(), &["--version"]);
+        c.stdout(Stdio::null()).stderr(Stdio::null());
+        let mut x0ne = spawn(&mut c);
+        let probe = started(&i, "real", "x0ne-engine");
+        let state = Signals::of(x0ne.id());
+        if state.caught & ending != ending {
+            wrong.push(format!(
+                "signal {sig}: x0ne probing does not catch all four: {state:?}"
+            ));
+        }
+        kill(i32::try_from(x0ne.id()).unwrap(), sig);
+        let status = x0ne.wait().unwrap();
+        let probe_runs = still_runs(&probe, "x0ne-engine");
+        if status.signal() != Some(sig) || probe_runs {
+            wrong.push(format!(
+                "signal {sig}: x0ne {status:?}, probe {probe} runs: {probe_runs}"
+            ));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+// Started with SIGHUP ignored (nohup), x0ne keeps it ignored while it probes: a hangup
+// during --version ends neither x0ne nor its probe.
+#[test]
+fn a_signal_the_caller_ignores_stays_ignored_during_version() {
+    let i = Install::new();
+    i.fake_acting(&i.dir, "x0ne-engine", "real", "wait-go");
+    let mut c = i.command_with(&[SIGHUP], &[], &i.x0ne(), &["--version"]);
+    c.stdout(Stdio::piped()).stderr(Stdio::piped());
+    let x0ne = spawn(&mut c);
+    started(&i, "real", "x0ne-engine");
+    let state = Signals::of(x0ne.id());
+    kill(i32::try_from(x0ne.id()).unwrap(), SIGHUP);
+    std::thread::sleep(Duration::from_millis(200));
+    fs::write(i.records.join("real.x0ne-engine.go"), "").unwrap();
+    let out = x0ne.wait_with_output().unwrap();
+    assert_ne!(
+        state.ignored & bits(&[SIGHUP]),
+        0,
+        "x0ne probing: {state:?}"
+    );
+    assert_ok(&out, "--version");
+    let text = stdout(&out);
+    let lines: Vec<&str> = text.lines().collect();
+    assert_eq!(lines.len(), 4, "{lines:?}");
+    assert_eq!(lines[1], format!("x0ne-engine {FAKE_VERSION}"));
+}
+
+// The sibling starts with the signal state of x0ne's caller, as std's Command::exec
+// gives it since Rust 1.66 (rust-lang/rust#101077): the same mask, the same signals ignored,
+// SIGPIPE at its default (std's runtime ignores it in x0ne), nothing caught (no handler
+// survives execve).
+#[test]
+fn the_sibling_starts_with_the_signal_state_of_x0nes_caller() {
+    let i = Install::new();
+    let want = launched(&IGNORED, &BLOCKED);
+    for (name, args) in CASES {
+        let out = run(i.command_with(&IGNORED, &BLOCKED, &i.x0ne(), &args));
+        assert_ok(&out, name);
+        let got = i.signals("real", name);
+        assert_eq!(
+            got.ignored & bits(&[SIGPIPE]),
+            0,
+            "{name}: SIGPIPE ignored: {got:?}"
+        );
+        assert_eq!(got, want, "{name}");
+    }
+}
+
+// Each probe of --version starts with the signal state of x0ne's caller too: x0ne
+// blocks nothing around the spawn, SIGHUP and SIGINT, which it catches while it probes, stay
+// ignored and blocked as the caller left them, SIGPIPE at its default.
+#[test]
+fn each_probe_starts_with_the_signal_state_of_x0nes_caller() {
+    let i = Install::new();
+    let out = run(i.command_with(&IGNORED, &BLOCKED, &i.x0ne(), &["--version"]));
+    assert_ok(&out, "--version");
+    let text = stdout(&out);
+    let lines: Vec<&str> = text.lines().collect();
+    assert_eq!(
+        lines[1..],
+        SIBLINGS.map(|n| format!("{n} {FAKE_VERSION}")),
+        "{lines:?}"
+    );
+    let want = launched(&IGNORED, &BLOCKED);
+    for name in SIBLINGS {
+        assert_eq!(i.signals("real", name), want, "{name}");
+    }
+}
+
+// Item 4. Started with SIGCHLD ignored (a caller may do so, and an ignored signal stays
+// ignored across execve), x0ne --version still reads each sibling's answer: the kernel would
+// otherwise reap the probes before x0ne gets their status.
+#[test]
+fn version_answers_when_x0ne_starts_with_sigchld_ignored() {
+    let i = Install::new();
+    // The launcher does ignore SIGCHLD, or this test proves nothing. (dash's `trap '' CHLD`
+    // leaves it at its default: measured, SigIgn 80000000.)
+    let cat = run(i.command_with(&[SIGCHLD], &[], Path::new("cat"), &["/proc/self/status"]));
+    let state = Signals::parse(&stdout(&cat));
+    assert_ne!(state.ignored & bits(&[SIGCHLD]), 0, "{state:?}");
+    let out = run(i.command_with(&[SIGCHLD], &[], &i.x0ne(), &["--version"]));
+    assert_ok(&out, "--version");
+    let text = stdout(&out);
+    let lines: Vec<&str> = text.lines().collect();
+    assert_eq!(lines.len(), 4, "{lines:?}");
+    assert_eq!(
+        lines[1..],
+        SIBLINGS.map(|n| format!("{n} {FAKE_VERSION}")),
+        "{lines:?}"
+    );
+}
+
+// While x0ne probes, only its main thread takes the signals that end it: the thread
+// that reads a probe's answer blocks all four, the main thread keeps its caller's mask. A
+// handler run on the reader could kill a probe number the main thread has just reaped.
+#[test]
+fn only_the_main_thread_of_x0ne_takes_the_signals_that_end_it() {
+    let i = Install::new();
+    i.fake_acting(&i.dir, "x0ne-engine", "real", "wait-go");
+    let mut c = i.command_with(&[], &[SIGUSR2], &i.x0ne(), &["--version"]);
+    c.stdout(Stdio::piped()).stderr(Stdio::piped());
+    let x0ne = spawn(&mut c);
+    started(&i, "real", "x0ne-engine");
+    // The reader starts right after the probe, and the main thread takes its mask back right
+    // after the reader starts: both waited for, up to 4 s.
+    let pid = x0ne.id();
+    let tasks = format!("/proc/{pid}/task");
+    let callers = bits(&[SIGUSR2]);
+    let ending = bits(&[SIGHUP, SIGINT, SIGQUIT, SIGTERM]);
+    let t0 = Instant::now();
+    let states: Vec<(u32, Signals)> = loop {
+        let states: Vec<(u32, Signals)> = fs::read_dir(&tasks)
+            .unwrap()
+            .filter_map(|e| e.ok()?.file_name().to_str()?.parse().ok())
+            .map(|tid: u32| {
+                let status = fs::read_to_string(format!("{tasks}/{tid}/status")).unwrap();
+                (tid, Signals::parse(&status))
+            })
+            .collect();
+        let main_back = states
+            .iter()
+            .any(|(tid, state)| *tid == pid && state.blocked == callers);
+        if (states.len() > 1 && main_back) || t0.elapsed() > Duration::from_secs(4) {
+            break states;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    fs::write(i.records.join("real.x0ne-engine.go"), "").unwrap();
+    let out = x0ne.wait_with_output().unwrap();
+    assert_ok(&out, "--version");
+    assert!(states.len() > 1, "no reader thread: {states:?}");
+    for (tid, state) in states {
+        let want = if tid == pid {
+            callers
+        } else {
+            callers | ending
+        };
+        assert_eq!(state.blocked, want, "thread {tid} of x0ne {pid}: {state:?}");
+    }
+}
+
+// A sibling x0ne cannot read (execute only) is refused with the gesture: make it readable.
+// As root, which reads it anyway, the test says it is skipped instead of passing silently.
+#[test]
+fn a_sibling_x0ne_cannot_read_is_refused_with_the_gesture() {
+    if skipped_as_root("a_sibling_x0ne_cannot_read_is_refused_with_the_gesture") {
+        return;
+    }
+    let i = Install::new();
+    for (name, args) in CASES {
+        i.clear();
+        let path = i.dir.join(name);
+        chmod(&path, 0o111);
+        let gesture = format!("make it readable (chmod 0755 '{}')", path.display());
+        let out = i.run(&args);
+        let lines = version_lines(&i);
+        chmod(&path, 0o755);
+        assert_refused(&out, 126, &[&q(&path), "cannot read it", &gesture], name);
+        assert_eq!(lines.len(), 4, "{lines:?}");
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.starts_with(&format!("{name}: refused (")) && l.contains(&gesture)),
+            "{lines:?}"
+        );
+        assert!(!i.ran().contains(&format!("real.{name}")), "{name} ran");
+    }
+}
+
+// A path with a bidi override (U+202E) is escaped in every message, and the chmod
+// advice, which would carry it raw, becomes words.
+#[test]
+fn a_path_with_a_bidi_character_is_escaped() {
+    let i = Install::bare_in(OsStr::new("in\u{202e}stall"));
+    i.fakes();
+    let path = i.dir.join("x0ne-run");
+    chmod(&path, 0o775);
+    let file = i.run(&["run", "m"]);
+    chmod(&path, 0o755);
+    chmod(&i.dir, 0o775);
+    let dir = i.run(&["run", "m"]);
+    let version = i.run(&["--version"]);
+    chmod(&i.dir, 0o755);
+    for (out, want) in [(&file, 126), (&dir, 126), (&version, 0)] {
+        let text = format!("{}{}", stdout(out), stderr(out));
+        assert_eq!(code(out), want, "{text}");
+        assert!(!text.contains('\u{202e}'), "raw U+202E: {text:?}");
+    }
+    assert_refused(
+        &file,
+        126,
+        &[
+            "in\\u{202e}stall",
+            "remove the write permission of group and others",
+        ],
+        "file",
+    );
+    assert_refused(
+        &dir,
+        126,
+        &[
+            "in\\u{202e}stall",
+            "remove the write permission of group and others",
+        ],
+        "directory",
+    );
+    assert!(i.ran().is_empty(), "{:?}", i.ran());
+}
+
+// A path with a character that shows as nothing, or as a space (soft hyphen, invisible
+// operator, tag, no-break space, combining overlay), is escaped in the refusal, and the chmod
+// advice, which would carry it raw, becomes words.
+#[test]
+fn a_path_with_an_invisible_character_gets_the_advice_in_words() {
+    for c in ['\u{ad}', '\u{2064}', '\u{e0041}', '\u{a0}', '\u{338}'] {
+        let i = Install::bare_in(OsStr::new(&format!("in{c}stall")));
+        i.fakes();
+        chmod(&i.dir.join("x0ne-run"), 0o775);
+        let out = i.run(&["run", "m"]);
+        let what = format!("{c:?}");
+        assert!(!stderr(&out).contains(c), "{what} raw: {:?}", stderr(&out));
+        assert_refused(
+            &out,
+            126,
+            &[
+                &format!("in{}stall", c.escape_unicode()),
+                "remove the write permission of group and others",
+            ],
+            &what,
+        );
+        assert!(i.ran().is_empty(), "{what}: {:?}", i.ran());
+    }
+}

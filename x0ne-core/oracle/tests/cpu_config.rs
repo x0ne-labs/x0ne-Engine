@@ -661,24 +661,121 @@ fn a_config_whose_sizes_overflow_is_refused_not_a_panic() {
     }
 }
 
+/// The allocator of this test binary: the system's, with the calls and the bytes a thread asks
+/// of it counted on that thread. The counters are const-initialized `Cell`s with no destructor:
+/// reading or adding to them allocates nothing and registers nothing, so the allocator never
+/// calls itself, and a test counts its own thread only, whatever the others run meanwhile.
+struct Counting;
+
+thread_local! {
+    static ALLOC_CALLS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    static ALLOC_BYTES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+fn count(bytes: usize) {
+    // `try_with`, not `with`: the allocator must not panic. It has no case to fail in today: a
+    // thread that is being torn down still reaches these counters and is counted, on a thread
+    // nobody reads (measured on rustc 1.98.1 on 2026-12-03: from a thread-local's destructor,
+    // `try_with` on a const-initialized `Cell<u64>` is `Ok`; std's source was not read). It
+    // would only fail for a counter that had a destructor.
+    let _ = ALLOC_CALLS.try_with(|c| c.set(c.get() + 1));
+    let _ = ALLOC_BYTES.try_with(|c| c.set(c.get() + bytes as u64));
+}
+
+// SAFETY: every call is `System`'s, with the caller's arguments unchanged; `count` touches two
+// thread-local integers and does not allocate.
+unsafe impl std::alloc::GlobalAlloc for Counting {
+    unsafe fn alloc(&self, layout: std::alloc::Layout) -> *mut u8 {
+        count(layout.size());
+        // SAFETY: the caller's contract, passed on.
+        unsafe { std::alloc::System.alloc(layout) }
+    }
+    unsafe fn alloc_zeroed(&self, layout: std::alloc::Layout) -> *mut u8 {
+        count(layout.size());
+        // SAFETY: the caller's contract, passed on.
+        unsafe { std::alloc::System.alloc_zeroed(layout) }
+    }
+    unsafe fn realloc(&self, ptr: *mut u8, layout: std::alloc::Layout, new_size: usize) -> *mut u8 {
+        count(new_size);
+        // SAFETY: the caller's contract, passed on.
+        unsafe { std::alloc::System.realloc(ptr, layout, new_size) }
+    }
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: std::alloc::Layout) {
+        // SAFETY: the caller's contract, passed on.
+        unsafe { std::alloc::System.dealloc(ptr, layout) }
+    }
+}
+
+#[global_allocator]
+static COUNTING: Counting = Counting;
+
+/// Runs `f` and returns, with its result, the calls to the allocator (`alloc`, `alloc_zeroed`,
+/// `realloc`) this thread made meanwhile and the bytes they asked for (a `realloc` counts its
+/// whole new size).
+fn allocations_of<T>(f: impl FnOnce() -> T) -> (T, u64, u64) {
+    let (calls, bytes) = (ALLOC_CALLS.get(), ALLOC_BYTES.get());
+    let r = f();
+    (r, ALLOC_CALLS.get() - calls, ALLOC_BYTES.get() - bytes)
+}
+
 /// A config may state any number of layers. The list of expected tensors was built for all of
 /// them before the first was looked up (weights.rs `expected`, called by `check`): the time
 /// and memory of a refusal grew with a number the config's author chose, 1.3 s for 300 000
 /// layers. Fixed in x0ne Core and copied on 2026-11-10: `check` stops at the first tensor the
 /// checkpoint lacks.
+///
+/// What is bounded is what the refusing `Engine::load_from` asks of the allocator, in calls and
+/// in bytes, not its time: a refusal of 300 000 layers may ask for no more than a refusal of 3
+/// layers plus `SLACK_CALLS` and `SLACK_BYTES`. A count is the same on a loaded host and under
+/// a sanitizer. The time was the bound until 2026-12-03 (`large < 0.01 + 20 * small`) and
+/// failed twice with the fix in place, under AddressSanitizer on a host that ran other builds
+/// (0.059 s measured against a bound of 0.042 s on 2026-12-01, 0.0685 s against a bound of
+/// 0.0397 s on 2026-12-03); it is still printed. The load refuses on the thread that calls it
+/// (`load_from` reaches `weights::check` without starting a thread), so this thread's counters
+/// see all of it. The count would not see a list built on another thread, nor work done for
+/// each layer that allocates nothing.
+///
+/// Measured on 2026-12-03: the two refusals ask for the same, 177 calls and 8190 bytes, 5 001
+/// times out of 5 001 each in each of three processes; with the list built for every layer (this
+/// test on the copy of before 2026-11-10) the refusal of 300 000 layers asked for 11 700 139
+/// calls and 1 055 139 528 bytes, 224 calls and 18 466 bytes for 3 layers. The slack is not for
+/// the layers: it is for a config text 5 characters longer, should a parser one day copy it.
+/// Over the 299 997 layers added, 8 calls and 4096 bytes more pass and 9 calls or 4097 bytes
+/// fail: one allocation per 33 333 layers is refused, and so is one byte per 73 layers. The
+/// checkpoint's index is built before the count: `SliceSource::new` fills a `BTreeMap` in the
+/// order of a `HashMap`, whose seed is drawn per process, and asked for one node of 896 bytes
+/// more in 1 load out of 7.
 #[test]
 fn a_config_with_many_layers_is_refused_without_listing_them() {
+    const SLACK_CALLS: u64 = 8;
+    const SLACK_BYTES: u64 = 4096;
     let (_, file) = tiny_checkpoint();
-    let time = |layers: u64| {
+    let refusal = |layers: u64| {
         let config = with(dense(), "num_hidden_layers", json!(layers));
+        let src = SliceSource::new(None, &[("model.safetensors", &file[..])]).unwrap();
+        let opts = EngineOptions { max_ctx: 64 };
         let t = std::time::Instant::now();
-        assert!(matches!(load(&config, &file, 64), Err(Error::Format(_))));
-        t.elapsed().as_secs_f64()
+        let (r, calls, bytes) =
+            allocations_of(|| Engine::load_from(&config, &src, opts).map(|_| ()));
+        let seconds = t.elapsed().as_secs_f64();
+        assert!(matches!(r, Err(Error::Format(_))), "{layers} layers: {r:?}");
+        (calls, bytes, seconds)
     };
-    let (small, large) = (time(3), time(300_000));
-    eprintln!("MEASURE refusal of 3 layers {small:.6} s, of 300000 layers {large:.6} s");
+    let (small, large) = (refusal(3), refusal(300_000));
+    eprintln!(
+        "MEASURE refusal of 3 layers {} allocations, {} bytes, {:.6} s; of 300000 layers {} allocations, {} bytes, {:.6} s",
+        small.0, small.1, small.2, large.0, large.1, large.2
+    );
     assert!(
-        large < 0.01 + 20.0 * small,
-        "a refusal took {large:.3} s for 300000 layers, {small:.6} s for 3"
+        small.0 > 0 && small.1 > 0,
+        "the allocator counted nothing for a refusal: the count is not in place"
+    );
+    assert!(
+        large.0 <= small.0 + SLACK_CALLS && large.1 <= small.1 + SLACK_BYTES,
+        "a refusal of 300000 layers asked the allocator for {} calls and {} bytes, of 3 layers for {} and {}: at most {SLACK_CALLS} calls and {SLACK_BYTES} bytes more are allowed",
+        large.0,
+        large.1,
+        small.0,
+        small.1
     );
 }

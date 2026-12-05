@@ -1005,6 +1005,303 @@ fn an_exit_systemd_does_not_restart_ends_the_wait_and_deletes_the_vm() {
     assert_eq!(saved_serial(&env).len(), 1);
 }
 
+/// A status block of an image that downloads the model before the engine
+/// starts: `fetch=` is systemd's account of that download, with the fields
+/// of `infer=`. Written from the format the image's status script prints,
+/// not a captured console.
+fn fetch_block(uptime: u32, fetch: &str) -> String {
+    format!(
+        "x0ne-cvm-status: begin uptime_s={uptime}\r\n\
+         x0ne-cvm-status: infer=Result=success NRestarts=0 ExecMainCode=0 ExecMainStatus=0 ActiveState=inactive SubState=dead\r\n\
+         x0ne-cvm-status: fetch={fetch}\r\n\
+         x0ne-cvm-status: listen_tcp=\r\n\
+         x0ne-cvm-status: failed_units=\r\n\
+         x0ne-cvm-status: end\r\n"
+    )
+}
+
+/// A model download that keeps failing and starting again: `up` says so
+/// from the status block, with the restarts and what the last exit means,
+/// and the wait goes on to its deadline as before (93, not 97).
+#[test]
+fn a_model_download_that_keeps_retrying_is_said_while_up_waits() {
+    let gcp = FakeGcp::start(Cloud {
+        serial: "SeaBIOS\r\n".into(),
+        serial_more: vec![
+            fetch_block(
+                31,
+                "Result=success NRestarts=0 ExecMainCode=0 ExecMainStatus=0 ActiveState=activating SubState=start",
+            ),
+            fetch_block(
+                62,
+                "Result=exit-code NRestarts=3 ExecMainCode=1 ExecMainStatus=96 ActiveState=activating SubState=auto-restart",
+            ),
+        ],
+        ..Cloud::default()
+    });
+    let env = Env::new(Some(Relay::Hang));
+    let mut cmd = env.command(&gcp.base, &up_args(&[]));
+    cmd.env("X0NE_ENGINE_CLOUD_TEST_BOOT_TIMEOUT_MS", "1500");
+    let d = spawn(&env, &mut cmd, Some(TOKEN), "up", None).finish();
+    assert_eq!(d.code, 93, "{}", d.err);
+    assert!(
+        d.err
+            .contains("Model download in the VM: running, first attempt"),
+        "{}",
+        d.err
+    );
+    assert!(
+        d.err.contains(
+            "Model download in the VM: retrying, 3 restarts so far, last exit 96: model unavailable"
+        ),
+        "{}",
+        d.err
+    );
+    assert!(
+        d.err
+            .contains("x0ne-infer starts once it succeeds; the wait goes on"),
+        "{}",
+        d.err
+    );
+    assert!(d.err.contains("serial console, unverified"), "{}", d.err);
+    assert!(!d.err.contains("REFUSED"), "{}", d.err);
+    assert_cleaned(&gcp, &vm_name(&gcp));
+}
+
+/// A model download systemd will not start again (the unit's
+/// `RestartPreventExitStatus=`): x0ne-infer requires it and never starts,
+/// so its own line shows no exit. `up` ends its wait on the download's
+/// block, long before the deadline (60 s here), and deletes the VM.
+#[test]
+fn a_model_download_systemd_gave_up_on_ends_the_wait_and_deletes_the_vm() {
+    let gcp = FakeGcp::start(Cloud {
+        serial: "SeaBIOS\r\n".into(),
+        serial_more: vec![fetch_block(
+            31,
+            "Result=exit-code NRestarts=0 ExecMainCode=1 ExecMainStatus=95 ActiveState=failed SubState=failed",
+        )],
+        ..Cloud::default()
+    });
+    let env = Env::new(Some(Relay::Hang));
+    let mut cmd = env.command(&gcp.base, &up_args(&[]));
+    cmd.env("X0NE_ENGINE_CLOUD_TEST_BOOT_TIMEOUT_MS", "60000");
+    let t = std::time::Instant::now();
+    let d = spawn(&env, &mut cmd, Some(TOKEN), "up", None).finish();
+    assert_eq!(d.code, 97, "{}", d.err);
+    assert!(t.elapsed().as_secs() < 40, "{:?}", t.elapsed());
+    assert!(
+        d.err.contains(
+            "REFUSED by the model download in the VM (exit 95, 0 restarts): exit 95 means: \
+             cloud config invalid"
+        ),
+        "{}",
+        d.err
+    );
+    assert!(
+        d.err.contains(
+            "systemd stopped restarting the download (ActiveState=failed): x0ne-infer requires \
+             it and does not start."
+        ),
+        "{}",
+        d.err
+    );
+    assert!(
+        d.err
+            .contains("No question and no session key were sent to the VM."),
+        "{}",
+        d.err
+    );
+    assert!(
+        d.err.contains(
+            "the model download in the VM failed and is not started again (exit 95, 0 \
+             restarts); serial console saved to "
+        ),
+        "{}",
+        d.err
+    );
+    assert!(env.relay_log("cmds").contains(r#""cmd":"stop""#));
+    assert_cleaned(&gcp, &vm_name(&gcp));
+    assert_eq!(saved_serial(&env).len(), 1);
+}
+
+/// The egress socket in the VM failed (its process exited at five starts in
+/// a row): x0ne-infer exited once on NRAS out of reach (75), and its restart
+/// failed on the socket without a new exit, so its own line ends no wait.
+/// `up` ends its wait on the socket's line, long before the deadline (60 s
+/// here), and deletes the VM. Not a captured console: the `infer=`,
+/// `egress_socket=` and `failed_units=` lines as the image's status script
+/// printed them in x0ne-OS's test of that case (systemd 257.13), the others
+/// written from its format.
+#[test]
+fn a_failed_egress_socket_ends_the_wait_and_deletes_the_vm() {
+    let block = "x0ne-cvm-status: begin uptime_s=31\r\n\
+         x0ne-cvm-status: infer=Result=exit-code NRestarts=1 ExecMainCode=1 ExecMainStatus=75 ActiveState=activating SubState=auto-restart-queued\r\n\
+         x0ne-cvm-status: fetch=Result=success NRestarts=0 ExecMainCode=1 ExecMainStatus=0 ActiveState=active SubState=exited\r\n\
+         x0ne-cvm-status: egress_socket=Result=service-start-limit-hit ActiveState=failed SubState=failed\r\n\
+         x0ne-cvm-status: listen_tcp=\r\n\
+         x0ne-cvm-status: failed_units=x0ne-egress.service x0ne-egress.socket \r\n\
+         x0ne-cvm-status: end\r\n";
+    let gcp = FakeGcp::start(Cloud {
+        serial: "SeaBIOS\r\n".into(),
+        serial_more: vec![block.into()],
+        ..Cloud::default()
+    });
+    let env = Env::new(Some(Relay::Hang));
+    let mut cmd = env.command(&gcp.base, &up_args(&[]));
+    cmd.env("X0NE_ENGINE_CLOUD_TEST_BOOT_TIMEOUT_MS", "60000");
+    let t = std::time::Instant::now();
+    let d = spawn(&env, &mut cmd, Some(TOKEN), "up", None).finish();
+    assert_eq!(d.code, 97, "{}", d.err);
+    assert!(t.elapsed().as_secs() < 40, "{:?}", t.elapsed());
+    assert!(
+        d.err.contains(
+            "STOPPED: the egress socket in the VM failed, systemd's result \
+             service-start-limit-hit (the egress process failed at five starts within 10 s). \
+             x0ne-infer starts only while the socket listens"
+        ),
+        "{}",
+        d.err
+    );
+    assert!(
+        d.err
+            .contains("No question and no session key were sent to the VM."),
+        "{}",
+        d.err
+    );
+    assert!(
+        d.err.contains(
+            "the egress socket in the VM failed (systemd's result service-start-limit-hit); \
+             serial console saved to "
+        ),
+        "{}",
+        d.err
+    );
+    assert!(env.relay_log("cmds").contains(r#""cmd":"stop""#));
+    assert_cleaned(&gcp, &vm_name(&gcp));
+    assert_eq!(saved_serial(&env).len(), 1);
+}
+
+/// A TD whose model load fails after the key release ends no process: it
+/// answers `failed` and its code on `/v2/ready`, which the relay reads and
+/// reports. `up` ends its wait on that, long before the deadline (60 s
+/// here), with the relay's code and reason, and does not say that no key
+/// was sent: one was.
+#[test]
+fn a_load_failure_after_the_key_release_ends_the_wait_and_says_what_was_sent() {
+    let gcp = FakeGcp::start(Cloud::default());
+    let env = Env::new(Some(Relay::LoadFailed(72)));
+    let mut cmd = env.command(&gcp.base, &up_args(&[]));
+    cmd.env("X0NE_ENGINE_CLOUD_TEST_BOOT_TIMEOUT_MS", "60000");
+    let t = std::time::Instant::now();
+    let d = spawn(&env, &mut cmd, Some(TOKEN), "up", None).finish();
+    assert_eq!(d.code, 72, "{}", d.err);
+    assert!(t.elapsed().as_secs() < 40, "{:?}", t.elapsed());
+    assert!(
+        d.err.contains(
+            "REFUSED (72): the TD failed to load: model load failed: out of GPU memory (fake)"
+        ),
+        "{}",
+        d.err
+    );
+    assert!(
+        !d.err.contains("no session key were sent") && !d.err.contains("proof refused"),
+        "{}",
+        d.err
+    );
+    assert!(
+        d.err.contains(
+            "This came after the verdict, once the key release had started: it is not a \
+             refusal of the proof."
+        ),
+        "{}",
+        d.err
+    );
+    assert!(
+        d.err.contains("No question was sent to the VM."),
+        "{}",
+        d.err
+    );
+    // An evidence file a refusal names is said after the key release too.
+    assert!(
+        d.err
+            .contains("Evidence saved for review: /fake/load-evidence.json (public data only)"),
+        "{}",
+        d.err
+    );
+    assert!(
+        d.err
+            .contains("after the key release started: the TD failed to load: model load failed"),
+        "{}",
+        d.err
+    );
+    assert_cleaned(&gcp, &vm_name(&gcp));
+}
+
+/// A relay that says `releasing` and never sent a verdict: `up` does not
+/// say the refusal came after the verdict, and does not say that no key was
+/// sent either. It knows neither.
+#[test]
+fn a_refusal_after_releasing_without_a_verdict_claims_neither() {
+    let gcp = FakeGcp::start(Cloud::default());
+    let env = Env::new(Some(Relay::ReleasingUnverified(72)));
+    let mut cmd = env.command(&gcp.base, &up_args(&[]));
+    let d = spawn(&env, &mut cmd, Some(TOKEN), "up", None).finish();
+    assert_eq!(d.code, 72, "{}", d.err);
+    assert!(
+        d.err
+            .contains("REFUSED (72): refused with no verdict (fake)"),
+        "{}",
+        d.err
+    );
+    assert!(
+        !d.err.contains("This came after the verdict")
+            && !d.err.contains("no session key were sent"),
+        "{}",
+        d.err
+    );
+    assert_cleaned(&gcp, &vm_name(&gcp));
+}
+
+/// A model download that systemd reports failed for good with no exit code
+/// (killed by a signal, say): the wait ends as for an exit code, and `up`
+/// says there is none.
+#[test]
+fn a_model_download_failed_for_good_without_an_exit_code_ends_the_wait() {
+    let gcp = FakeGcp::start(Cloud {
+        serial: "SeaBIOS\r\n".into(),
+        serial_more: vec![fetch_block(
+            31,
+            "Result=signal NRestarts=1 ExecMainCode=2 ExecMainStatus=9 ActiveState=failed SubState=failed",
+        )],
+        ..Cloud::default()
+    });
+    let env = Env::new(Some(Relay::Hang));
+    let mut cmd = env.command(&gcp.base, &up_args(&[]));
+    cmd.env("X0NE_ENGINE_CLOUD_TEST_BOOT_TIMEOUT_MS", "60000");
+    let t = std::time::Instant::now();
+    let d = spawn(&env, &mut cmd, Some(TOKEN), "up", None).finish();
+    assert_eq!(d.code, 97, "{}", d.err);
+    assert!(t.elapsed().as_secs() < 40, "{:?}", t.elapsed());
+    assert!(
+        d.err.contains(
+            "REFUSED by the model download in the VM (no exit code, 1 restart): systemd \
+             reports it failed without an exit code"
+        ),
+        "{}",
+        d.err
+    );
+    assert!(!d.err.contains("exit 9"), "{}", d.err);
+    assert!(
+        d.err.contains(
+            "the model download in the VM failed and is not started again (no exit code, 1 \
+             restart); serial console saved to "
+        ),
+        "{}",
+        d.err
+    );
+    assert_cleaned(&gcp, &vm_name(&gcp));
+}
+
 /// The console unreadable (IAM without `compute.instances.getSerialPortOutput`):
 /// one note after 3 failed reads, no more reads, and the wait ends as before.
 #[test]
@@ -1752,6 +2049,32 @@ fn down_says_a_stopped_up_does_not_answer() {
     assert_eq!(d.code, 0, "{}", d.err);
     assert_eq!(up.finish().code, 0);
     assert_cleaned(&gcp, &vm);
+}
+
+/// A process that holds the lock with no control socket and no live session
+/// (an `up` before its "yes") is said to be preparing one, after the time
+/// `down` gives an `up` at its end to let go of the lock.
+#[test]
+fn down_says_a_process_that_holds_the_lock_with_no_socket_is_preparing() {
+    let gcp = FakeGcp::start(Cloud::default());
+    let env = Env::new(Some(Relay::Ok));
+    let dir = env.runtime.join("x0ne-engine");
+    fs::create_dir(&dir).unwrap();
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+    let _lock = hold_lock(&env);
+    let t0 = std::time::Instant::now();
+    let mut cmd = env.command(&gcp.base, &["down"]);
+    let d = spawn(&env, &mut cmd, None, "down", None).finish();
+    let took = t0.elapsed();
+    assert_eq!(d.code, 91, "{}", d.err);
+    assert!(
+        d.err
+            .contains("is preparing a session (nothing created yet)"),
+        "{}",
+        d.err
+    );
+    assert!(took >= std::time::Duration::from_secs(4), "{took:?}");
+    assert!(gcp.requests().is_empty(), "{:?}", gcp.requests());
 }
 
 // ── the token ───────────────────────────────────────────────────────────────

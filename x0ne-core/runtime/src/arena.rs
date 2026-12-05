@@ -31,6 +31,9 @@
 //! ```
 
 use crate::error::{Error, Result};
+use crate::wipe::Wiped;
+use std::cell::RefCell;
+use std::mem::ManuallyDrop;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Offsets are multiples of this. cudaMalloc gives 256-byte alignment; keep it per slice.
@@ -144,11 +147,155 @@ pub struct Building {
 pub struct Frozen<B: Backing> {
     id: u64,
     regions: Vec<Region>,
-    mem: B,
+    /// Released by `drop`, unless `unzeroed`.
+    mem: ManuallyDrop<B>,
+    /// A zeroing of a client region failed and no whole zeroing has succeeded since: the
+    /// backing is kept when the arena is dropped.
+    unzeroed: bool,
 }
 
 pub struct Arena<S> {
     state: S,
+}
+
+/// What a frozen arena held in its `ClientData` regions at the moment it was dropped, as
+/// `observe_drops` reports it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DropRecord {
+    /// Labels of the `ClientData` regions, in the order they were planned.
+    pub labels: Vec<String>,
+    /// Bytes of those regions.
+    pub client_bytes: u64,
+    /// How many of those bytes were not zero.
+    pub nonzero: u64,
+    /// The first region that held a non-zero byte, or the read that failed.
+    pub first: Option<String>,
+}
+
+thread_local! {
+    static DROPS: RefCell<Option<Vec<DropRecord>>> = const { RefCell::new(None) };
+}
+
+/// Runs `f` and returns, with its result, one record per frozen arena dropped by this thread
+/// meanwhile: the `ClientData` bytes read back from the backing just before it is released.
+/// For tests: outside a call nothing is read and a drop costs one thread-local check.
+#[doc(hidden)]
+pub fn observe_drops<T>(f: impl FnOnce() -> T) -> (T, Vec<DropRecord>) {
+    /// Puts the thread back as it was before the call, on return and when `f` unwinds: the
+    /// thread does not keep observing (and reading device memory at every drop) after a panic,
+    /// and an outer observation gets its records back.
+    struct Restore(Option<Vec<DropRecord>>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            let before = self.0.take();
+            let _ = DROPS.try_with(|d| {
+                if let Ok(mut d) = d.try_borrow_mut() {
+                    *d = before;
+                }
+            });
+        }
+    }
+    let restore = Restore(DROPS.with(|d| d.borrow_mut().replace(Vec::new())));
+    let out = f();
+    let seen = DROPS.with(|d| d.borrow_mut().take());
+    drop(restore);
+    (out, seen.unwrap_or_default())
+}
+
+/// True while this thread is inside `observe_drops`.
+#[doc(hidden)]
+pub fn observing() -> bool {
+    DROPS.with(|d| d.borrow().is_some())
+}
+
+static KEPT: AtomicU64 = AtomicU64::new(0);
+static KEPT_BYTES: AtomicU64 = AtomicU64::new(0);
+
+/// Allocations this process kept instead of freeing because the last zeroing of their client
+/// regions had failed (`Arena::scrub_client_data`), and the client bytes in them. Kept means
+/// leaked on purpose: memory that could not be zeroed is never handed back to the allocator,
+/// which would give it to the next caller with the client bytes in it. Page-locked host
+/// buffers whose stream could not be drained before their zeroing are counted here too.
+pub fn kept_allocations() -> (u64, u64) {
+    (
+        KEPT.load(Ordering::Relaxed),
+        KEPT_BYTES.load(Ordering::Relaxed),
+    )
+}
+
+/// Counts memory kept outside an arena for the same reason (page-locked host buffers).
+pub(crate) fn count_kept(bytes: u64) {
+    KEPT.fetch_add(1, Ordering::Relaxed);
+    KEPT_BYTES.fetch_add(bytes, Ordering::Relaxed);
+}
+
+impl<B: Backing> Frozen<B> {
+    fn record(&self) -> DropRecord {
+        let mut rec = DropRecord {
+            labels: Vec::new(),
+            client_bytes: 0,
+            nonzero: 0,
+            first: None,
+        };
+        // The bytes read back are client data: zeroed before the buffer is freed.
+        let mut buf = Wiped::<u8>::zeroed(1 << 20);
+        for r in self.regions.iter().filter(|r| r.class == Class::ClientData) {
+            rec.labels.push(r.label.clone());
+            rec.client_bytes += r.len;
+            let mut at = 0u64;
+            while at < r.len {
+                let n = (r.len - at).min(buf.len() as u64) as usize;
+                match self.mem.read(r.offset + at, &mut buf[..n]) {
+                    Ok(()) => {
+                        let bad = buf[..n].iter().filter(|&&b| b != 0).count() as u64;
+                        if bad > 0 && rec.first.is_none() {
+                            rec.first = Some(r.label.clone());
+                        }
+                        rec.nonzero += bad;
+                    }
+                    Err(e) => {
+                        // Unread bytes count as not zero: a failed read proves nothing.
+                        rec.nonzero += n as u64;
+                        rec.first
+                            .get_or_insert_with(|| format!("{}: read failed: {e}", r.label));
+                    }
+                }
+                at += n as u64;
+            }
+        }
+        rec
+    }
+}
+
+impl<B: Backing> Drop for Frozen<B> {
+    fn drop(&mut self) {
+        let armed = DROPS.try_with(|d| d.borrow().is_some()).unwrap_or(false);
+        if armed {
+            let rec = self.record();
+            let _ = DROPS.try_with(|d| {
+                if let Some(v) = d.borrow_mut().as_mut() {
+                    v.push(rec);
+                }
+            });
+        }
+        if self.unzeroed {
+            // A zeroing that failed is never followed by a free.
+            let bytes: u64 = self
+                .regions
+                .iter()
+                .filter(|r| r.class == Class::ClientData)
+                .map(|r| r.len)
+                .sum();
+            count_kept(bytes);
+            eprintln!(
+                "x0ne-core: an allocation of {} bytes is kept, not freed: the zeroing of its {bytes} client bytes failed",
+                self.mem.len()
+            );
+        } else {
+            // SAFETY: dropped once, here, and not used afterwards: this is the end of `drop`.
+            unsafe { ManuallyDrop::drop(&mut self.mem) }
+        }
+    }
 }
 
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
@@ -220,7 +367,12 @@ impl Arena<Building> {
             )));
         }
         Ok(Arena {
-            state: Frozen { id, regions, mem },
+            state: Frozen {
+                id,
+                regions,
+                mem: ManuallyDrop::new(mem),
+                unzeroed: false,
+            },
         })
     }
 }
@@ -250,18 +402,40 @@ impl<B: Backing> Arena<Frozen<B>> {
     }
 
     /// Zeroes every `ClientData` region; returns the bytes zeroed. Weights are untouched.
+    ///
+    /// A region whose zeroing fails does not stop the others, and the error names the first
+    /// one. From then on the arena keeps its allocation when it is dropped (a leak, counted by
+    /// `kept_allocations`): memory that could not be zeroed is not freed. A later call that
+    /// zeroes every region makes the arena free its allocation again.
     pub fn scrub_client_data(&mut self) -> Result<u64> {
+        let Frozen {
+            regions,
+            mem,
+            unzeroed,
+            ..
+        } = &mut self.state;
         let mut total = 0;
-        for r in self
-            .state
-            .regions
-            .iter()
-            .filter(|r| r.class == Class::ClientData)
-        {
-            self.state.mem.zero(r.offset, r.len)?;
-            total += r.len;
+        let mut failed = None;
+        for r in regions.iter().filter(|r| r.class == Class::ClientData) {
+            match mem.zero(r.offset, r.len) {
+                Ok(()) => total += r.len,
+                Err(e) => {
+                    failed.get_or_insert_with(|| format!("{}: {e}", r.label));
+                }
+            }
         }
-        Ok(total)
+        *unzeroed = failed.is_some();
+        match failed {
+            None => Ok(total),
+            Some(first) => Err(Error::Gpu(format!(
+                "zeroing of client region {first}; the allocation is kept, not freed, until a zeroing succeeds"
+            ))),
+        }
+    }
+
+    /// True when the last zeroing failed: dropping the arena now keeps its allocation.
+    pub fn keeps_its_allocation(&self) -> bool {
+        self.state.unzeroed
     }
 
     pub fn regions(&self) -> &[Region] {

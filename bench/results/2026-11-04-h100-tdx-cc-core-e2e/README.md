@@ -129,8 +129,9 @@ TEST keys). One VM, one host.
   edited, and two file names and the variable `MASK_PROJECT` were put in
   English; the code is otherwise unchanged.
 
-The attestation document, quote, reference, receipts, status files and serial
-console are not in this repository; the run's record is kept outside it.
+The files above are the ones of this run that this directory holds. It
+holds no attestation document, quote, reference, receipt, status file or
+serial console of the run.
 
 ```sh
 # tokenizers 0.21.1 on sys.path (RB_DEPS), tokenizer.json from the catalog entry of qwen3:8b

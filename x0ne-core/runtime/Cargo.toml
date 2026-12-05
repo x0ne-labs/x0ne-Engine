@@ -16,5 +16,13 @@ serde_json.workspace = true
 sha2.workspace = true
 x0ne-core-kernels = { path = "../kernels" }
 
+[features]
+# The fault hooks (`gpu::Faults`, `fail_zeroings`, `panic_after_reads`): calls that make the
+# driver's next zeroings, stream synchronizations or event records fail, or a request panic.
+# For the tests only: off by default, turned on by the dev-dependency on this crate below,
+# which a build of a dependent crate never resolves.
+fault-hooks = []
+
 [dev-dependencies]
+x0ne-core-runtime = { path = ".", features = ["fault-hooks"] }
 x0ne-core-oracle = { path = "../oracle" }

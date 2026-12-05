@@ -12,27 +12,43 @@
 //! GM1, Qwen3-MoE: the feed-forward is the router GEMM (f32 logits), the routing kernel, the
 //! [gate; up] and down GEMVs of the chosen experts (indices read on the device), SwiGLU and the
 //! weighted combination. A MoE engine prefills through the decode route, one token per step.
+//!
+//! Client data never outlives its request on the device. Every entry point that puts some there
+//! (`run`, `stats`, `logits_at`, the `greedy` family, `moe_routing`, `session`) zeroes it on
+//! the way out, and holds a guard that zeroes it when a panic unwinds through the call; such a
+//! panic, like a zeroing that fails, poisons the engine: those entry points then refuse to
+//! work, except `session`, which zeroes again before it opens. An engine that is dropped zeroes
+//! first, and device memory that could not be zeroed is kept, not freed.
 
 use crate::arena::{Arena, Building, Class, Frozen, Slice};
 use crate::config::{self, MoeConfig, Qwen3Config, Qwen3MoeConfig};
 use crate::error::{format_err, Error, Result};
+#[cfg(feature = "fault-hooks")]
+use crate::gpu::Faults;
 use crate::gpu::{DeviceBacking, Gpu, Graph, HostFloats, HostWords, Out, SplitPlan};
 use crate::launch;
 use crate::metrics;
 use crate::ops::{
-    as_bytes, attn_scale, inv_freq, launch_split, read_vec, split_state_bytes, CUBLAS_WORKSPACE,
+    as_bytes, as_bytes_mut, attn_scale, inv_freq, launch_prefill, launch_split, read_vec,
+    read_wiped, split_state_bytes, CUBLAS_WORKSPACE,
 };
 use crate::st::{Safetensors, TensorSource, DEFAULT_FILE_CAP};
 use crate::weights::{self, WeightSlices};
+use crate::wipe::{Plain, Wipe, Wiped};
 use std::path::Path;
+#[cfg(feature = "fault-hooks")]
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
 pub use crate::gpu::Counts;
-pub use crate::ops::{DecodeAttention, SplitMerge};
+pub use crate::ops::{DecodeAttention, PrefillAttention, SplitMerge};
 
 /// The split-K merge of a loaded engine (when its kernel is grouped) and of
 /// `Kernels::attention_decode_split`.
 pub const DEFAULT_SPLIT_MERGE: SplitMerge = SplitMerge::Kernel;
+
+/// The prefill attention of a loaded engine (E4: the tensor-core kernel).
+pub const DEFAULT_PREFILL_ATTENTION: PrefillAttention = PrefillAttention::Mma;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct EngineOptions {
@@ -121,8 +137,12 @@ pub struct Engine {
     /// A session's logits row (vocab_size values) and its fed token, page-locked.
     host_logits: Option<HostFloats>,
     host_token: Option<HostWords>,
-    /// A scrub failed: no session opens until one succeeds.
+    /// A zeroing failed, or a panic unwound through a request: nothing runs until `session`
+    /// has zeroed again.
     poisoned: bool,
+    /// Panics still to raise where a request has read client data back (`panic_after_reads`).
+    #[cfg(feature = "fault-hooks")]
+    panics: AtomicU64,
     cfg: Qwen3Config,
     /// `Some`: Qwen3-MoE, every layer's feed-forward is this sparse block.
     moe: Option<MoeConfig>,
@@ -134,6 +154,8 @@ pub struct Engine {
     b: Bufs,
     mode: DecodeMode,
     attention: DecodeAttention,
+    /// The attention kernel of the prefill passes (not in the decode graph).
+    prefill: PrefillAttention,
     /// The split-K launch (kernel, grid, P), fixed at load from the GPU's SMs and occupancy.
     split: SplitPlan,
     merge: SplitMerge,
@@ -363,6 +385,8 @@ impl Engine {
             host_logits: Some(host_logits),
             host_token: Some(host_token),
             poisoned: false,
+            #[cfg(feature = "fault-hooks")]
+            panics: AtomicU64::new(0),
             cfg,
             moe: moe_cfg,
             max_ctx: opts.max_ctx,
@@ -373,6 +397,7 @@ impl Engine {
             b,
             mode: DecodeMode::Graph,
             attention: DecodeAttention::SplitK,
+            prefill: DEFAULT_PREFILL_ATTENTION,
             merge: if split.grouped {
                 DEFAULT_SPLIT_MERGE
             } else {
@@ -385,24 +410,23 @@ impl Engine {
     }
 
     /// Opens one request: prefills `prompt` and holds the logits of its last position.
-    /// A failed opening leaves the client bytes zeroed (or the engine poisoned).
+    /// A failed opening leaves the client bytes zeroed (or the engine poisoned), and so does
+    /// a panic inside it. This is the way out of a poisoned engine: it zeroes first, and
+    /// opens only if that succeeded.
     pub fn session(&mut self, prompt: &[u32]) -> Result<Session<'_>> {
         if self.poisoned {
             self.scrub()?;
         }
         self.check_ids(prompt)?;
-        match self.open_session(prompt) {
-            Ok(()) => Ok(Session {
-                e: self,
-                pos: prompt.len(),
-                open: true,
-                failed: false,
-            }),
-            Err(err) => {
-                let _ = self.scrub();
-                Err(err)
-            }
-        }
+        // The session exists before the prefill: its drop zeroes on an error and on a panic.
+        let s = Session {
+            e: self,
+            pos: prompt.len(),
+            open: true,
+            failed: false,
+        };
+        s.e.open_session(prompt)?;
+        Ok(s)
     }
 
     /// Prefill as `greedy_inner` does (last row's logits into row 0), the position for the
@@ -422,7 +446,9 @@ impl Engine {
             start += len;
         }
         self.set_pos(prompt.len())?;
-        self.pull_logits()
+        self.pull_logits()?;
+        self.seam();
+        Ok(())
     }
 
     /// Logits row 0 into the host row: one asynchronous copy, then its event.
@@ -451,26 +477,45 @@ impl Engine {
         self.pull_logits()
     }
 
-    /// Zeroes every client byte: the arena's, then the host buffers once the stream is drained.
-    /// A failure poisons the engine.
+    /// Zeroes every client byte: the arena's, then the host buffers (the staging memory of the
+    /// copies to and from the arena included), each once the copies into it are done. Every
+    /// zeroing is attempted whatever the others did; the first failure is the
+    /// error and poisons the engine. An engine dropped after a failed zeroing of its arena does
+    /// not free the device memory (`Arena::scrub_client_data`), and the host buffers are zeroed
+    /// again where they are freed.
     fn scrub(&mut self) -> Result<()> {
+        // Poisoned until every zeroing below has succeeded. A caller that must leave the engine
+        // poisoned even then (a panic is unwinding) sets it again afterwards.
         self.poisoned = true;
-        // Each region's memset is followed by a stream synchronization: no copy is in flight below.
-        self.arena.scrub_client_data()?;
+        let mut first = self.arena.scrub_client_data().err();
+        if let Err(e) = self.gpu.zero_staging() {
+            first.get_or_insert(e);
+        }
         for h in self.host_logits.iter_mut() {
-            h.zero()?;
+            if let Err(e) = h.zero() {
+                first.get_or_insert(e);
+            }
         }
         for w in self.host_token.iter().chain(self.ring.iter()) {
-            w.zero()?;
+            if let Err(e) = w.zero() {
+                first.get_or_insert(e);
+            }
         }
-        self.poisoned = false;
-        Ok(())
+        match first {
+            Some(e) => Err(e),
+            None => {
+                self.poisoned = false;
+                Ok(())
+            }
+        }
     }
 
     /// True when the host buffers that receive or send client data (a session's logits row
-    /// and token, the greedy ring) hold only zeros.
+    /// and token, the greedy ring, the staging memory of the copies to and from the arena)
+    /// hold only zeros.
     pub fn host_buffers_are_zero(&self) -> bool {
-        self.host_logits.iter().all(HostFloats::is_zero)
+        self.gpu.staging_is_zero()
+            && self.host_logits.iter().all(HostFloats::is_zero)
             && self
                 .host_token
                 .iter()
@@ -480,13 +525,20 @@ impl Engine {
 
     /// One eager decode step on the zeroed client buffers (cuBLAS and the driver load their
     /// code lazily, which a capture must not see), then the capture of the same launches.
-    /// Nothing of it survives: the client buffers are scrubbed afterwards.
+    /// Nothing of it survives: the client buffers are scrubbed afterwards. The graph is kept
+    /// only once that zeroing succeeded. Any failure (the step, the drain after it, the
+    /// capture, the zeroing), or a panic, leaves no graph and the engine poisoned: the step
+    /// may have left values in the client buffers, which only `session` zeroes again.
     fn capture_decode_step(&mut self) -> Result<()> {
+        self.graph = None;
+        // Poisoned until the zeroing below has succeeded (a panic leaves it so).
+        self.poisoned = true;
         self.decode_step_launches()?;
         self.gpu.sync()?;
         let graph = self.gpu.capture(|| self.decode_step_launches())?;
-        self.graph = Some(graph);
         self.arena.scrub_client_data()?;
+        self.graph = Some(graph);
+        self.poisoned = false;
         Ok(())
     }
 
@@ -528,8 +580,11 @@ impl Engine {
 
     /// Selects the decode attention kernel (E3 split-K by default, E2 per head as the
     /// reference); the decode graph is captured again for it, which zeroes the client
-    /// buffers: call it between requests. If the capture fails, no graph is left.
+    /// buffers: call it between requests. If the capture fails, no graph is left and the
+    /// engine is poisoned. Refused on a poisoned engine: the capture first runs a step on the
+    /// client buffers.
     pub fn set_decode_attention(&mut self, a: DecodeAttention) -> Result<()> {
+        self.refuse_poisoned()?;
         if a == self.attention && self.graph.is_some() {
             return Ok(());
         }
@@ -538,14 +593,28 @@ impl Engine {
         self.capture_decode_step()
     }
 
+    /// The attention kernel of the prefill passes (sessions, greedy requests, the prefill route).
+    pub fn prefill_attention(&self) -> PrefillAttention {
+        self.prefill
+    }
+
+    /// Selects the prefill attention kernel. The decode graph does not hold it: nothing is
+    /// captured again and the client buffers are left as they are. Call it between requests.
+    pub fn set_prefill_attention(&mut self, p: PrefillAttention) -> Result<()> {
+        self.prefill = p;
+        Ok(())
+    }
+
     /// How the split-K states are merged.
     pub fn split_merge(&self) -> SplitMerge {
         self.merge
     }
 
     /// Selects the split-K merge (`LastBlock` needs a grouped kernel); the decode graph is
-    /// captured again, which zeroes the client buffers: call it between requests.
+    /// captured again, which zeroes the client buffers: call it between requests. Refused on a
+    /// poisoned engine, as `set_decode_attention`.
     pub fn set_split_merge(&mut self, m: SplitMerge) -> Result<()> {
+        self.refuse_poisoned()?;
         if m == SplitMerge::LastBlock && !self.split.grouped {
             return Err(Error::Gpu(
                 "the last-block merge needs a grouped split-K kernel".into(),
@@ -569,16 +638,94 @@ impl Engine {
         self.gpu.counts()
     }
 
+    /// The next `n` zeroings of this engine's device memory fail (`Gpu::fail_zeroings`). For
+    /// the tests of what follows a zeroing that fails; only with the `fault-hooks` feature.
+    #[cfg(feature = "fault-hooks")]
+    #[doc(hidden)]
+    pub fn fail_zeroings(&self, n: u64) {
+        self.gpu.fail_zeroings(n)
+    }
+
+    /// The fault hooks of this engine's context (`Gpu::faults`), in a handle a test keeps
+    /// while a session borrows the engine; only with the `fault-hooks` feature.
+    #[cfg(feature = "fault-hooks")]
+    #[doc(hidden)]
+    pub fn faults(&self) -> Faults {
+        self.gpu.faults()
+    }
+
+    /// The next `n` times a request has read client data back from the device (logits, a
+    /// token, routing ids), it panics there, with that data on the device and on the host. For
+    /// the tests of what follows a panic inside a request; only with the `fault-hooks` feature.
+    #[cfg(feature = "fault-hooks")]
+    #[doc(hidden)]
+    pub fn panic_after_reads(&self, n: u64) {
+        self.panics.store(n, Ordering::Relaxed);
+    }
+
+    /// Where `panic_after_reads` strikes; nothing without the `fault-hooks` feature.
+    fn seam(&self) {
+        #[cfg(feature = "fault-hooks")]
+        {
+            if self
+                .panics
+                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1))
+                .is_ok()
+            {
+                panic!("x0ne-core: Engine::panic_after_reads");
+            }
+        }
+    }
+
+    /// The error of an entry point called on a poisoned engine.
+    fn refuse_poisoned(&self) -> Result<()> {
+        if self.poisoned {
+            return Err(Error::Gpu(
+                "the engine is poisoned: a zeroing of client data failed or a request panicked; \
+                 nothing runs until `session` has zeroed it again"
+                    .into(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Runs `body`, which puts client data on the device, then zeroes it (`scrubbed`). While
+    /// `body` and that zeroing run a guard is armed: if a panic unwinds through them it zeroes,
+    /// and poisons the engine whether or not that zeroing succeeded.
+    fn guarded<T: Wipe>(&mut self, body: impl FnOnce(&mut Engine) -> Result<T>) -> Result<T> {
+        struct Unwound<'e> {
+            e: &'e mut Engine,
+            done: bool,
+        }
+        impl Drop for Unwound<'_> {
+            fn drop(&mut self) {
+                if !self.done {
+                    let _ = self.e.scrub();
+                    self.e.poisoned = true;
+                }
+            }
+        }
+        let mut guard = Unwound {
+            e: self,
+            done: false,
+        };
+        let result = body(&mut *guard.e);
+        let out = guard.e.scrubbed(result);
+        guard.done = true;
+        out
+    }
+
     /// Nodes of the captured decode graph.
     pub fn graph_nodes(&self) -> usize {
         self.graph.as_ref().map_or(0, Graph::nodes)
     }
 
-    /// GPU name, cubin architecture, driver and cuBLAS versions, arena size, graph nodes.
+    /// GPU name, cubin architecture, driver and cuBLAS versions, arena size, graph nodes, the
+    /// decode and prefill attention kernels, the feed-forward.
     pub fn describe(&self) -> String {
         let g = &self.gpu;
         format!(
-            "{} (cc {}.{}, {} SMs, cubin {}), driver {}, cuBLAS {}, arena {} bytes, decode graph {} nodes, decode attention {}, feed-forward {}",
+            "{} (cc {}.{}, {} SMs, cubin {}), driver {}, cuBLAS {}, arena {} bytes, decode graph {} nodes, decode attention {}, prefill attention {}, feed-forward {}",
             g.name,
             g.cc.0,
             g.cc.1,
@@ -594,6 +741,11 @@ impl Engine {
                     self.split.splits, self.split.grid_x, self.split.splits, self.split.group, self.split.per_sm, self.merge
                 ),
                 DecodeAttention::PerHead => "per head (E2)".to_string(),
+            },
+            match (&self.moe, self.prefill) {
+                (Some(_), _) => "decode kernel, one row per pass",
+                (None, PrefillAttention::Scalar) => "scalar (E1, one row per warp)",
+                (None, PrefillAttention::Mma) => "mma (E4, tensor cores, 64-row by 64-key tiles)",
             },
             match &self.moe {
                 None => "dense".to_string(),
@@ -614,10 +766,9 @@ impl Engine {
     /// per step through the eager decode route; `[position][layer][top_k]`, flattened. Empty for
     /// a dense engine. Client bytes are zeroed afterwards.
     pub fn moe_routing(&mut self, ids: &[u32]) -> Result<Vec<u32>> {
+        self.refuse_poisoned()?;
         self.check_ids(ids)?;
-        let result = self.moe_routing_inner(ids);
-        self.scrub()?;
-        result
+        self.guarded(|e| e.moe_routing_inner(ids))
     }
 
     fn moe_routing_inner(&mut self, ids: &[u32]) -> Result<Vec<u32>> {
@@ -627,14 +778,16 @@ impl Engine {
         };
         // chunk is 1 for a MoE engine: the ids slice is [layer][top_k].
         let per = self.cfg.num_hidden_layers * k;
-        let mut out = Vec::with_capacity(ids.len() * per);
+        let mut out = Wiped::<u32>::zeroed(ids.len() * per);
         for p in 0..ids.len() {
             self.put_tokens(&ids[p..p + 1])?;
             self.forward(p, 1, Attn::Decode, None)?;
             self.gpu.sync()?;
-            out.extend(read_vec::<u32>(&self.arena, slice, 0, per)?);
+            self.arena
+                .read(slice, 0, as_bytes_mut(&mut out[p * per..(p + 1) * per]))?;
+            self.seam();
         }
-        Ok(out)
+        Ok(out.into_vec())
     }
 
     /// Free device bytes as cuMemGetInfo reports them (whole device, every process).
@@ -647,7 +800,8 @@ impl Engine {
     pub fn client_data_is_zero(&self) -> Result<bool> {
         use crate::arena::Backing;
         const STEP: u64 = 64 << 20;
-        let mut buf = vec![0u8; STEP as usize];
+        // Client bytes when the answer is no: zeroed before the buffer is freed.
+        let mut buf = Wiped::<u8>::zeroed(STEP as usize);
         for r in self
             .arena
             .regions()
@@ -673,8 +827,9 @@ impl Engine {
         if ids.is_empty() || ids.len() > self.max_ctx {
             return format_err(format!("{} tokens for max_ctx {}", ids.len(), self.max_ctx));
         }
-        if let Some(t) = ids.iter().find(|&&t| t as usize >= self.cfg.vocab_size) {
-            return format_err(format!("token {t} outside the vocabulary"));
+        if ids.iter().any(|&t| t as usize >= self.cfg.vocab_size) {
+            // An error text carries sizes and shapes, never a value of the request's content.
+            return format_err("a token outside the vocabulary");
         }
         Ok(())
     }
@@ -772,10 +927,20 @@ impl Engine {
                             scale,
                         )?,
                     },
-                    Attn::Prefill => {
-                        launch!(g, g.f.attention_prefill, (qh, u32_of(n.div_ceil(8))), 256;
-                        q, kc, vc, att, pos, nn, qh, kvh, u32_of(self.max_ctx), scale)?
-                    }
+                    Attn::Prefill => launch_prefill(
+                        g,
+                        self.prefill,
+                        q,
+                        kc,
+                        vc,
+                        att,
+                        pos,
+                        nn,
+                        qh,
+                        kvh,
+                        u32_of(self.max_ctx),
+                        scale,
+                    )?,
                 }
                 g.gemm(a.ptr(ls.o)?, h, qd, att, n, delta, Out::Bf16)?;
                 launch!(g, g.f.add_rmsnorm, (nn, 1), 256; residual, delta, a.ptr(ls.post_norm)?, normed, u32_of(h), eps)?;
@@ -852,9 +1017,9 @@ impl Engine {
     }
 
     /// `count` argmax words read back from `out` after the stream is drained.
-    fn read_argmax(&self, count: usize, out: Slice) -> Result<Vec<u32>> {
+    fn read_argmax(&self, count: usize, out: Slice) -> Result<Wiped<u32>> {
         self.gpu.sync()?;
-        let v: Vec<u32> = read_vec(&self.arena, out, 0, count)?;
+        let v = read_wiped::<u32>(&self.arena, out, 0, count)?;
         if v.iter().any(|&t| t as usize >= self.cfg.vocab_size) {
             return Err(Error::Gpu(
                 "argmax: a logits row has no finite maximum".into(),
@@ -864,7 +1029,7 @@ impl Engine {
     }
 
     /// Argmax of logits rows 0..count, written to `out` (device) and returned.
-    fn argmax_rows(&self, count: usize, out: Slice) -> Result<Vec<u32>> {
+    fn argmax_rows(&self, count: usize, out: Slice) -> Result<Wiped<u32>> {
         self.launch_argmax(count, out)?;
         self.read_argmax(count, out)
     }
@@ -879,30 +1044,28 @@ impl Engine {
         count: usize,
         am: &[u32],
         keep: &[usize],
-        stats: &mut Vec<PosStats>,
-        rows: &mut [Option<Vec<f32>>],
+        stats: &mut Wiped<PosStats>,
+        rows: &mut [Wiped<f32>],
     ) -> Result<()> {
         let vocab = self.cfg.vocab_size;
-        let logits: Vec<f32> = read_vec(&self.arena, self.b.logits, 0, count * vocab)?;
+        // The logits rows and what is computed from them are zeroed when this returns.
+        let logits = read_wiped::<f32>(&self.arena, self.b.logits, 0, count * vocab)?;
+        self.seam();
         let threads = std::thread::available_parallelism()
             .map(|n| n.get())
             .unwrap_or(4)
             .min(count);
         let per = count.div_ceil(threads);
-        let lse: Vec<f64> = std::thread::scope(|s| {
-            let hs: Vec<_> = logits
-                .chunks(per * vocab)
-                .map(|part| {
-                    s.spawn(move || {
-                        part.chunks_exact(vocab)
-                            .map(metrics::logsumexp)
-                            .collect::<Vec<f64>>()
-                    })
-                })
-                .collect();
-            hs.into_iter()
-                .flat_map(|h| h.join().expect("stats worker"))
-                .collect()
+        let mut lse = Wiped::<f64>::zeroed(count);
+        // Each worker fills its own part of `lse`; a worker that panics makes the scope panic.
+        std::thread::scope(|s| {
+            for (part, dst) in logits.chunks(per * vocab).zip(lse.chunks_mut(per)) {
+                s.spawn(move || {
+                    for (row, d) in part.chunks_exact(vocab).zip(dst) {
+                        *d = metrics::logsumexp(row);
+                    }
+                });
+            }
         });
         for i in 0..count {
             let p = start + i;
@@ -918,7 +1081,7 @@ impl Engine {
             });
             for (k, &want) in keep.iter().enumerate() {
                 if want == p {
-                    rows[k] = Some(row.to_vec());
+                    rows[k] = Wiped::new(row.to_vec());
                 }
             }
         }
@@ -932,12 +1095,38 @@ impl Engine {
         route: Route,
         keep: &[usize],
     ) -> Result<(Vec<PosStats>, Vec<Vec<f32>>)> {
+        let (stats, rows) = self.run_wiped(ids, route, keep)?;
+        Ok((
+            stats.into_vec(),
+            rows.into_iter().map(Wiped::into_vec).collect(),
+        ))
+    }
+
+    /// `run` with its result still in buffers that are zeroed when dropped: the public entry
+    /// points take out of them what they return, and the rest is zeroed, not just freed.
+    fn run_wiped(
+        &mut self,
+        ids: &[u32],
+        route: Route,
+        keep: &[usize],
+    ) -> Result<(Wiped<PosStats>, Vec<Wiped<f32>>)> {
+        self.refuse_poisoned()?;
         self.check_ids(ids)?;
         if let Some(&p) = keep.iter().find(|&&p| p >= ids.len()) {
             return format_err(format!("position {p} outside {} tokens", ids.len()));
         }
-        let result = self.run_inner(ids, route, keep);
-        self.scrub()?;
+        self.guarded(|e| e.run_inner(ids, route, keep))
+    }
+
+    /// Scrubs, then gives `result` to the caller. If the scrub fails its error is returned
+    /// and the result is zeroed on the host before it is dropped.
+    fn scrubbed<T: Wipe>(&mut self, mut result: Result<T>) -> Result<T> {
+        if let Err(e) = self.scrub() {
+            if let Ok(built) = result.as_mut() {
+                built.wipe();
+            }
+            return Err(e);
+        }
         result
     }
 
@@ -952,9 +1141,10 @@ impl Engine {
         ids: &[u32],
         route: Route,
         keep: &[usize],
-    ) -> Result<(Vec<PosStats>, Vec<Vec<f32>>)> {
-        let mut stats = Vec::with_capacity(ids.len());
-        let mut rows: Vec<Option<Vec<f32>>> = vec![None; keep.len()];
+    ) -> Result<(Wiped<PosStats>, Vec<Wiped<f32>>)> {
+        // Zeroed on the host if a later chunk or step fails.
+        let mut stats = Wiped::<PosStats>::with_capacity(ids.len());
+        let mut rows: Vec<Wiped<f32>> = keep.iter().map(|_| Wiped::zeroed(0)).collect();
         match route {
             Route::Prefill => {
                 let mut start = 0;
@@ -992,17 +1182,12 @@ impl Engine {
                 }
             },
         }
-        Ok((
-            stats,
-            rows.into_iter()
-                .map(|r| r.expect("every kept position was visited"))
-                .collect(),
-        ))
+        Ok((stats, rows))
     }
 
     /// Stats for every position of `ids`, teacher-forced.
     pub fn stats(&mut self, ids: &[u32], route: Route) -> Result<Vec<PosStats>> {
-        Ok(self.run(ids, route, &[])?.0)
+        Ok(self.run_wiped(ids, route, &[])?.0.into_vec())
     }
 
     /// Full f32 logits at `positions` of `ids`, teacher-forced.
@@ -1012,29 +1197,31 @@ impl Engine {
         positions: &[usize],
         route: Route,
     ) -> Result<Vec<Vec<f32>>> {
-        Ok(self.run(ids, route, positions)?.1)
+        // The stats of every position are computed on the way and not returned: zeroed here.
+        let (_stats, rows) = self.run_wiped(ids, route, positions)?;
+        Ok(rows.into_iter().map(Wiped::into_vec).collect())
     }
 
     /// `n` greedy tokens after `prompt`.
     pub fn greedy(&mut self, prompt: &[u32], n: usize) -> Result<Vec<u32>> {
+        // What is dropped here is the wall-clock times, which hold no client data.
         Ok(self.greedy_timed(prompt, n)?.0)
+    }
+
+    /// The checks of a greedy request, before anything is allocated for it or sent to the
+    /// device: the prompt, and `n` tokens that fit the context.
+    fn check_greedy(&self, prompt: &[u32], n: usize) -> Result<()> {
+        self.refuse_poisoned()?;
+        self.check_ids(prompt)?;
+        greedy_fits(prompt.len(), n, self.max_ctx)
     }
 
     /// `n` greedy tokens after `prompt`, with the wall time (seconds from the call) at which
     /// each token was back on the host. Each token goes from the argmax kernel to the next
     /// step's embedding through device memory; the host copy is only for the caller.
     pub fn greedy_timed(&mut self, prompt: &[u32], n: usize) -> Result<(Vec<u32>, Vec<f64>)> {
-        self.check_ids(prompt)?;
-        if n == 0 || prompt.len() + n - 1 > self.max_ctx {
-            return format_err(format!(
-                "{} + {n} tokens exceed max_ctx {}",
-                prompt.len(),
-                self.max_ctx
-            ));
-        }
-        let result = self.greedy_inner(prompt, n);
-        self.scrub()?;
-        result
+        self.check_greedy(prompt, n)?;
+        self.guarded(|e| e.greedy_inner(prompt, n))
     }
 
     /// `n` greedy tokens after `prompt`, and the f32 logits row that gave the last one (the
@@ -1044,28 +1231,21 @@ impl Engine {
         prompt: &[u32],
         n: usize,
     ) -> Result<(Vec<u32>, Vec<f32>)> {
-        self.check_ids(prompt)?;
-        if n == 0 || prompt.len() + n - 1 > self.max_ctx {
-            return format_err(format!(
-                "{} + {n} tokens exceed max_ctx {}",
-                prompt.len(),
-                self.max_ctx
-            ));
-        }
-        let result = self.greedy_inner(prompt, n).and_then(|(tokens, _)| {
-            self.gpu.sync()?;
-            Ok((
-                tokens,
-                read_vec(&self.arena, self.b.logits, 0, self.cfg.vocab_size)?,
-            ))
-        });
-        self.scrub()?;
-        result
+        self.check_greedy(prompt, n)?;
+        self.guarded(|e| {
+            // The times are dropped: wall clock, no client data.
+            let (tokens, _times) = e.greedy_inner(prompt, n)?;
+            let tokens = Wiped::new(tokens);
+            e.gpu.sync()?;
+            let last = read_vec(&e.arena, e.b.logits, 0, e.cfg.vocab_size)?;
+            Ok((tokens.into_vec(), last))
+        })
     }
 
     fn greedy_inner(&mut self, prompt: &[u32], n: usize) -> Result<(Vec<u32>, Vec<f64>)> {
         let t0 = Instant::now();
-        let (mut out, mut times) = (Vec::with_capacity(n), Vec::with_capacity(n));
+        // The tokens are zeroed on the host if a later step fails.
+        let (mut out, mut times) = (Wiped::<u32>::with_capacity(n), Vec::with_capacity(n));
         let mut start = 0;
         while start < prompt.len() {
             let len = self.chunk.min(prompt.len() - start);
@@ -1082,6 +1262,7 @@ impl Engine {
         // The first token comes from the prefill; its argmax lands in tokens[0] for the steps.
         let tok = self.argmax_rows(1, self.b.tokens)?;
         out.push(tok[0]);
+        self.seam();
         times.push(t0.elapsed().as_secs_f64());
         match self.mode {
             DecodeMode::Eager => {
@@ -1103,17 +1284,18 @@ impl Engine {
                     .ok_or_else(|| Error::Gpu("no host ring".into()))?;
                 let vocab = self.cfg.vocab_size;
                 let mut next = 1;
-                let collect = |j: usize, out: &mut Vec<u32>, times: &mut Vec<f64>| -> Result<()> {
-                    let t = ring.take(j % RING)?;
-                    if t as usize >= vocab {
-                        return Err(Error::Gpu(
-                            "argmax: a logits row has no finite maximum".into(),
-                        ));
-                    }
-                    out.push(t);
-                    times.push(t0.elapsed().as_secs_f64());
-                    Ok(())
-                };
+                let collect =
+                    |j: usize, out: &mut Wiped<u32>, times: &mut Vec<f64>| -> Result<()> {
+                        let t = ring.take(j % RING)?;
+                        if t as usize >= vocab {
+                            return Err(Error::Gpu(
+                                "argmax: a logits row has no finite maximum".into(),
+                            ));
+                        }
+                        out.push(t);
+                        times.push(t0.elapsed().as_secs_f64());
+                        Ok(())
+                    };
                 for i in 1..n {
                     let g = self.graph()?;
                     // SAFETY: the graph launches on `self.arena`, frozen at load and dropped
@@ -1131,7 +1313,33 @@ impl Engine {
                 }
             }
         }
-        Ok((out, times))
+        Ok((out.into_vec(), times))
+    }
+}
+
+/// `n` greedy tokens after a prompt of `prompt` tokens are the prefill's and `n - 1` decode
+/// steps at positions prompt.., which must end inside `max_ctx`. Checked arithmetic: an `n`
+/// near usize::MAX is refused like any other that does not fit, in every build profile.
+fn greedy_fits(prompt: usize, n: usize, max_ctx: usize) -> Result<()> {
+    let end = n.checked_sub(1).and_then(|steps| prompt.checked_add(steps));
+    if end.is_some_and(|end| end <= max_ctx) {
+        Ok(())
+    } else {
+        format_err(format!("{prompt} + {n} tokens exceed max_ctx {max_ctx}"))
+    }
+}
+
+// SAFETY: a u32 and two f32, no padding: all-zero bytes are a value.
+unsafe impl Plain for PosStats {}
+
+/// The last line of defence: whatever a request left on the device is zeroed before the
+/// arena and the host buffers are freed (fields are dropped after this returns). Device memory
+/// whose zeroing fails here is kept by the arena, not freed (`arena::kept_allocations`).
+impl Drop for Engine {
+    fn drop(&mut self) {
+        if let Err(e) = self.scrub() {
+            eprintln!("x0ne-core: client data not zeroed when the engine was dropped: {e}");
+        }
     }
 }
 
@@ -1147,9 +1355,13 @@ pub struct Session<'e> {
 }
 
 impl<'e> Session<'e> {
-    /// f32 logits of the last position, `vocab_size` values (empty if the wait for their copy
-    /// fails, as after a failed step).
+    /// f32 logits of the last position, `vocab_size` values; empty after a failed step (its
+    /// copy may still run, and the row is not the next position's) and if the wait for their
+    /// copy fails.
     pub fn logits(&self) -> &[f32] {
+        if self.failed {
+            return &[];
+        }
         self.e
             .host_logits
             .as_ref()
@@ -1169,7 +1381,7 @@ impl<'e> Session<'e> {
             return Err(Error::Gpu("a previous step failed".into()));
         }
         if token as usize >= self.e.cfg.vocab_size {
-            return format_err(format!("token {token} outside the vocabulary"));
+            return format_err("a token outside the vocabulary");
         }
         if self.pos >= self.e.max_ctx {
             return format_err(format!(
@@ -1348,6 +1560,11 @@ impl Drop for Session<'_> {
         if self.open {
             self.open = false;
             let _ = self.e.scrub();
+            // A panic is unwinding through the session: as for the other entry points, the
+            // engine is poisoned whether or not the zeroing succeeded.
+            if std::thread::panicking() {
+                self.e.poisoned = true;
+            }
         }
     }
 }
@@ -1402,6 +1619,31 @@ mod tests {
         };
         let err = plan(&dense(36), Some(&moe)).err().expect("planned");
         assert!(err.to_string().contains("moe_router_logits"), "{err}");
+    }
+
+    /// Two tokens and usize::MAX to generate. `2 + usize::MAX - 1` wraps
+    /// (a panic with overflow checks, 0 without them, which passed the old check); here it is
+    /// refused by checked arithmetic, the same way in a debug and in a release build.
+    #[test]
+    fn a_greedy_length_that_overflows_is_refused() {
+        for (prompt, n, max_ctx) in [
+            (2, usize::MAX, 2),
+            (2, usize::MAX, 40960),
+            (2, usize::MAX - 1, 40960),
+            (usize::MAX, 2, usize::MAX),
+            (1, 0, 8),
+            (8, 2, 8),
+            (3, 7, 8),
+        ] {
+            let err = greedy_fits(prompt, n, max_ctx).expect_err("refused");
+            assert_eq!(
+                err.to_string(),
+                format!("format: {prompt} + {n} tokens exceed max_ctx {max_ctx}")
+            );
+        }
+        for (prompt, n, max_ctx) in [(1, 1, 1), (8, 1, 8), (3, 6, 8), (2, 40959, 40960)] {
+            assert!(greedy_fits(prompt, n, max_ctx).is_ok(), "{prompt} + {n}");
+        }
     }
 
     /// The layout the launches address, bytes per buffer in arena order.

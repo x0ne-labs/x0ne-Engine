@@ -49,6 +49,7 @@ pub const KERNEL_NAMES: &[&str] = &[
     "x0ne_attention_decode_split_g8_bf16",
     "x0ne_attention_merge_bf16",
     "x0ne_attention_prefill_bf16",
+    "x0ne_attention_prefill_mma_bf16",
     "x0ne_swiglu_bf16",
     "x0ne_argmax_f32",
     "x0ne_advance_u32",
@@ -112,6 +113,10 @@ pub const KERNEL_PARAMS: &[(&str, &[Param])] = &[
     ("x0ne_attention_merge_bf16", &[Ptr, Ptr, Ptr, U32, U32]),
     (
         "x0ne_attention_prefill_bf16",
+        &[Ptr, Ptr, Ptr, Ptr, Ptr, U32, U32, U32, U32, F32],
+    ),
+    (
+        "x0ne_attention_prefill_mma_bf16",
         &[Ptr, Ptr, Ptr, Ptr, Ptr, U32, U32, U32, U32, F32],
     ),
     ("x0ne_swiglu_bf16", &[Ptr, Ptr, U32]),

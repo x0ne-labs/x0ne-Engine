@@ -113,8 +113,9 @@ STAMP=$T/stamp; touch "$STAMP"
 printf '#!/bin/sh\nprintf "Avail Mounted on\\n 500G /\\n"\n' > "$BIN/df"
 # podman: one line per call in $FAKE_LOG. The coverage container (inside-coverage.sh) writes
 # what the real one would: members.tsv, llvm-cov.json (a: 1000 lines and 2000 regions, b: 400
-# and 800, covered FAKE_A_LINES FAKE_A_REGIONS FAKE_B_LINES FAKE_B_REGIONS), status.env with
-# test_exit=FAKE_TEST_EXIT. It appends to $FAKE_RUNS what it was given: source tree, target,
+# and 800, covered FAKE_A_LINES FAKE_A_REGIONS FAKE_B_LINES FAKE_B_REGIONS; with FAKE_C_LINES, a
+# crate c of 500 and 1000, covered FAKE_C_LINES FAKE_C_REGIONS; with FAKE_NO_B=1, no b), status.env
+# with test_exit=FAKE_TEST_EXIT. It appends to $FAKE_RUNS what it was given: source tree, target,
 # vendor, features, whether the build lock was held, whether probe.txt was edited.
 cat > "$BIN/podman" <<'P'
 #!/usr/bin/env bash
@@ -135,10 +136,12 @@ done
 o=${m[/out]}
 held=no; flock -n "$FAKE_LOCK" true || held=yes
 echo "inside-coverage src=${m[/src]} srcopt=${mo[/src]:-rw} target=${m[/target]} vendor=${m[/vendor]} sccache=${m[/sccache]:-none} held=$held probe=$(cat "${m[/src]}/probe.txt") features=${e[COVERAGE_FEATURES]:-}" >> "$FAKE_RUNS"
-printf 'a\ta\nb\tb\n' > "$o/members.tsv"
+{ printf 'a\ta\n'; [ -n "${FAKE_NO_B:-}" ] || printf 'b\tb\n'; [ -z "${FAKE_C_LINES:-}" ] || printf 'c\tc\n'; } > "$o/members.tsv"
 s() { printf '{"lines":{"count":%s,"covered":%s},"regions":{"count":%s,"covered":%s},"functions":{"count":1,"covered":1}}' "$@"; }
-printf '{"data":[{"files":[{"filename":"/src/a/src/lib.rs","summary":%s},{"filename":"/src/b/src/lib.rs","summary":%s}]}]}\n' \
-  "$(s 1000 "${FAKE_A_LINES:-800}" 2000 "${FAKE_A_REGIONS:-1400}")" "$(s 400 "${FAKE_B_LINES:-240}" 800 "${FAKE_B_REGIONS:-400}")" > "$o/llvm-cov.json"
+files=$(printf '{"filename":"/src/a/src/lib.rs","summary":%s}' "$(s 1000 "${FAKE_A_LINES:-800}" 2000 "${FAKE_A_REGIONS:-1400}")")
+[ -n "${FAKE_NO_B:-}" ] || files+=$(printf ',{"filename":"/src/b/src/lib.rs","summary":%s}' "$(s 400 "${FAKE_B_LINES:-240}" 800 "${FAKE_B_REGIONS:-400}")")
+[ -z "${FAKE_C_LINES:-}" ] || files+=$(printf ',{"filename":"/src/c/src/lib.rs","summary":%s}' "$(s 500 "$FAKE_C_LINES" 1000 "${FAKE_C_REGIONS:-500}")")
+printf '{"data":[{"files":[%s]}]}\n' "$files" > "$o/llvm-cov.json"
 printf 'build_exit=0\ntest_exit=%s\nmerge_exit=0\nexport_exit=0\nbuild_s=1\ntest_s=1\nmerge_s=0\nexport_s=0\nobjects=2\nprofraw=3\ntoolchain=rustc 1.98.1\nllvm=LLVM version 22\n' "${FAKE_TEST_EXIT:-0}" > "$o/status.env"
 exit 0
 P
@@ -236,6 +239,24 @@ else fail "coverage-update refuses a drop past the tolerance" "exit $RC, $(jq -c
 EXTRA="FAKE_A_LINES=700 CI_COVERAGE_ALLOW_DROP=1" cov update
 if [ "$RC" = 0 ] && [ "$(jq -c '.crates.a.lines' "$REPO/ci/coverage-baseline.json")" = 70 ]; then pass "coverage-update lowers with CI_COVERAGE_ALLOW_DROP=1"
 else fail "coverage-update lowers with CI_COVERAGE_ALLOW_DROP=1" "exit $RC, $(jq -c . "$REPO/ci/coverage-baseline.json")"; fi
+# A crate of the measure the baseline does not have is an addition, not a drop: written at its
+# measure, the others as always, with no CI_COVERAGE_ALLOW_DROP. A drop past the tolerance of
+# another crate, or a crate gone, still refuses.
+drop_report
+EXTRA="FAKE_A_LINES=700 FAKE_C_LINES=450 FAKE_C_REGIONS=600" cov update
+if [ "$RC" = 0 ] && [ "$(jq -c '[.crates.a.lines, .crates.b.lines, .crates.c.lines, .crates.c.regions]' "$REPO/ci/coverage-baseline.json")" = "[70,60,90,60]" ]; then
+  pass "coverage-update adds a crate the baseline does not have, at its measure"
+else fail "coverage-update adds a crate the baseline does not have, at its measure" "exit $RC, $(tail -n 2 <<<"$OUT" | tr '\n' ' ') $(jq -c .crates "$REPO/ci/coverage-baseline.json")"; fi
+git -C "$REPO" checkout -q -- ci/coverage-baseline.json
+base_before=$(base_sum)
+drop_report
+EXTRA="FAKE_A_LINES=700 FAKE_C_LINES=450" cov update
+if [ "$RC" = 1 ] && [ "$(base_sum)" = "$base_before" ]; then pass "coverage-update with a crate added still refuses a drop past the tolerance of another"
+else fail "coverage-update with a crate added still refuses a drop past the tolerance of another" "exit $RC, $(jq -c .crates "$REPO/ci/coverage-baseline.json")"; fi
+drop_report
+EXTRA="FAKE_NO_B=1 FAKE_C_LINES=450" cov update
+if [ "$RC" = 1 ] && [ "$(base_sum)" = "$base_before" ]; then pass "coverage-update refuses a crate gone from the measure"
+else fail "coverage-update refuses a crate gone from the measure" "exit $RC, $(jq -c .crates "$REPO/ci/coverage-baseline.json")"; fi
 printf '{"schema": 1, "crates": {' > "$REPO/ci/coverage-baseline.json"
 drop_report
 cov update

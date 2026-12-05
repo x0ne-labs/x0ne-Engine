@@ -17,6 +17,18 @@
 //! Arguments: see [`USAGE`], which `--help` prints — one text, so the help
 //! and the parser cannot drift apart.
 //!
+//! The attestation calls (NVIDIA NRAS, Intel PCS and the CRL of Intel's root
+//! CA) dial their hosts or, with `--egress-socket <path>`, all go to the
+//! egress process on that Unix socket (`nras_http::Egress`; the process is
+//! `x0ne-infer egress`, `egress.rs`): at start-up and in the hourly re-check
+//! alike.
+//!
+//! The model is not one of these calls. `x0ne-infer fetch` downloads the model
+//! a cloud config names into the store and exits (`cloud_fetch`); it collects
+//! no evidence and attests nothing. With `--egress-socket` cloud mode
+//! downloads nothing: it reads the model, and the sealed file, from the store,
+//! verified, or exits as below when they are not there.
+//!
 //! Exit codes are distinct on purpose, so a supervisor can tell WHY nothing
 //! was served: 2 command line refused (an unknown argument, a missing or
 //! malformed value), before anything is collected; 64 no evidence; gate
@@ -26,14 +38,18 @@
 //! server error, 74 GPU evidence, 75 NRAS, 76 live Intel PCS/TCB, 77 model
 //! digest mismatch, 78 malformed NRAS request (refused before it left the
 //! machine), 79 the requested device would not initialise (on a CC GPU: arm
-//! it), 80 CUDA asked of a build without the feature (rebuild), 81 unknown
+//! it), 80 CUDA asked of a build without the feature, or a batch a cloud
+//! config names of a build that links no engine to step it (rebuild), 81 unknown
 //! device name (typo) or a GPU other than the first, the only one Core opens,
 //! 82 unknown --attest value, 83 local GPU certificate
 //! unreadable (its serial is what binds the token), 84 malformed
 //! --expect-measurement, 87 no reference measurement
 //! to pin (release build) or a measurements file refused, 101 the NRAS key
 //! file (`--nras-key-file`) refused, before anything is collected, 103 NRAS
-//! refused that key (an exit of its own: 75 may pass, this does not), 90 the
+//! refused that key (an exit of its own: 75 may pass, this does not), 105
+//! egress: no listening Unix socket from systemd (`LISTEN_PID`, `LISTEN_FDS`,
+//! the first passed descriptor), 106 egress: server error (the `egress`
+//! sub-command, `egress.rs`), 90 the
 //! CPU asked to serve (`--device cpu`, `--attest cpu`, a cloud config that
 //! attests the CPU only): the server runs on the attested GPU, through
 //! Core, the CPU is refused and nothing falls back to it (a test build,
@@ -41,17 +57,26 @@
 //! (`--cloud-config`, `cloud_serve`): 95 cloud config invalid or a flag it
 //! excludes (a sealed config without `--sealed-weights`, or the reverse), 96
 //! model unavailable (the catalog refuses it in cloud mode, its source is
-//! invalid, or the pull failed), 97 key or TLS setup (the TLS identity and
-//! server config, the model key recipient), 98 cloud server error; 79 also
+//! invalid, the pull failed, or with `--egress-socket` the store does not
+//! hold it as pinned: missing, damaged or another revision), 97 key or TLS
+//! setup (the TLS identity and
+//! server config, the model key recipient), 98 cloud server error, 107 with
+//! `--egress-socket`, an attestation call through that socket connected
+//! nowhere, where 75 or 76 would be: nothing listens on its path, or nothing
+//! is there (its socket unit failed; `nras_http::EgressDown`); 79 also
 //! stands for a GPU not yet accepting client requests (arm it); 71 and 77 also
 //! stand for a sealed file unreadable or other than the config names,
 //! before any evidence; the relay on the client's machine adds 87 clock
 //! wrong, 88 attested channel not bound, 89 image reference unusable, 102
 //! the model owner's key policy refuses (`src/bin/proxy.rs`). The `seal`
-//! subcommand never serves and uses 2 for every usage/IO error.
+//! subcommand never serves and uses 2 for every usage/IO error. The `fetch`
+//! subcommand serves nothing either: 2 command line, 95 cloud config invalid,
+//! 96 model unavailable, 71 unreadable, 72 index and shards disagree, 77 not
+//! the pinned bytes.
 
 use x0ne_confidential::policy::VerificationPolicy;
 use x0ne_infer::binding::SessionIdentity;
+use x0ne_infer::cloud_fetch::{sealed_intake, SealedPlan};
 use x0ne_infer::evidence::{ConfigfsTsm, EvidenceSource};
 use x0ne_infer::gate::Gate;
 
@@ -90,6 +115,14 @@ USAGE:
   x0ne-infer measurements <attestation.json> [--image <name>] [<reg>…]
                                       print measurements/<version>.json for the
                                       image that answered (default rtmr1 rtmr2)
+  x0ne-infer egress [--nras-key-file <file>]
+                                      the attestation calls, on the Unix socket
+                                      systemd passes (fd 3): fixed routes to NVIDIA
+                                      NRAS and Intel PCS, nothing else
+  x0ne-infer fetch --cloud-config <file> [--model-store <dir>] [--catalog-endpoint <url>]
+                                      download the model the config names into the
+                                      store and exit; attests nothing (95, 96, 71,
+                                      72, 77)
 
 OPTIONS:
   --model-dir <dir>              directory with config.json, tokenizer.json
@@ -131,7 +164,9 @@ OPTIONS:
                                  finish_reason length. Without a ceiling, one
                                  POST can hold an H100 for as long as it likes
   --max-queue <n>                requests that may wait behind the running one
-                                 [default: 8]; past that, 503 with Retry-After
+                                 [default: 8]; past that, 503 with Retry-After.
+                                 Plain-HTTP server only: the cloud TD keeps no
+                                 queue, and refuses a value above 0
   --allow-host <host[:port]>     also answer requests whose Host is this name
                                  (any port when none is given). Repeatable.
                                  Only localhost, 127.0.0.1 and [::1] are
@@ -151,6 +186,15 @@ OPTIONS:
   --pcs-url <url>                Intel PCS base URL (TCB + QE identity)
   --root-crl-url <url>           Intel SGX Root CA CRL (the root's own
                                  CRL distribution point)
+  --egress-socket <path>         send the attestation calls (NVIDIA NRAS, Intel
+                                 PCS and CRL) to the egress process on this
+                                 Unix socket (x0ne-infer egress), which holds
+                                 their endpoints and the NVIDIA key; refused
+                                 with --nras-url, --nras-jwks-url, --pcs-url,
+                                 --root-crl-url, --nras-key-file,
+                                 --catalog-endpoint. Cloud mode then downloads
+                                 nothing: the model is read from --model-store,
+                                 which x0ne-infer fetch fills, or exit 96
   --cloud-config <file>          CLOUD MODE: the config the relay wrote;
                                  model, client SPKI, nonce, expiry and attest
                                  come from it; the key arrives over the
@@ -189,12 +233,15 @@ argument, a missing or malformed value; nothing is collected, and the value
 is not printed), 64 no evidence, 65-68 gate refusals,
 69 bind, 70 key, 71 model files, 72 load, 73 server, 74 GPU evidence,
 75 NRAS, 76 TCB, 77 digest, 78 malformed NRAS request, 79 device init,
-80 CUDA not built in, 81 unknown device, 82 unknown --attest value,
+80 CUDA not built in, or a batch this build cannot step,
+81 unknown device, 82 unknown --attest value,
 83 local GPU certificate unreadable, 84 malformed --expect-measurement,
 87 no reference measurement to pin, or a measurements file refused,
 90 the CPU asked to serve (--device cpu, --attest cpu),
 101 NRAS key file refused (--nras-key-file),
-103 NRAS refused that key (HTTP 401 or 403).
+103 NRAS refused that key (HTTP 401 or 403),
+105 egress: no listening Unix socket from systemd (LISTEN_PID, LISTEN_FDS=1,
+fd 3), 106 egress: server error.
 
 CLOUD MODE (`--cloud-config`): mutual TLS 1.3 terminated here, both keys
 pinned by SPKI, the TLS key and the config hashed into the quote (binding
@@ -202,12 +249,15 @@ v2); GET /v2/attestation serves the document, POST /v2/key brings the
 session key once (for sealed weights, GET /v2/model-key/recipient then
 POST /v2/model-key bring the owner's key), GET /v2/ready says when the
 model is loaded. Exit codes: 95 cloud config invalid or a flag it excludes,
-96 model unavailable (refused in cloud mode, a bad catalog source, or the
-pull failed), 97 key or TLS setup, 98 cloud server error; 71, 77 and 79 as
-above. The client's own refusals live in x0ne-engine-proxy.
+96 model unavailable (refused in cloud mode, a bad catalog source, the
+pull failed, or under --egress-socket not in the store), 97 key or TLS setup, 98 cloud server error, 107 an
+attestation call through --egress-socket connected nowhere: nothing listens on that path, or nothing is there; 71,
+77 and 79 as above. The client's own refusals live in x0ne-engine-proxy.
 ";
 
 fn main() {
+    // The start-up timeline's zero: one clock read, nothing written (`startup`).
+    let timeline = std::sync::Arc::new(x0ne_infer::startup::Timeline::system());
     // No code the image did not measure: LD_PRELOAD, LD_AUDIT and GLIBC_TUNABLES refuse first, and in
     // a release build the variables that choose a library's file (harden::RELEASE_LOADER_VARIABLES).
     if let Err(e) = x0ne_infer::harden::no_loader_variables() {
@@ -232,10 +282,13 @@ fn main() {
             std::process::exit(73);
         }
     };
-    runtime.block_on(async_main(broker));
+    runtime.block_on(async_main(broker, timeline));
 }
 
-async fn async_main(broker: x0ne_infer::keys::HeldKeyBroker) {
+async fn async_main(
+    broker: x0ne_infer::keys::HeldKeyBroker,
+    timeline: std::sync::Arc<x0ne_infer::startup::Timeline>,
+) {
     // Before anything: `--help`/`--version` must answer on ANY machine,
     // including one with no TEE. They print and exit — they never reach the
     // gate, and they never pretend the gate would have opened.
@@ -266,7 +319,17 @@ async fn async_main(broker: x0ne_infer::keys::HeldKeyBroker) {
     if args.get(1).map(String::as_str) == Some("measurements") {
         std::process::exit(run_measurements(&args[2..]));
     }
-    let code = run(broker).await;
+    // `egress`: the attestation calls of `--egress-socket`, on fixed routes
+    // (`egress` module). Serves no model and opens no listener of its own.
+    if args.get(1).map(String::as_str) == Some("egress") {
+        std::process::exit(x0ne_infer::egress::run(&args[2..]).await)
+    }
+    // `fetch`: the model a cloud config names, into the store, before the
+    // engine starts (`cloud_fetch`). Collects no evidence and serves nothing.
+    if args.get(1).map(String::as_str) == Some("fetch") {
+        std::process::exit(x0ne_infer::cloud_fetch::run(&args[2..]).await)
+    }
+    let code = run(broker, timeline).await;
     std::process::exit(code);
 }
 
@@ -401,7 +464,10 @@ fn run_seal(
     0
 }
 
-async fn run(broker: x0ne_infer::keys::HeldKeyBroker) -> i32 {
+async fn run(
+    broker: x0ne_infer::keys::HeldKeyBroker,
+    timeline: std::sync::Arc<x0ne_infer::startup::Timeline>,
+) -> i32 {
     // Arguments FIRST, and what can be judged without hardware is judged
     // here: a typo in `--device` must cost a millisecond, not a full
     // attestation (the `validate_cap` lesson, cc_cmd).
@@ -439,7 +505,7 @@ async fn run(broker: x0ne_infer::keys::HeldKeyBroker) -> i32 {
     // Cloud mode is a different start-up (`run_cloud`): the config decides,
     // the key comes over the attested channel. Judged after the flags above.
     if let Some(path) = args.cloud_config.clone() {
-        let outcome = run_cloud(&args, &path, &broker, nras_key).await;
+        let outcome = run_cloud(&args, &path, &broker, nras_key, timeline).await;
         drop(broker);
         return match outcome {
             Ok(()) => 0,
@@ -538,6 +604,9 @@ async fn run(broker: x0ne_infer::keys::HeldKeyBroker) -> i32 {
         .iter()
         .map(|b| format!("{b:02x}"))
         .collect();
+    // Every attestation call leaves the same way, the hourly re-check below
+    // included: direct, or through the socket of `--egress-socket`.
+    let egress = egress(&args);
     #[cfg(feature = "nvml")]
     let (nras_token, nras_jwks, nras_per_gpu, local_gpu_serials) = if !gpu_required {
         // Not collected, not fetched, not attempted. The CPU-only product
@@ -598,8 +667,8 @@ async fn run(broker: x0ne_infer::keys::HeldKeyBroker) -> i32 {
         };
         // Together: neither waits for the other's answer (attest_v2.rs).
         let (attested, jwks) = tokio::join!(
-            x0ne_infer::nras_http::attest_gpu(&args.nras_url, &request, nras_key.as_ref()),
-            x0ne_infer::nras_http::fetch_jwks(&args.nras_jwks_url),
+            x0ne_infer::nras_http::attest_gpu(&args.nras_url, &request, nras_key.as_ref(), &egress),
+            x0ne_infer::nras_http::fetch_jwks(&args.nras_jwks_url, &egress),
         );
         match (attested, jwks) {
             (Ok((overall, per_gpu)), Ok(jwks)) => (overall, jwks, per_gpu, serials),
@@ -644,6 +713,7 @@ async fn run(broker: x0ne_infer::keys::HeldKeyBroker) -> i32 {
         &collected.evidence.payload,
         &args.pcs_url,
         &args.root_crl_url,
+        &egress,
         &x0ne_infer::pcs::TrustAnchor::intel_production(),
         &tcb_policy,
         now_unix(),
@@ -675,14 +745,21 @@ async fn run(broker: x0ne_infer::keys::HeldKeyBroker) -> i32 {
     {
         let quote = collected.evidence.payload.clone();
         let (pcs_url, root_crl_url) = (args.pcs_url.clone(), args.root_crl_url.clone());
+        // `egress` moves in here, a clone per hour: the re-read leaves as the
+        // start-up's did.
         let check: x0ne_infer::tcb_standing::LiveCheck = Box::new(move |now: u64| {
-            let (quote, pcs_url, root_crl_url) =
-                (quote.clone(), pcs_url.clone(), root_crl_url.clone());
+            let (quote, pcs_url, root_crl_url, egress) = (
+                quote.clone(),
+                pcs_url.clone(),
+                root_crl_url.clone(),
+                egress.clone(),
+            );
             Box::pin(async move {
                 x0ne_infer::tcb_standing::judge_platform_live(
                     &quote,
                     &pcs_url,
                     &root_crl_url,
+                    &egress,
                     &x0ne_infer::pcs::TrustAnchor::intel_production(),
                     &tcb_policy,
                     now,
@@ -865,6 +942,7 @@ async fn run(broker: x0ne_infer::keys::HeldKeyBroker) -> i32 {
     let serving = x0ne_infer::server::Serving {
         admission: x0ne_infer::server::Admission::new(args.max_queue),
         allowed_hosts: args.allowed_hosts.clone(),
+        stream_head: x0ne_infer::server::StreamHead::AtFirstToken,
     };
     if let Err(e) = x0ne_infer::server::serve_with(listener, state, serving).await {
         eprintln!("x0ne-infer: server error: {e}");
@@ -882,58 +960,18 @@ enum Weights {
     Sealed(Vec<u8>),
 }
 
-/// How the sealed file reaches a TD whose config names one.
-#[derive(Debug, PartialEq, Eq)]
-enum SealedPlan {
-    /// `--sealed-weights`: read and checked before anything is collected.
-    Given(Vec<u8>),
-    /// The config's source: fetched after the attestation, as the catalog
-    /// model is, and checked then.
-    Fetch(x0ne_infer::cloud_config::SealedSource),
-}
-
-/// The sealed file a sealed config names, read and checked before anything
-/// is collected, or where to fetch it later; `None` for public weights. 95 a
-/// flag the config excludes or needs, 71 unreadable, 77 not the file the
-/// config names.
-fn sealed_intake(
-    config: &x0ne_infer::cloud_config::CloudConfig,
-    file: Option<&std::path::Path>,
-) -> Result<Option<SealedPlan>, (i32, String)> {
-    let path =
-        match (&config.sealed, file) {
-            (None, None) => return Ok(None),
-            (None, Some(_)) => {
-                return Err((
-                    95,
-                    "--sealed-weights but the config names no sealed weights".into(),
-                ))
-            }
-            (Some(s), None) => return match &s.source {
-                Some(src) => Ok(Some(SealedPlan::Fetch(src.clone()))),
-                None => Err((
-                    95,
-                    "the config names sealed weights and no source: pass --sealed-weights <file>"
-                        .into(),
-                )),
-            },
-            (Some(_), Some(p)) => p,
-        };
-    let sealed = config.sealed.as_ref().expect("matched above");
-    let bytes = x0ne_infer::fsread::read_capped(path, x0ne_infer::fsread::cap_for("model.sealed"))
-        .map_err(|e| (71, format!("--sealed-weights {}: {e}", path.display())))?;
-    x0ne_infer::model_key::check_sealed_file(&bytes, sealed)
-        .map_err(|e| (77, format!("--sealed-weights {}: {e}", path.display())))?;
-    Ok(Some(SealedPlan::Given(bytes)))
-}
-
 async fn run_cloud(
     args: &Args,
     path: &std::path::Path,
     broker: &x0ne_infer::keys::HeldKeyBroker,
     nras_key: Option<x0ne_infer::nras_http::NrasKey>,
+    timeline: std::sync::Arc<x0ne_infer::startup::Timeline>,
 ) -> Result<(), (i32, String)> {
+    use x0ne_infer::startup::Stage;
     use x0ne_infer::{attest_v2, cloud_config, cloud_serve, registry, tls};
+    // A cloud start, and nothing else, writes the timeline: its first line
+    // dates the process in the machine's boot.
+    timeline.mark(Stage::Process);
     if broker.0.is_some() {
         return Err((
             95,
@@ -956,6 +994,10 @@ async fn run_cloud(
     }
     let loaded = cloud_config::load(path)
         .map_err(|e| (95, format!("--cloud-config {}: {e}", path.display())))?;
+    // The engine the config asks of Core: a batch this build cannot step is
+    // refused before anything is collected.
+    let engine = x0ne_infer::core_backend::CoreEngine::of(loaded.config.batch.as_ref());
+    engine.linked().map_err(|e| (80, e))?;
     if !loaded.config.gpu_required() {
         cpu_serving(CPU_REFERENCE, "a cloud config that attests the CPU only")?;
     }
@@ -997,7 +1039,13 @@ async fn run_cloud(
         None => None,
     };
     let store = registry::Store::new(args.model_store.clone());
-    let source = registry::Source::new(&args.catalog_endpoint).map_err(|e| (96, e))?;
+    // Under --egress-socket nothing is downloaded: the model and the sealed
+    // file are read from the store, verified, which `x0ne-infer fetch` filled
+    // (96 when they are not there). One decision, which the sealed fetch follows.
+    let source = x0ne_infer::cloud_fetch::serving_source(
+        args.egress_socket.is_some(),
+        &args.catalog_endpoint,
+    )?;
     // Attestation BEFORE the pull: off a TD it exits 64 with no outbound
     // connection (an earlier build pulled first and hung without network).
     // Two keys born here: ed25519 for receipts, P-256 for TLS; both in the quote.
@@ -1015,14 +1063,8 @@ async fn run_cloud(
         x0ne_infer::e2e_gateway::E2e::from_seed(&seed, binding, &loaded.bytes)
             .map_err(|e| (97, format!("e2e gateway key: {e}")))?
     };
-    let evidence_source = std::sync::Arc::new(attest_v2::SystemEvidence {
-        nras_url: args.nras_url.clone(),
-        nras_jwks_url: args.nras_jwks_url.clone(),
-        nras_key,
-        gpu_arch: args.gpu_arch.clone(),
-    });
-    let mut anchors = attest_v2::TdAnchors::production();
-    anchors.root_crl_url = args.root_crl_url.clone();
+    let evidence_source = std::sync::Arc::new(system_evidence(args, nras_key));
+    let anchors = td_anchors(args);
     let pcs_url = args.pcs_url.clone();
     let attestation = attest_v2::attest_td(
         &*evidence_source,
@@ -1034,6 +1076,7 @@ async fn run_cloud(
     )
     .await
     .map_err(|f| (f.code, f.message))?;
+    timeline.mark(Stage::Attestation);
     // The owner's relay releases a model key against a TDX quote only.
     if attestation.is_snp() && loaded.config.is_sealed() {
         return Err((
@@ -1043,24 +1086,30 @@ async fn run_cloud(
                 .into(),
         ));
     }
-    // The model: pulled from the catalog into the store (`pull` verifies
-    // every byte against the catalog's digests), then read like `run` does.
-    eprintln!(
-        "x0ne-infer: attested, pulling {} into {}",
-        entry.name,
-        store.root.display()
-    );
+    // The model: pulled from the catalog into the store, or under
+    // --egress-socket found there (`pull` verifies every byte against the
+    // catalog's digests either way), then read like `run` does.
+    if source.is_offline() {
+        eprintln!(
+            "x0ne-infer: attested, reading {} from {}",
+            entry.name,
+            store.root.display()
+        );
+    } else {
+        eprintln!(
+            "x0ne-infer: attested, pulling {} into {}",
+            entry.name,
+            store.root.display()
+        );
+    }
     // Every file against the catalog, the catalog's weight files mapped, then
     // the served digest against the catalog's pin (77): nothing is bound before.
     // Sealed weights: the base model's other files only, in a store of their
     // own; the digest is the one the config promises, enforced after unsealing.
     let (model, artifacts, weights) = match (sealed, &loaded.config.sealed) {
         (Some(plan), Some(cfg)) => {
-            let base = x0ne_infer::model_key::base_entry(entry);
-            let base_store = registry::Store::new(args.model_store.join("sealed-base"));
-            let pulled = registry::pull(&base_store, &source, &base, &mut registry::Quiet)
-                .await
-                .map_err(|e| (96, format!("pull {} (base files): {e}", base.name)))?;
+            let pulled =
+                x0ne_infer::cloud_fetch::pull_base(&args.model_store, &source, entry).await?;
             let dir = pulled.installed.dir;
             let read = |f: &str| {
                 x0ne_infer::fsread::read_model_file(&dir, f)
@@ -1068,21 +1117,39 @@ async fn run_cloud(
             };
             // The sealed file itself: given on the command line and checked
             // before the evidence, or fetched now from the config's source
-            // and checked against the same pin. Either way it is verified
-            // before the TLS server opens, so before any key can arrive.
+            // (read from the store under --egress-socket) and checked against
+            // the same pin. Either way it is verified before the TLS server
+            // opens, so before any key can arrive.
             let bytes = match plan {
                 SealedPlan::Given(bytes) => bytes,
                 SealedPlan::Fetch(src) => {
                     eprintln!(
-                        "x0ne-infer: fetching the sealed weights ({} bytes, sha256 {})",
-                        src.size, cfg.sealed_sha256
+                        "x0ne-infer: {} the sealed weights ({} bytes, sha256 {})",
+                        if source.is_offline() {
+                            "reading"
+                        } else {
+                            "fetching"
+                        },
+                        src.size,
+                        cfg.sealed_sha256
                     );
-                    x0ne_infer::model_key::fetch_sealed(&args.model_store, &src, cfg, &entry.name)
-                        .await?
+                    x0ne_infer::model_key::fetch_sealed(
+                        &args.model_store,
+                        &src,
+                        cfg,
+                        &entry.name,
+                        source.is_offline(),
+                    )
+                    .await?
                 }
             };
+            // Sealed weights: the base files and a sealed file fetched here
+            // were each checked as they came, so the pull's line holds their
+            // hashing. A file given by --sealed-weights was read and checked
+            // before the evidence (`sealed_intake`): in the attestation's line.
+            registry::Progress::fetched(&mut Fetched(&timeline));
             eprintln!(
-                "x0ne-infer: {} base files pulled; sealed weights {} wait for the owner's key",
+                "x0ne-infer: {} base files verified; sealed weights {} wait for the owner's key",
                 entry.name, cfg.sealed_sha256
             );
             let model = attest_v2::ModelReport {
@@ -1098,7 +1165,7 @@ async fn run_cloud(
         }
         _ => {
             let served =
-                registry::pull_served(&store, &source, entry, &mut registry::Quiet).await?;
+                registry::pull_served(&store, &source, entry, &mut Fetched(&timeline)).await?;
             eprintln!(
                 "x0ne-infer: {} served digest {} is the catalog's pin",
                 entry.name, served.digest_hex
@@ -1115,6 +1182,7 @@ async fn run_cloud(
             (model, artifacts, Weights::Public(served))
         }
     };
+    timeline.mark(Stage::Hashing);
     let backend = open_backend(artifacts, &device)?;
     // Sealed: one envelope, opened under the released key (the plaintext is
     // held in memory beside it while the model loads).
@@ -1169,6 +1237,7 @@ async fn run_cloud(
         model.name,
         model.digest_hex
     );
+    timeline.mark(Stage::Listening);
     let max_completion_tokens = loaded.config.max_completion_tokens;
     let snp = attestation.is_snp();
     let standing = std::sync::Arc::new(
@@ -1189,13 +1258,18 @@ async fn run_cloud(
         loader,
         gpu_ready,
         serving: x0ne_infer::server::Serving {
-            admission: x0ne_infer::server::Admission::new(args.max_queue),
+            // No queue: an answer's start and end depend on it alone; with a
+            // batch, one answer per slot.
+            admission: x0ne_infer::server::Admission::cloud_lanes(engine.lanes()),
             // Not read behind mutual TLS; the relay names the TD by its IP.
             allowed_hosts: x0ne_infer::server::AllowedHosts::loopback(),
+            // A stream's 200 a tick after the request, whatever the model does.
+            stream_head: x0ne_infer::server::StreamHead::AtFirstTick,
         },
         salt_source: std::sync::Arc::new(urandom32),
         clock: std::sync::Arc::new(now_unix),
-        quote_limits: cloud_serve::QuoteLimits::for_queue(args.max_queue),
+        // They guard the quoting hardware, not the model's queue.
+        quote_limits: cloud_serve::QuoteLimits::default(),
         handshake_limits: cloud_serve::HandshakeLimits {
             max_in_flight: args.max_handshakes,
             ..cloud_serve::HandshakeLimits::default()
@@ -1203,6 +1277,7 @@ async fn run_cloud(
         standing: standing.clone(),
         recipient,
         e2e,
+        timeline,
     });
     // The start-up verdict is re-read every hour while serving
     // (`tcb_standing`), against the quote the document carries. SEV-SNP has
@@ -1216,14 +1291,22 @@ async fn run_cloud(
     } else {
         let st = state.clone();
         let (pcs_url, root_crl_url) = (args.pcs_url.clone(), args.root_crl_url.clone());
+        // The re-read leaves as the start-up's did: one source, the anchors'.
+        let egress = anchors.egress.clone();
         let policy = anchors.tcb_policy;
         let check: x0ne_infer::tcb_standing::LiveCheck = Box::new(move |now: u64| {
-            let (st, pcs_url, root_crl_url) = (st.clone(), pcs_url.clone(), root_crl_url.clone());
+            let (st, pcs_url, root_crl_url, egress) = (
+                st.clone(),
+                pcs_url.clone(),
+                root_crl_url.clone(),
+                egress.clone(),
+            );
             Box::pin(async move {
                 x0ne_infer::tcb_standing::judge_platform_live(
                     &st.quote(),
                     &pcs_url,
                     &root_crl_url,
+                    &egress,
                     &x0ne_infer::pcs::TrustAnchor::intel_production(),
                     &policy,
                     now,
@@ -1241,6 +1324,17 @@ async fn run_cloud(
     cloud_serve::serve_tls(listener, tls_config, state)
         .await
         .map_err(|e| (98, format!("cloud server error: {e}")))
+}
+
+/// The pull's line of the start-up timeline: the intake's word that every
+/// file is in the store, before it hashes the weights.
+struct Fetched<'a>(&'a x0ne_infer::startup::Timeline);
+
+impl x0ne_infer::registry::Progress for Fetched<'_> {
+    fn fetched(&mut self) {
+        use x0ne_infer::startup::Stage;
+        self.0.mark(Stage::WeightPull);
+    }
 }
 
 /// Cloud mode: where inference runs. The config that attests a GPU is
@@ -1396,6 +1490,17 @@ fn validate_device_in(spec: &str, cpu_reference: bool) -> Result<(), (i32, Strin
     ))
 }
 
+/// The flags `--egress-socket` refuses beside it, in either order: the
+/// attestation endpoints, the NVIDIA key and the catalog endpoint.
+const EGRESS_EXCLUDES: [&str; 6] = [
+    "--nras-url",
+    "--nras-jwks-url",
+    "--pcs-url",
+    "--root-crl-url",
+    "--nras-key-file",
+    "--catalog-endpoint",
+];
+
 /// v0 arguments — parsed by hand, three of them; clap when they grow.
 struct Args {
     model_dir: std::path::PathBuf,
@@ -1437,9 +1542,14 @@ struct Args {
     cloud_config: Option<std::path::PathBuf>,
     /// `--nras-key-file <file>`: NRAS's API key, read once in `run`.
     nras_key_file: Option<std::path::PathBuf>,
+    /// `--egress-socket <path>`, an absolute path: the attestation calls go
+    /// to the process on this Unix socket (`egress`), and the four URLs
+    /// above are the socket's (`nras_http::EGRESS_*`).
+    egress_socket: Option<std::path::PathBuf>,
     /// `--tls-listen <addr>`: cloud mode's TLS listener.
     tls_listen: Option<String>,
-    /// `--model-store <dir>`: where cloud mode pulls the catalog model.
+    /// `--model-store <dir>`: where cloud mode pulls the catalog model, or
+    /// under `--egress-socket` finds it (`x0ne-infer fetch` fills it).
     model_store: std::path::PathBuf,
     /// `--sealed-weights <file>`: the model owner's sealed weights, for a
     /// config that names them; the key comes after proof (`model_key.rs`).
@@ -1477,13 +1587,17 @@ impl Args {
         let mut device = DEFAULT_DEVICE.to_string();
         let mut expect_measurements = Vec::new();
         let mut measurements = None;
-        let mut max_queue = x0ne_infer::server::DEFAULT_MAX_QUEUE;
+        let mut max_queue: Option<usize> = None;
         let mut allowed_hosts = x0ne_infer::server::AllowedHosts::loopback();
         let mut max_handshakes = x0ne_infer::cloud_serve::DEFAULT_MAX_HANDSHAKES;
         let mut cloud_config: Option<std::path::PathBuf> = None;
         let mut nras_key_file: Option<std::path::PathBuf> = None;
+        let mut egress_socket: Option<std::path::PathBuf> = None;
+        // One of `EGRESS_EXCLUDES` typed, judged once every argument is read.
+        let mut excluded: Option<&'static str> = None;
         let mut tls_listen: Option<String> = None;
-        let mut model_store = std::path::PathBuf::from("/run/x0ne/models");
+        let mut model_store =
+            std::path::PathBuf::from(x0ne_infer::cloud_fetch::DEFAULT_MODEL_STORE);
         let mut sealed_weights: Option<std::path::PathBuf> = None;
         let mut catalog_endpoint = x0ne_infer::registry::DEFAULT_ENDPOINT.to_string();
         let mut attest_explicit = false;
@@ -1505,6 +1619,7 @@ impl Args {
                 | "--nras-key-file"
                 | "--pcs-url"
                 | "--root-crl-url"
+                | "--egress-socket"
                 | "--expected-model-digest"
                 | "--device"
                 | "--expect-measurement"
@@ -1530,6 +1645,9 @@ impl Args {
                     .filter(|n| *n >= min)
                     .ok_or_else(|| refused(flag, &format!("an integer >= {min}")))
             };
+            if let Some(f) = EGRESS_EXCLUDES.into_iter().find(|f| *f == flag) {
+                excluded = Some(f);
+            }
             match flag {
                 "--model-dir" => model_dir = value.into(),
                 "--listen" => listen = value,
@@ -1546,6 +1664,13 @@ impl Args {
                 "--nras-key-file" => nras_key_file = Some(value.into()),
                 "--pcs-url" => pcs_url = value,
                 "--root-crl-url" => root_crl_url = value,
+                // Where the calls go must not depend on the directory it starts in.
+                "--egress-socket" => {
+                    if !std::path::Path::new(&value).is_absolute() {
+                        return Err(refused(flag, "an absolute path"));
+                    }
+                    egress_socket = Some(value.into());
+                }
                 "--expected-model-digest" => expected_model_digest = Some(value),
                 "--device" => {
                     device = value;
@@ -1553,7 +1678,7 @@ impl Args {
                 }
                 "--expect-measurement" => expect_measurements.push(value),
                 "--measurements" => measurements = Some(value.into()),
-                "--max-queue" => max_queue = number(0)?,
+                "--max-queue" => max_queue = Some(number(0)?),
                 "--allow-host" => {
                     let entry = value
                         .parse()
@@ -1569,6 +1694,27 @@ impl Args {
                 _ => catalog_endpoint = value,
             }
         }
+        // The calls go to the process on the socket: a flag that would name
+        // their endpoint, their key or the catalog is refused, never ignored.
+        if egress_socket.is_some() {
+            if let Some(other) = excluded {
+                return Err(format!("{other} is refused with --egress-socket"));
+            }
+            nras_url = x0ne_infer::nras_http::EGRESS_NRAS_ATTEST_URL.to_string();
+            nras_jwks_url = x0ne_infer::nras_http::EGRESS_NRAS_JWKS_URL.to_string();
+            pcs_url = x0ne_infer::nras_http::EGRESS_PCS_URL.to_string();
+            root_crl_url = x0ne_infer::nras_http::EGRESS_ROOT_CRL_URL.to_string();
+        }
+        // The cloud TD keeps no queue: a request that waited behind another
+        // would start, and end, at a time the other's length sets.
+        if cloud_config.is_some() && max_queue.is_some_and(|n| n > 0) {
+            return Err(
+                "--max-queue: the cloud TD keeps no queue; it is for the plain-HTTP \
+                 server only (the value given is not printed)"
+                    .to_string(),
+            );
+        }
+        let max_queue = max_queue.unwrap_or(x0ne_infer::server::DEFAULT_MAX_QUEUE);
         Ok(Self {
             model_dir,
             listen,
@@ -1589,6 +1735,7 @@ impl Args {
             max_handshakes,
             cloud_config,
             nras_key_file,
+            egress_socket,
             tls_listen,
             model_store,
             sealed_weights,
@@ -1597,6 +1744,39 @@ impl Args {
             device_explicit,
         })
     }
+}
+
+/// How the attestation calls leave: through the Unix socket of
+/// `--egress-socket`, else each dialing its host.
+fn egress(args: &Args) -> x0ne_infer::nras_http::Egress {
+    args.egress_socket.as_deref().map_or(
+        x0ne_infer::nras_http::Egress::Direct,
+        x0ne_infer::nras_http::Egress::socket,
+    )
+}
+
+/// Cloud mode's evidence source, from the command line: the NRAS URLs, the
+/// key of `--nras-key-file`, the GPU architecture and the egress.
+fn system_evidence(
+    args: &Args,
+    nras_key: Option<x0ne_infer::nras_http::NrasKey>,
+) -> x0ne_infer::attest_v2::SystemEvidence {
+    x0ne_infer::attest_v2::SystemEvidence {
+        nras_url: args.nras_url.clone(),
+        nras_jwks_url: args.nras_jwks_url.clone(),
+        nras_key,
+        gpu_arch: args.gpu_arch.clone(),
+        egress: egress(args),
+    }
+}
+
+/// The TD's anchors: the production ones, with the root CRL's URL and the
+/// egress of the command line.
+fn td_anchors(args: &Args) -> x0ne_infer::attest_v2::TdAnchors {
+    let mut anchors = x0ne_infer::attest_v2::TdAnchors::production();
+    anchors.root_crl_url.clone_from(&args.root_crl_url);
+    anchors.egress = egress(args);
+    anchors
 }
 
 /// `" (git <sha>)"` when the package build set `X0NE_GIT_SHA` (ci/inside-deb.sh), else empty.
@@ -1884,6 +2064,8 @@ mod tests {
         for line in [
             "--cloud-config /run/x0ne/config.json --tls-listen 0.0.0.0:443 --device cuda \
              --attest cpu+gpu --model-store /run/x0ne/models",
+            "--cloud-config /run/x0ne/config.json --tls-listen 0.0.0.0:443 --device cuda \
+             --attest cpu+gpu --model-store /run/x0ne/models --egress-socket /run/x0ne-egress.sock",
             "--model-dir ~/model --device cpu --listen 127.0.0.1:8477",
             "--max-queue 0 --max-completion-tokens 1 --max-handshakes 1 --allow-host a.example:8 \
              --expect-measurement rtmr1=00 --measurements m.json --expected-model-digest ab",
@@ -1902,6 +2084,7 @@ mod tests {
             Some(std::path::Path::new("/run/x0ne/nras-key"))
         );
         assert!(super::USAGE.contains("--nras-key-file <file>"));
+        assert!(super::USAGE.contains("--egress-socket <path>"));
         let a = super::Args::parse(
             "--cloud-config c --device cuda --attest cpu+gpu"
                 .split_whitespace()
@@ -1921,62 +2104,363 @@ mod tests {
         );
     }
 
-    /// The sealed file and the config agree, or nothing is attested: a
-    /// sealed config without the file, the file with a public config, or a
-    /// file that is not the one the config names (77) stop the TD first.
+    /// `--egress-socket <path>` turns the four attestation URLs into the
+    /// socket's and every attestation call into a call on the socket: the
+    /// NRAS evidence (`system_evidence`) and the TD's anchors (`td_anchors`)
+    /// carry it. Without the flag nothing changes: the production URLs, each
+    /// call dialing its host.
     #[test]
-    fn the_sealed_file_and_the_config_agree_before_anything_is_attested() {
-        use x0ne_infer::cloud_config::{hex, sha256, CloudConfig, SealedWeights};
-        let dir = tempfile::tempdir().unwrap();
-        let file = dir.path().join("model.sealed");
-        let sealed = x0ne_infer::seal::seal(b"weights", &[1; 32], &[2; 12]).unwrap();
-        std::fs::write(&file, &sealed).unwrap();
-        let public = CloudConfig::new("qwen3:0.6b", [1; 32], [2; 32], 9, "cpu", 443, 8);
-        let with = |sha: [u8; 32]| {
-            public.clone().with_sealed(SealedWeights {
-                sealed_sha256: hex(&sha),
-                digest_hex: "44".repeat(32),
-                source: None,
+    fn the_egress_socket_flag_turns_every_attestation_url_to_the_socket() {
+        use x0ne_infer::nras_http::{
+            Egress, EGRESS_NRAS_ATTEST_URL, EGRESS_NRAS_JWKS_URL, EGRESS_PCS_URL,
+            EGRESS_ROOT_CRL_URL,
+        };
+        let parse =
+            |line: &str| super::Args::parse(line.split_whitespace().map(String::from)).unwrap();
+        let urls = |a: &super::Args| {
+            [
+                a.nras_url.clone(),
+                a.nras_jwks_url.clone(),
+                a.pcs_url.clone(),
+                a.root_crl_url.clone(),
+            ]
+        };
+
+        let a = parse("--cloud-config c --egress-socket /run/x0ne-egress.sock");
+        let socket = Egress::socket("/run/x0ne-egress.sock");
+        assert_eq!(
+            a.egress_socket.as_deref(),
+            Some(std::path::Path::new("/run/x0ne-egress.sock"))
+        );
+        assert_eq!(
+            urls(&a),
+            [
+                EGRESS_NRAS_ATTEST_URL,
+                EGRESS_NRAS_JWKS_URL,
+                EGRESS_PCS_URL,
+                EGRESS_ROOT_CRL_URL
+            ]
+        );
+        assert_eq!(super::egress(&a), socket);
+        let evidence = super::system_evidence(&a, None);
+        assert_eq!(evidence.nras_url, EGRESS_NRAS_ATTEST_URL);
+        assert_eq!(evidence.nras_jwks_url, EGRESS_NRAS_JWKS_URL);
+        assert_eq!(evidence.gpu_arch, "HOPPER");
+        assert!(evidence.nras_key.is_none());
+        assert_eq!(evidence.egress, socket);
+        let anchors = super::td_anchors(&a);
+        assert_eq!(anchors.root_crl_url, EGRESS_ROOT_CRL_URL);
+        assert_eq!(anchors.egress, socket);
+
+        let a = parse("--cloud-config c");
+        assert_eq!(a.egress_socket, None);
+        assert_eq!(
+            urls(&a),
+            [
+                x0ne_infer::nras_client::NRAS_URL,
+                x0ne_infer::nras_client::NRAS_JWKS_URL,
+                x0ne_infer::tcb::PCS_BASE_URL,
+                x0ne_infer::tcb::INTEL_SGX_ROOT_CA_CRL_URL
+            ]
+        );
+        assert_eq!(super::egress(&a), Egress::Direct);
+        let evidence = super::system_evidence(&a, None);
+        assert_eq!(evidence.nras_url, x0ne_infer::nras_client::NRAS_URL);
+        assert_eq!(
+            evidence.nras_jwks_url,
+            x0ne_infer::nras_client::NRAS_JWKS_URL
+        );
+        assert_eq!(evidence.egress, Egress::Direct);
+        let (anchors, production) = (
+            super::td_anchors(&a),
+            x0ne_infer::attest_v2::TdAnchors::production(),
+        );
+        assert_eq!(anchors.root_crl_url, production.root_crl_url);
+        assert_eq!(anchors.tcb_policy, production.tcb_policy);
+        assert_eq!(anchors.egress, Egress::Direct);
+    }
+
+    /// SECURITY: `--egress-socket` refuses the flags it replaces: the four
+    /// attestation URLs, the NVIDIA key (a key given here would also reach
+    /// the process on the socket, as a Bearer) and the catalog endpoint. In
+    /// either order, that flag named and no other, the value not
+    /// printed; the help names each one. A relative socket path is refused:
+    /// where the calls go must not depend on the directory it starts in.
+    #[test]
+    fn the_egress_socket_flag_refuses_the_flags_it_replaces() {
+        const EXCLUDED: [&str; 6] = [
+            "--nras-url",
+            "--nras-jwks-url",
+            "--pcs-url",
+            "--root-crl-url",
+            "--nras-key-file",
+            "--catalog-endpoint",
+        ];
+        let parse = |line: &str| super::Args::parse(line.split_whitespace().map(String::from));
+        assert!(parse("--egress-socket /s").is_ok());
+        for flag in EXCLUDED {
+            assert!(parse(&format!("{flag} x5ec7")).is_ok(), "{flag} alone");
+            for line in [
+                format!("{flag} x5ec7 --egress-socket /s"),
+                format!("--egress-socket /s {flag} x5ec7"),
+            ] {
+                let e = parse(&line)
+                    .err()
+                    .unwrap_or_else(|| panic!("{line} accepted"));
+                assert!(e.contains(flag), "{line}: {e}");
+                for other in EXCLUDED.iter().filter(|o| **o != flag) {
+                    assert!(!e.contains(other), "{line} names {other}: {e}");
+                }
+                assert!(!e.contains("5ec7"), "{line}: {e}");
+            }
+        }
+        let e = parse("--egress-socket rel/s")
+            .err()
+            .expect("a relative socket path accepted");
+        assert!(e.contains("absolute"), "{e}");
+        assert!(!e.contains("rel/s"), "{e}");
+        let help = &super::USAGE[super::USAGE
+            .find("  --egress-socket <path>")
+            .expect("in --help")..];
+        let help = &help[..help[2..].find("\n  -").expect("the next option") + 2];
+        for flag in EXCLUDED {
+            assert!(help.contains(flag), "--help of --egress-socket: {flag}");
+        }
+    }
+
+    /// SECURITY: where the TD's outbound network is closed, an attestation
+    /// call that still dials its host fails; the hourly re-check failing for
+    /// 24 h lapses the standing and computations stop. What it reads, in the
+    /// shipped text of main.rs (before its tests):
+    /// - every call of `attest_gpu`, `fetch_jwks` and `judge_platform_live`
+    ///   (each found at least once) and of `verify_platform_live`,
+    ///   `fetch_pcs_collateral` and `fetch_pcs_der` (if any) has the word
+    ///   `egress` in its arguments and no `Egress::Direct`;
+    /// - an egress is made in `fn egress` alone: `Egress::Direct` and
+    ///   `Egress::socket` once each, inside it, and no `Egress::Socket(`,
+    ///   `Egress::default` or `Default::default()` anywhere;
+    /// - no `.egress` field is written (`=`, `.clone_from(`, `&mut`) but by
+    ///   `anchors.egress = egress(args);`, in `fn td_anchors`;
+    /// - one `SystemEvidence` literal, in `fn system_evidence`, and one
+    ///   `TdAnchors::production()`, in `fn td_anchors`.
+    ///
+    /// It reads names, not types: a way around it that writes none of them
+    /// is not caught.
+    #[test]
+    fn every_attestation_call_in_main_takes_the_egress() {
+        let src = include_str!("main.rs");
+        let body = &src[..src.find("#[cfg(test)]").unwrap_or(src.len())];
+        let is_word = |c: char| c.is_ascii_alphanumeric() || c == '_';
+        let has_word = |text: &str, word: &str| {
+            text.match_indices(word).any(|(i, _)| {
+                !text[..i].ends_with(is_word) && !text[i + word.len()..].starts_with(is_word)
             })
         };
-        assert!(super::sealed_intake(&public, None).unwrap().is_none());
-        assert_eq!(
-            super::sealed_intake(&public, Some(&file)).unwrap_err().0,
-            95
-        );
-        assert_eq!(
-            super::sealed_intake(&with(sha256(&sealed)), None)
-                .unwrap_err()
-                .0,
-            95
-        );
-        assert_eq!(
-            super::sealed_intake(&with(sha256(&sealed)), Some(&file)).unwrap(),
-            Some(super::SealedPlan::Given(sealed.clone()))
-        );
-        // A source in the config: the file is fetched after the attestation;
-        // a file on the command line still wins, checked now.
-        let src = x0ne_infer::cloud_config::SealedSource {
-            url: "https://w.example/model.sealed".into(),
-            size: sealed.len() as u64,
+        let sites =
+            |needle: &str| -> Vec<usize> { body.match_indices(needle).map(|(i, _)| i).collect() };
+        // `sites` is one offset, inside the top-level `fn f`.
+        let only_in = |sites: &[usize], what: &str, f: &str| {
+            let start = body
+                .find(&format!("\nfn {f}("))
+                .unwrap_or_else(|| panic!("main.rs: no fn {f}"));
+            let end = start + body[start..].find("\n}\n").expect("end of fn");
+            assert_eq!(sites.len(), 1, "main.rs: {what} at {sites:?}");
+            assert!(start < sites[0] && sites[0] < end, "{what} outside fn {f}");
         };
-        let mut sourced = with(sha256(&sealed));
-        sourced.sealed.as_mut().unwrap().source = Some(src.clone());
-        assert_eq!(
-            super::sealed_intake(&sourced, None).unwrap(),
-            Some(super::SealedPlan::Fetch(src))
+        for (call, found) in [
+            ("attest_gpu(", true),
+            ("fetch_jwks(", true),
+            ("judge_platform_live(", true),
+            ("verify_platform_live(", false),
+            ("fetch_pcs_collateral(", false),
+            ("fetch_pcs_der(", false),
+        ] {
+            let mut seen = 0;
+            for (at, _) in body.match_indices(call) {
+                let open = at + call.len();
+                let mut depth = 1usize;
+                let close = body[open..]
+                    .char_indices()
+                    .find(|&(_, c)| {
+                        match c {
+                            '(' => depth += 1,
+                            ')' => depth -= 1,
+                            _ => {}
+                        }
+                        depth == 0
+                    })
+                    .map(|(i, _)| open + i)
+                    .unwrap_or_else(|| panic!("{call} not closed"));
+                let args = &body[open..close];
+                assert!(has_word(args, "egress"), "{call}{args}) takes no egress");
+                assert!(
+                    !args.contains("Egress::Direct"),
+                    "{call}{args}) dials direct"
+                );
+                seen += 1;
+            }
+            assert!(seen > 0 || !found, "main.rs: no {call}");
+        }
+        // An egress is made in `fn egress` alone.
+        only_in(&sites("Egress::Direct"), "Egress::Direct", "egress");
+        only_in(&sites("Egress::socket"), "Egress::socket", "egress");
+        for made in ["Egress::Socket(", "Egress::default", "Default::default()"] {
+            assert!(!body.contains(made), "main.rs makes an egress by {made}");
+        }
+        // A write to an `.egress` field: `.egress =`, `.egress.clone_from(`,
+        // `&mut <place>.egress`; not `.egress_socket`, not `==`.
+        let writes: Vec<usize> = sites(".egress")
+            .into_iter()
+            .filter(|&i| {
+                let after = &body[i + ".egress".len()..];
+                if after.starts_with(is_word) {
+                    return false;
+                }
+                let assigned =
+                    after.trim_start().starts_with('=') && !after.trim_start().starts_with("==");
+                let borrowed = body[..i]
+                    .trim_end_matches(|c: char| is_word(c) || c == '.')
+                    .ends_with("&mut ");
+                assigned || after.starts_with(".clone_from(") || borrowed
+            })
+            .collect();
+        only_in(&writes, "a write to an .egress field", "td_anchors");
+        let line = body[..writes[0]].rfind('\n').map_or(0, |n| n + 1);
+        let line = body[line..].lines().next().unwrap_or_default();
+        assert_eq!(line.trim(), "anchors.egress = egress(args);");
+        // A literal, not a return type (`-> x0ne_infer::attest_v2::SystemEvidence {`).
+        let literals = |needle: &str| -> Vec<usize> {
+            sites(needle)
+                .into_iter()
+                .filter(|i| {
+                    !body[..*i]
+                        .trim_end_matches(|c: char| is_word(c) || c == ':')
+                        .ends_with("-> ")
+                })
+                .collect()
+        };
+        only_in(
+            &literals("SystemEvidence {"),
+            "a SystemEvidence literal",
+            "system_evidence",
         );
-        assert_eq!(
-            super::sealed_intake(&sourced, Some(&file)).unwrap(),
-            Some(super::SealedPlan::Given(sealed.clone()))
+        only_in(
+            &literals("TdAnchors::production()"),
+            "TdAnchors::production()",
+            "td_anchors",
         );
-        let (code, why) = super::sealed_intake(&with([9; 32]), Some(&file)).unwrap_err();
-        assert_eq!(code, 77, "{why}");
-        assert_eq!(
-            super::sealed_intake(&with(sha256(&sealed)), Some(&dir.path().join("none")))
-                .unwrap_err()
-                .0,
-            71
+    }
+
+    /// SECURITY: under `--egress-socket` the TD downloads nothing: `run_cloud`
+    /// takes its one source from `cloud_fetch::serving_source`, offline under
+    /// the flag, and its sealed fetch follows that source; so the catalog
+    /// model and the sealed file come from the store only, which
+    /// `x0ne-infer fetch` filled.
+    #[test]
+    fn run_cloud_downloads_nothing_under_the_egress_socket() {
+        let src = include_str!("main.rs");
+        let body = &src[..src.find("#[cfg(test)]").unwrap_or(src.len())];
+        let cloud = &body[body.find("\nasync fn run_cloud(").expect("fn run_cloud")..];
+        let cloud = &cloud[..cloud.find("\n}\n").expect("end of fn run_cloud")];
+        // One decision, in `cloud_fetch::serving_source` (tested there): no
+        // other source is made here.
+        let flat: String = cloud.split_whitespace().collect();
+        assert!(
+            flat.contains(
+                "letsource=x0ne_infer::cloud_fetch::serving_source(args.egress_socket.is_some(),&args.catalog_endpoint,)?;"
+            ) || flat.contains(
+                "letsource=x0ne_infer::cloud_fetch::serving_source(args.egress_socket.is_some(),&args.catalog_endpoint)?;"
+            ),
+            "run_cloud must take its source from serving_source(--egress-socket, ..)"
+        );
+        for made in ["Source::new(", "Source::offline("] {
+            assert!(!cloud.contains(made), "run_cloud makes a source by {made}");
+        }
+        let call = "x0ne_infer::model_key::fetch_sealed(";
+        assert_eq!(cloud.matches(call).count(), 1, "one call of fetch_sealed");
+        let open = cloud.find(call).expect("run_cloud calls fetch_sealed") + call.len();
+        let mut depth = 1usize;
+        let close = cloud[open..]
+            .char_indices()
+            .find(|&(_, c)| {
+                match c {
+                    '(' => depth += 1,
+                    ')' => depth -= 1,
+                    _ => {}
+                }
+                depth == 0
+            })
+            .map(|(i, _)| open + i)
+            .expect("fetch_sealed(..) closed");
+        let args = cloud[open..close].trim_end().trim_end_matches(',');
+        assert!(
+            args.ends_with("source.is_offline()"),
+            "fetch_sealed({args}) does not follow the source"
+        );
+    }
+
+    /// The start-up timeline of cloud mode (`startup`): each stage is marked
+    /// once, after the work it names and before the next stage's. A mark
+    /// moved before its work would date a stage that has not run.
+    #[test]
+    fn run_cloud_marks_each_stage_of_the_start_after_its_work() {
+        let src = include_str!("main.rs");
+        let body = &src[..src.find("#[cfg(test)]").unwrap_or(src.len())];
+        let main = &body[body.find("\nfn main() {").expect("fn main")..];
+        let main = &main[..main.find("\n}\n").expect("end of fn main")];
+        let zero = main
+            .find("x0ne_infer::startup::Timeline::system()")
+            .expect("main makes the timeline");
+        assert!(
+            zero < main.find("no_loader_variables()").expect("hardening"),
+            "the timeline's zero is the first thing main reads"
+        );
+        let cloud = &body[body.find("\nasync fn run_cloud(").expect("fn run_cloud")..];
+        let cloud = &cloud[..cloud.find("\n}\n").expect("end of fn run_cloud")];
+        // In the order of the text: the work, then its mark.
+        let order = [
+            "timeline.mark(Stage::Process);",
+            "attest_v2::attest_td(",
+            "timeline.mark(Stage::Attestation);",
+            "registry::pull_served(",
+            "timeline.mark(Stage::Hashing);",
+            "open_backend(",
+            "x0ne_infer::gate::bind(",
+            "timeline.mark(Stage::Listening);",
+            "cloud_serve::CloudState::new(",
+            "cloud_serve::serve_tls(",
+        ];
+        let mut from = 0;
+        for what in order {
+            let at = cloud[from..]
+                .find(what)
+                .unwrap_or_else(|| panic!("{what} is missing, or before the step it follows"));
+            from += at + what.len();
+        }
+        for stage in [
+            "Process",
+            "Attestation",
+            "WeightPull",
+            "Hashing",
+            "Listening",
+        ] {
+            let mark = format!("mark(Stage::{stage});");
+            assert_eq!(body.matches(&mark).count(), 1, "{mark}");
+        }
+        // The pull's mark is the intake's own word that the files are there.
+        let fetched = &body[body.find("fn fetched(&mut self)").expect("a Progress")..];
+        let fetched = &fetched[..fetched.find("\n}\n").expect("end of the impl")];
+        assert!(fetched.contains("mark(Stage::WeightPull);"), "{fetched}");
+        // The four stages after the key are the server's (`cloud_serve::load`).
+        for stage in ["Key", "ModelLoad", "WarmUp", "Ready"] {
+            assert!(
+                !body.contains(&format!("Stage::{stage}")),
+                "main marks Stage::{stage}"
+            );
+        }
+        assert!(
+            cloud.contains("        timeline,\n    });"),
+            "the server takes the timeline"
         );
     }
 
@@ -2005,6 +2489,39 @@ mod tests {
         }
         let e = super::Args::parse(["--listen".to_string(), String::new()]).err();
         assert_eq!(e.as_deref(), Some("--listen needs a value"));
+    }
+
+    /// The cloud TD keeps no queue: a request that waited behind another
+    /// would end at a time the other's length sets. `--max-queue` above 0
+    /// with `--cloud-config`, in either order, is refused (exit 2), the flag
+    /// named and the value not printed; 0, or no `--max-queue`, parses, and
+    /// local mode keeps its queue.
+    #[test]
+    fn cloud_mode_refuses_a_queue() {
+        let parse = |line: &str| super::Args::parse(line.split_whitespace().map(String::from));
+        for line in [
+            "--cloud-config c.json --max-queue 8",
+            "--max-queue 4093 --cloud-config c.json",
+        ] {
+            let e = parse(line)
+                .err()
+                .unwrap_or_else(|| panic!("{line} accepted"));
+            assert!(e.contains("--max-queue"), "{line}: {e}");
+            assert!(e.contains("the cloud TD keeps no queue"), "{line}: {e}");
+            assert!(!e.contains("4093"), "{line}: {e}");
+        }
+        for line in [
+            "--cloud-config c.json --max-queue 0",
+            "--cloud-config c.json",
+        ] {
+            let a = parse(line).unwrap_or_else(|e| panic!("{line}: {e}"));
+            assert!(a.cloud_config.is_some(), "{line}");
+        }
+        assert_eq!(parse("--max-queue 8").unwrap().max_queue, 8);
+        assert_eq!(
+            parse("--listen 127.0.0.1:1").unwrap().max_queue,
+            x0ne_infer::server::DEFAULT_MAX_QUEUE
+        );
     }
 
     /// SECURITY: `run`, the self-hosted TD, reads its GPUs' evidence only

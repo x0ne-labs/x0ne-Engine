@@ -1,0 +1,35 @@
+[package]
+name = "x0ne-cli"
+description = "The x0ne command: it replaces itself with x0ne-engine, x0ne-run or x0ne-code, taken from the directory it is installed in."
+version.workspace = true
+edition.workspace = true
+license = "AGPL-3.0-only"
+authors.workspace = true
+repository.workspace = true
+homepage.workspace = true
+readme.workspace = true
+keywords = ["confidential", "cli"]
+categories = ["command-line-utilities"]
+rust-version.workspace = true
+publish.workspace = true
+
+# Its siblings are taken from its own directory (/proc/self/exe), never from $PATH.
+[[bin]]
+name = "x0ne"
+path = "src/main.rs"
+
+# No dependency: the standard library only.
+[dependencies]
+
+# The fake siblings of tests/front.rs: an ELF program, as x0ne requires, copied under the
+# siblings' names. No libtest: run by cargo test under its own name, it does nothing.
+[[test]]
+name = "fake_sibling"
+path = "tests/fake_sibling.rs"
+harness = false
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

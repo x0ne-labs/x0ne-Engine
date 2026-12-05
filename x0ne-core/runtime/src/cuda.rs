@@ -45,6 +45,9 @@ pub const CUDA_R_16BF: c_int = 14;
 pub const CUBLAS_COMPUTE_32F: c_int = 68;
 pub const CUBLAS_GEMM_DEFAULT: c_int = -1;
 pub const CUBLAS_DEFAULT_MATH: c_int = 0;
+/// A flag of the math mode: the parts of a product split along K are added in the compute type,
+/// not in the output type.
+pub const CUBLAS_MATH_DISALLOW_REDUCED_PRECISION_REDUCTION: c_int = 16;
 
 fn last_dl_error() -> String {
     // SAFETY: dlerror returns a thread-local C string or null.

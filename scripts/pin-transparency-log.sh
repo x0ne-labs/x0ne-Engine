@@ -375,6 +375,22 @@ reference was signed by the TEST key. A relay built from this tree takes
 only a reference signed by the key and shown in the log that it pins, and no
 image is published.
 NEW
+# The refusal README shows, captured from a build that pins no log, goes:
+# no run of a build that pins one has been captured.
+swap('README.md', <<'OLD', '');
+Built from this source tree, `cloud run` goes no further than its relay: the
+relay pins no transparency log yet and refuses every image reference, so
+nothing is asked and nothing is created. Captured on 2026-12-05 from a release
+build of this tree, in a container with no network and an empty home:
+
+```console
+$ x0ne cloud run qwen3:0.6b --project my-project
+x0ne-engine cloud: the relay refused (100): image reference: not in the transparency log this build pins: this build pins no transparency log: no public log of x0ne image references exists yet, so it accepts no image reference; a build made once the log runs pins it, and no flag replaces it; no token was asked, nothing was created
+$ echo $?
+95
+```
+
+OLD
 swap('README.md', <<'OLD', <<'NEW');
   without reading it. A release build of the SDK without `test-anchor`
   admits no image reference yet: it pins the release key but no log

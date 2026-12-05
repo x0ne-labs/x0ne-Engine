@@ -53,6 +53,11 @@ extern "C" __global__ void x0ne_attention_prefill_bf16(const bf16* q, const bf16
                                                        bf16* out, const uint32_t* pos0, uint32_t rows, uint32_t q_heads,
                                                        uint32_t kv_heads, uint32_t max_ctx, float scale);
 
+extern "C" __global__ void x0ne_attention_prefill_mma_bf16(const bf16* q, const bf16* k_cache, const bf16* v_cache,
+                                                           bf16* out, const uint32_t* pos0, uint32_t rows,
+                                                           uint32_t q_heads, uint32_t kv_heads, uint32_t max_ctx,
+                                                           float scale);
+
 extern "C" __global__ void x0ne_swiglu_bf16(const bf16* gate_up, bf16* out, uint32_t inter);
 
 extern "C" __global__ void x0ne_argmax_f32(const float* logits, uint32_t n, uint32_t* out);

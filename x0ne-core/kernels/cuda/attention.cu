@@ -1,6 +1,8 @@
 // GQA attention over the KV cache, softmax computed online in f32 (running max and sum).
 // Cache layout per layer: K and V each [max_ctx][kv_heads][128] bf16. q head h reads kv head
 // h / (q_heads / kv_heads). Scores are q.k * scale; the max is subtracted before every exp.
+// The prefill has two kernels: the scalar one (E1, CUDA cores) and the tensor-core one (E4, at
+// the end of this file).
 #include "x0ne_kernels.h"
 
 #define WARPS 8
@@ -468,3 +470,227 @@ X0NE_SPLIT_GROUP(1)
 X0NE_SPLIT_GROUP(2)
 X0NE_SPLIT_GROUP(4)
 X0NE_SPLIT_GROUP(8)
+
+// ---- E4: prefill on the tensor cores (FlashAttention-2 tiling, mma.sync m16n8k16) ----
+
+#define MMA_ROWS 64   // query rows per block, 16 per warp
+#define MMA_KEYS 64   // keys per K and V tile
+#define MMA_PAD 8     // bf16 of padding per shared row: a 272-byte stride, ldmatrix without bank conflict
+
+__device__ __forceinline__ void cp_async_commit() { asm volatile("cp.async.commit_group;\n" ::: "memory"); }
+template <int N>
+__device__ __forceinline__ void cp_async_wait() {
+    asm volatile("cp.async.wait_group %0;\n" ::"n"(N) : "memory");
+}
+
+// d += a b on the tensor cores: a 16x16 bf16 (row), b 16x8 bf16 (col), d 16x8 f32.
+__device__ __forceinline__ void mma_bf16(float (&d)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
+    asm volatile(
+        "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, "
+        "{%0,%1,%2,%3};\n"
+        : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+}
+
+__device__ __forceinline__ void ldsm_x4(uint32_t (&r)[4], const bf16* p) {
+    const uint32_t s = static_cast<uint32_t>(__cvta_generic_to_shared(p));
+    asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
+                 : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3])
+                 : "r"(s));
+}
+
+__device__ __forceinline__ void ldsm_x4_trans(uint32_t (&r)[4], const bf16* p) {
+    const uint32_t s = static_cast<uint32_t>(__cvta_generic_to_shared(p));
+    asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0,%1,%2,%3}, [%4];\n"
+                 : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3])
+                 : "r"(s));
+}
+
+__device__ __forceinline__ uint32_t pack_bf16x2(float lo, float hi) {
+    const __nv_bfloat162 v = __floats2bfloat162_rn(lo, hi);
+    return *reinterpret_cast<const uint32_t*>(&v);
+}
+
+// Keys tile * 64 .. tile * 64 + 63 of kv head kh into shared memory with 16-byte cp.async, 8 per
+// thread; keys at or beyond nk are zero-filled (never read from global memory).
+__device__ __forceinline__ void mma_load_tile(bf16 (*dst)[X0NE_HEAD_DIM + MMA_PAD], const bf16* __restrict__ cache,
+                                              uint32_t tile, uint32_t nk, uint32_t kv_dim, uint32_t kh) {
+#pragma unroll
+    for (uint32_t i = 0; i < MMA_KEYS * X0NE_HEAD_DIM * 2 / 16 / 128; ++i) {
+        const uint32_t c = threadIdx.x + i * 128, row = c >> 4, col = (c & 15) * 8;
+        const uint32_t key = tile * MMA_KEYS + row;
+        const bool in = key < nk;
+        cp_async16(&dst[row][col], cache + (size_t)(in ? key : 0) * kv_dim + kh * X0NE_HEAD_DIM + col, in ? 16u : 0u);
+    }
+}
+
+// Prefill on the tensor cores, same arguments, cache layout and result layout as
+// x0ne_attention_prefill_bf16: rows at positions pos0[0] + r, row r causal over keys
+// 0..min(pos0[0] + r, max_ctx - 1). grid (q_heads, ceil(rows / 64)), block 128: block (h, y)
+// takes rows y * 64 .. y * 64 + 63 of q head h, warp w rows y * 64 + w * 16 .. + 15, its Q in
+// registers as mma A fragments (bf16 as given). Keys in tiles of 64, K and V of a tile through
+// shared memory by cp.async (V of tile t lands while S of tile t is computed, K of tile t + 1
+// while the softmax and P V of tile t are). Per tile and warp: S = Q K^T (mma, f32), times
+// scale * log2(e); keys above a row's limit set to -inf, only on the tiles that cross the
+// block's first limit (the diagonal); the online softmax of FlashAttention-2 in f32 and base 2:
+// m' = max(m, max_j s_j), alpha = 2^(m - m'), p_j = 2^(s_j - m'), l = l alpha + sum_j p_j (from
+// the f32 p_j), O = O alpha + P V with P rounded to bf16 for the mma; at the end one division,
+// O / l, and one rounding to bf16. Each lane holds two rows; row max and l are reduced over the 4
+// lanes of a row by xor shuffles 1 then 2. Every reduction has a fixed order: a launch is
+// bit-reproducible. Rows past `rows` compute with q = 0 and the last row's limit, and are not
+// stored.
+extern "C" __global__ void x0ne_attention_prefill_mma_bf16(const bf16* __restrict__ q, const bf16* __restrict__ k_cache,
+                                                           const bf16* __restrict__ v_cache, bf16* __restrict__ out,
+                                                           const uint32_t* __restrict__ pos0, uint32_t rows,
+                                                           uint32_t q_heads, uint32_t kv_heads, uint32_t max_ctx,
+                                                           float scale) {
+    constexpr uint32_t HD = X0NE_HEAD_DIM;
+    __shared__ __align__(16) bf16 ks[MMA_KEYS][HD + MMA_PAD];
+    __shared__ __align__(16) bf16 vs[MMA_KEYS][HD + MMA_PAD];
+    const uint32_t h = blockIdx.x, kh = h / (q_heads / kv_heads);
+    const uint32_t q_dim = q_heads * HD, kv_dim = kv_heads * HD;
+    const uint32_t lane = threadIdx.x & 31, warp = threadIdx.x >> 5, g = lane >> 2, tq = lane & 3;
+    const uint32_t p0 = pos0[0];
+    const uint32_t rbase = blockIdx.y * MMA_ROWS;
+    const uint32_t rlast = min(rbase + MMA_ROWS - 1, rows - 1);
+    const uint32_t nk = min(p0 + rlast + 1, max_ctx);
+    const uint32_t nt = (nk + MMA_KEYS - 1) / MMA_KEYS;
+    // Tiles below `full` are visible to every row of the block: no mask.
+    const uint32_t qmin = min(p0 + rbase, max_ctx - 1);
+    const uint32_t full = (qmin + 1) / MMA_KEYS;
+    // The two rows of this lane: r0 = warp * 16 + g, r1 = r0 + 8 (block-relative).
+    const uint32_t r0 = rbase + warp * 16 + g, r1 = r0 + 8;
+    const uint32_t lim0 = min(p0 + min(r0, rows - 1), max_ctx - 1);
+    const uint32_t lim1 = min(p0 + min(r1, rows - 1), max_ctx - 1);
+    const float sl2 = scale * 1.4426950408889634f;  // log2(e)
+
+    // Q: A fragments of the 8 k-steps of 16 dims (a0, a2 row r0; a1, a3 row r1).
+    uint32_t qa[HD / 16][4];
+    {
+        const uint32_t* q0 = reinterpret_cast<const uint32_t*>(q + (size_t)r0 * q_dim + h * HD);
+        const uint32_t* q1 = reinterpret_cast<const uint32_t*>(q + (size_t)r1 * q_dim + h * HD);
+        const bool v0 = r0 < rows, v1 = r1 < rows;
+#pragma unroll
+        for (uint32_t kk = 0; kk < HD / 16; ++kk) {
+            const uint32_t c = kk * 8 + tq;  // bf16 pair index of dims kk * 16 + tq * 2, +1
+            qa[kk][0] = v0 ? q0[c] : 0u;
+            qa[kk][1] = v1 ? q1[c] : 0u;
+            qa[kk][2] = v0 ? q0[c + 4] : 0u;
+            qa[kk][3] = v1 ? q1[c + 4] : 0u;
+        }
+    }
+
+    float o[HD / 8][4];
+#pragma unroll
+    for (uint32_t d = 0; d < HD / 8; ++d) o[d][0] = o[d][1] = o[d][2] = o[d][3] = 0.f;
+    float m0 = -INFINITY, m1 = -INFINITY, l0 = 0.f, l1 = 0.f;
+
+    // ldmatrix lanes: matrix mi = lane / 8, row i = lane % 8 of it.
+    const uint32_t mi = lane >> 3, li = lane & 7;
+    const uint32_t t_first = 0;
+    mma_load_tile(ks, k_cache, t_first, nk, kv_dim, kh);
+    cp_async_commit();
+    for (uint32_t t = t_first; t < nt; ++t) {
+        cp_async_wait<0>();  // K of tile t
+        __syncthreads();     // K visible; every warp is done with V of tile t - 1
+        mma_load_tile(vs, v_cache, t, nk, kv_dim, kh);
+        cp_async_commit();
+
+        // S = Q K^T: n-tile j holds keys t * 64 + j * 8 .. + 7.
+        float s[MMA_KEYS / 8][4];
+#pragma unroll
+        for (uint32_t j = 0; j < MMA_KEYS / 8; ++j) s[j][0] = s[j][1] = s[j][2] = s[j][3] = 0.f;
+#pragma unroll
+        for (uint32_t kk = 0; kk < HD / 16; ++kk) {
+#pragma unroll
+            for (uint32_t j = 0; j < MMA_KEYS / 8; j += 2) {
+                uint32_t b[4];  // b0, b1 of n-tile j, then of n-tile j + 1
+                ldsm_x4(b, &ks[(j + (mi >> 1)) * 8 + li][kk * 16 + (mi & 1) * 8]);
+                mma_bf16(s[j], qa[kk], b[0], b[1]);
+                mma_bf16(s[j + 1], qa[kk], b[2], b[3]);
+            }
+        }
+        __syncthreads();  // every warp is done with K of tile t
+        if (t + 1 < nt) mma_load_tile(ks, k_cache, t + 1, nk, kv_dim, kh);
+        cp_async_commit();  // possibly empty: V of tile t stays the older group
+
+        // Scale, mask, online softmax. Lane values: s[j][0..1] row r0, s[j][2..3] row r1, keys
+        // t * 64 + j * 8 + tq * 2, +1.
+        const bool diag = t >= full;
+        float mx0 = -INFINITY, mx1 = -INFINITY;
+#pragma unroll
+        for (uint32_t j = 0; j < MMA_KEYS / 8; ++j) {
+#pragma unroll
+            for (uint32_t e = 0; e < 4; ++e) {
+                const uint32_t key = t * MMA_KEYS + j * 8 + tq * 2 + (e & 1);
+                const uint32_t lim = e < 2 ? lim0 : lim1;
+                float v = s[j][e] * sl2;
+                if (diag && key > lim) v = -INFINITY;
+                s[j][e] = v;
+            }
+            mx0 = fmaxf(mx0, fmaxf(s[j][0], s[j][1]));
+            mx1 = fmaxf(mx1, fmaxf(s[j][2], s[j][3]));
+        }
+        mx0 = fmaxf(mx0, __shfl_xor_sync(0xffffffffu, mx0, 1));
+        mx0 = fmaxf(mx0, __shfl_xor_sync(0xffffffffu, mx0, 2));
+        mx1 = fmaxf(mx1, __shfl_xor_sync(0xffffffffu, mx1, 1));
+        mx1 = fmaxf(mx1, __shfl_xor_sync(0xffffffffu, mx1, 2));
+        // Key 0 is in tile 0 and below every limit, so the new maxima are finite.
+        const float mn0 = fmaxf(m0, mx0), mn1 = fmaxf(m1, mx1);
+        const float alpha0 = exp2f(m0 - mn0), alpha1 = exp2f(m1 - mn1);
+        m0 = mn0;
+        m1 = mn1;
+        float sum0 = 0.f, sum1 = 0.f;
+#pragma unroll
+        for (uint32_t j = 0; j < MMA_KEYS / 8; ++j) {
+            s[j][0] = exp2f(s[j][0] - mn0);
+            s[j][1] = exp2f(s[j][1] - mn0);
+            s[j][2] = exp2f(s[j][2] - mn1);
+            s[j][3] = exp2f(s[j][3] - mn1);
+            sum0 += s[j][0] + s[j][1];
+            sum1 += s[j][2] + s[j][3];
+        }
+        l0 = l0 * alpha0 + sum0;
+        l1 = l1 * alpha1 + sum1;
+#pragma unroll
+        for (uint32_t d = 0; d < HD / 8; ++d) {
+            o[d][0] *= alpha0;
+            o[d][1] *= alpha0;
+            o[d][2] *= alpha1;
+            o[d][3] *= alpha1;
+        }
+
+        cp_async_wait<1>();  // V of tile t (K of tile t + 1 may still be in flight)
+        __syncthreads();     // V visible
+        // O += P V: k-step kk holds keys t * 64 + kk * 16 .. + 15 = S n-tiles 2 kk, 2 kk + 1.
+#pragma unroll
+        for (uint32_t kk = 0; kk < MMA_KEYS / 16; ++kk) {
+            const uint32_t pa[4] = {pack_bf16x2(s[2 * kk][0], s[2 * kk][1]), pack_bf16x2(s[2 * kk][2], s[2 * kk][3]),
+                                    pack_bf16x2(s[2 * kk + 1][0], s[2 * kk + 1][1]),
+                                    pack_bf16x2(s[2 * kk + 1][2], s[2 * kk + 1][3])};
+#pragma unroll
+            for (uint32_t d = 0; d < HD / 8; d += 2) {
+                uint32_t b[4];  // b0, b1 of dims d * 8 .. + 7, then of dims d * 8 + 8 .. + 15
+                ldsm_x4_trans(b, &vs[kk * 16 + (mi & 1) * 8 + li][(d + (mi >> 1)) * 8]);
+                mma_bf16(o[d], pa, b[0], b[1]);
+                mma_bf16(o[d + 1], pa, b[2], b[3]);
+            }
+        }
+    }
+    cp_async_wait<0>();
+
+    l0 += __shfl_xor_sync(0xffffffffu, l0, 1);
+    l0 += __shfl_xor_sync(0xffffffffu, l0, 2);
+    l1 += __shfl_xor_sync(0xffffffffu, l1, 1);
+    l1 += __shfl_xor_sync(0xffffffffu, l1, 2);
+#pragma unroll
+    for (uint32_t d = 0; d < HD / 8; ++d) {
+        const uint32_t col = h * HD + d * 8 + tq * 2;
+        if (r0 < rows)
+            *reinterpret_cast<__nv_bfloat162*>(out + (size_t)r0 * q_dim + col) =
+                __floats2bfloat162_rn(o[d][0] / l0, o[d][1] / l0);
+        if (r1 < rows)
+            *reinterpret_cast<__nv_bfloat162*>(out + (size_t)r1 * q_dim + col) =
+                __floats2bfloat162_rn(o[d][2] / l1, o[d][3] / l1);
+    }
+}

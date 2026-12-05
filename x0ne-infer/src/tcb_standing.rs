@@ -46,7 +46,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use crate::attest_v2::BoxFuture;
-use crate::nras_http::{fetch_pcs_collateral, fetch_pcs_der};
+use crate::nras_http::{fetch_pcs_collateral, fetch_pcs_der, Egress};
 use crate::pcs::TrustAnchor;
 use crate::tcb::{self, LiveJudgement, PcsUpdate, TcbPolicy, TcbRejected, TcbStatus};
 use crate::tcb_disclosure::TcbDisclosure;
@@ -68,9 +68,25 @@ pub enum LiveFailure {
     /// Not fetched: the host did not answer, or answered too much or too little.
     #[error("not fetched: {0}")]
     Fetch(String),
+    /// Not fetched: the egress socket accepts no connection
+    /// ([`crate::nras_http::EgressDown`]).
+    #[error("not fetched, the egress socket accepts no connection: {0}")]
+    EgressDown(String),
 }
 
 impl LiveFailure {
+    /// `what` not fetched, for the cause `e`: [`LiveFailure::EgressDown`]
+    /// when `e` is the egress socket accepting no connection,
+    /// [`LiveFailure::Fetch`] otherwise.
+    pub fn not_fetched(what: &str, e: &anyhow::Error) -> Self {
+        let said = format!("{what}: {e:#}");
+        if e.downcast_ref::<crate::nras_http::EgressDown>().is_some() {
+            Self::EgressDown(said)
+        } else {
+            Self::Fetch(said)
+        }
+    }
+
     /// True when Intel's collateral, read and verified, speaks against the
     /// platform; false when the collateral could not be fetched, read,
     /// verified or was too old to count, which says nothing about the
@@ -78,7 +94,7 @@ impl LiveFailure {
     /// closed.
     pub fn is_a_verdict(&self) -> bool {
         match self {
-            Self::Fetch(_) => false,
+            Self::Fetch(_) | Self::EgressDown(_) => false,
             Self::Refused(e) => !matches!(
                 e,
                 TcbRejected::Collateral(..)
@@ -237,17 +253,19 @@ impl PlatformStanding {
 /// call: tcbInfo and QE identity under `policy` (the `standard` answer and
 /// the `early` one under `Transparent`, the `early` one under `Strict`), the
 /// PCK CRL, the root CA CRL, all against `quote` and `anchor` at
-/// `now_unix`. Under `Transparent`, an `early` answer that cannot be
-/// fetched or read is named in the judgement, not refused.
+/// `now_unix`, each GET leaving as `egress` says. Under `Transparent`, an
+/// `early` answer that cannot be fetched or read is named in the judgement,
+/// not refused.
 pub async fn judge_platform_live(
     quote: &[u8],
     pcs_base_url: &str,
     root_crl_url: &str,
+    egress: &Egress,
     anchor: &TrustAnchor,
     policy: &TcbPolicy,
     now_unix: u64,
 ) -> Result<LiveJudgement, LiveFailure> {
-    let fetch = |what: &str, e: anyhow::Error| LiveFailure::Fetch(format!("{what}: {e:#}"));
+    let fetch = |what: &str, e: anyhow::Error| LiveFailure::not_fetched(what, &e);
     let fmspc = tcb::pck_tcb(quote)?.fmspc_hex;
     let update = policy.acceptance_update();
     // The GETs wait for nothing but the quote: asked for together, each
@@ -261,20 +279,20 @@ pub async fn judge_platform_live(
         .ok()
         .map(|ca| tcb::pcs_pck_crl_url(pcs_base_url, ca));
     let mut abreast = crate::abreast::Abreast::new();
-    let tcb_answer = abreast.start(fetch_pcs_collateral(&tcb_url));
-    let qe_answer = abreast.start(fetch_pcs_collateral(&qe_url));
+    let tcb_answer = abreast.start(fetch_pcs_collateral(&tcb_url, egress));
+    let qe_answer = abreast.start(fetch_pcs_collateral(&qe_url, egress));
     let early = match update {
         PcsUpdate::Early => None,
-        PcsUpdate::Standard => Some(abreast.start(fetch_early(pcs_base_url, &fmspc))),
+        PcsUpdate::Standard => Some(abreast.start(fetch_early(pcs_base_url, &fmspc, egress))),
     };
     let crl = abreast.start(async {
         match &pck_crl_url {
-            Some(url) => fetch_pcs_der(url).await,
+            Some(url) => fetch_pcs_der(url, egress).await,
             // Never read: the CA that names no CRL refuses first, below.
             None => Err(anyhow::anyhow!("the PCK names no CRL")),
         }
     });
-    let root_crl = abreast.start(fetch_pcs_der(root_crl_url));
+    let root_crl = abreast.start(fetch_pcs_der(root_crl_url, egress));
     let (tcb_body, tcb_chain) = abreast
         .read(tcb_answer)
         .await
@@ -323,12 +341,13 @@ pub async fn judge_platform_live(
 async fn fetch_early(
     pcs_base_url: &str,
     fmspc_hex: &str,
+    egress: &Egress,
 ) -> Result<(String, String, String, String), String> {
     let tcb_url = tcb::pcs_tcb_url(pcs_base_url, fmspc_hex);
     let qe_url = tcb::pcs_qe_identity_url(pcs_base_url);
     let mut abreast = crate::abreast::Abreast::new();
-    let t = abreast.start(fetch_pcs_collateral(&tcb_url));
-    let q = abreast.start(fetch_pcs_collateral(&qe_url));
+    let t = abreast.start(fetch_pcs_collateral(&tcb_url, egress));
+    let q = abreast.start(fetch_pcs_collateral(&qe_url, egress));
     let (tb, tc) = abreast
         .read(t)
         .await
@@ -345,13 +364,22 @@ pub async fn verify_platform_live(
     quote: &[u8],
     pcs_base_url: &str,
     root_crl_url: &str,
+    egress: &Egress,
     anchor: &TrustAnchor,
     policy: &TcbPolicy,
     now_unix: u64,
 ) -> Result<(TcbStatus, TcbStatus), LiveFailure> {
-    judge_platform_live(quote, pcs_base_url, root_crl_url, anchor, policy, now_unix)
-        .await
-        .map(|j| j.statuses())
+    judge_platform_live(
+        quote,
+        pcs_base_url,
+        root_crl_url,
+        egress,
+        anchor,
+        policy,
+        now_unix,
+    )
+    .await
+    .map(|j| j.statuses())
 }
 
 /// One live check at the instant it is given (unix seconds), run by
@@ -571,10 +599,17 @@ mod tests {
         let strict = TcbPolicy::strict();
         let pcs = fake_pcs(&intel, Some(NOW)).await;
         for policy in [PROD, strict] {
-            let (p, qe) =
-                verify_platform_live(&q, &pcs.base_url, &pcs.root_crl_url, &anchor, &policy, NOW)
-                    .await
-                    .expect("fresh collateral");
+            let (p, qe) = verify_platform_live(
+                &q,
+                &pcs.base_url,
+                &pcs.root_crl_url,
+                &Egress::Direct,
+                &anchor,
+                &policy,
+                NOW,
+            )
+            .await
+            .expect("fresh collateral");
             assert!(p.accepted() && qe.accepted());
         }
 
@@ -600,6 +635,7 @@ mod tests {
             &q,
             &stale.base_url,
             &stale.root_crl_url,
+            &Egress::Direct,
             &anchor,
             &strict,
             NOW,
@@ -612,6 +648,7 @@ mod tests {
             &q,
             &stale.base_url,
             &stale.root_crl_url,
+            &Egress::Direct,
             &anchor,
             &PROD,
             NOW,
@@ -630,6 +667,7 @@ mod tests {
                 &q,
                 "http://127.0.0.1:1",
                 "http://127.0.0.1:1/root.der",
+                &Egress::Direct,
                 &anchor,
                 &policy,
                 NOW,
@@ -642,6 +680,104 @@ mod tests {
             );
             assert!(!e.is_a_verdict());
         }
+    }
+
+    /// SECURITY: through a Unix socket, the live check reads tcbInfo, QE
+    /// identity, both CRLs and Intel's `early` answers there, under both
+    /// policies, and dials no host of its URLs.
+    #[tokio::test]
+    async fn egress_socket_live_check_reads_pcs_through_the_socket() {
+        use crate::attest_v2::fixtures::{counting_decoy, fake_pcs_router, serve_unix};
+        let intel = FakeIntel::new();
+        let q = quote(&intel);
+        let anchor = intel.anchor();
+        let issued = fresh(NOW).0;
+        let (_dir, path) = serve_unix(fake_pcs_router(
+            &intel,
+            Some(NOW),
+            Some(intel.pck_crl(&[], fresh(NOW))),
+            Some(intel.root_crl_wide()),
+            (
+                intel.tcb_info_with(issued, STANDARD_EVALUATION, "UpToDate"),
+                intel.tcb_info(issued),
+            ),
+            (
+                intel.qe_identity_with(issued, STANDARD_EVALUATION),
+                intel.qe_identity(issued),
+            ),
+        ));
+        let (decoy, dialed) = counting_decoy();
+        let root_crl_url = format!("{decoy}/rootcacrl.der");
+        let egress = Egress::socket(&path);
+        for policy in [PROD, TcbPolicy::strict()] {
+            let (p, qe) =
+                verify_platform_live(&q, &decoy, &root_crl_url, &egress, &anchor, &policy, NOW)
+                    .await
+                    .expect("fresh collateral");
+            assert!(p.accepted() && qe.accepted());
+        }
+        assert_eq!(
+            dialed.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "connections to the URL host"
+        );
+    }
+
+    /// The egress socket accepting no connection is a cause of its own for
+    /// every GET of the live check, the root CA CRL's included, and, like a
+    /// GET that failed, no verdict: while serving, the standing keeps its
+    /// date and ages out. An answer of the process on the socket stays a
+    /// failed GET.
+    #[tokio::test]
+    async fn egress_socket_down_is_its_own_cause_and_no_verdict() {
+        use crate::nras_http::{EgressDown, EGRESS_PCS_URL, EGRESS_ROOT_CRL_URL};
+        let intel = FakeIntel::new();
+        let q = quote(&intel);
+        let anchor = intel.anchor();
+        let dir = tempfile::tempdir().unwrap();
+        let closed = dir.path().join("closed");
+        drop(std::os::unix::net::UnixListener::bind(&closed).unwrap());
+        for path in [closed, dir.path().join("absent")] {
+            for policy in [PROD, TcbPolicy::strict()] {
+                let e = verify_platform_live(
+                    &q,
+                    EGRESS_PCS_URL,
+                    EGRESS_ROOT_CRL_URL,
+                    &Egress::socket(&path),
+                    &anchor,
+                    &policy,
+                    NOW,
+                )
+                .await
+                .unwrap_err();
+                assert!(
+                    matches!(&e, LiveFailure::EgressDown(m) if m.starts_with("tcbInfo")),
+                    "{}: {e}",
+                    path.display()
+                );
+                assert!(!e.is_a_verdict(), "{e}");
+            }
+        }
+        let down = anyhow::Error::new(EgressDown("GET http://x0ne-egress/x: nothing".into()));
+        for what in ["tcbInfo", "QE identity", "PCK CRL", "root CA CRL"] {
+            let f = LiveFailure::not_fetched(what, &down);
+            assert!(
+                matches!(&f, LiveFailure::EgressDown(m) if m.starts_with(what)),
+                "{f}"
+            );
+            let f = LiveFailure::not_fetched(what, &anyhow::anyhow!("PCS answered 502"));
+            assert!(
+                matches!(&f, LiveFailure::Fetch(m) if m.starts_with(what)),
+                "{f}"
+            );
+        }
+        let s = PlatformStanding::verified_at(NOW, PROD);
+        let applied = s.apply(
+            NOW + 3600,
+            Err(LiveFailure::EgressDown("tcbInfo: nothing".into())),
+        );
+        assert!(matches!(applied, Applied::Unchanged(_)), "{applied:?}");
+        assert_eq!(s.verified_at_unix(), Some(NOW));
     }
 
     /// A renewal whose `early` answer could not be read keeps the last view

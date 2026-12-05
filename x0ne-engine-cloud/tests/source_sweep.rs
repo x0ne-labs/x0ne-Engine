@@ -288,6 +288,14 @@ const NOT_A_TD_EXIT: &[(u32, &str)] = &[
     (88, "the relay's, on the client's machine"),
     (89, "the relay's, on the client's machine"),
     (102, "the relay's, on the client's machine"),
+    (
+        105,
+        "the egress sub-command's exit, a unit of its own: not x0ne-infer.service's status",
+    ),
+    (
+        106,
+        "the egress sub-command's exit, a unit of its own: not x0ne-infer.service's status",
+    ),
 ];
 
 /// A wording change in x0ne-infer would silently turn a final refusal back
@@ -342,6 +350,32 @@ fn td_console_judges_every_exit_code_of_x0ne_infer() {
             codes.contains(&(e.code as u32)),
             "{} is not x0ne-infer's",
             e.code
+        );
+    }
+}
+
+/// The model download's exit codes `td_console::fetch_why` explains are the
+/// ones x0ne-infer's header gives its `fetch` sub-command, all of them.
+#[test]
+fn td_console_explains_every_exit_code_of_the_model_download() {
+    use x0ne_engine_cloud::td_console::fetch_why;
+    let main = infer_src("main.rs");
+    let from = main.find("The `fetch`").expect("the header's fetch codes");
+    let to = from + main[from..].find("\n\n").expect("the header's end");
+    let codes: std::collections::BTreeSet<i32> = main[from..to]
+        .split(|c: char| !c.is_ascii_digit())
+        .filter_map(|n| n.parse().ok())
+        .collect();
+    assert_eq!(
+        codes.iter().copied().collect::<Vec<_>>(),
+        [2, 71, 72, 77, 95, 96],
+        "the header's fetch codes"
+    );
+    for code in 0..=255 {
+        assert_eq!(
+            fetch_why(code).is_some(),
+            codes.contains(&code),
+            "exit {code}"
         );
     }
 }

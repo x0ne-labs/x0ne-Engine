@@ -12,9 +12,12 @@
 //!
 //! What stays simulated, and why: the TDX quote (signed by a test Intel
 //! root, taken from the world over a socket as a TD takes it from its
-//! platform), Intel PCS, Google's endorsement bucket, and the model (the echo
-//! backend). The server code (`cloud_serve`, `tls`), the relay (`relay::run`)
-//! and the SDK are the shipped ones. The shipped binaries themselves
+//! platform), Intel PCS, Google's endorsement bucket, and the model: the echo
+//! backend, or, for the requests that fail, the small Qwen3 of the candle
+//! tests on the CPU behind a test backend that fails when a request asks
+//! ([`Faulty`]); candle is the tests' reference, not what a TD serves. The
+//! server code (`cloud_serve`, `tls`), the relay (`relay::run`) and the SDK
+//! are the shipped ones. The shipped binaries themselves
 //! (`x0ne-infer`, `x0ne-engine-proxy`) have no seam for a test trust anchor:
 //! they are not what runs here.
 
@@ -105,9 +108,16 @@ impl Proc {
         let err = Arc::new(Mutex::new(String::new()));
         let stdout = child.stdout.take().unwrap();
         let journal = out.clone();
+        // Bytes to the end: a line that is not UTF-8 is kept, lossily, and
+        // what follows it is still read.
         let read_out = std::thread::spawn(move || {
-            for line in std::io::BufReader::new(stdout).lines() {
-                let Ok(line) = line else { break };
+            let mut stdout = std::io::BufReader::new(stdout);
+            let mut bytes = Vec::new();
+            while matches!(stdout.read_until(b'\n', &mut bytes), Ok(n) if n > 0) {
+                let line = String::from_utf8_lossy(&bytes)
+                    .trim_end_matches('\n')
+                    .to_string();
+                bytes.clear();
                 {
                     let mut all = journal.lock().unwrap();
                     all.push_str(&line);
@@ -199,8 +209,9 @@ impl Proc {
         self.child.kill().unwrap();
     }
 
-    /// Waits for the process to end, on the end of its output; its exit
-    /// code, -1 for a signal. Its journal is whole afterwards.
+    /// Waits for the process to end, on the end of its output, then on its
+    /// exit, 60 s at most each; its exit code, -1 for a signal. Its journal
+    /// is whole afterwards.
     fn ended(&mut self) -> i32 {
         use std::sync::mpsc::RecvTimeoutError;
         loop {
@@ -212,7 +223,17 @@ impl Proc {
                 }
             }
         }
-        let status = self.child.wait().unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(60);
+        let status = loop {
+            if let Some(status) = self.child.try_wait().unwrap() {
+                break status;
+            }
+            if std::time::Instant::now() > deadline {
+                let _ = self.child.kill();
+                panic!("{}: output closed, no exit within 60 s", self.role);
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        };
         for reader in self.readers.drain(..) {
             reader.join().unwrap();
         }
@@ -400,8 +421,10 @@ impl TdEvidence for PlatformTd {
 }
 
 /// The TD: the server's own code on the world's platform, with keys drawn
-/// here. `model` is `echo`, or `held`: one word, then a wait nothing ends,
-/// so that the process dies in the middle of a stream. The session key it
+/// here. `model` is `echo`; `held`: one word, then a wait nothing ends,
+/// so that the process dies in the middle of a stream; or `faulty`:
+/// [`Faulty`] over the small Qwen3 of the candle tests on the CPU, the panic
+/// report replaced as `main.rs` replaces it. The session key it
 /// is released is written to `oracle`, for the parent to know what to look
 /// for in the journals; `stats` on its input prints its counters.
 async fn td(spec: &Value) -> i32 {
@@ -433,10 +456,21 @@ async fn td(spec: &Value) -> i32 {
     };
     let oracle = PathBuf::from(text_of(spec, "oracle"));
     let held = spec["model"] == "held";
+    let faulty = spec["model"] == "faulty";
+    if faulty {
+        // As `main.rs`, before it serves.
+        crate::server::withhold_panic_payloads();
+    }
     let model = model_report_of(&model_of(spec));
     let served = Arc::new(Mutex::new(model.digest_hex.clone()));
     let loader: cloud_serve::Loader = Box::new(move |key: &ReleasedKey| {
         key.with_material(|m| std::fs::write(&oracle, hex(m)))?;
+        if faulty {
+            return Ok(Box::new(Faulty {
+                inner: small_model_with_a_word_past_its_vocabulary(),
+                digest: served.lock().unwrap().clone(),
+            }) as Box<dyn LoadedModel>);
+        }
         let inner: Box<dyn LoadedModel> = if held {
             Box::new(Words {
                 hold: Some(Latch::default()),
@@ -475,7 +509,13 @@ async fn td(spec: &Value) -> i32 {
         refresh,
         loader,
         gpu_ready: Box::new(|| Some(cloud_serve::NVML_CC_ACCEPTING_CLIENT_REQUESTS_TRUE)),
-        serving: crate::server::Serving::default(),
+        // As `main.rs`: no queue, a busy model is a 503 at once.
+        serving: crate::server::Serving {
+            // As `main.rs`.
+            admission: crate::server::Admission::cloud(),
+            stream_head: crate::server::StreamHead::AtFirstTick,
+            ..crate::server::Serving::default()
+        },
         salt_source: Arc::new(urandom32),
         clock: Arc::new(now),
         quote_limits: cloud_serve::QuoteLimits::default(),
@@ -483,6 +523,7 @@ async fn td(spec: &Value) -> i32 {
         standing,
         recipient: None,
         e2e,
+        timeline: Arc::new(crate::startup::Timeline::quiet()),
     });
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let endpoint = listener.local_addr().unwrap().to_string();
@@ -598,13 +639,25 @@ struct System {
 
 impl System {
     async fn up(model: &str) -> Self {
+        Self::up_behind(model, None).await
+    }
+
+    /// [`Self::up`]; with `wire`, every byte between the relay and the TD,
+    /// both ways, is kept in it: what the TD's host carries.
+    async fn up_behind(model: &str, wire: Option<Wire>) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let world = Proc::spawn("world", &json!({}));
         let world_info = world.after(WORLD_UP);
         let mut relay = spawn_relay(&world_info, dir.path(), false);
         let config_b64 = config_of(&relay);
         let (td, td_info) = spawn_td(&world_info, &config_b64, &Self::oracle(&dir, 1), model);
-        let (endpoint, route) = switchable_forwarder(text_of(&td_info, "endpoint")).await;
+        let (endpoint, route) = match wire {
+            None => switchable_forwarder(text_of(&td_info, "endpoint")).await,
+            Some(wire) => (
+                recording_forwarder(text_of(&td_info, "endpoint"), wire).await,
+                Arc::default(),
+            ),
+        };
         relay.say(&connect(&endpoint));
         let verified = relay.outcome();
         assert_eq!(verified["event"], "verified", "{verified}");
@@ -829,6 +882,8 @@ async fn golden_path() {
     });
     assert_eq!(client.key().session_pubkey(), &key);
     let (request, pending) = sealed_question(&client, &format!("say {SEALED}"));
+    // The stream's turn may end after its last byte: the relay sends the
+    // sealed request again while the TD answers it busy.
     let (status, ctype, response) = caller
         .chat(request, x0ne_sdk::ohttp::MEDIA_TYPE_REQUEST)
         .await;
@@ -999,6 +1054,658 @@ fn a_relay_process_that_refuses_exits_with_the_code_of_its_refusal() {
     }));
 }
 
+// ── Scenario 2b: requests that fail ──────────────────────────────────────────
+
+/// Every byte between the relay and the TD, one buffer per direction (two
+/// directions in one buffer would interleave their chunks): what the TD's
+/// host carries.
+#[derive(Clone, Default)]
+struct Wire {
+    to_td: Arc<Mutex<Vec<u8>>>,
+    to_relay: Arc<Mutex<Vec<u8>>>,
+}
+
+impl Wire {
+    fn places(&self) -> Vec<(String, String)> {
+        [
+            ("the bytes from the relay to the TD", &self.to_td),
+            ("the bytes from the TD to the relay", &self.to_relay),
+        ]
+        .into_iter()
+        .map(|(place, bytes)| {
+            let bytes = bytes.lock().unwrap();
+            (
+                place.to_string(),
+                String::from_utf8_lossy(&bytes).into_owned(),
+            )
+        })
+        .collect()
+    }
+
+    fn lengths(&self) -> (usize, usize) {
+        (
+            self.to_td.lock().unwrap().len(),
+            self.to_relay.lock().unwrap().len(),
+        )
+    }
+}
+
+/// A TCP forwarder to `target` that keeps what it moves in `wire`.
+async fn recording_forwarder(target: String, wire: Wire) -> String {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = listener.local_addr().unwrap().to_string();
+    tokio::spawn(async move {
+        while let Ok((down, _)) = listener.accept().await {
+            let (target, wire) = (target.clone(), wire.clone());
+            tokio::spawn(async move {
+                let Ok(up) = tokio::net::TcpStream::connect(target).await else {
+                    return;
+                };
+                let (from_relay, to_relay) = down.into_split();
+                let (from_td, to_td) = up.into_split();
+                tokio::join!(
+                    pump(from_relay, to_td, wire.to_td.clone()),
+                    pump(from_td, to_relay, wire.to_relay.clone())
+                );
+            });
+        }
+    });
+    endpoint
+}
+
+async fn pump(
+    mut from: tokio::net::tcp::OwnedReadHalf,
+    mut to: tokio::net::tcp::OwnedWriteHalf,
+    wire: Arc<Mutex<Vec<u8>>>,
+) {
+    let mut buf = vec![0u8; 16 * 1024];
+    while let Ok(n) = from.read(&mut buf).await {
+        if n == 0 {
+            break;
+        }
+        wire.lock().unwrap().extend_from_slice(&buf[..n]);
+        if to.write_all(&buf[..n]).await.is_err() {
+            break;
+        }
+    }
+    let _ = to.shutdown().await;
+}
+
+/// A word of every request of the scenario below, and the start of every
+/// other word it plants.
+const PLANTED: &str = "kumquat";
+/// A word the TD's tokenizer gives [`ID_PAST_VOCABULARY`], which the model
+/// has no embedding for: the backend's own failure, in its own words.
+const WORD_PAST_VOCABULARY: &str = "kumquatpast51c9";
+const ID_PAST_VOCABULARY: u32 = 3_141_592_653;
+/// A word that makes [`Faulty`] fail after the first word of its answer,
+/// with a sentence that quotes the prompt and [`ID_MIDWAY`].
+const WORD_FAILING_MIDWAY: &str = "kumquatmidway9b44";
+const ID_MIDWAY: u32 = 2_718_281_828;
+/// A word that makes [`Faulty`] panic, the prompt in the payload.
+const WORD_PANICKING: &str = "kumquatpanics3d17";
+/// The first word of every answer [`Faulty`] gives, whole or streamed, and
+/// of the part it streams before it fails midway: a value of the answer,
+/// where the other words are values of the request. The token id of a
+/// generated word cannot stand out here (the model has 40 embeddings):
+/// [`ID_MIDWAY`], in the sentence of the failure midway, stands for one.
+const WORD_ANSWER: &str = "kumquatanswer6e0a";
+
+/// The small Qwen3 of `candle_backend`'s tests on the CPU, 40 embeddings,
+/// behind a tokenizer that knows one word more, far past them.
+fn small_model_with_a_word_past_its_vocabulary() -> Box<dyn LoadedModel> {
+    let (config_json, weights, _) = crate::candle_backend::tests::fixture("qwen3");
+    let mut tokenizer: Value =
+        serde_json::from_slice(&crate::prompt::tests::chatml_tokenizer_json()).unwrap();
+    tokenizer["model"]["vocab"][WORD_PAST_VOCABULARY] = json!(ID_PAST_VOCABULARY);
+    let artifacts = crate::candle_backend::ModelArtifacts {
+        config_json,
+        tokenizer_json: serde_json::to_vec(&tokenizer).unwrap(),
+    };
+    let key = crate::keys::test_released_key(vec![7u8; 32]);
+    crate::candle_backend::CandleBackend::cpu(artifacts)
+        .load(&weights, &key)
+        .unwrap()
+}
+
+/// `inner` under the digest the document promised; every answer starts
+/// with [`WORD_ANSWER`], whole or streamed. Two failures a request asks for
+/// by a word: one in the middle of the generation, after [`WORD_ANSWER`]
+/// was streamed, as an error whose sentence quotes the prompt and a token
+/// id, the worst a backend could write; one as a panic with the prompt in
+/// its payload.
+struct Faulty {
+    inner: Box<dyn LoadedModel>,
+    digest: String,
+}
+
+/// What [`Faulty`] hands out first, before `inner`'s text.
+fn answer_first() -> String {
+    format!("{WORD_ANSWER} ")
+}
+
+/// `sink` with [`answer_first`] handed out as soon as the generation starts.
+struct Marked<'a> {
+    sink: &'a mut dyn TokenSink,
+}
+
+impl TokenSink for Marked<'_> {
+    fn started(&mut self) -> std::ops::ControlFlow<()> {
+        if self.sink.started().is_break() {
+            return std::ops::ControlFlow::Break(());
+        }
+        self.sink.delta(&answer_first())
+    }
+    fn delta(&mut self, text: &str) -> std::ops::ControlFlow<()> {
+        self.sink.delta(text)
+    }
+    fn alive(&self) -> bool {
+        self.sink.alive()
+    }
+}
+
+/// `ran`'s text after [`answer_first`], as [`Marked`] streamed it.
+fn marked(ran: anyhow::Result<Completion>) -> anyhow::Result<Completion> {
+    ran.map(|c| Completion {
+        text: answer_first() + &c.text,
+        ..c
+    })
+}
+
+impl Faulty {
+    fn trip(
+        &self,
+        prompt: &crate::prompt::Prompt,
+        sink: Option<&mut dyn TokenSink>,
+    ) -> anyhow::Result<()> {
+        let asked = prompt.as_str();
+        assert!(!asked.contains(WORD_PANICKING), "no answer to {asked}");
+        if asked.contains(WORD_FAILING_MIDWAY) {
+            if let Some(sink) = sink {
+                let _ = sink.started();
+                let _ = sink.delta(&answer_first());
+            }
+            anyhow::bail!("step 2 of {asked:?}: token {ID_MIDWAY} outside the vocabulary");
+        }
+        Ok(())
+    }
+}
+
+impl LoadedModel for Faulty {
+    fn generate(
+        &self,
+        prompt: &crate::prompt::Prompt,
+        max_tokens: usize,
+    ) -> anyhow::Result<(String, (u32, u32))> {
+        self.trip(prompt, None)?;
+        let (text, counts) = self.inner.generate(prompt, max_tokens)?;
+        Ok((answer_first() + &text, counts))
+    }
+    fn generate_with(
+        &self,
+        prompt: &crate::prompt::Prompt,
+        params: &GenerationParams,
+    ) -> anyhow::Result<Completion> {
+        self.trip(prompt, None)?;
+        marked(self.inner.generate_with(prompt, params))
+    }
+    fn generate_whole(
+        &self,
+        prompt: &crate::prompt::Prompt,
+        params: &GenerationParams,
+        sink: &mut dyn TokenSink,
+    ) -> anyhow::Result<Completion> {
+        self.trip(prompt, None)?;
+        marked(
+            self.inner
+                .generate_whole(prompt, params, &mut Marked { sink }),
+        )
+    }
+    fn generate_streaming(
+        &self,
+        prompt: &crate::prompt::Prompt,
+        params: &GenerationParams,
+        sink: &mut dyn TokenSink,
+    ) -> anyhow::Result<Completion> {
+        self.trip(prompt, Some(&mut *sink))?;
+        marked(
+            self.inner
+                .generate_streaming(prompt, params, &mut Marked { sink }),
+        )
+    }
+    fn generate_turn(
+        &self,
+        prompt: &crate::prompt::Prompt,
+        params: &GenerationParams,
+        conversation: Option<&crate::conversation::Turn>,
+        sink: &mut dyn TokenSink,
+    ) -> anyhow::Result<Completion> {
+        self.trip(prompt, Some(&mut *sink))?;
+        marked(
+            self.inner
+                .generate_turn(prompt, params, conversation, &mut Marked { sink }),
+        )
+    }
+    fn chat_prompt(&self, messages: &[crate::server::ChatMessage]) -> crate::prompt::Prompt {
+        self.inner.chat_prompt(messages)
+    }
+    fn model_digest_hex(&self) -> String {
+        self.digest.clone()
+    }
+    fn compute_device(&self) -> String {
+        self.inner.compute_device()
+    }
+    fn isolation(&self) -> crate::backend::Isolation {
+        self.inner.isolation()
+    }
+    fn serving_limits(&self) -> Option<(usize, usize)> {
+        self.inner.serving_limits()
+    }
+    fn prefill_chunk_for(&self, prompt_tokens: usize) -> Option<usize> {
+        self.inner.prefill_chunk_for(prompt_tokens)
+    }
+}
+
+/// The status line and the headers of `resp`, as whoever carries it reads them.
+fn head_of(resp: &reqwest::Response) -> String {
+    let mut head = format!("{:?} {}\n", resp.version(), resp.status());
+    for (name, value) in resp.headers() {
+        head.push_str(&format!(
+            "{name}: {}\n",
+            String::from_utf8_lossy(value.as_bytes())
+        ));
+    }
+    head
+}
+
+/// `body` on the relay's plain route: what the application reads back.
+async fn plainly(sys: &System, what: &str, body: Vec<u8>, read: &mut Vec<(String, String)>) -> u16 {
+    let resp = http()
+        .post(format!("http://{}/v1/chat/completions", sys.listen))
+        .bearer_auth(&sys.bearer)
+        .header("content-type", "application/json")
+        .body(body)
+        .send()
+        .await
+        .unwrap();
+    let status = resp.status().as_u16();
+    let head = head_of(&resp);
+    let said = resp.text().await.unwrap_or_default();
+    read.push((format!("{what}, as the application reads it"), head + &said));
+    status
+}
+
+/// The carrier's reference on every whole sealed request below: the TD's
+/// usage record comes back beside the sealed answer.
+const REFERENCE: [u8; 32] = [0x5e; 32];
+
+/// What the carrier of one sealed exchange reads beside the sealed bytes:
+/// the head the relay re-emits to it (the TD's own head stays inside the
+/// TLS between the relay and the TD), and the usage record in that head.
+struct Carried {
+    what: String,
+    stream: bool,
+    head: String,
+    record: Option<String>,
+}
+
+/// `body` sealed by the SDK, through the relay: whole, with [`REFERENCE`],
+/// or as a stream. The sealed bytes go to `caller.seen`, what the carrier
+/// reads beside them to `carried`, what the SDK opened to `read`.
+async fn sealed(
+    caller: &SealedCaller,
+    client: &x0ne_sdk::e2e::Client,
+    what: &str,
+    body: &Value,
+    carried: &mut Vec<Carried>,
+    read: &mut Vec<(String, String)>,
+) {
+    let bytes = serde_json::to_vec(body).unwrap();
+    let stream = body["stream"] == true;
+    let post = |sealed: Vec<u8>, ctype: &'static str| {
+        caller.record("caller->relay /v2/e2e/chat".into(), &sealed);
+        let post = http()
+            .post(format!("{}/v2/e2e/chat", caller.base))
+            .bearer_auth(&caller.bearer)
+            .header("content-type", ctype);
+        let post = if stream {
+            post
+        } else {
+            post.header(x0ne_sdk::usage::REFERENCE_HEADER, hex(&REFERENCE))
+        };
+        post.body(sealed).send()
+    };
+    let carry = |carried: &mut Vec<Carried>, resp: &reqwest::Response| {
+        carried.push(Carried {
+            what: what.to_string(),
+            stream,
+            head: head_of(resp),
+            record: resp
+                .headers()
+                .get(x0ne_sdk::usage::RECORD_HEADER)
+                .map(|v| String::from_utf8_lossy(v.as_bytes()).into_owned()),
+        });
+    };
+    let opened = if stream {
+        let (request, mut pending) = match client.seal_chat_stream(&bytes, &test_random(), now()) {
+            Ok(sealed) => sealed,
+            Err(e) => return read.push((format!("{what}, the SDK's refusal"), format!("{e:?}"))),
+        };
+        let resp = post(request, x0ne_sdk::ohttp::MEDIA_TYPE_CHUNKED_REQUEST)
+            .await
+            .unwrap();
+        carry(carried, &resp);
+        let back = resp.bytes().await.unwrap_or_default();
+        caller.record("relay->caller /v2/e2e/chat".into(), &back);
+        let deltas = pending.push(&back).map(|deltas| {
+            deltas
+                .iter()
+                .map(|d| d.unverified_text().to_string())
+                .collect::<Vec<_>>()
+        });
+        let end = pending.finish(&digest(), now()).map(|(answer, _)| answer);
+        format!("{deltas:?} {end:?}")
+    } else {
+        let (request, pending) = match client.seal_chat(&bytes, &test_random(), now()) {
+            Ok(sealed) => sealed,
+            Err(e) => return read.push((format!("{what}, the SDK's refusal"), format!("{e:?}"))),
+        };
+        let resp = post(request, x0ne_sdk::ohttp::MEDIA_TYPE_REQUEST)
+            .await
+            .unwrap();
+        carry(carried, &resp);
+        let back = resp.bytes().await.unwrap_or_default();
+        caller.record("relay->caller /v2/e2e/chat".into(), &back);
+        match pending.open(&back) {
+            Ok(answer) => format!(
+                "{} {}",
+                answer.status,
+                String::from_utf8_lossy(&answer.body)
+            ),
+            Err(e) => format!("not opened ({e:?}): {}", String::from_utf8_lossy(&back)),
+        }
+    };
+    read.push((format!("{what}, sealed, as the SDK opens it"), opened));
+}
+
+/// `bytes` in the forms a text may carry them: as they are, in hex of
+/// either case, and in base64 at each of the three alignments a longer
+/// text can put them at (the characters that depend on `bytes` alone).
+fn planted_forms(bytes: &[u8]) -> Vec<String> {
+    let mut forms = vec![
+        String::from_utf8_lossy(bytes).into_owned(),
+        hex(bytes),
+        hex(bytes).to_uppercase(),
+    ];
+    for shift in 0..3 {
+        let mut shifted = vec![0u8; shift];
+        shifted.extend_from_slice(bytes);
+        let all = crate::attest_v2::b64(&shifted);
+        forms.push(all[(shift * 8).div_ceil(6)..shifted.len() * 8 / 6].to_string());
+    }
+    forms
+}
+
+/// A token id in the forms a text may carry it: decimal, and
+/// [`forms_of`] its little-endian and big-endian bytes.
+fn id_forms(id: u32) -> Vec<String> {
+    let mut forms = vec![id.to_string()];
+    forms.extend(forms_of(&id.to_le_bytes()));
+    forms.extend(forms_of(&id.to_be_bytes()));
+    forms
+}
+
+/// SECURITY: a request that fails says nothing of itself where the TD's host
+/// reads. A session on four processes, the TD serving a real model on the
+/// CPU; each request carries a planted word, whole and streamed, plain and
+/// sealed by the SDK: one answered, one whose word the tokenizer gives an
+/// id the model has no embedding for (the backend's own error), one that
+/// fails after the first word of its answer with a sentence quoting the
+/// prompt and a token id, one that panics with the prompt in the payload,
+/// and three that are no chat request (a role and a content of the wrong
+/// shape, an unknown field, JSON cut short), each naming the planted word.
+/// Every answer starts with a planted answer word, also what is streamed
+/// before the failure midway. The whole sealed requests carry a carrier's
+/// reference, so their answers come back with the TD's usage record.
+///
+/// No planted word, no planted answer word and no planted token id, as
+/// they are, in hex or in base64, is in: the TD's standard output and
+/// standard error (its journal); the world's (the platform's side); the
+/// bytes the relay and the TD exchanged, each direction apart (the host
+/// carries them); the head the relay re-emits around a sealed answer, the
+/// usage record in it, and the sealed bytes (what the carrier holds; the
+/// TD's own head is in the TLS above). Nor in the relay's journal and
+/// files, on the caller's machine. The TD still serves afterwards and ends
+/// with 0.
+///
+/// Control: the same scan finds the planted words, the answer word and the
+/// ids in what the caller reads back, opened; the TD's journal holds the
+/// panic's line; bytes crossed both ways; 6 whole and 6 streamed requests
+/// were sealed and carried; the usage records check under the session key,
+/// counts for the answer, the zero record for each failure.
+#[test]
+fn a_request_that_fails_leaves_no_value_of_it_where_the_host_reads() {
+    runtime().block_on(Box::pin(failing_requests()));
+}
+
+async fn failing_requests() {
+    let mut notes = Notes::default();
+    let lab = Lab::new().await;
+    let wire = Wire::default();
+    let mut sys = System::up_behind("faulty", Some(wire.clone())).await;
+    let caller = SealedCaller {
+        base: format!("http://{}", sys.listen),
+        bearer: sys.bearer.clone(),
+        seen: Arc::default(),
+    };
+    let mut policy = sdk_policy(&lab);
+    policy.anchor = x0ne_sdk::TrustAnchor::RootDer(world_root(&sys.world_info));
+    let client = caller.verified(&policy).await.unwrap_or_else(|r| {
+        panic!(
+            "the SDK refuses the TD: {} {}: {}",
+            r.step, r.code, r.reason
+        )
+    });
+    // What the caller reads back, opened, and what a carrier holds beside
+    // the sealed bytes.
+    let mut read = Vec::new();
+    let mut carried = Vec::new();
+
+    let user = |text: String| json!([{ "role": "user", "content": text }]);
+    let requests = [
+        ("answered", user(format!("t3 {PLANTED} t5")), json!({})),
+        (
+            "a word past the vocabulary",
+            user(format!("t3 {PLANTED} {WORD_PAST_VOCABULARY}")),
+            json!({}),
+        ),
+        (
+            "a failure midway",
+            user(format!("t3 {PLANTED} {WORD_FAILING_MIDWAY}")),
+            json!({}),
+        ),
+        (
+            "a role and a content of the wrong shape",
+            json!([{ "role": format!("{PLANTED}role"), "content": { format!("{PLANTED}key"): format!("{PLANTED}value") } }]),
+            json!({}),
+        ),
+        (
+            "an unknown field",
+            user(format!("t3 {PLANTED} t5")),
+            json!({ format!("{PLANTED}field"): format!("{PLANTED}value") }),
+        ),
+        (
+            "a panic",
+            user(format!("t3 {PLANTED} {WORD_PANICKING}")),
+            json!({}),
+        ),
+    ];
+    let mut statuses = Vec::new();
+    for (what, messages, extra) in &requests {
+        for stream in [false, true] {
+            let mut body = json!({ "model": MODEL, "messages": messages, "max_tokens": 4 });
+            for (k, v) in extra.as_object().unwrap() {
+                body[k] = v.clone();
+            }
+            if stream {
+                body["stream"] = json!(true);
+            }
+            let what = format!("{what}{}", if stream { ", streamed" } else { "" });
+            let status = plainly(&sys, &what, serde_json::to_vec(&body).unwrap(), &mut read).await;
+            statuses.push((what.clone(), status));
+            sealed(&caller, &client, &what, &body, &mut carried, &mut read).await;
+        }
+    }
+    let cut =
+        format!("{{\"messages\": [{{\"role\": \"user\", \"content\": \"{PLANTED} cut").into_bytes();
+    let status = plainly(&sys, "JSON cut short", cut, &mut read).await;
+    statuses.push(("JSON cut short".into(), status));
+
+    // The TD still serves.
+    let after = plainly(
+        &sys,
+        "answered, afterwards",
+        serde_json::to_vec(&question(&format!("t3 {PLANTED} t5"), 4)).unwrap(),
+        &mut read,
+    )
+    .await;
+    notes.check(after == 200, || format!("after the failures: {after}"));
+
+    sys.stop();
+    sys.td.hang_up();
+    notes.check(sys.td.ended() == 0, || "the TD did not end with 0".into());
+    sys.world.hang_up();
+    assert_eq!(sys.world.ended(), 0);
+
+    let words = |words: &[&str]| -> Vec<String> {
+        words
+            .iter()
+            .flat_map(|w| planted_forms(w.as_bytes()))
+            .collect()
+    };
+    let planted = [
+        ("a planted word", words(&[PLANTED])),
+        ("a planted answer word", words(&[WORD_ANSWER])),
+        (
+            "a planted token id",
+            [ID_PAST_VOCABULARY, ID_MIDWAY]
+                .into_iter()
+                .flat_map(id_forms)
+                .collect(),
+        ),
+    ];
+    // Where the TD's host reads, and the carrier of the sealed path.
+    let mut host = sys.td.journal();
+    host.extend(sys.world.journal());
+    host.extend(wire.places());
+    for c in &carried {
+        host.push((
+            format!("{}, the head the relay re-emitted", c.what),
+            c.head.clone(),
+        ));
+    }
+    for (label, bytes) in caller.seen.lock().unwrap().iter() {
+        host.push((
+            format!("sealed bytes, {label}"),
+            String::from_utf8_lossy(bytes).into_owned(),
+        ));
+    }
+    // The caller's machine: the relay's journal and files, the bearer's apart.
+    let mut relay = sys.relay.journal();
+    let mut files = Vec::new();
+    files_under(&sys.dir.path().join("run"), &mut files);
+    files_under(&sys.dir.path().join("state"), &mut files);
+    let key_file = PathBuf::from(&sys.key_file);
+    for file in files.iter().filter(|f| **f != key_file) {
+        let held = String::from_utf8_lossy(&std::fs::read(file).unwrap()).into_owned();
+        relay.push((file.display().to_string(), held));
+    }
+    let found = leaks(&host, &planted);
+    notes.check(found.is_empty(), || {
+        format!("where the host or a carrier reads: {found:?}")
+    });
+    let found = leaks(&relay, &planted);
+    notes.check(found.is_empty(), || {
+        format!("in the relay's journal or files: {found:?}")
+    });
+
+    // Control: the scan finds each kind where the caller reads its own answer.
+    let found = leaks(&read, &planted);
+    for kind in [
+        "a planted word in ",
+        "a planted answer word in ",
+        "a planted token id in ",
+    ] {
+        notes.check(found.iter().any(|f| f.starts_with(kind)), || {
+            format!("the scan finds {kind}nothing the caller read: {found:?}")
+        });
+    }
+    // The places were read: the TD reported its panics, bytes crossed both
+    // ways, every request was sealed and carried.
+    let journal = &sys.td.journal()[1].1;
+    notes.check(journal.matches("panic at ").count() == 4, || {
+        format!("the TD's journal does not hold four panics:\n{journal}")
+    });
+    let (to_td, to_relay) = wire.lengths();
+    notes.check(
+        to_td > 10_000 && to_relay > 10_000 && to_td + to_relay > 100_000,
+        || format!("{to_td} bytes from the relay to the TD, {to_relay} back"),
+    );
+    let whole = carried.iter().filter(|c| !c.stream).count();
+    let streamed = carried.iter().filter(|c| c.stream).count();
+    notes.check((whole, streamed) == (6, 6), || {
+        format!("sealed and carried: {whole} whole and {streamed} streamed, not 6 and 6")
+    });
+    // Each request ended as its kind does, and the sealed ones under one head.
+    let ended: Vec<u16> = statuses.iter().map(|(_, status)| *status).collect();
+    notes.check(
+        ended
+            == [
+                200, 200, 500, 200, 500, 200, 422, 422, 400, 400, 500, 500, 400,
+            ],
+        || format!("{statuses:?}"),
+    );
+    for stream in [false, true] {
+        let heads: std::collections::BTreeSet<String> = carried
+            .iter()
+            .filter(|c| c.stream == stream)
+            .map(|c| {
+                c.head
+                    .lines()
+                    .filter(|line| !line.starts_with("date: "))
+                    .map(|line| match line.split_once(": ") {
+                        Some((name, value)) if name == x0ne_sdk::usage::RECORD_HEADER => {
+                            format!("{name}: {} characters", value.len())
+                        }
+                        _ => line.to_string(),
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            })
+            .collect();
+        notes.check(heads.len() == 1, || {
+            format!(
+                "an answer and a failure leave under different heads (stream {stream}): {heads:?}"
+            )
+        });
+    }
+    // The usage record of each whole sealed answer: signed by the session
+    // key for the reference sent, counts for the answer, zero for a failure.
+    let key = sys.session_key();
+    for c in carried.iter().filter(|c| !c.stream) {
+        let checked = c
+            .record
+            .as_deref()
+            .ok_or_else(|| "no record".to_string())
+            .and_then(|r| x0ne_sdk::usage::check(r, &key, &REFERENCE, Some(&digest())));
+        let answered = c.what == "answered";
+        notes.check(matches!(&checked, Ok(r) if r.is_zero() != answered), || {
+            format!("{}: the usage record {checked:?}", c.what)
+        });
+    }
+    notes.done();
+}
+
 // ── Scenario 3: lifecycle and chaos ──────────────────────────────────────────
 
 /// The TD process is killed (SIGKILL) after the first word of a stream. The
@@ -1088,7 +1795,10 @@ enum Kind {
 }
 
 /// One client: its question holds its marker, its answer must hold that
-/// marker and no other client's, under the session key of its own TD.
+/// marker and no other client's, under the session key of its own TD. Told
+/// to come back (503 with `Retry-After`: the TD's quote limits on a fresh
+/// connection; a busy model the relay waits out itself), it sends the
+/// question again 20 to 50 ms later, for up to 50 s.
 async fn one_client(
     listen: String,
     bearer: String,
@@ -1101,13 +1811,22 @@ async fn one_client(
     if kind != Kind::Whole {
         body["stream"] = json!(true);
     }
-    let mut resp = http()
-        .post(format!("http://{listen}/v1/chat/completions"))
-        .bearer_auth(&bearer)
-        .json(&body)
-        .send()
-        .await
-        .map_err(|e| format!("{mine}: {e}"))?;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(50);
+    let mut resp = loop {
+        let resp = http()
+            .post(format!("http://{listen}/v1/chat/completions"))
+            .bearer_auth(&bearer)
+            .json(&body)
+            .send()
+            .await
+            .map_err(|e| format!("{mine}: {e}"))?;
+        let come_back = resp.status() == 503 && resp.headers().contains_key("retry-after");
+        if !come_back || tokio::time::Instant::now() >= deadline {
+            break resp;
+        }
+        let jitter = u64::from(test_random()[0]) % 31;
+        tokio::time::sleep(Duration::from_millis(20 + jitter)).await;
+    };
     if resp.status() != 200 {
         return Err(format!("{mine}: status {}", resp.status()));
     }
@@ -1165,11 +1884,13 @@ async fn one_client(
 /// of its stream. Each client that stayed reads its own marker and no other
 /// client's, in an answer whose receipt the relay verified under the key of
 /// its own TD; every TD was asked eight questions, every session still
-/// serves, and stops clean.
+/// serves, and stops clean. The TD keeps no queue: each relay sends its
+/// clients' questions one at a time and sends a busy one again, and the
+/// busy 503s never reach the chat handler.
 ///
 /// Seven sessions, not one: a TD answers one question at a time and a turn
-/// lasts a second at least (`padding`), so fifty-six clients on one TD are
-/// a queue of a minute, not a crowd.
+/// lasts ten ticks at least (`padding`), so fifty-six clients on one TD are
+/// a line, not a crowd.
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 async fn fifty_six_clients_on_seven_sessions_each_read_their_own_answer_and_no_other() {
     const SESSIONS: usize = 7;
@@ -1181,7 +1902,6 @@ async fn fifty_six_clients_on_seven_sessions_each_read_their_own_answer_and_no_o
         env.runtime_dir = lab.tmp.path().join(format!("run-{s}"));
         env.state_dir = lab.tmp.path().join(format!("state-{s}"));
         let opts = TdOpts {
-            max_queue: Some(CLIENTS),
             quote_limits: Some(cloud_serve::QuoteLimits::for_queue(CLIENTS)),
             ..TdOpts::default()
         };
@@ -1232,20 +1952,17 @@ async fn fifty_six_clients_on_seven_sessions_each_read_their_own_answer_and_no_o
     }
 }
 
-/// Eight clients at once on a TD whose queue holds two behind the one
-/// generating: each is either answered, with its own marker, or told to
-/// come back: a 503 in the one error shape, `busy` in its words, a
-/// `Retry-After` in seconds and no `x-should-retry: false`. Some of each.
-/// The session is not lost for it: it still serves, and answers the next.
-///
-/// Control: the same question alone, afterwards, is a 200.
+/// Eight clients at once on a TD that keeps no queue, through the relay:
+/// each is answered with its own marker and a receipt the relay verified.
+/// The relay sends them to the TD one at a time and sends a busy one again;
+/// until 2026-11-23 it passed the TD's busy 503 on, and some of the eight
+/// were told to come back. The session still serves, and answers the next.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn eight_clients_at_once_on_a_queue_of_two_are_answered_or_told_when_to_come_back() {
+async fn eight_clients_at_once_on_a_td_without_a_queue_each_read_their_own_answer() {
     const CLIENTS: usize = 8;
     let lab = Lab::new().await;
     let opts = TdOpts {
-        max_queue: Some(2),
-        // The chat queue is what fills: the quotes of eight connections pass.
+        // The model is what is taken: the quotes of eight connections pass.
         quote_limits: Some(cloud_serve::QuoteLimits::for_queue(2 * CLIENTS)),
         ..TdOpts::default()
     };
@@ -1261,42 +1978,26 @@ async fn eight_clients_at_once_on_a_queue_of_two_are_answered_or_told_when_to_co
                 .send()
                 .await
                 .unwrap();
-            let (status, headers) = (resp.status().as_u16(), resp.headers().clone());
+            let status = resp.status().as_u16();
             let body: Value = resp.json().await.unwrap();
-            (mine, status, headers, body)
+            (mine, status, body)
         }));
     }
-    let (mut answered, mut refused) = (0, 0);
     for client in asked {
-        let (mine, status, headers, body) = tokio::time::timeout(Duration::from_secs(60), client)
+        let (mine, status, body) = tokio::time::timeout(Duration::from_secs(60), client)
             .await
-            .expect("an answer or a refusal within 60 s")
+            .expect("an answer within 60 s")
             .unwrap();
-        match status {
-            200 => {
-                let text = body["choices"][0]["message"]["content"].as_str().unwrap();
-                assert!(text.contains(&mine), "{mine}: {text}");
-                assert_eq!(body["x0ne"]["receipt_verified"], true, "{body}");
-                answered += 1;
-            }
-            503 => {
-                let error = &body["error"];
-                assert_eq!(error["type"], crate::openai::error::TYPE, "{body}");
-                assert!(
-                    error["message"].as_str().unwrap().contains("busy"),
-                    "{body}"
-                );
-                let wait: u64 = headers["retry-after"].to_str().unwrap().parse().unwrap();
-                assert!((1..=60).contains(&wait), "Retry-After: {wait}");
-                assert!(!headers.contains_key("x-should-retry"), "{headers:?}");
-                refused += 1;
-            }
-            other => panic!("{mine}: status {other}: {body}"),
-        }
+        assert_eq!(status, 200, "{mine}: {body}");
+        let text = body["choices"][0]["message"]["content"].as_str().unwrap();
+        assert!(text.contains(&mine), "{mine}: {text}");
+        assert_eq!(body["x0ne"]["receipt_verified"], true, "{body}");
     }
-    assert_eq!(answered + refused, CLIENTS);
-    assert!(answered >= 1, "nobody was answered");
-    assert!(refused >= 1, "eight at once passed a queue of two");
+    assert_eq!(
+        up.td.state.stats.chat_posts.load(SeqCst),
+        CLIENTS as u64,
+        "each question ran once"
+    );
     assert_eq!(relay_state(&up).await, "serving");
     let (status, answer) = ask_whole(&up, 2).await;
     assert_eq!(status, 200, "{answer}");

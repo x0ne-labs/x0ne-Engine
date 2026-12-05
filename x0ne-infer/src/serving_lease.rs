@@ -1,10 +1,15 @@
 //! The key-release lease as the server enforces it: on the wall clock AND a
-//! monotonic one, re-checked when a computation starts, not before its wait.
-//! A wall clock moved back by the host extended a SystemTime-only lease.
+//! monotonic one, re-checked when a computation starts, not before its wait,
+//! at every step of the computation, and once it is done. A wall clock moved
+//! back by the host extended a SystemTime-only lease.
 
+use std::cell::RefCell;
+use std::ops::ControlFlow;
 use std::time::{Duration, Instant};
 
 use x0ne_confidential::lease::CapabilityLease;
+
+use crate::backend::TokenSink;
 
 /// Wall-clock steps back larger than this, since the release, are refused.
 pub const MAX_CLOCK_REGRESSION_SECS: u64 = 60;
@@ -18,12 +23,13 @@ pub struct ServingLease {
     lease: CapabilityLease,
     /// The monotonic instant of the key release, paired with `issued_at_unix`.
     anchor: Instant,
-    /// One computation at a time; the lease is judged once this is held.
+    /// One computation at a time on one lane; the lease is judged once
+    /// this is held. With lanes, as many computations as lanes run together.
     compute: std::sync::Mutex<()>,
     /// The platform's standing under Intel's live verdict, re-read while
     /// serving (`tcb_standing`): lost or stale, nothing computes either.
     standing: Option<std::sync::Arc<crate::tcb_standing::PlatformStanding>>,
-    /// One answer at a time, until its time is a size (`crate::padding`).
+    /// One answer at a time per lane, until its time is a size (`crate::padding`).
     turns: crate::padding::Turns,
 }
 
@@ -63,16 +69,63 @@ impl ServingLease {
         self
     }
 
+    /// The same lease with `lanes` turns at once, started on tick edges
+    /// ([`crate::padding::Turns::with_lanes`]): that many computations run
+    /// together, for an engine that serves them in one step.
+    #[must_use]
+    pub fn with_lanes(mut self, lanes: usize) -> Self {
+        self.turns = crate::padding::Turns::lanes_at(lanes, self.turns.tick());
+        self
+    }
+
     /// The tick of the time padding: of the turns, and of what is refused
     /// before one.
     pub fn tick(&self) -> crate::padding::Tick {
         self.turns.tick()
     }
 
-    /// The model's next turn: taken before a chat computes, held past it
-    /// until the answer's time is a size, so that the next one starts then.
+    /// When a stream refused before its turn leaves, asked at `asked`: the
+    /// floor after the edge its turn would have started on, as a refusal
+    /// decided in that turn leaves ([`crate::padding::Turns::next_edge`]). With
+    /// lanes, a turn starts on an edge, and so does the floor; without, it is
+    /// the floor after `asked`.
+    pub fn refusal_at(&self, asked: tokio::time::Instant) -> crate::padding::Leaves {
+        crate::padding::Leaves::floor_after(self.turns.next_edge(asked), self.tick())
+    }
+
+    /// Whether its turns start on tick edges: with lanes.
+    pub fn on_edges(&self) -> bool {
+        self.turns.on_edges()
+    }
+
+    /// The model's next turn, taken before a chat computes. A stream holds
+    /// it past its generation until its time is a size, so that the next
+    /// one starts then; a whole answer gives it back when it leaves.
     pub async fn take_turn(&self) -> crate::padding::Turn {
         self.turns.take().await
+    }
+
+    /// The edge a turn asked for at `at` begins on
+    /// ([`crate::padding::Turns::next_edge`]).
+    pub fn next_edge(&self, at: tokio::time::Instant) -> tokio::time::Instant {
+        self.turns.next_edge(at)
+    }
+
+    /// The turn of a request that arrived at `arrived`, begun on the edge
+    /// after it, no lane yet ([`crate::padding::Turns::from_edge`]).
+    pub fn turn_from(&self, arrived: tokio::time::Instant) -> crate::padding::Turn {
+        self.turns.from_edge(arrived)
+    }
+
+    /// A lane for `turn` before it computes ([`crate::padding::Turns::lane`]).
+    pub async fn lane(&self, turn: &mut crate::padding::Turn) {
+        self.turns.lane(turn).await;
+    }
+
+    /// A lane for a whole answer's `turn`, which computes as soon as one is
+    /// free ([`crate::padding::Turns::lane_at_once`]).
+    pub async fn lane_at_once(&self, turn: &mut crate::padding::Turn) {
+        self.turns.lane_at_once(turn).await;
     }
 
     pub fn lease(&self) -> &CapabilityLease {
@@ -125,12 +178,92 @@ impl ServingLease {
         Ok(())
     }
 
-    /// Run `f` once no other computation runs and the lease is still live.
-    /// Blocking: call from `spawn_blocking`.
-    pub fn run_live<R>(&self, f: impl FnOnce() -> R) -> Result<R, LeaseExpired> {
-        let _one = self.compute.lock().unwrap_or_else(|p| p.into_inner());
-        self.check()?;
-        Ok(f())
+    /// Run `f` once no other computation runs (on one lane; with lanes, the
+    /// turns bound how many run) and the lease is still live,
+    /// handing it `sink` judged with the lease: at every step `f` asks it
+    /// (`started`, `delta`, `alive`), the lease is checked again, and once it
+    /// has ended the sink is gone for `f`, which stops there as for a reader
+    /// who left. Its result is kept only if the lease was live at each of
+    /// those steps and still is once `f` is done; otherwise the refusal of
+    /// an expired lease, the one a computation that would start then gets.
+    /// A generation that never asks its sink runs to its end, and is refused
+    /// then. Blocking: call from `spawn_blocking`.
+    pub fn run_live<R>(
+        &self,
+        sink: &mut dyn TokenSink,
+        f: impl FnOnce(&mut dyn TokenSink) -> R,
+    ) -> Result<R, LeaseExpired> {
+        self.run_live_by(|| (wall_unix(), Instant::now()), sink, f)
+    }
+
+    /// [`Self::run_live`] on the clocks `now` reads: (unix seconds, monotonic).
+    fn run_live_by<R>(
+        &self,
+        now: impl Fn() -> (u64, Instant),
+        sink: &mut dyn TokenSink,
+        f: impl FnOnce(&mut dyn TokenSink) -> R,
+    ) -> Result<R, LeaseExpired> {
+        let _one = (self.turns.lanes() == 1)
+            .then(|| self.compute.lock().unwrap_or_else(|p| p.into_inner()));
+        let live = || {
+            let (wall, mono) = now();
+            self.check_at(wall, mono)
+        };
+        live()?;
+        let mut leased = Leased {
+            sink,
+            live: &live,
+            ended: RefCell::new(None),
+        };
+        let ran = f(&mut leased);
+        if let Some(ended) = leased.ended.into_inner() {
+            return Err(ended);
+        }
+        live()?;
+        Ok(ran)
+    }
+}
+
+/// A computation's sink, judged with its lease ([`ServingLease::run_live`]):
+/// gone once the lease has ended, which is kept for the run's refusal.
+struct Leased<'a> {
+    sink: &'a mut dyn TokenSink,
+    live: &'a dyn Fn() -> Result<(), LeaseExpired>,
+    /// Why the lease ended, from the first step that found it so.
+    ended: RefCell<Option<LeaseExpired>>,
+}
+
+impl Leased<'_> {
+    fn live(&self) -> bool {
+        if self.ended.borrow().is_some() {
+            return false;
+        }
+        match (self.live)() {
+            Ok(()) => true,
+            Err(ended) => {
+                *self.ended.borrow_mut() = Some(ended);
+                false
+            }
+        }
+    }
+}
+
+impl TokenSink for Leased<'_> {
+    fn started(&mut self) -> ControlFlow<()> {
+        if !self.live() {
+            return ControlFlow::Break(());
+        }
+        self.sink.started()
+    }
+    /// No text leaves past the lease.
+    fn delta(&mut self, text: &str) -> ControlFlow<()> {
+        if !self.live() {
+            return ControlFlow::Break(());
+        }
+        self.sink.delta(text)
+    }
+    fn alive(&self) -> bool {
+        self.live() && self.sink.alive()
     }
 }
 
@@ -232,12 +365,202 @@ mod tests {
             .is_err());
     }
 
+    /// Whether two computations of `s` ran at once: each tells the other it
+    /// started, then waits up to `wait` to hear the same.
+    fn met(s: &ServingLease, anchor: Instant, wait: Duration) -> [bool; 2] {
+        let (_, now) = clock(anchor);
+        let (to_b, from_a) = std::sync::mpsc::channel();
+        let (to_a, from_b) = std::sync::mpsc::channel();
+        let side = |to: std::sync::mpsc::Sender<()>, from: std::sync::mpsc::Receiver<()>| {
+            s.run_live_by(&now, &mut Reader::default(), move |_| {
+                let _ = to.send(());
+                from.recv_timeout(wait).is_ok()
+            })
+            .unwrap()
+        };
+        std::thread::scope(|scope| {
+            let a = scope.spawn(|| side(to_b, from_b));
+            let b = scope.spawn(|| side(to_a, from_a));
+            [a.join().unwrap(), b.join().unwrap()]
+        })
+    }
+
+    /// With lanes, as many computations run at once as there are lanes,
+    /// each in its turn's lane; on one lane, the default, one after the
+    /// other. A failure is lanes that wait for each other, every slot of a
+    /// step held behind one answer, or a default that no longer does.
+    #[test]
+    fn lanes_compute_together_and_one_lane_one_at_a_time() {
+        let (one, anchor) = lease(3600);
+        assert_ne!(
+            met(&one, anchor, Duration::from_millis(200)),
+            [true, true],
+            "one lane ran two computations at once"
+        );
+        let (lanes, anchor) = lease(3600);
+        let lanes = lanes.with_lanes(2);
+        assert_eq!(lanes.tick(), one.tick());
+        assert_eq!(met(&lanes, anchor, Duration::from_secs(20)), [true, true]);
+    }
+
     #[test]
     fn run_live_refuses_without_running_once_expired() {
         let l = CapabilityLease::new("t", LeaseProvenance::Verification, 1_000, Some(1), None);
         let s = ServingLease::new(l, Instant::now());
         let mut ran = false;
-        assert!(s.run_live(|| ran = true).is_err());
+        assert!(s.run_live(&mut Reader::default(), |_| ran = true).is_err());
         assert!(!ran);
+    }
+
+    /// What `f`'s sink handed on, and how often it was asked.
+    #[derive(Default)]
+    struct Reader {
+        started: usize,
+        deltas: Vec<String>,
+        gone: bool,
+    }
+
+    impl TokenSink for Reader {
+        fn started(&mut self) -> ControlFlow<()> {
+            self.started += 1;
+            ControlFlow::Continue(())
+        }
+        fn delta(&mut self, text: &str) -> ControlFlow<()> {
+            self.deltas.push(text.into());
+            ControlFlow::Continue(())
+        }
+        fn alive(&self) -> bool {
+            !self.gone
+        }
+    }
+
+    /// A clock the test moves: `T0 + secs` on the wall, `anchor + secs` on
+    /// the monotonic clock.
+    fn clock(
+        anchor: Instant,
+    ) -> (
+        std::sync::Arc<std::sync::atomic::AtomicU64>,
+        impl Fn() -> (u64, Instant),
+    ) {
+        let secs = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let read = secs.clone();
+        let now = move || {
+            let s = read.load(std::sync::atomic::Ordering::SeqCst);
+            (T0 + s, anchor + Duration::from_secs(s))
+        };
+        (secs, now)
+    }
+
+    /// SECURITY: a generation that started under a live lease used to run
+    /// to its budget and have its receipt signed past the lease. Its sink
+    /// now tells it the lease ended at the next step it asks, nothing more
+    /// leaves through it, and the run is the refusal of an expired lease.
+    #[test]
+    fn the_end_of_the_lease_during_a_run_stops_it_at_its_next_step() {
+        use std::sync::atomic::Ordering::SeqCst;
+        let (s, anchor) = lease(60);
+        let (secs, now) = clock(anchor);
+        let mut reader = Reader::default();
+        let mut steps = 0;
+        let ran = s.run_live_by(&now, &mut reader, |sink| {
+            assert!(sink.started().is_continue());
+            while sink.alive() {
+                steps += 1;
+                if sink.delta("t").is_break() {
+                    break;
+                }
+                // The lease ends during the third step.
+                if steps == 3 {
+                    secs.store(60, SeqCst);
+                }
+            }
+            "computed"
+        });
+        let err = ran.unwrap_err();
+        assert!(
+            err.0.contains("expired") && err.0.contains("re-attest"),
+            "{err}"
+        );
+        assert_eq!(steps, 3, "stopped at the step after the end");
+        assert_eq!(reader.deltas, ["t"; 3], "no text past the lease");
+        assert_eq!(reader.started, 1);
+        // Once ended, the sink stays gone whatever the clock says next.
+        let mut reader = Reader::default();
+        secs.store(0, SeqCst);
+        let ran = s.run_live_by(&now, &mut reader, |sink| {
+            secs.store(60, SeqCst);
+            let gone = !sink.alive();
+            secs.store(1, SeqCst);
+            (
+                gone,
+                sink.alive(),
+                sink.delta("t").is_break(),
+                sink.started().is_break(),
+            )
+        });
+        assert!(ran.is_err());
+        assert!(reader.deltas.is_empty() && reader.started == 0);
+    }
+
+    /// SECURITY: a run whose lease ends after its last step, or that never
+    /// asks its sink, is refused once done: its result, the completion a
+    /// receipt would sign, is dropped.
+    #[test]
+    fn a_run_done_after_the_end_of_its_lease_is_refused() {
+        use std::sync::atomic::Ordering::SeqCst;
+        let (s, anchor) = lease(60);
+        let (secs, now) = clock(anchor);
+        let ran = s.run_live_by(&now, &mut Reader::default(), |_| {
+            secs.store(60, SeqCst);
+            "computed"
+        });
+        assert!(ran.unwrap_err().0.contains("expired"));
+        // Live throughout: the result, and the sink as it was.
+        secs.store(0, SeqCst);
+        let mut reader = Reader::default();
+        let ran = s.run_live_by(&now, &mut reader, |sink| {
+            secs.store(59, SeqCst);
+            assert!(sink.started().is_continue() && sink.alive());
+            assert!(sink.delta("t").is_continue());
+            "computed"
+        });
+        assert_eq!(ran.unwrap(), "computed");
+        assert_eq!(reader.deltas, ["t"]);
+        // A reader who left is still told: the lease adds, never removes.
+        let mut gone = Reader {
+            gone: true,
+            ..Reader::default()
+        };
+        secs.store(0, SeqCst);
+        let ran = s.run_live_by(&now, &mut gone, |sink| sink.alive());
+        assert!(!ran.unwrap(), "the reader's own answer");
+    }
+
+    /// SECURITY: the platform's standing, lost during a run, stops it as the
+    /// end of the key's window does.
+    #[test]
+    fn a_standing_lost_during_a_run_stops_it() {
+        use crate::tcb::TcbPolicy;
+        use crate::tcb_standing::{LiveFailure, PlatformStanding};
+        let policy = TcbPolicy::tightened(None, Some(3600)).unwrap();
+        let standing = std::sync::Arc::new(PlatformStanding::verified_at(T0, policy));
+        let anchor = Instant::now();
+        let l = CapabilityLease::new("t", LeaseProvenance::Verification, T0, Some(86_400), None);
+        let s = ServingLease::new(l, anchor).on(standing.clone());
+        let (_secs, now) = clock(anchor);
+        let mut reader = Reader::default();
+        let ran = s.run_live_by(&now, &mut reader, |sink| {
+            assert!(sink.alive());
+            standing.apply(
+                T0,
+                Err(LiveFailure::Refused(
+                    crate::tcb::TcbRejected::BelowEveryLevel,
+                )),
+            );
+            (sink.alive(), sink.delta("t").is_break())
+        });
+        let err = ran.unwrap_err();
+        assert!(err.0.contains("lost its standing"), "{err}");
+        assert!(reader.deltas.is_empty());
     }
 }

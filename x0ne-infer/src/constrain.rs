@@ -196,7 +196,8 @@ pub struct Constraint<'a> {
     m: Matcher<'a>,
     table: &'a TokenTable,
     eos: &'a [u32],
-    fed: Vec<u8>,
+    /// The answer's bytes: zeroed when dropped and when it grows.
+    fed: crate::wiped::Buf<u8>,
 }
 
 impl<'a> Constraint<'a> {
@@ -205,7 +206,7 @@ impl<'a> Constraint<'a> {
             m: schema.matcher(),
             table,
             eos,
-            fed: Vec::new(),
+            fed: crate::wiped::Buf::default(),
         }
     }
 
@@ -298,7 +299,7 @@ impl<'a> Constraint<'a> {
             "json_schema: token {id} breaks the document"
         );
         self.m = m;
-        self.fed.extend_from_slice(b);
+        crate::wiped::extend(&mut self.fed, b);
         Ok(())
     }
 
@@ -312,9 +313,24 @@ impl<'a> Constraint<'a> {
     }
 
     /// Whether `text`, the tokenizer's decode of the answer, is the bytes the
-    /// mask let through (U+FFFD for a character cut at the end).
+    /// mask let through (U+FFFD for a character cut at the end), as
+    /// `String::from_utf8_lossy` would write them. Compared in place: no
+    /// copy of the answer is made.
     pub fn joins_to(&self, text: &str) -> bool {
-        String::from_utf8_lossy(&self.fed) == text
+        let mut rest = text.as_bytes();
+        for chunk in self.fed.utf8_chunks() {
+            let Some(after) = rest.strip_prefix(chunk.valid().as_bytes()) else {
+                return false;
+            };
+            rest = after;
+            if !chunk.invalid().is_empty() {
+                let Some(after) = rest.strip_prefix("\u{FFFD}".as_bytes()) else {
+                    return false;
+                };
+                rest = after;
+            }
+        }
+        rest.is_empty()
     }
 
     /// The bytes the mask let through, up to the last whole character. A
@@ -356,6 +372,37 @@ pub(crate) mod tests {
             .filter(|x| *x.1)
             .map(|x| x.0)
             .collect()
+    }
+
+    /// `joins_to` compares in place what `String::from_utf8_lossy` writes of
+    /// the bytes fed: valid, cut at the end, invalid in the middle.
+    #[test]
+    fn joins_to_is_the_lossy_decode_compared_in_place() {
+        let s = JsonSchema::compile(&json!({"type": "string"})).unwrap();
+        let t = table(&[b"a"]);
+        let cases: &[&[u8]] = &[
+            b"",
+            b"abc",
+            "\u{e9}t\u{e9}".as_bytes(),
+            b"ab\xc3",
+            b"\xc3",
+            b"a\xffb",
+            b"\xff\xfe",
+            b"a\xe2\x82",
+            b"\xe2\x82\xac\xf0\x9f",
+            b"\xed\xa0\x80x",
+        ];
+        for &bytes in cases {
+            let mut c = Constraint::new(&s, &t, &[]);
+            crate::wiped::extend(&mut c.fed, bytes);
+            let lossy = String::from_utf8_lossy(bytes);
+            assert!(c.joins_to(&lossy), "{bytes:?}");
+            assert!(!c.joins_to(&format!("{lossy}x")), "{bytes:?}");
+            if let Some(last) = lossy.chars().last() {
+                let short = &lossy[..lossy.len() - last.len_utf8()];
+                assert!(!c.joins_to(short), "{bytes:?}");
+            }
+        }
     }
 
     /// The mask lets through exactly the pieces that keep the prefix valid,

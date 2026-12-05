@@ -29,7 +29,11 @@ X0NE_INFER_KEY_HEX=<hex> target/release/x0ne-infer \
 Every failure before the socket is bound exits with a distinct code and a
 named reason; nothing binds, nothing decrypts. The server speaks plain HTTP
 and serves one generation at a time: one runs, `--max-queue` (8) may wait,
-and the next gets 503 with `Retry-After`. A request has 30 s from its queue
+and the next gets 503 with `Retry-After: 5` and `code: "busy"`.
+`--max-queue` is for this plain-HTTP server only: the cloud TD
+(`--cloud-config`) keeps no queue, a request that finds its model busy gets
+that 503 at once, and a `--max-queue` above 0 beside `--cloud-config` is
+refused (exit 2, since 2026-11-23). A request has 30 s from its queue
 place to send its whole body: past it, it gets 408 and its place is free. A
 connection has 61 minutes to send each request head, counted from its accept
 or from the end of the answer before: it is closed otherwise, idle or slow,
@@ -53,7 +57,7 @@ evidence). Contributors work against the library tests, which need no hardware
 
 No apt repository is published: `make deb` builds the client package
 locally ([ci-local.md](ci-local.md)), and `dpkg -i` installs it:
-`x0ne-engine`, with `x0ne-engine`, `x0ne-engine-cloud` and
+`x0ne-engine`, with `x0ne`, `x0ne-engine`, `x0ne-engine-cloud` and
 `x0ne-engine-proxy`. This server has no package since 2026-11-04: it serves
 only inside an attested enclave, so it ships in the confidential VM's image
 only, built with x0ne Core (`cuda nvml`) by the x0ne OS image build
@@ -93,3 +97,49 @@ exit code and prints `infer.log`; it no longer waits two minutes to report 65.
 `X0NE_INFER_PORT` sets the server's port on the VM's loopback (default 8477).
 `tests/gcp_cvm_recipe.rs` plays every phase against a fake `gcloud`, up to
 what only a real VM does.
+
+## Built from source
+
+What the two blocks of the README's [Quick start](../README.md#quick-start)
+install, print and fill.
+
+`rustup toolchain install` installs the compiler `rust-toolchain.toml` pins
+(1.98.1, with clippy and rustfmt); `cargo fetch` is the last step that needs
+the network.
+
+What to expect:
+
+- `cargo test` passes 1850 tests and ignores 43 (they need model,
+  tokenizer or firmware files, a GPU or a wasm build, print timings, or
+  write files for another tool), measured on 2026-12-03 on
+  the commit that wrote these two numbers, offline in the CI image (Debian
+  12) on Linux 6.12.115. No TEE, GPU, CUDA toolkit or network is needed:
+  x0ne Core builds with the `cuda` feature only.
+  `perl` with its `Digest::SHA` and `git` are needed
+  (`scripts/pin-archive-key.sh` and `scripts/pin-transparency-log.sh` run in
+  the tests, in git trees the tests make). The two blocks fill
+  about 19 GiB of `target/` with Cargo's defaults (2026-11-07, in the
+  `debian:trixie-slim` container of the Quick start), 15.6 GiB in the CI image
+  (2026-11-04, Debian 12, which sets `CARGO_INCREMENTAL=0`).
+- `x0ne-infer` refuses to start outside a verified TEE and exits 87: this
+  version's measurements file has TEST provenance, which a release build
+  refuses first ([Running](#running)).
+- `x0ne-engine catalog` lists the five models the catalog pins, all
+  Qwen3: `qwen3:0.6b`, `qwen3:1.7b`, `qwen3:8b`, `qwen3:14b` and
+  `qwen3:32b`. On hardware, this Engine on x0ne Core has served `qwen3:8b`
+  only, in one TEST run on 2026-11-04
+  ([hardware runs](hardware-runs.md)).
+- `x0ne-engine cloud …` needs one more binary next to `x0ne-engine`,
+  `x0ne-engine-cloud`, which the release archive and the `.deb` carry. From
+  source: `cargo build --locked --release -p x0ne-engine-cloud --bin
+  x0ne-engine-cloud`. Without it, the command exits 91 and says where it
+  looked. The `cloud` commands also need `$XDG_RUNTIME_DIR`, a 0700
+  per-user tmpfs that a login session sets: in a container, under ssh
+  without logind or from cron, they exit 91 without it
+  ([docs/cloud.md](cloud.md#files)).
+- The binaries keep their symbols and line tables: `x0ne-infer` is about
+  90 MB (89.6 MB in the CI image, Debian 12; 88.6 MB in
+  `debian:trixie-slim` on 2026-11-19).
+  `ci/strip-release.sh <debug dir> <binary>...` moves them to debug files
+  (`x0ne-infer` about 10 MB: 9.9 MB and 9.7 MB), as the packages do; or keep the size
+  ([docs/ci-local.md](ci-local.md#built-from-source)).

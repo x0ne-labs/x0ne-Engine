@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Tests of ci/deb-pack.sh (the .deb of a GitHub release) on a copy of the ctl and the crate
-# version, with three small ELF files: the package ci/deb-verify.sh accepts, the same bytes from
+# version, with four small ELF files: the package ci/deb-verify.sh accepts, the same bytes from
 # another directory, umask and file dates, the dates and modes it sets, and each refusal. No
 # container, no network. Run by ci/tests/ci-sh.sh, or by hand. Needs dpkg-deb; without it the
 # test says so and skips, unless X0NE_REQUIRE_CI_TOOLS is set (ci/inside.sh does), then it fails.
@@ -17,7 +17,7 @@ pass() { printf 'ok    %s\n' "$1"; }
 fail() { printf 'FAIL  %s: %s\n' "$1" "$2"; FAILS=$((FAILS + 1)); }
 umask 022
 ELF=$(readlink -f "$(type -P true)")
-ENGINE="x0ne-engine x0ne-engine-cloud x0ne-engine-proxy"
+ENGINE="x0ne x0ne-engine x0ne-engine-cloud x0ne-engine-proxy"
 EPOCH=1793369424
 
 # tree <dir>: what deb-pack.sh reads, copied (ctl, Cargo.toml) or small stand-ins (licences).
@@ -28,7 +28,7 @@ tree() {
   cp "$SRC/Cargo.toml" "$1/"
   for f in LICENSE LICENSING.md NOTICE THIRD_PARTY_LICENSES.html; do printf 'stand-in %s\n' "$f" > "$1/$f"; done
 }
-# bins <dir>: the three binaries and x0ne-engine.version, as the release workflow stages them.
+# bins <dir>: the four binaries and x0ne-engine.version, as the release workflow stages them.
 bins() {
   local b
   mkdir -p "$1"
@@ -53,9 +53,9 @@ if [ "$rc" != 0 ] || [ ! -s "$D" ]; then
 fi
 pass "build: $(tail -n 1 "$T/out" | cut -c1-80)"
 
-# The package ci/deb-verify.sh accepts: exactly the three binaries of SHA256SUMS.engine.
+# The package ci/deb-verify.sh accepts: exactly the four binaries of SHA256SUMS.engine.
 mkdir -p "$T/v/debs" "$T/v/bin"; cp "$D" "$T/v/debs/"
-# shellcheck disable=SC2086 # three names, split on purpose
+# shellcheck disable=SC2086 # four names, split on purpose
 (cd "$T/a/bin" && sha256sum $ENGINE > "$T/v/bin/SHA256SUMS.engine")
 if bash "$SRC/ci/deb-verify.sh" "$T/v" > "$T/verify" 2>&1; then pass "deb-verify accepts it: $(grep -c '^same ' "$T/verify") binaries"
 else fail deb-verify "$(cat "$T/verify")"; fi
@@ -73,6 +73,7 @@ else fail control "$(cat "$ctl")"; fi
 dpkg-deb -c "$D" > "$T/list"
 got=$(awk '$1 !~ /^d/ { print $1, $2, $6 }' "$T/list" | sort)
 want=$(printf '%s\n' \
+  "-rwxr-xr-x root/root ./usr/bin/x0ne" \
   "-rwxr-xr-x root/root ./usr/bin/x0ne-engine" \
   "-rwxr-xr-x root/root ./usr/bin/x0ne-engine-cloud" \
   "-rwxr-xr-x root/root ./usr/bin/x0ne-engine-proxy" \
@@ -81,7 +82,7 @@ want=$(printf '%s\n' \
   "-rw-r--r-- root/root ./usr/share/doc/x0ne-engine/THIRD_PARTY_LICENSES.html" \
   "-rw-r--r-- root/root ./usr/share/doc/x0ne-engine/copyright" \
   "-rw-r--r-- root/root ./usr/share/x0ne-engine/x0ne-engine.version" | sort)
-if [ "$got" = "$want" ]; then pass "contents: 3 binaries 0755, version file and licences 0644, root/root"
+if [ "$got" = "$want" ]; then pass "contents: 4 binaries 0755, version file and licences 0644, root/root"
 else fail contents "$(diff <(printf '%s\n' "$want") <(printf '%s\n' "$got") || true)"; fi
 stamp=$(TZ=UTC date -d "@$EPOCH" '+%Y-%m-%d %H:%M')
 if [ "$(TZ=UTC dpkg-deb -c "$D" | awk '{ print $4, $5 }' | sort -u)" = "$stamp" ]; then pass "every entry dated SOURCE_DATE_EPOCH ($stamp UTC)"

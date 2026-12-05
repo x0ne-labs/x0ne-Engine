@@ -56,7 +56,7 @@ script=${2:-$1}
 if [ -n "${m[/stage]:-}" ]; then
   # deb_check's container: one --version line per binary; FAKE_NOSHA omits the commit.
   sha=$(basename "${m[/stage]}")
-  for b in x0ne-engine x0ne-engine-cloud x0ne-engine-proxy; do
+  for b in x0ne x0ne-engine x0ne-engine-cloud x0ne-engine-proxy; do
     case " ${FAKE_NOSHA:-} " in *" $b "*) echo "$b: $b 0.2.0" ;; *) echo "$b: $b 0.2.0 (git $sha)" ;; esac
   done
   printf 'Status: install ok installed\n'
@@ -240,12 +240,12 @@ if [ "$RC" = 1 ] && grep -q "the .deb files do not ship exactly the binaries of 
   pass "deb is red when a .deb ships other bytes than SHA256SUMS.engine"
 else fail "deb is red when a .deb ships other bytes than SHA256SUMS.engine" "exit $RC, $(tail -n 3 <<<"$OUT" | tr '\n' ' ')"; fi
 
-# ---- deb-check requires the commit in the --version of each of the three client binaries.
+# ---- deb-check requires the commit in the --version of each of the four client binaries.
 mkdir -p "$DEB_STAGING/$SHA"; echo deb > "$DEB_STAGING/$SHA/x0ne-engine_0_amd64.deb"
 ci deb-check
-if [ "$RC" = 0 ] && grep -q "install check green" <<<"$OUT"; then pass "deb-check passes when the three binaries name the commit"
-else fail "deb-check passes when the three binaries name the commit" "exit $RC, $(tail -n 2 <<<"$OUT" | tr '\n' ' ')"; fi
-for b in x0ne-engine x0ne-engine-cloud x0ne-engine-proxy; do
+if [ "$RC" = 0 ] && grep -q "install check green" <<<"$OUT"; then pass "deb-check passes when the four binaries name the commit"
+else fail "deb-check passes when the four binaries name the commit" "exit $RC, $(tail -n 2 <<<"$OUT" | tr '\n' ' ')"; fi
+for b in x0ne x0ne-engine x0ne-engine-cloud x0ne-engine-proxy; do
   EXTRA="FAKE_NOSHA=$b" ci deb-check
   if [ "$RC" = 2 ] && grep -q "$b --version does not name $SHA" <<<"$OUT"; then pass "deb-check fails when $b omits the commit"
   else fail "deb-check fails when $b omits the commit" "exit $RC, $(tail -n 2 <<<"$OUT" | tr '\n' ' ')"; fi

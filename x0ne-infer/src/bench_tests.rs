@@ -883,6 +883,101 @@ mod gpu {
         }));
     }
 
+    /// A cloud start's stages that need no TD, timed as the journal's lines
+    /// (`startup`): the catalog model of `X0NE_STARTUP_MODEL` found in the
+    /// store `X0NE_STARTUP_STORE` and hashed by the cloud intake, offline; the
+    /// backend opened; the model loaded from the intake's mappings; the
+    /// warm-up generation of `cloud_serve::load`. No attestation, no
+    /// download, no TLS and no client: their lines are written at once, so
+    /// the nine lines and their order are a real start's.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[ignore = "GPU: X0NE_STARTUP_STORE, X0NE_STARTUP_MODEL"]
+    async fn startup() {
+        use crate::startup::{Reading, Stage, Timeline};
+        let began = Instant::now();
+        let lines = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let kept = lines.clone();
+        let timeline = Arc::new(Timeline::with(
+            Box::new(move || Reading {
+                process: began.elapsed(),
+                boot: crate::startup::boottime(),
+            }),
+            Box::new(move |stage, took, at| {
+                let l = crate::startup::line(stage, took, at);
+                eprintln!("x0ne-infer: {l}");
+                kept.lock().unwrap().push(l);
+                Ok(())
+            }),
+        ));
+        timeline.mark(Stage::Process);
+        let root = std::env::var_os("X0NE_STARTUP_STORE")
+            .map(PathBuf::from)
+            .expect("X0NE_STARTUP_STORE: a model store's root");
+        let name = std::env::var("X0NE_STARTUP_MODEL").expect("X0NE_STARTUP_MODEL: a catalog name");
+        let catalog = crate::registry::Catalog::embedded();
+        let entry = catalog.get(&name).unwrap_or_else(|e| panic!("{name}: {e}"));
+        timeline.mark(Stage::Attestation);
+        struct Fetched(Arc<Timeline>);
+        impl crate::registry::Progress for Fetched {
+            fn fetched(&mut self) {
+                self.0.mark(Stage::WeightPull);
+            }
+        }
+        let store = crate::registry::Store::new(root);
+        let served = crate::registry::pull_served(
+            &store,
+            &crate::registry::Source::offline(),
+            entry,
+            &mut Fetched(timeline.clone()),
+        )
+        .await
+        .unwrap_or_else(|(code, why)| panic!("intake of {name}: {code}: {why}"));
+        timeline.mark(Stage::Hashing);
+        let registry = crate::backends::Registry::default();
+        let backend = registry
+            .get("core")
+            .expect("no core backend in this build: --features cuda")
+            .open(
+                crate::model_spec::ModelArtifacts {
+                    config_json: served.config_json.clone(),
+                    tokenizer_json: served.tokenizer_json.clone(),
+                },
+                "cuda",
+            )
+            .unwrap_or_else(|e| panic!("core: {e:#}"));
+        timeline.mark(Stage::Listening);
+        let key = crate::keys::test_released_key(vec![7u8; 32]);
+        timeline.mark(Stage::Key);
+        let model = backend
+            .load_files(&served.weight_files(), &key)
+            .unwrap_or_else(|e| panic!("core: loading {name}: {e:#}"));
+        assert_eq!(model.model_digest_hex(), served.digest_hex);
+        timeline.mark(Stage::ModelLoad);
+        model
+            .generate(
+                &Prompt::text(crate::cloud_serve::WARM_UP_PROMPT),
+                crate::cloud_serve::WARM_UP_TOKENS,
+            )
+            .unwrap_or_else(|e| panic!("warm-up: {e:#}"));
+        timeline.mark(Stage::WarmUp);
+        timeline.mark(Stage::Ready);
+        // After ready: the first question's first token, and a second one.
+        let mut first_tokens = Vec::new();
+        for _ in 0..2 {
+            let t = Instant::now();
+            model
+                .generate(&Prompt::text(crate::cloud_serve::WARM_UP_PROMPT), 1)
+                .unwrap_or_else(|e| panic!("first token: {e:#}"));
+            first_tokens.push(t.elapsed().as_secs_f64());
+        }
+        let lines = lines.lock().unwrap().clone();
+        print_result(&json!({
+            "schema": 1, "kind": "startup", "model": name, "lines": lines,
+            "one_token_after_ready_s": first_tokens,
+            "weight_bytes": served.weights.iter().map(|(_, m)| m.len() as u64).sum::<u64>(),
+        }));
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     #[ignore = "GPU: X0NE_BENCH_MODEL (make bench)"]
     async fn load() {
@@ -976,7 +1071,7 @@ struct Paced {
 impl LoadedModel for Paced {
     fn generate(&self, prompt: &Prompt, max_tokens: usize) -> anyhow::Result<(String, (u32, u32))> {
         let c = self.generate_with(prompt, &GenerationParams::greedy(max_tokens))?;
-        Ok((c.text, (c.prompt_tokens, c.completion_tokens)))
+        Ok((c.text.clone(), (c.prompt_tokens, c.completion_tokens)))
     }
     fn generate_with(
         &self,

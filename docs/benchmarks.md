@@ -45,17 +45,20 @@ Dates are UTC.
   `max_tokens` N on the same prompt, both on the client's wall clock. The
   prompt, the HTTP round trip and the first token cancel out of the
   difference; what is left is N - 1 decode steps.
-- **A padded answer gives no decode rate.** The TD pads the time of a whole
-  answer: it leaves once a Padme number of 100 ms ticks has passed since its
-  turn began, ten at least, so never within one second (the SECURITY entry
-  on an answer's length in the [CHANGELOG](../CHANGELOG.md)). With this
-  padding, t(1) and t(N) of a whole answer no longer measure decode: their
-  difference is a difference of padded sizes. The H100 runs of 2026-10-28 and
-  2026-10-31 ran such a TD: no whole answer took less than 1.197 s, and
-  every t(N) - t(1) of their medians is a multiple of 100 ms within
-  0.012 s. No decode rate is derived from them. The runs of 2026-10-17,
-  2026-10-18 and 2026-10-22 ran without it: their one-token answers took
-  0.140 to 0.175 s (medians), under the padding's floor of one second.
+- **A padded answer gives no decode rate.** Until 2026-12-04 the TD padded
+  the time of a whole answer: it left once a Padme number of 100 ms ticks
+  had passed since its turn began, ten at least, so never within one second
+  (the SECURITY entry on an answer's length in the
+  [CHANGELOG](../CHANGELOG.md)). With that padding, t(1) and t(N) of a
+  whole answer do not measure decode: their difference is a difference of
+  padded sizes. A TD built since then does not pad that time (the
+  Unreleased entry on a whole answer's time); no run on this page was made
+  with one. The H100 runs of 2026-10-28 and 2026-10-31 ran such a TD: no
+  whole answer took less than 1.197 s, and every t(N) - t(1) of their
+  medians is a multiple of 100 ms within 0.012 s. No decode rate is derived
+  from them. The runs of 2026-10-17, 2026-10-18 and 2026-10-22 ran without
+  it: their one-token answers took 0.140 to 0.175 s (medians), under the
+  padding's floor of one second.
 - **A row counts only if** the answer has exactly N tokens, finish `length`,
   and the prompt its expected token count: the Engine has no `ignore_eos`,
   so an answer that stops early is a different measure. Where a model stopped
@@ -230,7 +233,7 @@ Streamed through the relay on 2026-10-31 (`ministral3:14b`, `streams.jsonl`
 of that day, n = 1): a 538-token prompt, its first content at 0.211 s, its
 end at 2.312 s, 23 frames, finish `stop`, the receipt verified on the final
 chunk; the same question answered whole took 2.216 s and gave the same text
-(the run's record, kept outside this repository).
+(as the operator of that run observed; the two answers are not published).
 The session KV cache measured on that run, a second turn's first content at
 0.321, 0.421 and 0.472 s continued against 1.114, 3.028 and 8.872 s without
 a conversation (n = 3): [session-kv-cache.md](session-kv-cache.md#measurements),
@@ -275,8 +278,8 @@ each answer, `usage`, `finish_reason` and the receipt fields named in
   sources.
 - **The decode rate of `ministral3:14b` on the H100**, a model no longer
   served. Its two runs
-  (2026-10-28 and 2026-10-31) answered through a TD that pads the time of a
-  whole answer, and their times do not give it ([Method](#method)).
+  (2026-10-28 and 2026-10-31) answered through a TD that padded the time
+  of a whole answer, and their times do not give it ([Method](#method)).
 - **Long prompts on the H100** beyond one 16,021-token and one 32,021-token
   stream (n = 1 each) and the 16,590-token turns of the session KV cache
   measure (n = 3); whole answers beyond 8,048 prompt tokens;

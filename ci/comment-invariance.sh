@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# A comment changes no delivered byte (make ci, step comment-invariance). Builds the three
+# A comment changes no delivered byte (make ci, step comment-invariance). Builds the four
 # binaries of the .deb package from a copy of /src with ci/inside-deb.sh (profile release,
-# then ci/strip-release.sh), appends one comment line at the end of three source files,
+# then ci/strip-release.sh), appends one comment line at the end of four source files,
 # builds again, and requires the same sha256 for each binary.
 # Appended at the end, the comment moves no line: no panic location, no code changes. A
 # difference means the packaging lets in bytes the code does not decide (measured
@@ -14,8 +14,8 @@ set -euo pipefail
 # CARGO_PROFILE_* and ci/release-env.sh refuses them all: the builds below run as make deb runs them.
 unset "${!CARGO_PROFILE_DEV_@}"
 W=${COMMENT_DIR:-/tmp/comment-invariance}
-FILES="x0ne-infer/src/server.rs x0ne-engine-cloud/src/main.rs x0ne-confidential/src/lib.rs"
-BINS="x0ne-engine x0ne-engine-cloud x0ne-engine-proxy"
+FILES="x0ne-infer/src/server.rs x0ne-engine-cloud/src/main.rs x0ne-confidential/src/lib.rs x0ne-cli/src/main.rs"
+BINS="x0ne x0ne-engine x0ne-engine-cloud x0ne-engine-proxy"
 export SOURCE_DATE_EPOCH=${SOURCE_DATE_EPOCH:-0} X0NE_GIT_SHA=${X0NE_GIT_SHA:-comment-invariance} DEB_VERSION=${DEB_VERSION:-0}
 rm -rf "$W"; mkdir -p "$W"
 cp -r /src "$W/src"

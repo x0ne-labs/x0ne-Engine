@@ -1,5 +1,5 @@
 [workspace]
-members = ["x0ne-confidential", "x0ne-infer", "x0ne-engine-cloud", "x0ne-ohttp", "x0ne-sdk"]
+members = ["x0ne-cli", "x0ne-confidential", "x0ne-infer", "x0ne-engine-cloud", "x0ne-ohttp", "x0ne-sdk"]
 # x0ne Core's crates, a path dependency of x0ne-infer under `cuda`: their
 # kernels need nvcc, so they are a workspace of their own (x0ne-core/PROVENANCE.md).
 exclude = ["x0ne-core"]

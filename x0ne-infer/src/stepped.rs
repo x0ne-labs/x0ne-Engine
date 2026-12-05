@@ -24,6 +24,7 @@ use crate::backend::{
 use crate::constrain::{Constraint, TokenTable};
 use crate::decode_stream::StreamDecoder;
 use crate::sampler::Sampler;
+use crate::wiped;
 
 /// A rule by which a backend picks the next token on its device. Greedy only:
 /// a seeded draw would join it once its tokens are proven to be the host's.
@@ -157,7 +158,8 @@ pub fn refuse_stop(params: &GenerationParams) -> Result<(), JsonSchemaUnsupporte
 /// that cost nothing.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Prepared {
-    pub prompt_ids: Vec<u32>,
+    /// Zeroed when dropped ([`crate::wiped`]).
+    pub prompt_ids: crate::wiped::Buf<u32>,
     /// `max_tokens` cut to what the context leaves ([`crate::backend::generation_budget`]).
     pub max_tokens: usize,
 }
@@ -170,7 +172,8 @@ pub fn prepare(
     max_tokens: usize,
     context_tokens: usize,
 ) -> anyhow::Result<Prepared> {
-    let prompt_ids = crate::prompt::encode(tokenizer, prompt)?;
+    // The ids' own allocation, kept: no copy is left behind.
+    let prompt_ids = crate::wiped::Buf::new(crate::prompt::encode(tokenizer, prompt)?);
     let max_tokens =
         crate::backend::generation_budget(prompt_ids.len(), max_tokens, context_tokens)?;
     Ok(Prepared {
@@ -229,13 +232,17 @@ pub fn run_with_table<S: LogitsSession>(
     let on_device = constraint.is_none()
         && sampler.as_ref().is_none_or(Sampler::is_greedy)
         && session.picks_on_device(DevicePick::Greedy);
-    let mut emitted = String::new();
+    // SECURITY: every buffer here that holds the answer, its ids or a row of
+    // logits is zeroed when dropped and when it grows (crate::wiped).
+    let mut emitted = wiped::Text::default();
     // A closure, so that no `?` inside it can skip the finish below.
     // The document closed: no byte may follow, the answer ends without EOS.
     let mut closed = false;
-    let mut decide = || -> anyhow::Result<Vec<u32>> {
+    let mut decide = || -> anyhow::Result<wiped::Buf<u32>> {
         let mut decoder = StreamDecoder::new(tokenizer, &params.stop);
-        let mut generated = Vec::new();
+        let mut generated = wiped::Buf::default();
+        // One row for every step, each written over the last.
+        let mut row = wiped::Buf::default();
         for step in 0..req.max_tokens {
             if !sink.alive() {
                 return Err(Cancelled.into());
@@ -244,7 +251,7 @@ pub fn run_with_table<S: LogitsSession>(
                 None if on_device => session.next_on_device(DevicePick::Greedy, req.max_tokens)?,
                 None => pick(session.logits(), sampler.as_mut())?,
                 Some(c) => {
-                    let mut row = session.logits().to_vec();
+                    wiped::refill(&mut row, session.logits());
                     c.mask_logits(&mut row)?;
                     pick(&row, sampler.as_mut())?
                 }
@@ -256,7 +263,7 @@ pub fn run_with_table<S: LogitsSession>(
                 c.advance(next)?;
                 closed = c.done();
             }
-            generated.push(next);
+            wiped::push(&mut generated, next);
             let (piece, stop) = match decoder.push(next)? {
                 Held::Emit(piece) => (piece, false),
                 Held::Stop(piece) => (piece, true),
@@ -265,7 +272,7 @@ pub fn run_with_table<S: LogitsSession>(
                 if sink.delta(&piece).is_break() {
                     return Err(Cancelled.into());
                 }
-                emitted.push_str(&piece);
+                wiped::push_str(&mut emitted, &piece);
             }
             if stop || closed || step + 1 == req.max_tokens {
                 break;
@@ -282,10 +289,15 @@ pub fn run_with_table<S: LogitsSession>(
     let finished = session.finish();
     let generated = generated?;
     finished?;
-    let text = tokenizer
-        .decode(&generated, true)
-        .map_err(|e| anyhow::anyhow!("decode: {e}"))?;
-    let (mut text, stopped) = crate::backend::cut_at_stop(&text, &params.stop);
+    // The string the tokenizer returns, and its copy cut at a stop: both
+    // zeroed when dropped. The tokenizer's own buffers are out of reach.
+    let text = wiped::Text::new(
+        tokenizer
+            .decode(&generated, true)
+            .map_err(|e| anyhow::anyhow!("decode: {e}"))?,
+    );
+    let (text, stopped) = crate::backend::cut_at_stop(&text, &params.stop);
+    let mut text = wiped::Text::new(text);
     let joins = constraint.as_ref().is_none_or(|c| c.joins_to(&text));
     // A character the budget cut is left out: see `Constraint::text`.
     if let Some(c) = constraint.as_ref().filter(|_| joins) {
@@ -301,7 +313,8 @@ pub fn run_with_table<S: LogitsSession>(
         return Err(Cancelled.into());
     }
     Ok(Completion {
-        text,
+        // Moved, not copied: a completion zeroes its text when dropped.
+        text: std::mem::take(&mut *text),
         prompt_tokens: req.prompt_ids.len() as u32,
         completion_tokens: generated.len() as u32,
         stopped: stopped || closed,
@@ -437,7 +450,7 @@ pub(crate) mod tests {
             content: crate::prompt::tests::FORGED.into(),
         }]);
         let p = prepare(&tok, &prompt, 4, 64).unwrap();
-        assert_eq!(p.prompt_ids, crate::prompt::tests::wanted(&prompt));
+        assert_eq!(*p.prompt_ids, crate::prompt::tests::wanted(&prompt));
     }
 
     pub(crate) fn tokenizer(n: usize) -> Tokenizer {
@@ -776,6 +789,7 @@ pub(crate) mod tests {
             })
             .unwrap()
             .text
+            .clone()
         };
         let s = |seed| {
             Some(Sampling {

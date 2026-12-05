@@ -37,13 +37,15 @@ fn read(rel: &str) -> String {
 }
 
 /// Whitespace flattened, lower case: prose wraps differently from file to file.
-/// README.md and the documents its sections moved to on 2026-10-24.
+/// README.md and the documents its sections moved to on 2026-10-24
+/// (docs/install.md on 2026-12-03).
 const README_AND_MOVED: &[&str] = &[
     "README.md",
     "docs/README.md",
     "docs/api.md",
     "docs/attested-channel.md",
     "docs/hardware-runs.md",
+    "docs/install.md",
     "docs/limitations.md",
     "docs/pinning.md",
     "docs/related-work.md",

@@ -29,8 +29,8 @@
 #   3 key, ready, one long completion then two at once: tokens/s, $ per million
 #   4 rechecks of 2026-10-14: C1, one quote per connection, C2
 # E2E_PROBE_BIN: `cargo build --release -p x0ne-infer --features probe --example cloud_probe`.
-# E2E_MAX_QUEUE must be the TD's --max-queue (x0ne-infer.service; default 8):
-# the probe derives the C3 bound from it. Tokens/s mean GPU only if the
+# The probe derives the C3 bound from the TD's quote limits, the defaults the
+# cloud TD always runs with (it keeps no queue). Tokens/s mean GPU only if the
 # image serves on the GPU (the 2026-10-14 test unit ran --device cpu).
 set -euo pipefail
 
@@ -52,7 +52,6 @@ CLIENT_IMG=${E2E_CLIENT_IMG:-localhost/x0ne-e2e-client:r1014}
 REFERENCE=${E2E_REFERENCE:?E2E_REFERENCE: the image reference of the image}
 PROBE_BIN=${E2E_PROBE_BIN:-}
 MODEL=${E2E_MODEL:-qwen3:0.6b}
-MAX_QUEUE=${E2E_MAX_QUEUE:-8}
 CAP_USD=${E2E_CAP_USD:-10}
 MACHINE=a3-highgpu-1g
 LOG=$E2E/logs
@@ -177,7 +176,7 @@ probe() {
       ${pinfile:+-v "$pinfile":/ref/measurements.json:ro} -v "$PROBE_BIN":/usr/local/bin/cloud_probe:ro \
       -v "$E2E/probe":/out "$CLIENT_IMG" /usr/local/bin/cloud_probe --out /out --reference /ref/reference.json \
       --model "$MODEL" --machine-type "$MACHINE" --ttl-secs "$(( MAX_RUN_MIN * 60 ))" "${pin[@]}" \
-      --max-queue "$MAX_QUEUE" --usd-per-hour "$USD_PER_HOUR" \
+      --usd-per-hour "$USD_PER_HOUR" \
       2> >(tee "$LOG/probe.stderr.log" >&2); }
   local ppid=$PROBE_PID line; IFS= read -r line <&"${PROBE[0]}"
   note "probe: $line"

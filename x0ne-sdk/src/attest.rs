@@ -120,7 +120,7 @@ pub const KEY_SCHEMA: &str = "x0ne-e2e/key/v2";
 /// The TD's session config, as the relay writes it and the quote binds it
 /// (x0ne-infer's `cloud_config_types.rs`).
 pub use crate::cloud_config_types::{
-    CloudConfig, E2eStream, SealedSource, SealedWeights, SCHEMA as SESSION_CONFIG_SCHEMA,
+    Batch, CloudConfig, E2eStream, SealedSource, SealedWeights, SCHEMA as SESSION_CONFIG_SCHEMA,
 };
 
 /// New requests are refused this long before the session's
@@ -939,7 +939,7 @@ pub fn verify_key(
     )?;
     let nonce = hex(&gpu_nonce(&config_bytes, client_nonce, &session_pubkey));
     let (gpu_ueids, nras_revocation) = checked_gpus(doc, &nonce, collateral, policy, now)?;
-    checked_session(&session_config, policy, now)?;
+    checked_session(&session_config, policy.attest, now)?;
     let mut limitations: Vec<String> = crate::LIMITATIONS.iter().map(|s| s.to_string()).collect();
     let per_attest = match policy.attest {
         #[cfg(feature = "test-anchor")]
@@ -1028,10 +1028,18 @@ fn session_and_boot(doc: &KeyDocument) -> Result<(CloudConfig, Boot), String> {
 }
 
 /// `session`: the session config the quote bound asks for what the policy
-/// attests, and is not about to end: the relay takes no new request within
+/// attests, sets no `batch` (no caller can ask for one yet: a TD that serves
+/// several clients in one step is not chosen behind its caller's back), and
+/// is not about to end: the relay takes no new request within
 /// [`SESSION_EXPIRY_GUARD_SECS`] of `expires_at_unix`.
-fn checked_session(config: &CloudConfig, policy: &Policy, now: u64) -> Result<(), Refusal> {
-    let wanted = match policy.attest {
+fn checked_session(config: &CloudConfig, attest: Attest, now: u64) -> Result<(), Refusal> {
+    if config.batch.is_some() {
+        return Err(refuse(
+            "session",
+            "the TD's session config sets `batch`: this SDK takes no batched session yet",
+        ));
+    }
+    let wanted = match attest {
         #[cfg(feature = "test-anchor")]
         Attest::Cpu => "cpu",
         Attest::CpuGpu => "cpu+gpu",
@@ -1680,4 +1688,46 @@ pub fn fmspc_hex(quote: &[u8]) -> Result<String, String> {
     tcb::pck_tcb(quote)
         .map(|p| p.fmspc_hex)
         .map_err(|e| e.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A session config that sets `batch` stops at `session`, the field
+    /// named, until a caller can ask for a batch; the same config without
+    /// it passes, as before. A failure is an SDK that seals to a batched TD
+    /// its caller never chose.
+    #[test]
+    fn a_session_config_with_a_batch_stops_at_session() {
+        let now = 1_000_000;
+        let config = CloudConfig {
+            schema: SESSION_CONFIG_SCHEMA.into(),
+            model: "qwen3:0.6b".into(),
+            client_spki_sha256: "52".repeat(32),
+            client_nonce: "43".repeat(32),
+            expires_at_unix: now + 3600,
+            attest: "cpu+gpu".into(),
+            listen_port: 443,
+            max_completion_tokens: 64,
+            sealed: None,
+            e2e_stream: None,
+            batch: None,
+        };
+        assert_eq!(checked_session(&config, Attest::CpuGpu, now), Ok(()));
+        let batched = CloudConfig {
+            batch: Some(Batch {
+                slots: 4,
+                class: 4096,
+                chunk: 512,
+                cadence: 4,
+                host_rows: 4,
+                host_window_ms: 3,
+            }),
+            ..config
+        };
+        let e = checked_session(&batched, Attest::CpuGpu, now).unwrap_err();
+        assert_eq!((e.step, e.code), ("session", 88), "{e}");
+        assert!(e.reason.contains("`batch`"), "{e}");
+    }
 }

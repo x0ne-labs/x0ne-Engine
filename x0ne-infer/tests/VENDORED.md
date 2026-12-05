@@ -232,7 +232,7 @@ segment, base64url-decoded, bytes as NRAS signed them. Read by
 `nras_policy_live.rs`. The JWT itself is not vendored (gitleaks' `jwt`
 rule).
 
-| File | Source (the run's attestation document, kept outside this repository) | SHA-256 of the token | SHA-256 of the file |
+| File | Source (the run's attestation document, which is not vendored) | SHA-256 of the token | SHA-256 of the file |
 |---|---|---|---|
 | `gpu0_2026-10-17.claims.json` | run of 2026-10-17 | `8b92c6781d6375e82fd3f987218aea935b43e247d7d644f6b23b8b93aae0e547` | `4e84c095d80ea6a8e8c505ea13cff2e6f77f7e52d562aa4eee85393eb62f6a0e` |
 | `gpu0_2026-10-18.claims.json` | run of 2026-10-18 | `4fe99747853384bb34c3dd0d5464a453e91e2482ad75dfd5f596d8904508c773` | `ae3fb7857a8927dddb8c49009bc1515e0ea5d1c27e020cb1445b42923c574a5e` |

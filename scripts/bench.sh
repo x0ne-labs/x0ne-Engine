@@ -41,7 +41,7 @@
 # or measured without a reference: exit 3; never green), green (exit 0). 2: usage.
 #
 # BENCH_RUNNER: where the card is held by vfio-pci for a microVM, each program goes through a
-# launcher that runs ONE program on the card (x0ne OS's scripts/microvm-gpu-run.sh), as
+# launcher that runs ONE program on the card (its options and codes: scripts/core-gpu.sh), as
 # make core-gpu does with CORE_GPU_RUNNER: the GPU is what the guest's nvidia-smi names; 125 fails
 # the run; 199 (the card no longer answers) stops everything, every later run skipped, nothing
 # retried. Without a runner, each program runs in a container given the GPU by BENCH_PODMAN_ARGS.

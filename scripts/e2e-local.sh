@@ -30,7 +30,7 @@ inside() {
   mkdir -p "$HOME" "$CARGO_HOME"
   cp /vendor/config.toml "$CARGO_HOME/config.toml"
   if [ -x /usr/local/bin/sccache ] && [ -d /sccache ]; then
-    export RUSTC_WRAPPER=/usr/local/bin/sccache SCCACHE_DIR=/sccache SCCACHE_CACHE_SIZE=${SCCACHE_CACHE_SIZE:-107374182400}
+    export RUSTC_WRAPPER=/usr/local/bin/sccache SCCACHE_DIR=/sccache SCCACHE_CACHE_SIZE=${SCCACHE_CACHE_SIZE:-21474836480}
     sccache --start-server >/dev/null 2>&1 || true
   fi
   cd /src

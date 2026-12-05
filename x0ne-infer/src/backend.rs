@@ -29,6 +29,23 @@ pub struct PromptTooLong {
     pub context_tokens: usize,
 }
 
+/// The prompt and the completion asked for do not fit together in the most
+/// tokens one slot of a batched engine holds, its class.
+///
+/// A batched engine reserves a slot of its class for every answer, so a
+/// request is refused whole rather than cut: refused under its turn, before
+/// any step runs for it, and answered at its turn's padded end like any other.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error(
+    "the prompt is {prompt_tokens} tokens and max_completion_tokens is {max_tokens}: \
+     together past this engine's class of {class} tokens"
+)]
+pub struct OverClass {
+    pub prompt_tokens: usize,
+    pub max_tokens: usize,
+    pub class: usize,
+}
+
 /// How many tokens may still be generated: `max_tokens`, cut to what is left
 /// of the context. Judged BEFORE the model runs. A prompt that fills the
 /// context leaves nothing to generate into, so it is refused too.
@@ -94,6 +111,14 @@ pub struct Completion {
     pub length: bool,
 }
 
+/// SECURITY: the answer is zeroed when the completion is dropped
+/// ([`crate::wiped`]). A copy taken of it is the taker's to wipe.
+impl Drop for Completion {
+    fn drop(&mut self) {
+        zeroize::Zeroize::zeroize(&mut self.text);
+    }
+}
+
 impl Completion {
     /// OpenAI's `finish_reason`: `"stop"` on a stop sequence, `"length"` on a
     /// spent budget, else as [`crate::server::finish_reason`] reads the ceiling.
@@ -147,22 +172,23 @@ pub fn cut_at_stop(text: &str, stop: &[String]) -> (String, bool) {
     }
 }
 
-/// What [`StopHoldback::push`] lets out.
+/// What [`StopHoldback::push`] lets out, zeroed when dropped.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Held {
     /// No stop sequence can begin in this text any more. May be empty.
-    Emit(String),
+    Emit(crate::wiped::Text),
     /// The text before the first stop sequence met; the generation ends.
-    Stop(String),
+    Stop(crate::wiped::Text),
 }
 
 /// [`cut_at_stop`] for text that arrives in pieces: a tail that may still
 /// become a stop sequence is held back, never emitted then retracted.
 /// Searches bytes: a byte offset sliced as `str` panics off a char boundary.
+/// The text it holds is zeroed when dropped and when it grows.
 #[derive(Debug, Clone)]
 pub struct StopHoldback {
     stop: Vec<String>,
-    acc: String,
+    acc: crate::wiped::Text,
     sent: usize,
     hold: usize,
     stopped: bool,
@@ -179,7 +205,7 @@ impl StopHoldback {
             .saturating_sub(1);
         Self {
             stop,
-            acc: String::new(),
+            acc: crate::wiped::Text::default(),
             sent: 0,
             hold,
             stopped: false,
@@ -189,9 +215,9 @@ impl StopHoldback {
     /// Adds `piece`; returns what may be sent now. After a `Stop`, nothing more.
     pub fn push(&mut self, piece: &str) -> Held {
         if self.stopped {
-            return Held::Stop(String::new());
+            return Held::Stop(crate::wiped::Text::default());
         }
-        self.acc.push_str(piece);
+        crate::wiped::push_str(&mut self.acc, piece);
         let bytes = self.acc.as_bytes();
         let from = self.sent.saturating_sub(self.hold);
         let hit = self
@@ -204,7 +230,7 @@ impl StopHoldback {
             None => (self.acc.len() - self.held_tail(), false),
         };
         // Both offsets start a char: a stop sequence's first byte is a lead byte.
-        let out = self.acc[self.sent..upto].to_string();
+        let out = crate::wiped::text(&self.acc[self.sent..upto]);
         self.sent = upto;
         if ends {
             self.stopped = true;
@@ -215,11 +241,11 @@ impl StopHoldback {
     }
 
     /// What is still held back once the text has ended without a stop.
-    pub fn into_rest(self) -> String {
+    pub fn into_rest(self) -> crate::wiped::Text {
         if self.stopped {
-            return String::new();
+            return crate::wiped::Text::default();
         }
-        self.acc[self.sent..].to_string()
+        crate::wiped::text(&self.acc[self.sent..])
     }
 
     /// The longest tail of the text that is a strict prefix of a stop sequence.
@@ -320,6 +346,8 @@ pub trait LoadedModel: Send + Sync {
         }
         let (text, (prompt_tokens, completion_tokens)) =
             self.generate(prompt, params.max_tokens)?;
+        // The text before its cut, zeroed once cut; the cut is the completion's.
+        let text = crate::wiped::Text::new(text);
         let (text, stopped) = cut_at_stop(&text, &params.stop);
         Ok(Completion {
             text,
@@ -757,18 +785,18 @@ mod digest_tests {
             match h.push(piece) {
                 Held::Emit(s) => {
                     out.push_str(&s);
-                    emissions.push(s);
+                    emissions.push(s.as_str().to_owned());
                 }
                 Held::Stop(s) => {
                     out.push_str(&s);
-                    emissions.push(s);
+                    emissions.push(s.as_str().to_owned());
                     return (out, true, consumed, emissions);
                 }
             }
         }
         let rest = h.into_rest();
         out.push_str(&rest);
-        emissions.push(rest);
+        emissions.push(rest.as_str().to_owned());
         (out, false, consumed, emissions)
     }
 

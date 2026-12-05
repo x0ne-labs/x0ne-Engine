@@ -20,7 +20,6 @@ unmeasured-performance	docs/related-work.md	expect this to be **several times sl
 unmeasured-performance	x0ne-infer/THREAT_MODEL.md	when the text comes faster than about 3 KB/s serialized	a rate of text in a stream, not a performance claim
 verified-release-image	x0ne-infer/THREAT_MODEL.md	reproducible builds + Sigstore provenance + published measurements | written, not exercised	the row says it is written and not exercised
 operator-blind	x0ne-infer/THREAT_MODEL.md	only if that key reaches the guest by a channel the host cannot read	a condition sealing needs, not a statement that the host cannot read
-end-to-end	x0ne-infer/THREAT_MODEL.md	end to end, a stream asked behind a whole answer	how a test ran, not a confidentiality claim
 operator-blind	x0ne-infer/docs/oblivious-tokenizer.md	so "the host cannot read your prompt by software" is not yet true for the tokenization phase	a negation: the quoted claim is said not to hold during tokenization
 verified-release-image	x0ne-infer/docs/oblivious-tokenizer.md	`oblivious_tokens_equal_the_stock_tokenizer_bit_for_bit`,	the name of a test that compares token ids on the fixture, not a claim about a release image
 post-quantum	x0ne-ohttp/README.md	HKDF-SHA256) and X-Wing (ML-KEM-768 + X25519). One symmetric suite	a measured fact: the prototype crate offers X-Wing, round trip tested (tests/relay_gateway.rs); no x0ne binary uses the crate

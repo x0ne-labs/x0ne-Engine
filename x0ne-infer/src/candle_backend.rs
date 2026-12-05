@@ -36,6 +36,7 @@ use crate::keys::ReleasedKey;
 use crate::ministral3::Ministral3;
 use crate::prompt::Prompt;
 use crate::qwen3::{Projections, Qwen3};
+use crate::wiped;
 
 pub(crate) use crate::decode_stream::StreamDecoder;
 pub use crate::model_spec::{served_digest, ModelArtifacts, ModelSpec};
@@ -539,8 +540,11 @@ pub(crate) fn logits_processor(s: Sampling) -> candle_transformers::generation::
 
 impl LoadedModel for Loaded {
     fn generate(&self, prompt: &Prompt, max_tokens: usize) -> anyhow::Result<(String, (u32, u32))> {
-        let c = self.generate_with(prompt, &GenerationParams::greedy(max_tokens))?;
-        Ok((c.text, (c.prompt_tokens, c.completion_tokens)))
+        let mut c = self.generate_with(prompt, &GenerationParams::greedy(max_tokens))?;
+        Ok((
+            std::mem::take(&mut c.text),
+            (c.prompt_tokens, c.completion_tokens),
+        ))
     }
 
     fn generate_with(
@@ -577,7 +581,8 @@ impl LoadedModel for Loaded {
         sink: &mut dyn TokenSink,
     ) -> anyhow::Result<Completion> {
         // SECURITY: the messages' text cannot become control tokens (crate::prompt).
-        let prompt_ids = crate::prompt::encode(&self.tokenizer, prompt)?;
+        // The ids, the answer and its rows are zeroed when dropped (crate::wiped).
+        let prompt_ids = wiped::Buf::new(crate::prompt::encode(&self.tokenizer, prompt)?);
         let prompt_len = prompt_ids.len();
         // Before the lock and before the GPU: a prompt that cannot fit is a
         // refusal that costs nothing, and the budget keeps a long generation
@@ -632,15 +637,15 @@ impl LoadedModel for Loaded {
         // index 0 against a non-empty cache. The receipt's
         // `kv_cache_shared_between_requests: false` would have been a false
         // statement on exactly the path nobody exercises.
-        let mut emitted = String::new();
-        let run = || -> anyhow::Result<Vec<u32>> {
+        let mut emitted = wiped::Text::default();
+        let run = || -> anyhow::Result<wiped::Buf<u32>> {
             // Lock held, budget and lease past: the 200 may go before the prefill.
             if sink.started().is_break() {
                 return Err(Cancelled.into());
             }
             let mut decoder = StreamDecoder::new(&self.tokenizer, &params.stop);
-            let mut all_ids = prompt_ids.clone();
-            let mut generated: Vec<u32> = Vec::new();
+            let mut all_ids = wiped::buf(&prompt_ids);
+            let mut generated = wiped::Buf::default();
             // One token per step, greedy unless sampled; the prompt in chunks sized for this prompt.
             model.reserve(prompt_len + max_tokens);
             let chunk = self.chunk_for(prompt_len);
@@ -663,7 +668,7 @@ impl LoadedModel for Loaded {
                     (None, Some(sampler)) => sampler.sample(&last)?,
                     // Masked on the host, then picked as `stepped` picks.
                     (Some(c), sampler) => {
-                        let mut row = last.to_vec1::<f32>()?;
+                        let mut row = wiped::Buf::new(last.to_vec1::<f32>()?);
                         c.mask_logits(&mut row)?;
                         pick(&row, sampler)?
                     }
@@ -675,8 +680,8 @@ impl LoadedModel for Loaded {
                     c.advance(next)?;
                     closed = c.done();
                 }
-                generated.push(next);
-                all_ids.push(next);
+                wiped::push(&mut generated, next);
+                wiped::push(&mut all_ids, next);
                 let (piece, stop) = match decoder.push(next)? {
                     Held::Emit(piece) => (piece, false),
                     Held::Stop(piece) => (piece, true),
@@ -685,7 +690,7 @@ impl LoadedModel for Loaded {
                     if sink.delta(&piece).is_break() {
                         return Err(Cancelled.into());
                     }
-                    emitted.push_str(&piece);
+                    wiped::push_str(&mut emitted, &piece);
                 }
                 if stop || closed || step + 1 == max_tokens {
                     break;
@@ -708,11 +713,13 @@ impl LoadedModel for Loaded {
         // The answer checked before the cache is settled: a turn that fails
         // anywhere keeps nothing.
         let generated = generated.and_then(|ids| {
-            let text = self
-                .tokenizer
-                .decode(&ids, true)
-                .map_err(|e| anyhow::anyhow!("decode: {e}"))?;
-            let (mut text, stopped) = crate::backend::cut_at_stop(&text, &params.stop);
+            let text = wiped::Text::new(
+                self.tokenizer
+                    .decode(&ids, true)
+                    .map_err(|e| anyhow::anyhow!("decode: {e}"))?,
+            );
+            let (text, stopped) = crate::backend::cut_at_stop(&text, &params.stop);
+            let mut text = wiped::Text::new(text);
             let joins = constraint.as_ref().is_none_or(|c| c.joins_to(&text));
             // A character the budget cut is left out: see `Constraint::text`.
             if let Some(c) = constraint.as_ref().filter(|_| joins) {
@@ -739,7 +746,7 @@ impl LoadedModel for Loaded {
             conversation,
             number,
             &prompt_ids,
-            generated.as_ref().ok().map(|(ids, ..)| ids),
+            generated.as_ref().ok().map(|(ids, ..)| &**ids),
         );
         let generated = generated?;
         if kept? && !model.reaping {
@@ -759,9 +766,10 @@ impl LoadedModel for Loaded {
                 ids: prompt_ids[..reuse].to_vec(),
             });
         }
-        let (generated, text, stopped) = generated;
+        let (generated, mut text, stopped) = generated;
         Ok(Completion {
-            text,
+            // Moved, not copied: a completion zeroes its text when dropped.
+            text: std::mem::take(&mut *text),
             prompt_tokens: prompt_len as u32,
             completion_tokens: generated.len() as u32,
             stopped: stopped || closed,
@@ -892,6 +900,13 @@ impl CandleBackend {
         let a = &self.artifacts;
         let digest_hex = served_digest(&a.config_json, &a.tokenizer_json, weights)?;
         let spec = ModelSpec::parse(&self.artifacts.config_json)?.served_as(&digest_hex);
+        // No sparse block here: its checkpoint would not build as a dense model.
+        if spec.arch == Architecture::Qwen3Moe {
+            anyhow::bail!(
+                "{} is not implemented by the candle reference; --backend core takes it",
+                spec.arch.name()
+            );
+        }
         eprintln!("{}", spec.default_system_line(&digest_hex));
         let tokenizer = Arc::new(crate::prompt::text_only(
             Tokenizer::from_bytes(&self.artifacts.tokenizer_json)
@@ -1190,6 +1205,26 @@ pub(crate) mod tests {
         assert!(
             err.contains("authentication failed"),
             "a wrong key must be refused BY THE SEAL, got: {err}"
+        );
+    }
+
+    /// A failure means the CPU reference took a Qwen3-MoE model: it has no
+    /// sparse block, and would build the experts' checkpoint as a dense model
+    /// or stop on a tensor name that says nothing of the cause.
+    #[test]
+    fn candle_refuses_qwen3_moe() {
+        let moe = CandleBackend::cpu(ModelArtifacts {
+            config_json: include_bytes!("../tests/arch/qwen3_moe/config.json").to_vec(),
+            tokenizer_json: b"{}".to_vec(),
+        });
+        let key = crate::keys::test_released_key(vec![7u8; 32]);
+        let err = match moe.load(b"not a real model", &key) {
+            Err(e) => e.to_string(),
+            Ok(_) => panic!("the CPU reference must not load a Qwen3-MoE model"),
+        };
+        assert!(
+            err.contains("qwen3_moe") && err.contains("--backend core"),
+            "{err}"
         );
     }
 
@@ -1864,7 +1899,7 @@ pub(crate) mod tests {
                 (sink.deltas.concat(), &streamed.text),
                 (c.text.clone(), &c.text)
             );
-            seen.insert(c.text);
+            seen.insert(c.text.clone());
         }
         assert!(
             seen.len() > 1,
@@ -1921,7 +1956,7 @@ pub(crate) mod tests {
                 top_p,
                 seed,
             });
-            model.generate_with(&prompt, &p).unwrap().text
+            model.generate_with(&prompt, &p).unwrap().text.clone()
         };
         let draws: Vec<String> = (0..6).map(|seed| sampled(1.5, 1.0, seed)).collect();
         for (seed, draw) in draws.iter().enumerate() {

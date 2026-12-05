@@ -1,13 +1,16 @@
 //! `pull` transfers: files at once, a large file in byte ranges at once, one connection
-//! budget; each file is still hashed whole at the end (cloud mode's intake hashes
-//! the weight files itself, on their mappings: `fetch_all`). Written ranges are listed
-//! in `partial/<sha256>.ranges`. Precedents: aria2 `--split`, hf_xet (16 ranges per file).
+//! budget; each file is hashed whole at the end, except the weight files of the cloud
+//! intakes: the TD's hashes them itself, on their mappings, and `x0ne-infer fetch` has
+//! them hashed in order while their bytes arrive ([`WeightHash`]). Written ranges are
+//! listed in `partial/<sha256>.ranges`. Precedents: aria2 `--split`, hf_xet (16 ranges
+//! per file).
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::time::Duration;
 
+use sha2::{Digest, Sha256};
 use tokio::sync::{mpsc, OwnedSemaphorePermit, Semaphore};
 use tokio::task::JoinSet;
 
@@ -106,20 +109,35 @@ enum Event {
     Note(String),
 }
 
-/// Bring every file of `entry` to `partial/<sha256>.part`, verified. With
-/// `defer_weights` the weight files are brought whole (size, ranges) and NOT
-/// hashed: the caller hashes each on its mapping before it installs anything
-/// (`verify_staged`). Returns the bytes transferred.
+/// When [`fetch_all`] hashes the weight files of an entry; every other file
+/// is hashed whole once its last byte is written. The sha256 of every byte is
+/// compared to the catalog's before the file leaves `partial/`, except with
+/// `OnTheMapping`, where the caller compares it in `staging/`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum WeightHash {
+    /// As any other file: whole, read from disk, after its last byte (`pull`).
+    AtTheEnd,
+    /// Not here: brought whole and unhashed, each is hashed by the caller on
+    /// its mapping before anything is installed (`pull_served`, `verify_staged`).
+    OnTheMapping,
+    /// In order while its bytes arrive ([`InOrder`], `fetch_served`): what is
+    /// left to hash after the last byte is what came after a slower piece,
+    /// and whatever before it the reader had not hashed yet.
+    InOrder,
+}
+
+/// Bring every file of `entry` to `partial/<sha256>.part`, verified: the
+/// weight files as `weights` says. Returns the bytes transferred.
 pub(super) async fn fetch_all(
     store: &Store,
     source: &Source,
     entry: &Entry,
-    defer_weights: bool,
+    weights: WeightHash,
     progress: &mut dyn Progress,
 ) -> Result<u64, PullError> {
     let t = source.transfer;
     let shared = Arc::new(Shared {
-        client: source.client.clone(),
+        client: source.client(&entry.name)?,
         name: entry.name.clone(),
         t,
         conns: Arc::new(Semaphore::new(t.connections.max(1))),
@@ -135,6 +153,7 @@ pub(super) async fn fetch_all(
             let Some((index, f)) = queue.next() else {
                 break;
             };
+            let weight = entry.weight_files().any(|w| w.path == f.path);
             let job = FileJob {
                 shared: shared.clone(),
                 index,
@@ -142,7 +161,8 @@ pub(super) async fn fetch_all(
                 spec: f.clone(),
                 part: store.partial(&f.sha256),
                 ranges: store.partial_ranges(&f.sha256),
-                defer_hash: defer_weights && entry.weight_files().any(|w| w.path == f.path),
+                defer_hash: weight && weights == WeightHash::OnTheMapping,
+                order: (weight && weights == WeightHash::InOrder).then(|| InOrder::new(f.size)),
                 tx: tx.clone(),
                 shown: AtomicU64::new(u64::MAX),
             };
@@ -185,7 +205,7 @@ pub(super) async fn fetch_one(
 ) -> Result<u64, PullError> {
     let t = source.transfer;
     let shared = Arc::new(Shared {
-        client: source.client.clone(),
+        client: source.client(name)?,
         name: name.to_string(),
         t,
         conns: Arc::new(Semaphore::new(t.connections.max(1))),
@@ -200,6 +220,7 @@ pub(super) async fn fetch_one(
         part: store.partial(&spec.sha256),
         ranges: store.partial_ranges(&spec.sha256),
         defer_hash: false,
+        order: None,
         tx,
         shown: AtomicU64::new(u64::MAX),
     };
@@ -231,8 +252,10 @@ struct FileJob {
     spec: FileSpec,
     part: PathBuf,
     ranges: PathBuf,
-    /// Leave the hash of the whole to the caller (`fetch_all`, `defer_weights`).
+    /// Leave the hash of the whole to the caller (`WeightHash::OnTheMapping`).
     defer_hash: bool,
+    /// Hash the file in order while it is written (`WeightHash::InOrder`).
+    order: Option<InOrder>,
     tx: mpsc::UnboundedSender<Event>,
     /// Last percent sent: one event per percent, not per body chunk.
     shown: AtomicU64,
@@ -259,6 +282,10 @@ impl FileJob {
 
     fn integrity(&self, what: String) -> PullError {
         PullError::Integrity(format!("{} {}: {what}", self.shared.name, self.spec.path))
+    }
+
+    fn cursor(&self) -> Option<&Cursor> {
+        self.order.as_ref().map(|o| &**o.cursor())
     }
 
     /// Bring `part` to the full, verified file. Returns the bytes transferred.
@@ -294,11 +321,15 @@ impl FileJob {
             remove_if_any(&self.ranges)?;
             return Ok(transferred);
         }
-        let part = self.part.clone();
-        let got = tokio::task::spawn_blocking(move || store::sha256_file(&part))
-            .await
-            .map_err(|e| PullError::Local(format!("hash task: {e}")))?
-            .map_err(local(self.part.display()))?;
+        let got = if let Some(order) = &self.order {
+            order.finish(&self.part).await?
+        } else {
+            let part = self.part.clone();
+            tokio::task::spawn_blocking(move || store::sha256_file(&part))
+                .await
+                .map_err(|e| PullError::Local(format!("hash task: {e}")))?
+                .map_err(local(self.part.display()))?
+        };
         if got != self.spec.sha256 {
             let _ = std::fs::remove_file(&self.part);
             let _ = std::fs::remove_file(&self.ranges);
@@ -366,7 +397,23 @@ impl FileJob {
                 ));
             }
         }
-        let mut out = open_part(part, start == 0, start > 0)?;
+        // From 0 the file is truncated: a write at 0.
+        let opened = guarded(self.cursor(), start, || {
+            open_part(part, start == 0, start > 0)
+        });
+        let mut out = match opened {
+            Ok(out) => out?,
+            Err(at) => {
+                let _ = std::fs::remove_file(part);
+                return Err(self.integrity(behind(start, at)));
+            }
+        };
+        if let Some(order) = &self.order {
+            // In order from here: bytes before `start` are a prefix kept as it is.
+            let read = out.try_clone().map_err(local(part.display()))?;
+            order.start(Arc::new(read));
+            order.readable(start);
+        }
         let mut received = 0u64;
         self.at(start);
         loop {
@@ -384,10 +431,23 @@ impl FileJob {
                     "the server sent more than the catalog's {size} bytes; deleted"
                 )));
             }
-            std::io::Write::write_all(&mut out, &chunk).map_err(local(part.display()))?;
+            let wrote = guarded(self.cursor(), start, || {
+                std::io::Write::write_all(&mut out, &chunk)
+            });
+            match wrote {
+                Ok(written) => written.map_err(local(part.display()))?,
+                Err(at) => {
+                    drop(out);
+                    let _ = std::fs::remove_file(part);
+                    return Err(self.integrity(behind(start, at)));
+                }
+            }
             start += chunk.len() as u64;
             received += chunk.len() as u64;
             self.at(start);
+            if let Some(order) = &self.order {
+                order.readable(start);
+            }
         }
         out.sync_all().map_err(local(part.display()))?;
         if start < size {
@@ -426,11 +486,13 @@ impl FileJob {
             direct: Mutex::new(None),
         });
         self.at(done.bytes());
+        let cursor = self.order.as_ref().map(|o| o.cursor().clone());
         // The first missing range alone: a 200 says the source ignores ranges.
         let first = Piece {
             shared: s.clone(),
             urls: urls.clone(),
             file: file.clone(),
+            cursor: cursor.clone(),
             path: self.spec.path.clone(),
             size,
             start: s0,
@@ -449,6 +511,13 @@ impl FileJob {
         done.save(&self.ranges)
             .map_err(local(self.ranges.display()))?;
         self.at(done.bytes());
+        // The source answers ranges: the file is not started over, and no byte
+        // before the first gap is written again. The hash begins here, not
+        // before: until now a 200 could still have restarted the file.
+        if let Some(order) = &self.order {
+            order.start(file.clone());
+            order.readable(done.prefix_end());
+        }
         let mut got = e0 - s0;
         let mut pieces = JoinSet::new();
         for &(start, end) in &todo[1..] {
@@ -456,6 +525,7 @@ impl FileJob {
                 shared: s.clone(),
                 urls: urls.clone(),
                 file: file.clone(),
+                cursor: cursor.clone(),
                 path: self.spec.path.clone(),
                 size,
                 start,
@@ -476,6 +546,10 @@ impl FileJob {
                 Ok(n) => {
                     got += n;
                     self.at(done.bytes());
+                    // A whole piece: what precedes the first gap is final.
+                    if let Some(order) = &self.order {
+                        order.readable(done.prefix_end());
+                    }
                 }
                 Err(e) => {
                     s.stop.store(true, Ordering::SeqCst);
@@ -505,10 +579,20 @@ fn http_error(url: &str, status: reqwest::StatusCode) -> PullError {
     ))
 }
 
-/// `part` for writing, never through a link, created 0640.
+/// Why a write was refused: it would land behind the bytes hashed in order.
+fn behind(offset: u64, at: u64) -> String {
+    format!(
+        "a write at byte {offset} is behind the bytes already hashed (0..{at}): refused, the \
+         partial download was deleted and nothing was installed"
+    )
+}
+
+/// `part` for writing, and reading (the in-order hash reads it back), never
+/// through a link, created 0640.
 fn open_part(part: &Path, truncate: bool, append: bool) -> Result<std::fs::File, PullError> {
     let mut open = std::fs::OpenOptions::new();
     open.create(true)
+        .read(true)
         .write(true)
         .truncate(truncate)
         .append(append);
@@ -571,6 +655,8 @@ struct Piece {
     shared: Arc<Shared>,
     urls: Arc<Urls>,
     file: Arc<std::fs::File>,
+    /// The file's in-order hash, which every write asks first.
+    cursor: Option<Arc<Cursor>>,
     path: String,
     size: u64,
     start: u64,
@@ -697,8 +783,19 @@ impl Piece {
             if at + chunk.len() as u64 > end {
                 return Err(Fail::Retry("the server sent more than the range".into()));
             }
-            write_at(&self.file, &chunk, at)
-                .map_err(|e| Fail::Fatal(PullError::Local(format!("{}: {e}", self.path))))?;
+            match guarded(self.cursor.as_deref(), at, || {
+                write_at(&self.file, &chunk, at)
+            }) {
+                Ok(written) => written
+                    .map_err(|e| Fail::Fatal(PullError::Local(format!("{}: {e}", self.path))))?,
+                Err(hashed) => {
+                    let (name, path) = (&self.shared.name, &self.path);
+                    let why = behind(at, hashed);
+                    return Err(Fail::Fatal(PullError::Integrity(format!(
+                        "{name} {path}: {why}"
+                    ))));
+                }
+            }
             at += chunk.len() as u64;
         }
         if at < end {
@@ -782,6 +879,14 @@ impl Ranges {
         self.done.iter().map(|(a, b)| b - a).sum()
     }
 
+    /// The end of the bytes written from 0 on, without a hole.
+    pub(super) fn prefix_end(&self) -> u64 {
+        match self.done.first() {
+            Some(&(0, end)) => end,
+            _ => 0,
+        }
+    }
+
     /// The gaps, cut in pieces of at most `chunk` bytes.
     pub(super) fn missing(&self, chunk: u64) -> Vec<(u64, u64)> {
         let chunk = chunk.max(1);
@@ -852,9 +957,374 @@ impl Ranges {
     }
 }
 
+/// How far one file is hashed in order ([`InOrder`]): the bytes before it are
+/// hashed, and every write of the file asks it first ([`Cursor::write`]).
+#[derive(Debug, Default)]
+pub(super) struct Cursor(RwLock<u64>);
+
+impl Cursor {
+    #[cfg(test)]
+    pub(super) fn at(&self) -> u64 {
+        *self.0.read().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Runs `write`, of bytes from `offset` on, unless `offset` is behind the
+    /// cursor: then nothing runs, and `Err` says where the cursor is. The
+    /// cursor does not move while `write` runs, so no byte it passes is
+    /// written after it was read.
+    pub(super) fn write<T>(&self, offset: u64, write: impl FnOnce() -> T) -> Result<T, u64> {
+        let at = self.0.read().unwrap_or_else(PoisonError::into_inner);
+        if offset < *at {
+            return Err(*at);
+        }
+        Ok(write())
+    }
+
+    /// Moves to `to`, never back, once no write runs.
+    fn claim(&self, to: u64) {
+        let mut at = self.0.write().unwrap_or_else(PoisonError::into_inner);
+        *at = (*at).max(to);
+    }
+}
+
+/// [`Cursor::write`], or `write` alone for a file not hashed in order.
+fn guarded<T>(cursor: Option<&Cursor>, offset: u64, write: impl FnOnce() -> T) -> Result<T, u64> {
+    match cursor {
+        Some(c) => c.write(offset, write),
+        None => Ok(write()),
+    }
+}
+
+/// Bytes read and hashed at a time: 1 MiB, as `store::sha256_file`.
+const BLOCK: u64 = 1 << 20;
+
+/// The sha256 of bytes `0..at` of a file, read back from it.
+struct Prefix {
+    file: Arc<std::fs::File>,
+    size: u64,
+    at: u64,
+    sha: Sha256,
+    buf: Vec<u8>,
+    cursor: Arc<Cursor>,
+    /// Bytes hashed so far, `at` once the block is in the sha (tests only):
+    /// a block claimed on the cursor and not yet hashed is not counted.
+    #[cfg(test)]
+    hashed: Arc<AtomicU64>,
+    /// After each claim, the claimed end goes out and the reader waits for a
+    /// word before it reads the block (tests only).
+    #[cfg(test)]
+    hold: Option<Hold>,
+}
+
+/// A test's hold on the reader between a claim and its read.
+#[cfg(test)]
+type Hold = (std::sync::mpsc::Sender<u64>, std::sync::mpsc::Receiver<()>);
+
+impl Prefix {
+    fn new(file: Arc<std::fs::File>, size: u64, cursor: Arc<Cursor>) -> Self {
+        Self {
+            file,
+            size,
+            at: 0,
+            sha: Sha256::new(),
+            buf: vec![0; BLOCK.min(size) as usize],
+            cursor,
+            #[cfg(test)]
+            hashed: Arc::default(),
+            #[cfg(test)]
+            hold: None,
+        }
+    }
+
+    /// Hashes on to `to` (at most the size), a block at a time, each block
+    /// claimed on the cursor before it is read.
+    fn hash_to(&mut self, to: u64) -> std::io::Result<()> {
+        let to = to.min(self.size);
+        while self.at < to {
+            let n = (to - self.at).min(BLOCK);
+            let next = self.at + n;
+            self.cursor.claim(next);
+            #[cfg(test)]
+            if let Some((claimed, go)) = &self.hold {
+                let _ = claimed.send(next);
+                let _ = go.recv();
+            }
+            let buf = &mut self.buf[..n as usize];
+            read_at(&self.file, buf, self.at)?;
+            self.sha.update(&*buf);
+            self.at = next;
+            #[cfg(test)]
+            self.hashed.store(next, Ordering::SeqCst);
+        }
+        Ok(())
+    }
+
+    /// Lowercase hex, once every byte is hashed.
+    fn digest(self) -> Option<String> {
+        (self.at == self.size).then(|| store::hex(&self.sha.finalize()))
+    }
+}
+
+/// One file's sha256, taken in order while the file is written. A thread reads
+/// back from the partial each byte the transfer says will not be written
+/// again ([`InOrder::readable`]: the bytes from 0 up to the first piece not
+/// yet whole, never a piece in flight or to be asked again), claims it on the
+/// [`Cursor`], then hashes it; no write lands behind the cursor. The hash
+/// covers every byte from 0, those a previous run left included, and the
+/// caller compares it to the catalog's as it compares a whole-file hash.
+pub(super) struct InOrder {
+    size: u64,
+    cursor: Arc<Cursor>,
+    reader: Mutex<Option<Reader>>,
+    /// Bytes still to hash when the last byte was written (tests only):
+    /// the size less the bytes in the sha then ([`Prefix`]'s `hashed`).
+    #[cfg(test)]
+    tail: std::sync::OnceLock<u64>,
+    #[cfg(test)]
+    hashed: Arc<AtomicU64>,
+    #[cfg(test)]
+    hold: Mutex<Option<Hold>>,
+}
+
+struct Reader {
+    to: std::sync::mpsc::Sender<u64>,
+    done: tokio::task::JoinHandle<std::io::Result<Option<String>>>,
+}
+
+impl InOrder {
+    pub(super) fn new(size: u64) -> Self {
+        Self {
+            size,
+            cursor: Arc::default(),
+            reader: Mutex::new(None),
+            #[cfg(test)]
+            tail: std::sync::OnceLock::new(),
+            #[cfg(test)]
+            hashed: Arc::default(),
+            #[cfg(test)]
+            hold: Mutex::new(None),
+        }
+    }
+
+    pub(super) fn cursor(&self) -> &Arc<Cursor> {
+        &self.cursor
+    }
+
+    fn reader(&self) -> std::sync::MutexGuard<'_, Option<Reader>> {
+        self.reader.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Starts the reader on `file`, the partial open for reading; once.
+    fn start(&self, file: Arc<std::fs::File>) {
+        let mut reader = self.reader();
+        if reader.is_some() {
+            return;
+        }
+        let (to, rx) = std::sync::mpsc::channel::<u64>();
+        let mut prefix = Prefix::new(file, self.size, self.cursor.clone());
+        #[cfg(test)]
+        {
+            prefix.hashed = self.hashed.clone();
+            prefix.hold = self.hold.lock().unwrap().take();
+        }
+        let done = tokio::task::spawn_blocking(move || {
+            while let Ok(mut end) = rx.recv() {
+                while let Ok(more) = rx.try_recv() {
+                    end = end.max(more);
+                }
+                prefix.hash_to(end)?;
+            }
+            Ok(prefix.digest())
+        });
+        *reader = Some(Reader { to, done });
+    }
+
+    /// Bytes `0..to` are written and will not be written again.
+    fn readable(&self, to: u64) {
+        #[cfg(test)]
+        if to >= self.size {
+            let hashed = self.hashed.load(Ordering::SeqCst);
+            let _ = self.tail.set(self.size - hashed.min(self.size));
+        }
+        if let Some(r) = self.reader().as_ref() {
+            let _ = r.to.send(to);
+        }
+    }
+
+    /// The sha256 of `part`, every byte of it written: the reader's, or, when
+    /// none started (the file was whole before this run), one read from 0.
+    async fn finish(&self, part: &Path) -> Result<String, PullError> {
+        if self.reader().is_none() {
+            self.start(Arc::new(open_read(part)?));
+        }
+        self.readable(self.size);
+        let Some(Reader { to, done }) = self.reader().take() else {
+            return Err(PullError::Local("hash task: not started".into()));
+        };
+        drop(to);
+        let got = done
+            .await
+            .map_err(|e| PullError::Local(format!("hash task: {e}")))?
+            .map_err(local(part.display()))?
+            .ok_or_else(|| {
+                PullError::Local(format!(
+                    "{}: hashed short of its {} bytes",
+                    part.display(),
+                    self.size
+                ))
+            })?;
+        #[cfg(test)]
+        in_order_passes::note(&got, self.tail.get().copied().unwrap_or(self.size));
+        Ok(got)
+    }
+}
+
+/// `part` for reading, never through a link, a regular file.
+fn open_read(part: &Path) -> Result<std::fs::File, PullError> {
+    crate::fsread::open_regular(part)
+        .map(|(f, _)| f)
+        .map_err(local(part.display()))
+}
+
+#[cfg(unix)]
+fn read_at(f: &std::fs::File, buf: &mut [u8], offset: u64) -> std::io::Result<()> {
+    std::os::unix::fs::FileExt::read_exact_at(f, buf, offset)
+}
+
+#[cfg(not(unix))]
+fn read_at(_: &std::fs::File, _: &mut [u8], _: u64) -> std::io::Result<()> {
+    Err(std::io::Error::other("in-order hashing needs unix"))
+}
+
+/// In-order hashes, counted in tests only (whole passes are `hash_passes`):
+/// by the sha256 found, for each hash the bytes still to hash when the
+/// file's last byte was written.
+#[cfg(test)]
+pub(crate) mod in_order_passes {
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+
+    static SEEN: Mutex<Option<HashMap<String, Vec<u64>>>> = Mutex::new(None);
+
+    pub(crate) fn note(sha256_hex: &str, tail: u64) {
+        let mut seen = SEEN.lock().unwrap();
+        seen.get_or_insert_with(Default::default)
+            .entry(sha256_hex.to_string())
+            .or_default()
+            .push(tail);
+    }
+
+    pub(crate) fn tails(sha256_hex: &str) -> Vec<u64> {
+        let seen = SEEN.lock().unwrap();
+        seen.as_ref()
+            .and_then(|m| m.get(sha256_hex).cloned())
+            .unwrap_or_default()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_written_prefix_is_the_contiguous_start() {
+        let mut r = Ranges::prefix(1000, 0);
+        assert_eq!(r.prefix_end(), 0);
+        r.add(300, 500);
+        assert_eq!(r.prefix_end(), 0, "a hole at 0");
+        r.add(0, 100);
+        assert_eq!(r.prefix_end(), 100);
+        r.add(100, 300);
+        assert_eq!(r.prefix_end(), 500);
+        assert_eq!(Ranges::prefix(1000, 700).prefix_end(), 700);
+    }
+
+    /// Pieces written out of order through the cursor, each made readable as
+    /// the transfer does (the contiguous prefix of whole pieces): the hash is
+    /// the file's, and the cursor never passes a byte not yet written.
+    #[tokio::test]
+    async fn the_in_order_hash_of_pieces_written_out_of_order_is_the_files() {
+        use std::os::unix::fs::FileExt;
+        let bytes: Vec<u8> = (0..10_000u32).map(|i| (i * 7 % 251) as u8).collect();
+        let dir = tempfile::tempdir().unwrap();
+        let part = dir.path().join("f.part");
+        let file = Arc::new(open_part(&part, true, false).unwrap());
+        let order = InOrder::new(bytes.len() as u64);
+        order.start(file.clone());
+        let mut done = Ranges::prefix(bytes.len() as u64, 0);
+        for k in [3u64, 0, 7, 1, 2, 9, 4, 5, 8, 6] {
+            let (a, b) = (k * 1000, (k + 1) * 1000);
+            let piece = &bytes[a as usize..b as usize];
+            let wrote = order.cursor().write(a, || file.write_all_at(piece, a));
+            wrote.unwrap().unwrap();
+            done.add(a, b);
+            order.readable(done.prefix_end());
+            assert!(order.cursor().at() <= done.prefix_end(), "piece {k}");
+        }
+        let got = order.finish(&part).await.unwrap();
+        assert_eq!(got, crate::registry::sha256_hex(&bytes));
+    }
+
+    /// Invariant: a byte hashed is never written again. Once the cursor has
+    /// passed byte 2048, a write that starts behind it is refused and writes
+    /// nothing, a truncation (a write at 0) included; a write at the cursor or
+    /// past it runs, and the hash goes on over it.
+    #[test]
+    fn a_write_behind_the_hash_cursor_is_refused_and_writes_nothing() {
+        use std::os::unix::fs::FileExt;
+        let dir = tempfile::tempdir().unwrap();
+        let part = dir.path().join("f.part");
+        let file = Arc::new(open_part(&part, true, false).unwrap());
+        file.write_all_at(&[1u8; 4096], 0).unwrap();
+        let cursor = Arc::new(Cursor::default());
+        let mut prefix = Prefix::new(file.clone(), 4096, cursor.clone());
+        prefix.hash_to(2048).unwrap();
+        assert_eq!(cursor.at(), 2048);
+        for offset in [0u64, 1, 2047] {
+            let mut ran = false;
+            let wrote = cursor.write(offset, || {
+                ran = true;
+                file.write_all_at(&[2], offset)
+            });
+            assert_eq!(wrote.err(), Some(2048), "offset {offset}");
+            assert!(!ran, "offset {offset}: written behind the cursor");
+        }
+        assert_eq!(std::fs::read(&part).unwrap(), vec![1u8; 4096]);
+        let wrote = cursor.write(2048, || file.write_all_at(&[3], 2048));
+        wrote.unwrap().unwrap();
+        prefix.hash_to(4096).unwrap();
+        let mut want = vec![1u8; 4096];
+        want[2048] = 3;
+        assert_eq!(prefix.digest(), Some(crate::registry::sha256_hex(&want)));
+    }
+
+    /// The bytes left to hash when the last byte is written are those not in
+    /// the sha yet: a block the reader has claimed on the cursor and not read
+    /// counts as left, whatever the cursor says.
+    #[tokio::test]
+    async fn a_block_claimed_and_not_hashed_is_left_to_hash_at_the_last_byte() {
+        let dir = tempfile::tempdir().unwrap();
+        let part = dir.path().join("f.part");
+        let bytes: Vec<u8> = (0..4096u32).map(|i| (i % 251) as u8).collect();
+        std::fs::write(&part, &bytes).unwrap();
+        let order = InOrder::new(4096);
+        let (claimed_tx, claimed) = std::sync::mpsc::channel();
+        let (go, go_rx) = std::sync::mpsc::channel();
+        *order.hold.lock().unwrap() = Some((claimed_tx, go_rx));
+        order.start(Arc::new(open_read(&part).unwrap()));
+        order.readable(1024);
+        assert_eq!(claimed.recv().unwrap(), 1024, "the reader claims 0..1024");
+        assert_eq!(order.cursor().at(), 1024);
+        // The last byte, while the reader holds 0..1024 claimed and unread.
+        order.readable(4096);
+        assert_eq!(order.tail.get(), Some(&4096), "nothing is hashed yet");
+        go.send(()).unwrap();
+        assert_eq!(claimed.recv().unwrap(), 4096, "then 1024..4096");
+        go.send(()).unwrap();
+        let got = order.finish(&part).await.unwrap();
+        assert_eq!(got, crate::registry::sha256_hex(&bytes));
+        assert_eq!(order.hashed.load(Ordering::SeqCst), 4096);
+    }
 
     #[test]
     fn missing_ranges_are_the_gaps_cut_by_the_chunk() {

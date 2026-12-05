@@ -126,7 +126,8 @@ pub enum Failure {
     /// 96: `run`'s chat could not start or failed; the VM is deleted.
     Chat(String),
     /// 97: x0ne-infer in the VM refused to serve, a refusal its restarts
-    /// will not change (serial console, `td_console`); the VM is deleted.
+    /// will not change, or the model download it requires failed and is not
+    /// started again (serial console, `td_console`); the VM is deleted.
     TdRefused(String),
 }
 

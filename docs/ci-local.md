@@ -76,8 +76,8 @@ make coverage-update # raise the baseline to the measure of HEAD
   `x0ne-engine cloud --help`. `comment-invariance` (`ci/comment-invariance.sh`)
   builds the binaries of the `.deb` packages as `make deb` does (profile
   `release`, `target/release`), from a copy of the tree, appends a comment line at the
-  end of `x0ne-infer/src/server.rs`, `x0ne-engine-cloud/src/main.rs` and
-  `x0ne-confidential/src/lib.rs`, builds again and requires the same sha256 for
+  end of `x0ne-infer/src/server.rs`, `x0ne-engine-cloud/src/main.rs`,
+  `x0ne-confidential/src/lib.rs` and `x0ne-cli/src/main.rs`, builds again and requires the same sha256 for
   each binary; a difference is red, with the sections that moved. See
   [Stripped binaries](#stripped-binaries). `release-refusal` (`ci/release-refusal.sh`)
   builds `x0ne-infer` with the profile `release` and its default features and runs
@@ -174,19 +174,20 @@ The cost, measured on one commit (2026-10-30, 24 jobs on a loaded host):
 
 - `ci/inside-deb.sh` (CI image, `--network=none`): `ci/release-env.sh`, then `cargo
   build --release --locked --offline` of the client side of the attested path:
-  `x0ne-engine`, `x0ne-engine-cloud` and `x0ne-engine-proxy`, with
+  `x0ne-engine`, `x0ne-engine-cloud` and `x0ne-engine-proxy`, and of `x0ne`, the
+  front that runs `x0ne-engine`, with
   `SOURCE_DATE_EPOCH` = the commit date and `X0NE_GIT_SHA` = the commit, which
-  the `--version` of each of the three binaries prints (`tests/version_line.rs`
-  in `x0ne-infer` and `x0ne-engine-cloud`). The mount paths are fixed (`/src`, `/vendor`,
+  the `--version` of each of the four binaries prints (`tests/version_line.rs`
+  in `x0ne-infer` and `x0ne-engine-cloud`; `make deb-check` for all four). The mount paths are fixed (`/src`, `/vendor`,
   `/target`), which does what `--remap-path-prefix` would without changing
   `RUSTFLAGS` (that would refingerprint the shared target directory).
-  `ci/strip-release.sh` then strips the three binaries; `SHA256SUMS.engine` names
+  `ci/strip-release.sh` then strips the four binaries; `SHA256SUMS.engine` names
   the stripped files, the ones the `.deb` files ship (see [Stripped binaries](#stripped-binaries)).
 - Packaging: `scripts/build.sh` of the x0ne OS checkout at `X0NE_OS` (not public yet; required,
   mounted read-only), `CHANNEL=edge`, in an image built
   from its `containers/Containerfile.build` (tag = the file's hash).
   `x0ne-engine.ctl` is this commit's `ci/deb/x0ne-engine.ctl`, mounted over
-  the x0ne-OS one: the client, `x0ne-engine`, `x0ne-engine-cloud` and
+  the x0ne-OS one: the client, `x0ne`, `x0ne-engine`, `x0ne-engine-cloud` and
   `x0ne-engine-proxy`. It does not ship `x0ne-infer`
   (since 2026-10-30): the TD's server has no use on a client machine. Until
   then `x0ne-engine` shipped it too (16.6 MB of the 38.0 MB of binaries it
@@ -203,9 +204,10 @@ The cost, measured on one commit (2026-10-30, 24 jobs on a loaded host):
   release and above `0.2.0~beta1`, the x0ne-OS `pkg-lib.sh` spelling.
 - After the packaging, `ci/deb-verify.sh` (`deb_verify`, in the packaging image, no
   network) requires each `.deb` to ship exactly its binaries, by name and sha256:
-  `x0ne-engine` the three lines of `SHA256SUMS.engine`; no package that
+  `x0ne-engine` the four lines of `SHA256SUMS.engine`; no package that
   ships `/usr/bin/x0ne-infer` (`THE SERVER IN A .deb`), no other package, no
-  binary in a subdirectory of `usr/bin`, and no ELF file, executable or
+  binary in a subdirectory of `usr/bin`, no file in `usr/bin` that is not an ELF
+  program (`NOT AN ELF PROGRAM`, even listed), and no ELF file, executable or
   symbolic link anywhere else. Otherwise the verdict is red: the equivs packaging
   runs `dh_strip` again, and the hash published must be the one installed.
   `ci/tests/deb-verify.sh` plays it on packages it builds (run by `ci/tests/ci-sh.sh`).
@@ -226,17 +228,17 @@ demand) writes `diffoscope-<pkg>.html` and `.txt` to the log directory and the
 verdict is red. `make deb-check` installs the staged `x0ne-engine` package
 with `dpkg -i` in `ci/Containerfile.check` (the pinned trixie-slim plus the
 package's `Depends`, fetched at image build), no network, and requires
-`Status: install ok installed`, the three client binaries in `/usr/bin` with a
+`Status: install ok installed`, the four client binaries in `/usr/bin` with a
 `--version`, no path with `lab` or `ssh` and no `/usr/bin/x0ne-infer`
 (`dpkg-deb -c`, `dpkg -L`); a staged `x0ne-infer` package is red. The
-`--version` of each of the three binaries must name the commit.
+`--version` of each of the four binaries must name the commit.
 The packaging, `diffoscope` and install-check containers run with
 `--network=none`, under the same `--memory=$CI_MEMORY` and
 `--cgroup-parent=$CI_CGROUP_PARENT` (when set) as the builds.
 
 ## Stripped binaries
 
-Every binary that ships (those of the `.deb` packages, the three of the
+Every binary that ships (those of the `.deb` packages, the four of the
 release archive, `scripts/sbom.sh`, and those of the x0ne OS packages and image) is built
 with the Cargo profile `release` (`Cargo.toml`: `debug = "line-tables-only"` and
 `strip = "none"`), the profile `make ci` tests (`test-release`), then rewritten in
@@ -358,34 +360,39 @@ registry path for the three pipelines is planned, not done.
 
 ## Rebuild a release yourself
 
-The three binaries of a release archive rebuild outside GitHub with the recipe of
-`.github/workflows/release.yml` at the tag: the build image pinned by digest,
-`SOURCE_DATE_EPOCH` set to the time of the tagged commit, the tree mounted at `/build`,
-`cargo-cyclonedx` 0.5.9 and `cargo-auditable` 0.7.7, then `scripts/sbom.sh`. Measured
-on 2026-11-19 for v0.2.0-beta.7, outside the release, on Debian 13 (Linux 6.12) with
-rootless Podman: `x0ne-engine`, `x0ne-engine-cloud`, `x0ne-engine-proxy` and the three
-SBOMs (`x0ne-infer.cdx.json`, `x0ne-confidential.cdx.json`,
-`x0ne-engine-cloud.cdx.json`) had the sha256 of the published files, after 113 s of
-build. On 2026-11-20 the block below, run as written but for `archive`, ended with
-`identical` after 76 s (clone and build), and the three rebuilt SBOMs had the
-sha256 that the signed `SHA256SUMS` of the release lists for them.
+The binaries of a release archive, `x0ne`, `x0ne-engine`, `x0ne-engine-cloud` and
+`x0ne-engine-proxy` (v0.2.0-beta.7 and the releases before it have no `x0ne`), rebuild
+outside GitHub with the recipe of `.github/workflows/release.yml` at the tag: the build
+image pinned by digest, `SOURCE_DATE_EPOCH` set to the time of the tagged commit, the tree
+mounted at `/build`, `cargo-cyclonedx` 0.5.9 and `cargo-auditable` 0.7.7, then
+`scripts/sbom.sh`. Measured on 2026-11-19 for v0.2.0-beta.7, outside the release, on
+Debian 13 (Linux 6.12) with rootless Podman: `x0ne-engine`, `x0ne-engine-cloud`,
+`x0ne-engine-proxy` and the three SBOMs (`x0ne-infer.cdx.json`,
+`x0ne-confidential.cdx.json`, `x0ne-engine-cloud.cdx.json`) had the sha256 of the
+published files, after 113 s of build. On 2026-11-20 the block below, run as written but
+for `archive` (the three names then written out where it now says `$bins`), ended with
+`identical` after 76 s (clone and build), and the three rebuilt SBOMs had the sha256 that
+the signed `SHA256SUMS` of the release lists for them.
 
 The block below needs git, Podman, tar, the network (the clone, `cargo install` and
 the crates of `Cargo.lock`, from crates.io) and about 2 GB of disk. First verify the
-release archive as the README says ("Verify a release by hand"), then set `archive`
-to it. The block stops at the first command that fails, and ends with `identical`
-only when the three rebuilt binaries have the sha256 of the archive's:
+release archive as [install.md](install.md#verify-a-release-by-hand) says, then set `archive`
+to it, and `bins` to the binaries of that release: the three below for v0.2.0-beta.7,
+`x0ne x0ne-engine x0ne-engine-cloud x0ne-engine-proxy` for a release that ships `x0ne`
+(its SBOMs add `x0ne-cli.cdx.json`). The block stops at the first command that fails, and
+ends with `identical` only when the rebuilt binaries have the sha256 of the archive's:
 
 ```sh
 (
   set -eu
   tag=v0.2.0-beta.7
   archive=$HOME/x0ne-engine-x86_64-unknown-linux-gnu.tar.gz
+  bins="x0ne-engine x0ne-engine-cloud x0ne-engine-proxy"
   image=docker.io/library/rust:1.98.1-bookworm@sha256:93ce27a88655056a51dbdd8f5f2d7ddc071c7b0070fb288a37b5a285fc83971e
   dir=$(mktemp -d)
   cd "$dir"
   tar -xzf "$archive"
-  (cd x0ne-engine-x86_64-unknown-linux-gnu && sha256sum x0ne-engine x0ne-engine-cloud x0ne-engine-proxy) > published.sha256
+  (cd x0ne-engine-x86_64-unknown-linux-gnu && sha256sum $bins) > published.sha256
   git clone --quiet --branch "$tag" https://github.com/x0ne-labs/x0ne-Engine.git build
   epoch=$(git -C build log -1 --format=%ct)
   podman run --rm -v "$dir/build:/build" -w /build -e SOURCE_DATE_EPOCH="$epoch" \
@@ -393,9 +400,9 @@ only when the three rebuilt binaries have the sha256 of the archive's:
     bash -euo pipefail -c '
       cargo install --locked cargo-cyclonedx@0.5.9 cargo-auditable@0.7.7
       scripts/sbom.sh /build/out'
-  podman unshare sh -c 'cd build/out && sha256sum x0ne-engine x0ne-engine-cloud x0ne-engine-proxy' > rebuilt.sha256
+  podman unshare sh -c "cd build/out && sha256sum $bins" > rebuilt.sha256
   diff published.sha256 rebuilt.sha256
-  echo "identical: the three binaries of $tag, rebuilt in $dir"
+  echo "identical: the binaries of $tag ($bins), rebuilt in $dir"
 )
 ```
 
@@ -512,8 +519,9 @@ the baseline.
 `make coverage-update` writes it from the measure of `HEAD`: the report of `HEAD` when it
 exists, is clean and its tests passed, else a new run. Each crate rises to the measure and
 keeps its value when the measure is under it within the tolerance, so the baseline only
-goes up. It refuses a modified tree, a failed test, a drop past the tolerance and a crate
-gone. `CI_COVERAGE_ALLOW_DROP=1 make coverage-update` writes the measure as it is: for a
+goes up; a crate the baseline does not have is added at its measure. It refuses a modified
+tree, a failed test, a drop past the tolerance and a crate gone.
+`CI_COVERAGE_ALLOW_DROP=1 make coverage-update` writes the measure as it is: for a
 change that deletes tested code, moves to another toolchain or removes a crate, and the
 diff of the baseline says so in review.
 

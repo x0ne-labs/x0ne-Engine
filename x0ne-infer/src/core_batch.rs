@@ -1,0 +1,2409 @@
+//! The blind batch: answers to several clients computed together, in steps
+//! of one public shape, behind a flag that is off by default (the cloud
+//! config's `batch`). No build serves it yet: a cloud config that names a
+//! batch exits 80, this build linking no engine that steps one
+//! ([`crate::core_backend::CoreEngine::linked`]). Only a stand-in engine in
+//! the tests steps it, and whether a real step keeps the rule below is not
+//! measured.
+//!
+//! An engine that steps a batch ([`BatchStep`](crate::core_batch::BatchStep))
+//! runs one step at a time, each over every slot of its
+//! [`BatchShape`](crate::core_batch::BatchShape): an op per slot, at most one
+//! chunk of one prompt, a word per slot and a row of logits per host slot
+//! out. This file is the Engine's side of it: the step thread that feeds that
+//! engine, and the session ([`crate::stepped::LogitsSession`]) each request
+//! decides its tokens through, as it does on one request at a time.
+//!
+//! SECURITY, the rule of every step: nothing about a step (its timing, the
+//! size of any transfer, any loop bound, any count of launches) may depend on
+//! client data, on how many slots are live, on positions or on how tokens are
+//! picked; only on the public shape. The thread here keeps its half of it:
+//!
+//! - every step is handed an op for every slot, idle ones included, and steps
+//!   go on while no slot is live;
+//! - the steps keep to one grid: a step starts on every boundary of the host
+//!   window, counted from when the thread started, whatever the modes of its
+//!   slots. The thread's own work for a step (handing out the output of the
+//!   step before, draining what the sessions handed over, filling free
+//!   slots, building the ops) ends before the step's boundary: what the
+//!   sessions hand over is drained a quarter of a window before it. Work
+//!   that overruns the boundary puts the step on the first boundary after
+//!   the work, never between two, and every boundary passed is counted
+//!   ([`CoreBatchModel::overruns`](crate::core_batch::CoreBatchModel::overruns)).
+//!   The code keeps that grid for the thread's own work. How late the
+//!   operating system wakes the thread is not bounded by the code, and is
+//!   yet to be measured.
+//!   A step and the thread's work around it must fit in one window: whoever
+//!   sets the window measures that with the engine that steps the batch;
+//! - a host slot whose token is not drained before a step is held
+//!   ([`SlotOp::Hold`](crate::core_batch::SlotOp::Hold)), its state
+//!   unchanged, and fed at the first step after its token is drained. That
+//!   the engine runs decode rows in a pass of their own on every step,
+//!   prefill or decode, so that this step is the very next one, is part of
+//!   the contract of [`BatchStep`](crate::core_batch::BatchStep), not
+//!   something this file checks;
+//! - a request whose prompt and completion do not fit a slot's class is
+//!   refused before the thread hears of it ([`crate::backend::OverClass`]),
+//!   under the turn the server took for it, so its refusal leaves when the
+//!   turn's padded time ends.
+//!
+//! Client data on the way: a prompt's ids, each row of logits, a host
+//! token on its way to the step thread and a word on its way back travel in
+//! [`crate::wiped`] buffers, so the channels between the thread and the
+//! sessions hold a pointer, and each value is zeroed when its buffer drops.
+//! A token waits for its step in its buffer, and the ops a step is handed
+//! are zeroed after it.
+
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{Receiver, Sender, TryRecvError};
+use std::time::{Duration, Instant};
+
+use tokenizers::Tokenizer;
+use zeroize::{Zeroize, Zeroizing};
+
+use crate::backend::{
+    Completion, GenerationParams, Isolation, LoadedModel, NoSink, OverClass, TokenSink,
+};
+use crate::prompt::Prompt;
+use crate::stepped::{self, DevicePick, LogitsSession, Prepared, TableCache};
+use crate::wiped;
+
+/// The word a step returns for a slot that holds no request.
+pub const DUMMY_WORD: u32 = 0xFFFF_FFFE;
+
+/// The public shape of every step of a batch: the same for the whole life
+/// of the engine, and the only thing a step's time and transfers follow.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BatchShape {
+    /// Requests served together: slots per step.
+    pub slots: usize,
+    /// The most tokens one slot holds, prompt and completion together.
+    pub class: usize,
+    /// Prompt rows of the one chunk a prefill step runs, padded to it.
+    pub chunk: usize,
+    /// One prefill step every `cadence` steps; the others decode.
+    pub cadence: usize,
+    /// Rows of logits a step returns, one per slot.
+    pub host_rows: usize,
+}
+
+impl BatchShape {
+    /// The shape a cloud config's `batch` names.
+    pub fn of(batch: &crate::cloud_config::Batch) -> Self {
+        let n = |v: u32| usize::try_from(v).unwrap_or(usize::MAX);
+        Self {
+            slots: n(batch.slots),
+            class: n(batch.class),
+            chunk: n(batch.chunk),
+            cadence: n(batch.cadence),
+            host_rows: n(batch.host_rows),
+        }
+    }
+
+    /// The bounds the config's reader holds it to, again for an engine
+    /// built by other means.
+    pub fn check(&self) -> anyhow::Result<()> {
+        anyhow::ensure!(self.slots >= 1, "batch: no slot");
+        anyhow::ensure!(
+            self.host_rows == self.slots,
+            "batch: {} host rows for {} slots",
+            self.host_rows,
+            self.slots
+        );
+        anyhow::ensure!(self.cadence >= 2, "batch: a cadence of {}", self.cadence);
+        anyhow::ensure!(self.chunk >= 1, "batch: a chunk of no row");
+        anyhow::ensure!(
+            self.class >= self.chunk.saturating_add(self.slots),
+            "batch: a class of {} under a chunk of {} and {} slots",
+            self.class,
+            self.chunk,
+            self.slots
+        );
+        Ok(())
+    }
+}
+
+/// How a slot's tokens are picked: by the engine on its device (greedy), or
+/// by the Engine on the host from the slot's row (sampling, a schema).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Mode {
+    Device,
+    Host,
+}
+
+/// What a step does with one slot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SlotOp {
+    /// No request in the slot, or one whose prompt is being prefilled.
+    Idle,
+    /// A live request whose next token is not there: its state unchanged.
+    Hold,
+    /// A live request's next position: a device slot's own word
+    /// (`host_token: None`), or the token the host picked for a host slot.
+    Next { host_token: Option<u32> },
+    /// The request is over: its slot is cleared.
+    Release,
+}
+
+/// A host token zeroed in place before the op is idle again.
+impl Zeroize for SlotOp {
+    fn zeroize(&mut self) {
+        if let Self::Next {
+            host_token: Some(t),
+        } = self
+        {
+            t.zeroize();
+        }
+        *self = Self::Idle;
+    }
+}
+
+/// One chunk of one prompt: `tokens` at positions `offset..`, padded by the
+/// engine to the shape's chunk; `last` makes the slot live in `mode`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ChunkIn<'a> {
+    pub slot: usize,
+    pub offset: usize,
+    pub tokens: &'a [u32],
+    pub last: bool,
+    pub mode: Mode,
+}
+
+/// What one step is handed: an op per slot, and on a prefill step at most
+/// one chunk.
+#[derive(Debug, Clone, Copy)]
+pub struct StepIn<'a> {
+    pub ops: &'a [SlotOp],
+    pub chunk: Option<ChunkIn<'a>>,
+    /// The boundary of the grid the step thread put the step on, counted
+    /// from its origin: for the tests to check the thread's own choice.
+    #[cfg(test)]
+    pub(crate) on: u64,
+    /// The host tokens the drain before the step took: for the tests to
+    /// check each is fed at the step that took it.
+    #[cfg(test)]
+    pub(crate) tokens: usize,
+    /// How many times the drain before the step found its channel empty:
+    /// for the tests to check it looked once and went on.
+    #[cfg(test)]
+    pub(crate) empties: usize,
+}
+
+/// Which kind a step is: fixed by its index alone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StepKind {
+    Decode,
+    Prefill,
+}
+
+/// What one step gives back: a word per slot ([`DUMMY_WORD`] for one that
+/// holds no live request), and `host_rows` rows of logits, a live host
+/// slot's own and zeros for the others.
+#[derive(Debug, Clone, Copy)]
+pub struct StepOut<'a> {
+    pub kind: StepKind,
+    pub index: u64,
+    pub words: &'a [u32],
+    pub rows: &'a [f32],
+}
+
+/// An engine that steps a batch of one shape.
+pub trait BatchStep: Send {
+    /// Its shape, the same for its whole life.
+    fn shape(&self) -> BatchShape;
+    /// The kind of the next step: a prefill one every `cadence` steps.
+    fn next_kind(&self) -> StepKind;
+    /// Runs one step over every slot. An error stops the batch, and its
+    /// text goes to the TD's log, which the host reads, and to no session:
+    /// it names no value of a request (no token, nor a length or an offset
+    /// of one).
+    fn step(&mut self, input: &StepIn<'_>) -> anyhow::Result<StepOut<'_>>;
+    /// Whether `slot` holds nothing: never used, or cleared by its release.
+    fn slot_free(&self, slot: usize) -> bool;
+    /// Clears every slot: when the batch stops, whatever it held. An
+    /// error's text goes to the TD's log, as [`BatchStep::step`]'s, and
+    /// names no value of a request either.
+    fn scrub_all(&mut self) -> anyhow::Result<()>;
+}
+
+/// A session's messages to the step thread.
+enum In {
+    Join {
+        id: u64,
+        prompt: wiped::Buf<u32>,
+        mode: Mode,
+        budget: usize,
+        out: Sender<Out>,
+    },
+    /// A host slot's next token, in a buffer of one.
+    Token {
+        id: u64,
+        token: wiped::Buf<u32>,
+    },
+    Release {
+        id: u64,
+    },
+}
+
+/// The step thread's messages to a session.
+enum Out {
+    Row(wiped::Buf<f32>),
+    /// A device slot's next word, in a buffer of one.
+    Word(wiped::Buf<u32>),
+    Released(Result<(), String>),
+    /// The batch stopped: [`STOPPED`], the one text every session is told.
+    Stopped,
+}
+
+const STOPPED: &str = "the batch engine stopped";
+
+/// A request in a slot.
+struct Lane {
+    id: u64,
+    out: Sender<Out>,
+    mode: Mode,
+    prompt: wiped::Buf<u32>,
+    /// Prompt tokens prefilled so far.
+    done: usize,
+    live: bool,
+    /// Device words still owed.
+    left: usize,
+    /// A host slot's token, handed over and not yet fed, in its buffer.
+    token: Option<wiped::Buf<u32>>,
+    release: bool,
+}
+
+/// The one value a buffer of one carries.
+fn one(carried: &wiped::Buf<u32>) -> Option<u32> {
+    carried.first().copied()
+}
+
+/// The op a step hands the slot of `lane`.
+fn op_for(lane: Option<&mut Lane>) -> SlotOp {
+    let Some(l) = lane else {
+        return SlotOp::Idle;
+    };
+    if l.release {
+        SlotOp::Release
+    } else if !l.live {
+        SlotOp::Idle
+    } else if l.mode == Mode::Device {
+        if l.left > 0 {
+            SlotOp::Next { host_token: None }
+        } else {
+            SlotOp::Hold
+        }
+    } else {
+        // Its buffer zeroed as it drops here: the value lives on in the op,
+        // zeroed after the step.
+        l.token
+            .take()
+            .and_then(|t| one(&t))
+            .map_or(SlotOp::Hold, |t| SlotOp::Next {
+                host_token: Some(t),
+            })
+    }
+}
+
+/// Ends the batch: every request in it or waiting for it is told
+/// [`STOPPED`], and nothing else. A failure's `why` goes to the TD's log
+/// alone: a fixed text, a slot's index, or the engine's error, which names
+/// no value of a request ([`BatchStep::step`]). The slots are cleared when
+/// the thread ends ([`steps_then_scrub`]).
+fn stop(lanes: &mut [Option<Lane>], waiting: &mut VecDeque<Lane>, why: Option<&str>) {
+    if let Some(why) = why {
+        eprintln!("x0ne-infer: {STOPPED}: {why}");
+    }
+    for lane in lanes
+        .iter_mut()
+        .filter_map(Option::take)
+        .chain(waiting.drain(..))
+    {
+        let _ = lane.out.send(Out::Stopped);
+    }
+}
+
+/// The step thread's body: [`run_steps`], then every slot of `engine`
+/// cleared, on every way out: a stop, the last session gone, or a panic. A
+/// panic's unwind drops the requests it held, so each of their sessions
+/// gets [`STOPPED`]; the thread then ends, its channel closed, and every
+/// later request gets it too: the batch never serves again, whether the
+/// slots could be cleared or not.
+fn steps_then_scrub(
+    engine: &mut dyn BatchStep,
+    window: Duration,
+    origin: Instant,
+    from: &Receiver<In>,
+    overruns: &AtomicU64,
+) {
+    let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        run_steps(engine, window, origin, from, overruns);
+    }));
+    if ran.is_err() {
+        eprintln!("x0ne-infer: {STOPPED}: its step thread panicked");
+    }
+    let scrubbed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| engine.scrub_all()));
+    match scrubbed {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => eprintln!("x0ne-infer: the batch engine's slots were not cleared: {e:#}"),
+        Err(_) => eprintln!("x0ne-infer: the batch engine panicked clearing its slots"),
+    }
+}
+
+/// The share of a window, before each boundary, in which the thread does
+/// its own work for the step on it: a quarter. What the sessions hand over
+/// before then goes into that step; later, into the next.
+const WORK_SHARE: u32 = 4;
+
+/// Where the grid of `window` from `origin` has its boundary `k`.
+fn boundary(origin: Instant, window: Duration, k: u64) -> Instant {
+    let ns = window.as_nanos().saturating_mul(u128::from(k));
+    origin + Duration::from_nanos(u64::try_from(ns).unwrap_or(u64::MAX))
+}
+
+/// The first boundary at or after `at`.
+fn boundary_after(origin: Instant, window: Duration, at: Instant) -> u64 {
+    let w = window.as_nanos().max(1);
+    let after = at.saturating_duration_since(origin).as_nanos();
+    u64::try_from(after.div_ceil(w)).unwrap_or(u64::MAX)
+}
+
+/// The boundary the step meant for boundary `k` goes on, when the step
+/// thread's own work for it ended at `ready`, and how many boundaries that
+/// passes with no step: `k` itself when `ready` is not past it; else the
+/// first boundary at or after `ready`. The thread then sleeps until it: how
+/// late the OS wakes it is not the thread's work, and moves neither this
+/// boundary nor the next.
+fn step_boundary(origin: Instant, window: Duration, k: u64, ready: Instant) -> (u64, u64) {
+    if ready <= boundary(origin, window, k) {
+        return (k, 0);
+    }
+    let on = boundary_after(origin, window, ready);
+    (on, on.saturating_sub(k))
+}
+
+/// Sleeps until `at`, if it is not past.
+fn sleep_until(at: Instant) {
+    let now = Instant::now();
+    if at > now {
+        std::thread::sleep(at - now);
+    }
+}
+
+/// The step thread: steps `engine` at its shape until every sender is gone
+/// or the engine fails, one step on every boundary of the grid of `window`
+/// from `origin`. Its own work for a step ends before the step's boundary;
+/// work that overruns it puts the step on the first boundary after the
+/// work, never between two, and adds the boundaries it passed to `overruns`
+/// (`step_boundary`). How late the OS wakes the thread is not its work, and
+/// the code does not bound it.
+fn run_steps(
+    engine: &mut dyn BatchStep,
+    window: Duration,
+    origin: Instant,
+    from: &Receiver<In>,
+    overruns: &AtomicU64,
+) {
+    let shape = engine.shape();
+    let n = shape.slots;
+    let mut lanes: Vec<Option<Lane>> = (0..n).map(|_| None).collect();
+    let mut waiting: VecDeque<Lane> = VecDeque::new();
+    // Slots being prefilled, in the order they were admitted.
+    let mut prefill: VecDeque<usize> = VecDeque::new();
+    let mut ops: Zeroizing<Vec<SlotOp>> = Zeroizing::new(vec![SlotOp::Idle; n]);
+    let mut row_len: Option<usize> = None;
+    let work = window / WORK_SHARE;
+    // The next step's boundary: the first is a window after the origin.
+    let mut k: u64 = 1;
+    loop {
+        let at = boundary(origin, window, k);
+        sleep_until(at.checked_sub(work).unwrap_or(at));
+        // The host tokens this drain takes, and how often it finds its
+        // channel empty, for the tests.
+        #[cfg(test)]
+        let (mut tokens, mut empties) = (0, 0);
+        // What the sessions handed over since the last drain.
+        loop {
+            let next = from.try_recv();
+            #[cfg(test)]
+            {
+                empties += usize::from(matches!(next, Err(TryRecvError::Empty)));
+            }
+            match next {
+                Ok(In::Join {
+                    id,
+                    prompt,
+                    mode,
+                    budget,
+                    out,
+                }) => waiting.push_back(Lane {
+                    id,
+                    out,
+                    mode,
+                    prompt,
+                    done: 0,
+                    live: false,
+                    left: budget,
+                    token: None,
+                    release: false,
+                }),
+                Ok(In::Token { id, token }) => {
+                    #[cfg(test)]
+                    {
+                        tokens += 1;
+                    }
+                    let lane = lanes.iter_mut().flatten().find(|l| l.id == id);
+                    if let Some(lane) = lane.filter(|l| l.live && l.mode == Mode::Host) {
+                        lane.token = Some(token);
+                    }
+                }
+                Ok(In::Release { id }) => {
+                    if let Some(at) = waiting.iter().position(|l| l.id == id) {
+                        if let Some(lane) = waiting.remove(at) {
+                            let _ = lane.out.send(Out::Released(Ok(())));
+                        }
+                    } else if let Some(slot) = lanes
+                        .iter()
+                        .position(|l| l.as_ref().is_some_and(|l| l.id == id))
+                    {
+                        prefill.retain(|&s| s != slot);
+                        if let Some(lane) = lanes[slot].as_mut() {
+                            lane.release = true;
+                        }
+                    }
+                }
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Disconnected) => {
+                    stop(&mut lanes, &mut waiting, None);
+                    return;
+                }
+            }
+        }
+        // Requests into free slots, first come first.
+        for (slot, lane) in lanes.iter_mut().enumerate() {
+            if waiting.is_empty() {
+                break;
+            }
+            if lane.is_none() && engine.slot_free(slot) {
+                *lane = waiting.pop_front();
+                prefill.push_back(slot);
+            }
+        }
+        for (op, lane) in ops.iter_mut().zip(lanes.iter_mut()) {
+            *op = op_for(lane.as_mut());
+        }
+        let kind = engine.next_kind();
+        let chunk = match (kind, prefill.front()) {
+            (StepKind::Prefill, Some(&slot)) => lanes[slot].as_ref().map(|l| {
+                let start = l.done;
+                let end = start.saturating_add(shape.chunk).min(l.prompt.len());
+                ChunkIn {
+                    slot,
+                    offset: start,
+                    tokens: &l.prompt[start..end],
+                    last: end == l.prompt.len(),
+                    mode: l.mode,
+                }
+            }),
+            _ => None,
+        };
+        let prefilled = chunk.map(|c| (c.slot, c.tokens.len(), c.last));
+        // The step on its boundary; past it, on the first one after the
+        // work, each boundary passed counted.
+        let (on, passed) = step_boundary(origin, window, k, Instant::now());
+        if passed > 0 {
+            overruns.fetch_add(passed, Ordering::Relaxed);
+        }
+        let input = StepIn {
+            ops: &ops,
+            chunk,
+            #[cfg(test)]
+            on,
+            #[cfg(test)]
+            tokens,
+            #[cfg(test)]
+            empties,
+        };
+        sleep_until(boundary(origin, window, on));
+        k = on.saturating_add(1);
+        let failed = match engine.step(&input) {
+            Err(e) => Some(format!("a step failed: {e}")),
+            Ok(out) => {
+                let vocab = out.rows.len() / shape.host_rows;
+                if out.words.len() != n
+                    || vocab == 0
+                    || vocab * shape.host_rows != out.rows.len()
+                    || row_len.is_some_and(|r| r != out.rows.len())
+                {
+                    Some("a step returned an output not of its shape".to_string())
+                } else {
+                    row_len = Some(out.rows.len());
+                    dispatch(&mut lanes, &ops, prefilled, &out, vocab)
+                }
+            }
+        };
+        ops.iter_mut().for_each(Zeroize::zeroize);
+        if let Some(why) = failed {
+            stop(&mut lanes, &mut waiting, Some(&why));
+            return;
+        }
+        if let Some((slot, _, true)) = prefilled {
+            prefill.retain(|&s| s != slot);
+        }
+        // Released slots, judged once the step is over: one the engine did
+        // not clear fails its answer and stops the batch.
+        let mut uncleared = false;
+        for (slot, lane) in lanes.iter_mut().enumerate() {
+            let Some(released) = lane.take_if(|l| l.release) else {
+                continue;
+            };
+            let cleared = engine.slot_free(slot);
+            let answer = if cleared {
+                Ok(())
+            } else {
+                Err(format!(
+                    "slot {slot} was not cleared after its answer: the batch stops"
+                ))
+            };
+            let _ = released.out.send(Out::Released(answer));
+            uncleared |= !cleared;
+        }
+        if uncleared {
+            stop(&mut lanes, &mut waiting, Some("a slot was not cleared"));
+            return;
+        }
+    }
+}
+
+/// Hands each slot what its step computed for it: the first token of a
+/// prompt just prefilled, a device word, or a host slot's row. `Some` names
+/// an output the batch cannot go on from.
+fn dispatch(
+    lanes: &mut [Option<Lane>],
+    ops: &[SlotOp],
+    prefilled: Option<(usize, usize, bool)>,
+    out: &StepOut<'_>,
+    vocab: usize,
+) -> Option<String> {
+    for (slot, lane) in lanes.iter_mut().enumerate() {
+        let Some(lane) = lane.as_mut() else {
+            continue;
+        };
+        let first = match prefilled {
+            Some((s, tokens, last)) if s == slot => {
+                lane.done += tokens;
+                if !last {
+                    continue;
+                }
+                lane.live = true;
+                true
+            }
+            _ => false,
+        };
+        let device = match (first, ops[slot]) {
+            (true, _) => lane.mode == Mode::Device,
+            (false, SlotOp::Next { host_token }) => host_token.is_none(),
+            _ => continue,
+        };
+        // A session gone has sent its release: what is sent to it is dropped.
+        if device {
+            let word = out.words[slot];
+            if word == DUMMY_WORD {
+                return Some(format!("slot {slot} is live and its word is the dummy"));
+            }
+            lane.left = lane.left.saturating_sub(1);
+            let _ = lane.out.send(Out::Word(wiped::buf(&[word])));
+        } else {
+            let row = &out.rows[slot * vocab..(slot + 1) * vocab];
+            let _ = lane.out.send(Out::Row(wiped::buf(row)));
+        }
+    }
+    None
+}
+
+/// One request's slot in the batch, as [`stepped::run_with_table`] drives it.
+struct SlotSession {
+    id: u64,
+    mode: Mode,
+    to: Sender<In>,
+    from: Receiver<Out>,
+    row: wiped::Buf<f32>,
+    /// A device slot's first word, from the step that prefilled it.
+    first: Option<wiped::Buf<u32>>,
+    /// Not yet released.
+    open: bool,
+}
+
+impl SlotSession {
+    /// Joins the batch with `ids` and waits for the first token's output.
+    fn open(
+        model: &CoreBatchModel,
+        ids: &[u32],
+        mode: Mode,
+        budget: usize,
+    ) -> anyhow::Result<Self> {
+        let (out, from) = std::sync::mpsc::channel();
+        let id = model.ids.fetch_add(1, Ordering::Relaxed);
+        model
+            .to
+            .send(In::Join {
+                id,
+                prompt: wiped::buf(ids),
+                mode,
+                budget,
+                out,
+            })
+            .map_err(|_| anyhow::anyhow!(STOPPED))?;
+        let mut session = Self {
+            id,
+            mode,
+            to: model.to.clone(),
+            from,
+            row: wiped::Buf::default(),
+            first: None,
+            open: true,
+        };
+        match session.recv()? {
+            Out::Word(w) if mode == Mode::Device => session.first = Some(w),
+            Out::Row(r) if mode == Mode::Host => session.row = r,
+            _ => anyhow::bail!("the batch engine answered a join out of turn"),
+        }
+        Ok(session)
+    }
+
+    fn recv(&self) -> anyhow::Result<Out> {
+        match self.from.recv() {
+            // Stopped, or the thread gone: the one text either way.
+            Ok(Out::Stopped) | Err(_) => Err(anyhow::anyhow!(STOPPED)),
+            Ok(out) => Ok(out),
+        }
+    }
+}
+
+impl LogitsSession for SlotSession {
+    fn logits(&self) -> &[f32] {
+        &self.row
+    }
+
+    fn step(&mut self, token: u32) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.mode == Mode::Host,
+            "a device slot is fed by its device"
+        );
+        self.to
+            .send(In::Token {
+                id: self.id,
+                token: wiped::buf(&[token]),
+            })
+            .map_err(|_| anyhow::anyhow!(STOPPED))?;
+        match self.recv()? {
+            Out::Row(r) => {
+                self.row = r;
+                Ok(())
+            }
+            _ => anyhow::bail!("the batch engine answered a token out of turn"),
+        }
+    }
+
+    fn finish(mut self) -> anyhow::Result<()> {
+        self.open = false;
+        self.to
+            .send(In::Release { id: self.id })
+            .map_err(|_| anyhow::anyhow!(STOPPED))?;
+        loop {
+            match self.recv()? {
+                Out::Released(r) => return r.map_err(|e| anyhow::anyhow!(e)),
+                // Words computed before the release, for nobody now.
+                Out::Word(_) | Out::Row(_) => {}
+                Out::Stopped => anyhow::bail!(STOPPED),
+            }
+        }
+    }
+
+    fn picks_on_device(&self, rule: DevicePick) -> bool {
+        let DevicePick::Greedy = rule;
+        self.mode == Mode::Device
+    }
+
+    /// The budget went with the join: the step thread feeds a device slot
+    /// that many words, then holds it.
+    fn next_on_device(&mut self, rule: DevicePick, _budget: usize) -> anyhow::Result<u32> {
+        let DevicePick::Greedy = rule;
+        anyhow::ensure!(
+            self.mode == Mode::Device,
+            "a host slot's tokens are picked on the host"
+        );
+        // Read, then its buffer zeroed as it drops.
+        let word = match self.first.take() {
+            Some(w) => w,
+            None => match self.recv()? {
+                Out::Word(w) => w,
+                _ => anyhow::bail!("the batch engine answered a device slot out of turn"),
+            },
+        };
+        one(&word).ok_or_else(|| anyhow::anyhow!("the batch engine sent an empty word"))
+    }
+}
+
+impl Drop for SlotSession {
+    fn drop(&mut self) {
+        // An answer that ended on an error or a panic gives its slot back too.
+        if self.open {
+            let _ = self.to.send(In::Release { id: self.id });
+        }
+    }
+}
+
+/// A model served by an engine that steps a batch: every request decides
+/// its tokens as on one request at a time ([`stepped::run_with_table`]),
+/// over a slot of the batch.
+pub struct CoreBatchModel {
+    to: Sender<In>,
+    steps: Option<std::thread::JoinHandle<()>>,
+    shape: BatchShape,
+    /// Steps put on a later boundary than theirs: the thread's own work
+    /// overran the one before.
+    overruns: std::sync::Arc<AtomicU64>,
+    /// Where the grid of the steps starts.
+    #[cfg(test)]
+    origin: Instant,
+    ids: AtomicU64,
+    tokenizer: Tokenizer,
+    eos_ids: Vec<u32>,
+    token_table: TableCache,
+    digest_hex: String,
+    device: String,
+}
+
+impl CoreBatchModel {
+    /// The model over `engine`, its step thread started: steps run from
+    /// now on, one every `window`, on a grid that starts now.
+    pub fn over(
+        engine: Box<dyn BatchStep>,
+        window: Duration,
+        tokenizer: Tokenizer,
+        eos_ids: Vec<u32>,
+        digest_hex: String,
+        device: String,
+    ) -> anyhow::Result<Self> {
+        let shape = engine.shape();
+        shape.check()?;
+        anyhow::ensure!(!window.is_zero(), "batch: a host window of no time");
+        let (to, from) = std::sync::mpsc::channel();
+        let origin = Instant::now();
+        let overruns = std::sync::Arc::new(AtomicU64::new(0));
+        let counted = overruns.clone();
+        let steps = std::thread::Builder::new()
+            .name("x0ne-batch-steps".into())
+            .spawn(move || {
+                let mut engine = engine;
+                steps_then_scrub(&mut *engine, window, origin, &from, &counted);
+            })?;
+        Ok(Self {
+            to,
+            steps: Some(steps),
+            shape,
+            overruns,
+            #[cfg(test)]
+            origin,
+            ids: AtomicU64::new(0),
+            tokenizer: crate::prompt::text_only(tokenizer),
+            eos_ids,
+            token_table: TableCache::default(),
+            digest_hex,
+            device,
+        })
+    }
+
+    /// Boundaries passed so far with no step on them, because the step
+    /// thread's own work before a step overran the step's boundary. How late
+    /// the OS wakes the thread is not counted here.
+    pub fn overruns(&self) -> u64 {
+        self.overruns.load(Ordering::Relaxed)
+    }
+
+    /// The prompt's ids, refused whole when it and the completion asked
+    /// for do not fit a slot ([`OverClass`]): before the step thread hears
+    /// of the request.
+    fn prepare(&self, prompt: &Prompt, max_tokens: usize) -> anyhow::Result<Prepared> {
+        let prompt_ids = wiped::Buf::new(crate::prompt::encode(&self.tokenizer, prompt)?);
+        let class = self.shape.class;
+        if prompt_ids.len().saturating_add(max_tokens) > class {
+            return Err(OverClass {
+                prompt_tokens: prompt_ids.len(),
+                max_tokens,
+                class,
+            }
+            .into());
+        }
+        let max_tokens = crate::backend::generation_budget(prompt_ids.len(), max_tokens, class)?;
+        Ok(Prepared {
+            prompt_ids,
+            max_tokens,
+        })
+    }
+}
+
+impl Drop for CoreBatchModel {
+    fn drop(&mut self) {
+        // The last sender gone, the thread clears every slot and ends.
+        let (gone, _) = std::sync::mpsc::channel();
+        drop(std::mem::replace(&mut self.to, gone));
+        if let Some(steps) = self.steps.take() {
+            let _ = steps.join();
+        }
+    }
+}
+
+impl LoadedModel for CoreBatchModel {
+    fn generate(&self, prompt: &Prompt, max_tokens: usize) -> anyhow::Result<(String, (u32, u32))> {
+        let mut c = self.generate_with(prompt, &GenerationParams::greedy(max_tokens))?;
+        Ok((
+            std::mem::take(&mut c.text),
+            (c.prompt_tokens, c.completion_tokens),
+        ))
+    }
+
+    fn generate_with(
+        &self,
+        prompt: &Prompt,
+        params: &GenerationParams,
+    ) -> anyhow::Result<Completion> {
+        self.generate_streaming(prompt, params, &mut NoSink)
+    }
+
+    fn generate_whole(
+        &self,
+        prompt: &Prompt,
+        params: &GenerationParams,
+        sink: &mut dyn TokenSink,
+    ) -> anyhow::Result<Completion> {
+        self.generate_streaming(prompt, params, sink)
+    }
+
+    fn generate_streaming(
+        &self,
+        prompt: &Prompt,
+        params: &GenerationParams,
+        sink: &mut dyn TokenSink,
+    ) -> anyhow::Result<Completion> {
+        let req = self.prepare(prompt, params.max_tokens)?;
+        let table = self
+            .token_table
+            .get(&self.tokenizer, &self.eos_ids, params)?;
+        // Greedy without a schema: the device picks; otherwise the host does.
+        let greedy = params
+            .sampling
+            .is_none_or(|s| crate::sampler::Sampler::new(s).is_greedy());
+        let mode = if params.json_schema.is_none() && greedy {
+            Mode::Device
+        } else {
+            Mode::Host
+        };
+        let budget = req.max_tokens;
+        stepped::run_with_table(
+            &self.tokenizer,
+            &self.eos_ids,
+            table,
+            &req,
+            params,
+            sink,
+            |ids| SlotSession::open(self, ids, mode, budget),
+        )
+    }
+
+    fn model_digest_hex(&self) -> String {
+        self.digest_hex.clone()
+    }
+
+    fn compute_device(&self) -> String {
+        self.device.clone()
+    }
+
+    /// Two clients' tokens in one step: declared, and refused by the
+    /// conformance suite until a receipt says so.
+    fn isolation(&self) -> Isolation {
+        Isolation {
+            requests_batched_across_clients: true,
+            ..Isolation::NONE_OF_IT
+        }
+    }
+
+    fn serving_limits(&self) -> Option<(usize, usize)> {
+        Some((self.shape.class, self.shape.chunk))
+    }
+
+    fn prefill_chunk_for(&self, _prompt_tokens: usize) -> Option<usize> {
+        Some(self.shape.chunk)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::backend::{GenerationParams, Isolation, LoadedModel, NoSink, Sampling, TokenSink};
+    use sha2::{Digest, Sha256};
+    use std::cell::Cell;
+    use std::ops::ControlFlow;
+    use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant};
+
+    /// What one step was handed, and what it moved.
+    #[derive(Debug, Clone)]
+    struct Seen {
+        at: Instant,
+        /// The boundary the step thread put the step on.
+        on: u64,
+        /// The host tokens the drain before it took.
+        tokens: usize,
+        /// How many times that drain found its channel empty.
+        empties: usize,
+        kind: StepKind,
+        ops: Vec<SlotOp>,
+        /// Slot, offset, tokens, last, mode.
+        chunk: Option<(usize, usize, Vec<u32>, bool, Mode)>,
+        bytes_in: usize,
+        bytes_out: usize,
+    }
+
+    /// Bytes of a chunk's descriptor: slot, offset, length, flags.
+    const DESCRIPTOR: usize = 16;
+
+    /// What every step of `shape` moves over a vocabulary of `vocab`, as a
+    /// batched engine copies it: in, a word per slot's op, the chunk's
+    /// descriptor and its `chunk` tokens (padded) and the slot to clear;
+    /// out, a word per slot and `host_rows` rows of logits.
+    fn moved(shape: BatchShape, vocab: usize) -> (usize, usize) {
+        (
+            4 * shape.slots + DESCRIPTOR + 4 * shape.chunk + 4,
+            4 * shape.slots + 4 * shape.host_rows * vocab,
+        )
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    struct FakeSlot {
+        live: bool,
+        mode: Option<Mode>,
+        /// The last token fed, and how many were.
+        last: u32,
+        pos: u32,
+        /// The prompt's tokens so far, folded, and how many.
+        acc: u32,
+        prefilled: usize,
+        cleared: bool,
+    }
+
+    impl Default for FakeSlot {
+        fn default() -> Self {
+            Self {
+                live: false,
+                mode: None,
+                last: 0,
+                pos: 0,
+                acc: 0,
+                prefilled: 0,
+                cleared: true,
+            }
+        }
+    }
+
+    /// The word a slot picks next: a function of everything it was fed.
+    fn next(last: u32, pos: u32, vocab: usize) -> u32 {
+        last.wrapping_mul(7)
+            .wrapping_add(pos.wrapping_mul(3))
+            .wrapping_add(1)
+            % vocab as u32
+    }
+
+    /// x0ne Core's batched engine on the host: one step of one shape, a word
+    /// per slot and a row per slot out of every step, the bytes it moves
+    /// counted, and a refusal for any input that is not of the shape.
+    struct Fake {
+        shape: BatchShape,
+        vocab: usize,
+        index: u64,
+        slots: Vec<FakeSlot>,
+        words: Vec<u32>,
+        rows: Vec<f32>,
+        seen: Arc<Mutex<Vec<Seen>>>,
+        /// A slot a release does not clear.
+        stuck: Option<usize>,
+        /// The thread's own work before step `.0` made `.1` longer, once:
+        /// it asks the kind of that step then.
+        nap: Option<(u64, Duration)>,
+        napped: Cell<bool>,
+        /// What step `.0` does instead of running.
+        fault: Option<(u64, Fault)>,
+        /// How many times `scrub_all` ran.
+        scrubs: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    /// How a step goes wrong.
+    #[derive(Clone, Copy)]
+    enum Fault {
+        Panic,
+        /// An error whose text is this.
+        Fail(&'static str),
+    }
+
+    impl Fake {
+        fn new(shape: BatchShape, vocab: usize, seen: Arc<Mutex<Vec<Seen>>>) -> Self {
+            Self {
+                shape,
+                vocab,
+                index: 0,
+                slots: vec![FakeSlot::default(); shape.slots],
+                words: vec![DUMMY_WORD; shape.slots],
+                rows: vec![0.0; shape.host_rows * vocab],
+                seen,
+                stuck: None,
+                nap: None,
+                napped: Cell::new(false),
+                fault: None,
+                scrubs: Arc::default(),
+            }
+        }
+
+        /// The kind of step `index`.
+        fn kind_of(&self, index: u64) -> StepKind {
+            if index.is_multiple_of(self.shape.cadence as u64) {
+                StepKind::Prefill
+            } else {
+                StepKind::Decode
+            }
+        }
+    }
+
+    impl BatchStep for Fake {
+        fn shape(&self) -> BatchShape {
+            self.shape
+        }
+        fn next_kind(&self) -> StepKind {
+            if let Some((at, nap)) = self.nap {
+                if at == self.index && !self.napped.replace(true) {
+                    std::thread::sleep(nap);
+                }
+            }
+            self.kind_of(self.index)
+        }
+        fn step(&mut self, input: &StepIn<'_>) -> anyhow::Result<StepOut<'_>> {
+            let at = Instant::now();
+            match self.fault {
+                Some((at, Fault::Panic)) if at == self.index => panic!("step {at} panicked"),
+                Some((at, Fault::Fail(text))) if at == self.index => anyhow::bail!("{text}"),
+                _ => {}
+            }
+            let kind = self.kind_of(self.index);
+            let (s_n, v) = (self.shape.slots, self.vocab);
+            anyhow::ensure!(
+                input.ops.len() == s_n,
+                "{} ops for {s_n} slots",
+                input.ops.len()
+            );
+            if let Some(c) = &input.chunk {
+                anyhow::ensure!(kind == StepKind::Prefill, "a chunk on a decode step");
+                anyhow::ensure!(
+                    !c.tokens.is_empty() && c.tokens.len() <= self.shape.chunk,
+                    "a chunk of {} tokens",
+                    c.tokens.len()
+                );
+                let slot = &self.slots[c.slot];
+                anyhow::ensure!(!slot.live, "a chunk for a live slot");
+                anyhow::ensure!(c.offset == slot.prefilled, "chunk at {}", c.offset);
+                anyhow::ensure!(input.ops[c.slot] == SlotOp::Idle, "a prefilling slot's op");
+            }
+            let stuck = self.stuck;
+            for (s, op) in input.ops.iter().enumerate() {
+                let slot = &mut self.slots[s];
+                match *op {
+                    SlotOp::Idle => anyhow::ensure!(!slot.live, "slot {s}: live and idle"),
+                    SlotOp::Hold => anyhow::ensure!(slot.live, "slot {s}: held, not live"),
+                    SlotOp::Next { host_token } => {
+                        anyhow::ensure!(slot.live, "slot {s}: fed, not live");
+                        slot.last = match (slot.mode, host_token) {
+                            (Some(Mode::Device), None) => next(slot.last, slot.pos, v),
+                            (Some(Mode::Host), Some(t)) => t,
+                            _ => anyhow::bail!("slot {s}: a token not of its mode"),
+                        };
+                        slot.pos += 1;
+                    }
+                    SlotOp::Release => {
+                        *slot = FakeSlot {
+                            cleared: stuck != Some(s),
+                            ..FakeSlot::default()
+                        }
+                    }
+                }
+            }
+            if let Some(c) = &input.chunk {
+                let slot = &mut self.slots[c.slot];
+                slot.cleared = false;
+                for &t in c.tokens {
+                    slot.acc = slot.acc.wrapping_mul(31).wrapping_add(t + 1);
+                }
+                slot.prefilled += c.tokens.len();
+                if c.last {
+                    slot.live = true;
+                    slot.mode = Some(c.mode);
+                    slot.last = slot.acc % v as u32;
+                    slot.pos = slot.prefilled as u32;
+                }
+            }
+            for s in 0..s_n {
+                let slot = self.slots[s];
+                let row = &mut self.rows[s * v..(s + 1) * v];
+                row.fill(0.0);
+                self.words[s] = DUMMY_WORD;
+                if slot.live {
+                    let w = next(slot.last, slot.pos, v);
+                    self.words[s] = w;
+                    if slot.mode == Some(Mode::Host) {
+                        row[w as usize] = 10.0;
+                    }
+                }
+            }
+            self.seen.lock().unwrap().push(Seen {
+                at,
+                on: input.on,
+                tokens: input.tokens,
+                empties: input.empties,
+                kind,
+                ops: input.ops.to_vec(),
+                chunk: input
+                    .chunk
+                    .as_ref()
+                    .map(|c| (c.slot, c.offset, c.tokens.to_vec(), c.last, c.mode)),
+                bytes_in: 4 * input.ops.len() + DESCRIPTOR + 4 * self.shape.chunk + 4,
+                bytes_out: 4 * self.words.len() + 4 * self.rows.len(),
+            });
+            self.index += 1;
+            Ok(StepOut {
+                kind,
+                index: self.index - 1,
+                words: &self.words,
+                rows: &self.rows,
+            })
+        }
+        fn slot_free(&self, slot: usize) -> bool {
+            let s = self.slots[slot];
+            !s.live && s.cleared
+        }
+        fn scrub_all(&mut self) -> anyhow::Result<()> {
+            self.scrubs
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.slots.fill(FakeSlot::default());
+            Ok(())
+        }
+    }
+
+    const VOCAB: usize = 16;
+
+    /// Four rows a chunk, a prefill step every other step, a class of 64.
+    fn shape(slots: usize) -> BatchShape {
+        BatchShape {
+            slots,
+            class: 64,
+            chunk: 4,
+            cadence: 2,
+            host_rows: slots,
+        }
+    }
+
+    fn ms(n: u64) -> Duration {
+        Duration::from_millis(n)
+    }
+
+    /// How long one of the tests' own waits ([`wait_for`]) goes on for an
+    /// event that does not come. Past it, the wait writes what it waited
+    /// for straight to the process's stderr, which the test harness does
+    /// not hold back, and ends the test binary, its other tests with it. A
+    /// panic would not do: `std::thread::scope` keeps it until every thread
+    /// of the scope has ended, and a request waiting in the model
+    /// (`SlotSession::recv`) for a step thread that stopped never does. Such
+    /// a wait has no end of its own: it ends here only when one of the
+    /// tests' waits stalls with it. No test here takes three seconds.
+    const STALLED: Duration = Duration::from_secs(30);
+
+    /// Waits until `event`, or until `over`: the thread or the request it
+    /// waits on has finished. Never on a guess of how late the OS wakes a
+    /// thread. Past [`STALLED`] it ends the test binary, naming `what` it
+    /// waited for: it never returns without `event` or `over`.
+    fn wait_for(what: &str, event: impl Fn() -> bool, over: impl Fn() -> bool) {
+        let since = Instant::now();
+        while !event() && !over() {
+            if since.elapsed() >= STALLED {
+                stalled(what);
+            }
+            std::thread::yield_now();
+        }
+    }
+
+    /// Ends the test binary on a stalled wait: the message written to the
+    /// process's stderr itself (the harness captures what `eprintln!`
+    /// writes, until the test ends), then an exit with a test's failure
+    /// status. An exit, not an abort: an abort would leave a core dump
+    /// behind on every stall.
+    fn stalled(what: &str) -> ! {
+        use std::io::Write;
+        let me = std::thread::current();
+        let test = me.name().unwrap_or("a thread of the tests");
+        let _ = writeln!(
+            std::io::stderr(),
+            "{test}: {what}: still not there after {STALLED:?}; the test binary ends here"
+        );
+        std::process::exit(101)
+    }
+
+    /// Raises its flag when dropped: the end of the thread that holds it,
+    /// by a return or a panic.
+    struct Raise<'a>(&'a std::sync::atomic::AtomicBool);
+
+    impl Drop for Raise<'_> {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+
+    /// A model over a fake engine, and what the engine saw.
+    struct Rig {
+        model: CoreBatchModel,
+        seen: Arc<Mutex<Vec<Seen>>>,
+        window: Duration,
+    }
+
+    /// Where the steps' grid starts, and its period.
+    #[derive(Clone, Copy)]
+    struct Grid {
+        origin: Instant,
+        window: Duration,
+    }
+
+    impl Grid {
+        /// The window step `s` started in, counted from the origin, and how
+        /// long after that window's start: the clock's reading, not the
+        /// boundary the thread put the step on (`Seen::on`).
+        fn of(&self, s: &Seen) -> (u128, Duration) {
+            let since = s.at - self.origin;
+            let w = self.window.as_nanos();
+            let late = since.as_nanos() % w;
+            (
+                since.as_nanos() / w,
+                Duration::from_nanos(u64::try_from(late).unwrap()),
+            )
+        }
+
+        /// Where boundary `k` is.
+        fn boundary(&self, k: u64) -> Instant {
+            self.origin + self.window * u32::try_from(k).unwrap()
+        }
+    }
+
+    impl Rig {
+        fn new(shape: BatchShape, window: Duration) -> Self {
+            Self::with(
+                shape,
+                window,
+                VOCAB,
+                crate::stepped::tests::tokenizer(VOCAB),
+                None,
+            )
+        }
+
+        fn with(
+            shape: BatchShape,
+            window: Duration,
+            vocab: usize,
+            tokenizer: tokenizers::Tokenizer,
+            stuck: Option<usize>,
+        ) -> Self {
+            Self::faking(shape, window, vocab, tokenizer, |fake| fake.stuck = stuck)
+        }
+
+        /// A rig whose fake `set` changes before it starts.
+        fn faking(
+            shape: BatchShape,
+            window: Duration,
+            vocab: usize,
+            tokenizer: tokenizers::Tokenizer,
+            set: impl FnOnce(&mut Fake),
+        ) -> Self {
+            let seen = Arc::new(Mutex::new(Vec::new()));
+            let mut fake = Fake::new(shape, vocab, seen.clone());
+            set(&mut fake);
+            let model = CoreBatchModel::over(
+                Box::new(fake),
+                window,
+                tokenizer,
+                vec![],
+                "d".repeat(64),
+                "cuda:0".into(),
+            )
+            .unwrap();
+            Self {
+                model,
+                seen,
+                window,
+            }
+        }
+
+        /// The grid the steps keep to.
+        fn grid(&self) -> Grid {
+            Grid {
+                origin: self.model.origin,
+                window: self.window,
+            }
+        }
+
+        /// Whether the step thread has ended.
+        fn ended(&self) -> bool {
+            self.model.steps.as_ref().is_none_or(|t| t.is_finished())
+        }
+
+        /// The steps, once the step thread has ended.
+        fn steps(self) -> Vec<Seen> {
+            drop(self.model);
+            Arc::try_unwrap(self.seen).unwrap().into_inner().unwrap()
+        }
+
+        /// The steps, and the boundaries the thread counted as passed with
+        /// no step, both read once it has ended: a step it had begun is
+        /// counted too.
+        fn finish(self) -> (Vec<Seen>, u64) {
+            let counted = self.model.overruns.clone();
+            let steps = self.steps();
+            (steps, counted.load(Ordering::Relaxed))
+        }
+    }
+
+    /// Six, three and five words.
+    fn prompt(i: usize) -> crate::prompt::Prompt {
+        ["t1 t2 t3 t4 t5 t6", "t7 t8 t9", "t10 t11 t12 t13 t14"][i].into()
+    }
+
+    fn sampled(seed: u64, max_tokens: usize) -> GenerationParams {
+        GenerationParams {
+            sampling: Some(Sampling {
+                temperature: 1.0,
+                top_p: 1.0,
+                seed,
+            }),
+            ..GenerationParams::greedy(max_tokens)
+        }
+    }
+
+    /// The mode of each request, in the order their prompts were prefilled.
+    fn modes(steps: &[Seen]) -> Vec<Mode> {
+        steps
+            .iter()
+            .filter_map(|s| s.chunk.as_ref().filter(|c| c.3).map(|c| c.4))
+            .collect()
+    }
+
+    /// The step the prompt of the first request in `mode` ended in.
+    fn prefilled(steps: &[Seen], mode: Mode) -> Option<usize> {
+        steps
+            .iter()
+            .position(|s| s.chunk.as_ref().is_some_and(|c| c.3 && c.4 == mode))
+    }
+
+    /// The slot a request in `mode` was prefilled into, first of them.
+    fn slot_of(steps: &[Seen], mode: Mode) -> usize {
+        steps
+            .iter()
+            .find_map(|s| s.chunk.as_ref().filter(|c| c.3 && c.4 == mode).map(|c| c.0))
+            .unwrap()
+    }
+
+    /// Every step of `steps` moves what its shape says, an op per slot,
+    /// follows a drain that found its channel empty once, starts no earlier
+    /// than the boundary of `grid` the thread put it on, a later boundary
+    /// than the step before's, and starts in a later window than the step
+    /// before, the first in window 1 or later: two steps never share a
+    /// window. That holds however late the OS wakes the thread: a late wake
+    /// only delays a step, and the next one goes on a boundary after the
+    /// instant the step before began. Every boundary with no step is one the
+    /// thread counted as passed: `overruns`, read once it ended, is the sum
+    /// of the gaps between the boundaries it chose, a count with no clock.
+    /// How long after its boundary a step starts is not bounded here; the
+    /// thread's own choice of boundary is checked with no clock
+    /// (`a_step_goes_on_its_boundary_or_after_the_work_that_overran_it`).
+    fn fixed(
+        name: &str,
+        steps: &[Seen],
+        shape: BatchShape,
+        vocab: usize,
+        grid: Grid,
+        overruns: u64,
+    ) {
+        let (bytes_in, bytes_out) = moved(shape, vocab);
+        for (i, s) in steps.iter().enumerate() {
+            assert_eq!(s.ops.len(), shape.slots, "{name}: step {i}");
+            assert_eq!(
+                (s.bytes_in, s.bytes_out),
+                (bytes_in, bytes_out),
+                "{name}: step {i}"
+            );
+            let prefill = i % shape.cadence == 0;
+            assert_eq!(s.kind == StepKind::Prefill, prefill, "{name}: step {i}");
+            assert_eq!(s.empties, 1, "{name}: step {i}: its drain looked again");
+        }
+        let (mut last, mut last_on, mut passed) = (0, 0, 0);
+        for (i, s) in steps.iter().enumerate() {
+            assert!(
+                s.on > last_on,
+                "{name}: step {i} put on boundary {}, after {last_on}",
+                s.on
+            );
+            assert!(
+                s.at >= grid.boundary(s.on),
+                "{name}: step {i} began before its boundary {}",
+                s.on
+            );
+            let (k, _) = grid.of(s);
+            assert!(k > last, "{name}: step {i} in window {k}, after {last}");
+            passed += s.on - last_on - 1;
+            (last, last_on) = (k, s.on);
+        }
+        assert_eq!(
+            overruns, passed,
+            "{name}: a boundary with no step that the thread did not count"
+        );
+    }
+
+    /// Once every request is answered, three more steps, the step thread
+    /// still running, and none of them holds a slot: with no slot live, the
+    /// steps go on. A failure, here or in its wait, is a thread whose steps
+    /// stop, or that ends, once it served its requests: whether a step comes
+    /// would tell whether a slot is live.
+    fn steps_go_on(name: &str, rig: &Rig) {
+        let count = || rig.seen.lock().unwrap().len();
+        let n = count();
+        wait_for(
+            &format!("{name}: three steps after the last answer"),
+            || count() >= n + 3,
+            || rig.ended(),
+        );
+        assert!(
+            !rig.ended(),
+            "{name}: the step thread ended while its model lives"
+        );
+        for (i, s) in rig.seen.lock().unwrap().iter().enumerate().skip(n) {
+            assert!(
+                s.chunk.is_none() && s.ops.iter().all(|op| *op == SlotOp::Idle),
+                "{name}: step {i}, after the last answer, held a slot"
+            );
+        }
+    }
+
+    /// SECURITY: every step moves the same bytes, an op per slot, and runs
+    /// a host window after the one before, whatever the requests' modes:
+    /// three on the device, three by the host, or both; and with no slot
+    /// live, before the first request and after the last answer, the steps
+    /// go on and hold no slot. Each request reaches the engine in its mode.
+    /// A failure is a step whose transfer or time tells the host how many
+    /// slots are live or how their tokens are picked, steps that stop once
+    /// no slot is live among them.
+    #[test]
+    fn exchange_fixed_whatever_modes() {
+        let window = ms(10);
+        let s = shape(4);
+        let host = |seed| Some(sampled(seed, 8));
+        let workloads: [(&str, [Option<GenerationParams>; 3], [Mode; 3]); 3] = [
+            ("device", [None, None, None], [Mode::Device; 3]),
+            ("host", [host(1), host(2), host(3)], [Mode::Host; 3]),
+            (
+                "both",
+                [None, host(2), None],
+                [Mode::Device, Mode::Host, Mode::Device],
+            ),
+        ];
+        for (name, asks, wanted) in workloads {
+            let rig = Rig::new(s, window);
+            let grid = rig.grid();
+            // Three steps with no slot live, before any request.
+            wait_for(
+                &format!("{name}: three steps before any request"),
+                || rig.seen.lock().unwrap().len() >= 3,
+                || rig.ended(),
+            );
+            let idle = rig.seen.lock().unwrap().len();
+            assert!(idle >= 3, "{name}: {idle} steps while no slot was live");
+            std::thread::scope(|scope| {
+                for (i, ask) in asks.iter().enumerate() {
+                    let model = &rig.model;
+                    scope.spawn(move || {
+                        let params = ask.clone().unwrap_or_else(|| GenerationParams::greedy(8));
+                        let c = model.generate_with(&prompt(i), &params).unwrap();
+                        assert_eq!(c.completion_tokens, 8, "{name}: {i}");
+                    });
+                }
+            });
+            steps_go_on(name, &rig);
+            let (steps, overruns) = rig.finish();
+            fixed(name, &steps, s, VOCAB, grid, overruns);
+            for (i, s) in steps[..idle].iter().enumerate() {
+                assert!(
+                    s.chunk.is_none() && s.ops.iter().all(|op| *op == SlotOp::Idle),
+                    "{name}: step {i}, before any request, held a slot"
+                );
+            }
+            let mut got = modes(&steps);
+            let mut wanted = wanted.to_vec();
+            got.sort_by_key(|m| *m == Mode::Host);
+            wanted.sort_by_key(|m| *m == Mode::Host);
+            assert_eq!(got, wanted, "{name}");
+        }
+    }
+
+    /// The steps the host holds its token back for, once its neighbour on
+    /// the device is live.
+    const HELD: usize = 8;
+
+    /// A sink that holds the host's token back on its call `at` (0-based) to
+    /// `alive`, `holding` raised, until [`HELD`] steps after the one a device
+    /// prompt ended in, the step thread's end, or the neighbour's (`gone`):
+    /// the host's sampler late for one token. `held`: how many steps there
+    /// were when it began holding, and when it let go.
+    struct Holder<'a> {
+        at: usize,
+        calls: Cell<usize>,
+        rig: &'a Rig,
+        holding: &'a std::sync::atomic::AtomicBool,
+        gone: &'a std::sync::atomic::AtomicBool,
+        held: Cell<Option<(usize, usize)>>,
+    }
+
+    impl TokenSink for Holder<'_> {
+        fn started(&mut self) -> ControlFlow<()> {
+            ControlFlow::Continue(())
+        }
+        fn delta(&mut self, _: &str) -> ControlFlow<()> {
+            ControlFlow::Continue(())
+        }
+        fn alive(&self) -> bool {
+            let n = self.calls.get();
+            self.calls.set(n + 1);
+            if n == self.at {
+                let count = || self.rig.seen.lock().unwrap().len();
+                let from = count();
+                self.holding.store(true, Ordering::SeqCst);
+                let after = || {
+                    let seen = self.rig.seen.lock().unwrap();
+                    prefilled(&seen, Mode::Device).is_some_and(|j| seen.len() > j + HELD)
+                };
+                wait_for("the neighbour's steps while held", after, || {
+                    self.rig.ended() || self.gone.load(Ordering::SeqCst)
+                });
+                self.held.set(Some((from, count())));
+            }
+            true
+        }
+    }
+
+    /// The model's code as written: this file before its tests, comments and
+    /// strings in, with its last newline.
+    fn model_source() -> String {
+        let source = ::core::include_str!("core_batch.rs");
+        source[..source.find("\n#[cfg(test)]\nmod tests").unwrap()].to_string() + "\n"
+    }
+
+    /// The model's code: this file before its tests, its comments left out.
+    /// It cuts each line at its first `//`, which only a comment that begins
+    /// its line may hold in the step thread's code (checked below).
+    fn model_code() -> String {
+        let source = model_source();
+        let lines: Vec<&str> = source
+            .lines()
+            .map(|l| l.split("//").next().unwrap_or(""))
+            .collect();
+        lines.join("\n") + "\n"
+    }
+
+    /// Whether `c` can be part of a name.
+    fn word(c: char) -> bool {
+        c.is_ascii_alphanumeric() || c == '_'
+    }
+
+    /// The top-level function `name` of `code`, declared `fn name(` at the
+    /// start of a line.
+    fn code_of(code: &str, name: &str) -> Option<String> {
+        let body = &code[code.find(&format!("\nfn {name}("))? + 1..];
+        Some(body[..body.find("\n}\n")?].to_string())
+    }
+
+    /// Every name `code` declares with `fn` or `macro_rules!`, whatever
+    /// comes before it (visibility, qualifiers, indentation) or after it.
+    fn declared(code: &str) -> Vec<String> {
+        let name =
+            |rest: &str| -> String { rest.trim_start().chars().take_while(|&c| word(c)).collect() };
+        let fns = code
+            .match_indices("fn ")
+            .filter(|&(at, _)| code[..at].ends_with(char::is_whitespace))
+            .map(|(at, _)| name(&code[at + 3..]));
+        let macros = code.split("macro_rules!").skip(1).map(&name);
+        fns.chain(macros).collect()
+    }
+
+    /// The names `code` calls: each word right before a `(`, a `!` (a
+    /// macro) or a `::<` (a call that names its types).
+    fn calls(code: &str) -> Vec<String> {
+        let marks = code.match_indices(['(', '!']).map(|(at, _)| at);
+        marks
+            .chain(code.match_indices("::<").map(|(at, _)| at))
+            .filter_map(|at| {
+                let start = code[..at]
+                    .char_indices()
+                    .rev()
+                    .find(|&(_, c)| !word(c))
+                    .map_or(0, |(i, c)| i + c.len_utf8());
+                (start < at).then(|| code[start..at].to_string())
+            })
+            .collect()
+    }
+
+    /// What follows each place `code` names `w` on its own, not as the last
+    /// part of a path (`usize::from`).
+    fn naming(code: &str, w: &str) -> Vec<Option<char>> {
+        code.match_indices(w)
+            .filter_map(|(at, _)| {
+                let before = code[..at].chars().next_back();
+                let after = code[at + w.len()..].chars().next();
+                let own = !before.is_some_and(|c| word(c) || c == ':') && !after.is_some_and(word);
+                own.then_some(after)
+            })
+            .collect()
+    }
+
+    /// How many times `code` names `w` on its own (`naming`).
+    fn named(code: &str, w: &str) -> usize {
+        naming(code, w).len()
+    }
+
+    /// What the step thread's boundaries are made of, in `run_steps`: the
+    /// grid (`origin`, `window`), the share of a window for the thread's own
+    /// work (`work`), the boundary it steps on next (`k`), when it drains
+    /// (`at`) and the boundary its step goes on (`on`).
+    const GRID: [&str; 6] = ["k", "at", "on", "origin", "window", "work"];
+
+    /// The grid's own functions: what they compute is the boundary itself,
+    /// so the test lists them whole, line for line, whatever names they use.
+    const GRID_FNS: [&str; 4] = ["boundary", "boundary_after", "step_boundary", "sleep_until"];
+
+    /// What declares a name: an item or an import. Inside the step thread's
+    /// code, one could take the name of the grid or of a function the test
+    /// reads, and the lines that call it would run other code.
+    const ITEMS: [&str; 13] = [
+        "fn",
+        "use",
+        "const",
+        "static",
+        "struct",
+        "enum",
+        "union",
+        "trait",
+        "impl",
+        "type",
+        "mod",
+        "macro_rules",
+        "extern",
+    ];
+
+    /// What a failure of `the_step_thread_waits_for_its_grid_alone` asks.
+    const REVIEW: &str =
+        "a change to the step thread's waits or grid: review it, then update this test";
+
+    /// The engine's own calls, through its trait: code of no function here.
+    const ENGINE: [&str; 4] = ["shape", "slot_free", "next_kind", "step"];
+
+    /// SECURITY: the step thread waits for nothing but its grid, and puts
+    /// each step on the boundary that grid gives. Its code in this file
+    /// (`run_steps` and every function here it calls, but `sleep_until`, the
+    /// grid's own wait) polls its channel in one place, under its one name;
+    /// reads the clock once, in the line that puts a step on its boundary;
+    /// sleeps only until its two points of the grid; and holds none of the
+    /// waits named here. What its boundaries are made of (`GRID`) and the
+    /// grid's own functions (`GRID_FNS`) are named in the lines listed here
+    /// and in no other line: nothing else binds, sets, shadows, calls or
+    /// reads them, in whatever form. The grid's own functions are listed
+    /// whole. No function the test reads holds an item or an import
+    /// (`ITEMS`: a nested `fn`, a `use`, a `const`, a `static`, a
+    /// `macro_rules!` and the like), and each is named only where it is
+    /// called: a name these lines call is the function read here, not a
+    /// local one that takes its name. A function or macro of this file that
+    /// it calls and the test cannot read (a method, a generic, one declared
+    /// `pub`) fails it; the engine's calls through its trait alone are let
+    /// through. Its checks read that code with comments left out, each line
+    /// cut at its `//`, so a `//` after code (a string's too) or a `/*`
+    /// there fails it. A failure is a step whose time a session sets by a
+    /// wait that polls nothing, which the count of empty looks before each
+    /// step (`fixed`) does not see, or a boundary moved by what the slots
+    /// hold. These checks state what the code must do, and do not see: code
+    /// in another file (the engine's, a library's, one this file imports at
+    /// its top, what another file's macro declares), a second definition of
+    /// a function read here, a function of this file handed on by its name
+    /// rather than called, a wait spelled in a way not named here, or work
+    /// that takes longer when a host token is late. Any change to this file,
+    /// what they read or not, in whatever spelling, fails
+    /// `the_step_thread_runs_the_code_reviewed`. A conforming change to the
+    /// code they read fails them too: review what the change does to the step
+    /// thread's waits and grid, then update this test.
+    #[test]
+    fn the_step_thread_waits_for_its_grid_alone() {
+        let source = model_source();
+        let code = model_code();
+        let declared = declared(&code);
+        let (mut todo, mut read) = (vec!["run_steps".to_string()], Vec::new());
+        let (mut walked, mut grid, mut sleeps) = (String::new(), Vec::new(), Vec::new());
+        while let Some(name) = todo.pop() {
+            if read.contains(&name) {
+                continue;
+            }
+            let Some(body) = code_of(&code, &name) else {
+                assert!(
+                    !declared.contains(&name) || ENGINE.contains(&name.as_str()),
+                    "{name}: code of this file the test cannot read; {REVIEW}"
+                );
+                continue;
+            };
+            // The comments left out above are whole lines: a `//` after code
+            // (in a string too) or a `/*` could hide code from these checks.
+            for l in code_of(&source, &name).unwrap_or_default().lines() {
+                let after_code = l.contains("//") && !l.trim_start().starts_with("//");
+                assert!(
+                    !after_code && !l.contains("/*"),
+                    "{name}: a comment after code, or /*: {l}; {REVIEW}"
+                );
+            }
+            // The grid's own wait: its sleep and its clock read are its own,
+            // and the list of the grid's lines holds it whole.
+            let own_wait = name == "sleep_until";
+            for wait in [
+                "sleep(",
+                "yield_now",
+                "spin_loop",
+                "park",
+                "recv_",
+                "try_iter(",
+                "elapsed(",
+                "SystemTime",
+                "Condvar",
+                "Barrier",
+                ".wait(",
+                ".wait_",
+                ".lock(",
+                ".join(",
+            ] {
+                assert!(own_wait || !body.contains(wait), "{name}: {wait}; {REVIEW}");
+            }
+            // Its one item is itself: it declares and imports nothing that
+            // could take a name its lines call or read.
+            for item in ITEMS {
+                assert_eq!(
+                    named(&body, item),
+                    usize::from(item == "fn"),
+                    "{name}: {item}; {REVIEW}"
+                );
+            }
+            let whole = GRID_FNS.contains(&name.as_str());
+            for l in body.lines().map(str::trim) {
+                if (whole && !l.is_empty()) || GRID.iter().chain(&GRID_FNS).any(|g| named(l, g) > 0)
+                {
+                    grid.push(format!("{name}: {l}"));
+                }
+                if !own_wait && l.contains("sleep_until(") {
+                    sleeps.push(l.to_string());
+                }
+            }
+            if !own_wait {
+                todo.extend(calls(&body));
+                walked.push_str(&body);
+                walked.push('\n');
+            }
+            read.push(name);
+        }
+        assert!(read.contains(&"dispatch".to_string()), "{read:?}");
+        for name in ENGINE {
+            assert_eq!(
+                walked.matches(&format!("{name}(")).count(),
+                walked.matches(&format!("engine.{name}(")).count(),
+                "{name}: called on another than the engine; {REVIEW}"
+            );
+        }
+        // The channel: polled once, and named nowhere else.
+        assert_eq!(
+            walked.matches("recv(").count(),
+            1,
+            "a second poll; {REVIEW}"
+        );
+        assert!(walked.contains("let next = from.try_recv();"), "{REVIEW}");
+        assert_eq!(
+            named(&walked, "from"),
+            2,
+            "the channel used again; {REVIEW}"
+        );
+        assert_eq!(
+            walked.matches("Receiver").count(),
+            1,
+            "a channel handed on; {REVIEW}"
+        );
+        // The clock: read once, in the boundary's line below.
+        assert_eq!(
+            walked.matches("now(").count(),
+            1,
+            "a second clock read; {REVIEW}"
+        );
+        assert_eq!(
+            walked.matches("Instant::").count(),
+            1,
+            "the clock; {REVIEW}"
+        );
+        assert_eq!(
+            grid,
+            [
+                "run_steps: window: Duration,",
+                "run_steps: origin: Instant,",
+                "run_steps: let work = window / WORK_SHARE;",
+                "run_steps: let mut k: u64 = 1;",
+                "run_steps: let at = boundary(origin, window, k);",
+                "run_steps: sleep_until(at.checked_sub(work).unwrap_or(at));",
+                "run_steps: if let Some(at) = waiting.iter().position(|l| l.id == id) {",
+                "run_steps: if let Some(lane) = waiting.remove(at) {",
+                "run_steps: let (on, passed) = step_boundary(origin, window, k, Instant::now());",
+                "run_steps: on,",
+                "run_steps: sleep_until(boundary(origin, window, on));",
+                "run_steps: k = on.saturating_add(1);",
+                "boundary: fn boundary(origin: Instant, window: Duration, k: u64) -> Instant {",
+                "boundary: let ns = window.as_nanos().saturating_mul(u128::from(k));",
+                "boundary: origin + Duration::from_nanos(u64::try_from(ns).unwrap_or(u64::MAX))",
+                "sleep_until: fn sleep_until(at: Instant) {",
+                "sleep_until: let now = Instant::now();",
+                "sleep_until: if at > now {",
+                "sleep_until: std::thread::sleep(at - now);",
+                "sleep_until: }",
+                "step_boundary: fn step_boundary(origin: Instant, window: Duration, k: u64, ready: Instant) -> (u64, u64) {",
+                "step_boundary: if ready <= boundary(origin, window, k) {",
+                "step_boundary: return (k, 0);",
+                "step_boundary: }",
+                "step_boundary: let on = boundary_after(origin, window, ready);",
+                "step_boundary: (on, on.saturating_sub(k))",
+                "boundary_after: fn boundary_after(origin: Instant, window: Duration, at: Instant) -> u64 {",
+                "boundary_after: let w = window.as_nanos().max(1);",
+                "boundary_after: let after = at.saturating_duration_since(origin).as_nanos();",
+                "boundary_after: u64::try_from(after.div_ceil(w)).unwrap_or(u64::MAX)",
+            ],
+            "the boundaries: {REVIEW}"
+        );
+        assert_eq!(
+            sleeps,
+            [
+                "sleep_until(at.checked_sub(work).unwrap_or(at));",
+                "sleep_until(boundary(origin, window, on));"
+            ],
+            "the sleeps: {REVIEW}"
+        );
+        // Each function read here is named only to be called: no binding,
+        // closure or pattern takes its name, so each call runs the code read.
+        for name in &read {
+            assert!(
+                naming(&walked, name)
+                    .iter()
+                    .all(|&after| after == Some('(')),
+                "{name}: named but not called; {REVIEW}"
+            );
+        }
+    }
+
+    /// The sha256 of this whole file as written, when the step thread's waits
+    /// and grid were last reviewed: the model's code (its functions, impls,
+    /// attributes, imports and items) and these tests, comments and strings
+    /// in, this hash itself written as 64 zeros.
+    const REVIEWED: &str = "02e28797d15992082c43bf6e2b72b3a1e815d3652f8785ae09c8c75ac0478155";
+
+    /// What a failure of `the_step_thread_runs_the_code_reviewed` asks.
+    const RE_REVIEW: &str = "core_batch.rs changed: re-review the step thread's waits and \
+        grid with a second reviewer, then update REVIEWED to the hash on the left";
+
+    /// SECURITY: the step thread runs the code whose waits and grid were
+    /// reviewed. This whole file, read as written, has the sha256 in
+    /// `REVIEWED`: not only the functions the step thread calls, but what it
+    /// reaches another way (a trait's method handed on by name, a `Drop`, an
+    /// attribute, an import, a constant, code after this module), and these
+    /// tests. Any change to it fails this, in whatever spelling, whether or
+    /// not `the_step_thread_waits_for_its_grid_alone` sees it. The file read
+    /// is the one built: this test is built from a file named
+    /// `core_batch.rs` (not another one a `#[path]` names), and reads the
+    /// file of that name next to it, itself. Each macro it calls is named by
+    /// its path, so no macro of this file stands in for one. It reads no
+    /// clock.
+    #[test]
+    fn the_step_thread_runs_the_code_reviewed() {
+        let built = ::core::file!();
+        ::core::assert!(
+            ::std::path::Path::new(built).ends_with("core_batch.rs"),
+            "{RE_REVIEW}; this test is built from {built}"
+        );
+        let source = ::core::include_str!("core_batch.rs");
+        ::core::assert_eq!(source.matches(REVIEWED).count(), 1, "{RE_REVIEW}");
+        let written = source.replacen(REVIEWED, &"0".repeat(64), 1);
+        let sha = crate::ccel::hex(&Sha256::digest(written.as_bytes()));
+        ::core::assert_eq!(sha, REVIEWED, "{RE_REVIEW}");
+    }
+
+    /// SECURITY: the host's sampler late on its third token, held back
+    /// until its neighbour on the device has joined and had eight steps
+    /// since: the host's slot holds in every step while it waits, the
+    /// neighbour gets a word in each of those eight, and every host token is
+    /// fed at the step whose drain took it, the late one too. The answer is
+    /// the one it gets on time, bit for bit. The drain before each step
+    /// finds its channel empty once, and goes on: it never looks again for
+    /// the late token. A failure is a step that waits for the host, a hold
+    /// that changes what the slot computes, or a token fed at another step
+    /// than the one that took it.
+    #[test]
+    fn host_overrun_is_a_hold() {
+        let window = ms(20);
+        let s = shape(2);
+        let calm = Rig::new(s, window);
+        let want = calm
+            .model
+            .generate_streaming(&prompt(0), &sampled(9, 8), &mut NoSink)
+            .unwrap();
+        drop(calm);
+        let rig = Rig::new(s, window);
+        let holding = std::sync::atomic::AtomicBool::new(false);
+        let done = std::sync::atomic::AtomicBool::new(false);
+        let gone = std::sync::atomic::AtomicBool::new(false);
+        let mut late = Holder {
+            at: 2,
+            calls: Cell::new(0),
+            rig: &rig,
+            holding: &holding,
+            gone: &gone,
+            held: Cell::new(None),
+        };
+        let got = std::thread::scope(|scope| {
+            let (model, holding, done, gone) = (&rig.model, &holding, &done, &gone);
+            // The neighbour joins once the host holds its token back.
+            let neighbour = scope.spawn(move || {
+                let _gone = Raise(gone);
+                wait_for(
+                    "the host holding its token back",
+                    || holding.load(Ordering::SeqCst),
+                    || done.load(Ordering::SeqCst),
+                );
+                model
+                    .generate_with(&prompt(1), &GenerationParams::greedy(48))
+                    .unwrap()
+            });
+            let got = {
+                let _done = Raise(done);
+                model.generate_streaming(&prompt(0), &sampled(9, 8), &mut late)
+            };
+            neighbour.join().unwrap();
+            got.unwrap()
+        });
+        assert_eq!(got, want, "a hold changed the answer");
+        let (from, to) = late.held.get().expect("the host's token was never held");
+        steps_go_on("overrun", &rig);
+        let grid = rig.grid();
+        let (steps, overruns) = rig.finish();
+        fixed("overrun", &steps, s, VOCAB, grid, overruns);
+        let (host, device) = (slot_of(&steps, Mode::Host), slot_of(&steps, Mode::Device));
+        let joined = prefilled(&steps, Mode::Device).unwrap();
+        assert!(
+            to > joined + HELD,
+            "{} steps after the neighbour joined, while the host held its token",
+            to.saturating_sub(joined + 1)
+        );
+        for (i, s) in steps.iter().enumerate().take(to).skip(from) {
+            assert_eq!(s.ops[host], SlotOp::Hold, "step {i}: the host fed");
+            // Its first eight steps: live by their count, however late the
+            // test reads `to`, its budget being 48.
+            if i > joined && i <= joined + HELD {
+                assert_eq!(
+                    s.ops[device],
+                    SlotOp::Next { host_token: None },
+                    "step {i}: the neighbour waited"
+                );
+            }
+        }
+        // Each host token fed at the step whose drain took it: the late one
+        // too, however late it came.
+        for (i, s) in steps.iter().enumerate() {
+            let fed = matches!(
+                s.ops[host],
+                SlotOp::Next {
+                    host_token: Some(_)
+                }
+            );
+            assert_eq!(fed, s.tokens == 1, "step {i}: {} tokens taken", s.tokens);
+        }
+        assert!(
+            steps[to..].iter().any(|s| s.tokens == 1),
+            "the late token was never taken"
+        );
+    }
+
+    /// SECURITY: where a step goes follows the thread's own work alone,
+    /// with no clock. Work that ends before the step's boundary, or on it,
+    /// keeps the step there. Work that overruns it puts the step on the
+    /// first boundary after the work, and every boundary passed with no
+    /// step is counted. A step the OS woke late is not an overrun: the work
+    /// for the next one, ended before its boundary, keeps it there, nothing
+    /// counted. A failure is a step between two boundaries, a boundary
+    /// passed and not counted, or a late wake that moves the grid.
+    #[test]
+    fn a_step_goes_on_its_boundary_or_after_the_work_that_overran_it() {
+        let origin = Instant::now();
+        let w = ms(100);
+        let at = |k| boundary(origin, w, k);
+        let ns = Duration::from_nanos;
+        assert_eq!(step_boundary(origin, w, 3, at(2) + w * 3 / 4), (3, 0));
+        assert_eq!(step_boundary(origin, w, 3, at(3)), (3, 0));
+        assert_eq!(step_boundary(origin, w, 3, at(3) + ns(1)), (4, 1));
+        assert_eq!(step_boundary(origin, w, 3, at(3) + w / 4), (4, 1));
+        assert_eq!(step_boundary(origin, w, 3, at(4)), (4, 1));
+        assert_eq!(step_boundary(origin, w, 3, at(4) + ns(1)), (5, 2));
+        assert_eq!(step_boundary(origin, w, 3, at(6) + w / 2), (7, 4));
+        // Step 3 began three quarters of a window late; the work for step 4
+        // after it ends before boundary 4.
+        let woke = at(3) + w * 3 / 4;
+        assert_eq!(step_boundary(origin, w, 4, woke + w / 8), (4, 0));
+    }
+
+    /// SECURITY: the steps keep to one grid, a step every window, whatever
+    /// the modes of the slots and the requests that join: the thread's own
+    /// work between two steps (handing out a step's output, draining the
+    /// sessions' messages, filling free slots, building the ops) runs before
+    /// the boundary the next step starts on. Work that overruns it puts the
+    /// step on the first boundary after the work, never between two, and
+    /// every boundary passed is counted. Here the work before step 12 is
+    /// made half a window longer, once; the device request is sent once
+    /// three steps went with no slot live, and the host one once the device
+    /// one's prompt is in a step. Checked through the boundary
+    /// the thread put each step on, and so however late the OS wakes it:
+    /// no step starts before its boundary, and each in a later window than
+    /// the one before; step 12 two boundaries or more after step 11, the
+    /// overrun being longer than the work's share of a window; and the
+    /// count, read once the thread has ended, equal to the boundaries
+    /// passed between the steps. Each drain finds its channel empty once,
+    /// and once both answers are in the steps go on. The choice itself is
+    /// checked with no clock
+    /// (`a_step_goes_on_its_boundary_or_after_the_work_that_overran_it`).
+    /// A failure is a step before its boundary, two steps in one window, a
+    /// step 12 that the overrun did not move, a boundary passed and not
+    /// counted, a drain that looked again, or steps that stop once no slot
+    /// is live.
+    #[test]
+    fn steps_keep_to_the_window_grid() {
+        let window = ms(100);
+        let rig = Rig::faking(
+            shape(2),
+            window,
+            VOCAB,
+            crate::stepped::tests::tokenizer(VOCAB),
+            |fake| fake.nap = Some((12, window / 2)),
+        );
+        // A grid already going: three steps with no slot live first.
+        wait_for(
+            "three steps before any request",
+            || rig.seen.lock().unwrap().len() >= 3,
+            || rig.ended(),
+        );
+        std::thread::scope(|scope| {
+            let model = &rig.model;
+            let device = scope.spawn(move || {
+                model
+                    .generate_with(&prompt(1), &GenerationParams::greedy(8))
+                    .unwrap()
+            });
+            // The device request first: its prompt in a step, or its answer
+            // back if the batch stopped before.
+            wait_for(
+                "the device prompt in a step",
+                || prefilled(&rig.seen.lock().unwrap(), Mode::Device).is_some(),
+                || device.is_finished(),
+            );
+            model.generate_with(&prompt(0), &sampled(3, 8)).unwrap();
+            device.join().unwrap();
+        });
+        // Step 12 is the one whose work overran: the thread past it, or
+        // ended before.
+        wait_for(
+            "step 12",
+            || rig.seen.lock().unwrap().len() > 12,
+            || rig.ended(),
+        );
+        steps_go_on("grid", &rig);
+        let grid = rig.grid();
+        let (steps, overruns) = rig.finish();
+        assert!(steps.len() > 12, "{} steps", steps.len());
+        assert_eq!(modes(&steps), [Mode::Device, Mode::Host]);
+        let mut passed = 0;
+        let (mut last, mut last_on) = (0, 0);
+        for (i, s) in steps.iter().enumerate() {
+            assert_eq!(s.empties, 1, "step {i}: its drain looked again");
+            assert!(
+                s.at >= grid.boundary(s.on),
+                "step {i} began before its boundary {}",
+                s.on
+            );
+            let (k, _) = grid.of(s);
+            assert!(k > last, "step {i} in window {k}, after {last}");
+            assert!(
+                s.on > last_on,
+                "step {i} on boundary {}, after {last_on}",
+                s.on
+            );
+            if i == 12 {
+                assert!(
+                    s.on - last_on >= 2,
+                    "step 12 on boundary {}, after {last_on}",
+                    s.on
+                );
+            }
+            passed += s.on - last_on - 1;
+            (last, last_on) = (k, s.on);
+        }
+        assert!(overruns >= 1, "the overrun was not counted");
+        assert_eq!(overruns, passed, "every boundary passed, counted");
+    }
+
+    /// A `json_schema` request takes a slot in host mode: its tokens are
+    /// masked and picked by the host, never by the device. A greedy request
+    /// without one is picked on the device. A failure is a schema whose
+    /// tokens the device would pick unmasked.
+    #[test]
+    fn json_schema_slot_is_host_mode() {
+        let tokenizer = crate::constrain::tests::byte_level_bpe();
+        let vocab = tokenizer.get_vocab_size(true);
+        let rig = Rig::with(shape(2), ms(2), vocab, tokenizer, None);
+        let mut schema = GenerationParams::greedy(6);
+        schema.json_schema = Some(
+            crate::json_schema::JsonSchema::compile(&serde_json::json!({"type": "string"}))
+                .unwrap(),
+        );
+        rig.model.generate_with(&"say it".into(), &schema).unwrap();
+        rig.model
+            .generate_with(&"say it".into(), &GenerationParams::greedy(6))
+            .unwrap();
+        let steps = rig.steps();
+        assert_eq!(modes(&steps), [Mode::Host, Mode::Device]);
+        let host = slot_of(&steps, Mode::Host);
+        let fed_by_device = steps
+            .iter()
+            .take_while(|s| s.chunk.as_ref().is_none_or(|c| c.4 == Mode::Host));
+        for s in fed_by_device {
+            assert_ne!(s.ops[host], SlotOp::Next { host_token: None });
+        }
+    }
+
+    /// The request whose prompt (six tokens) and `max_completion_tokens`
+    /// (eleven) need more than the class (sixteen) takes its lane, is
+    /// refused there, before the step thread hears of it, with a message
+    /// that names the class, as a 413; one that fits exactly is served.
+    /// Its neighbour's answer and every step's bytes are those of the
+    /// neighbour alone, each step on a later boundary than the one before.
+    /// A failure is an over-class request that takes a slot, or one whose
+    /// refusal shows in the steps.
+    #[test]
+    fn over_class_refused_in_lane_before_any_step() {
+        let window = ms(10);
+        let s = BatchShape {
+            class: 16,
+            ..shape(2)
+        };
+        let alone = Rig::new(s, window);
+        let want = alone
+            .model
+            .generate_with(&prompt(1), &GenerationParams::greedy(8))
+            .unwrap();
+        drop(alone);
+        let rig = Rig::new(s, window);
+        let refused = std::thread::scope(|scope| {
+            let model = &rig.model;
+            let neighbour = scope.spawn(move || {
+                model
+                    .generate_with(&prompt(1), &GenerationParams::greedy(8))
+                    .unwrap()
+            });
+            let refused = model
+                .generate_with(&prompt(0), &GenerationParams::greedy(11))
+                .unwrap_err();
+            assert_eq!(neighbour.join().unwrap(), want);
+            refused
+        });
+        let over = refused.downcast_ref::<crate::backend::OverClass>().unwrap();
+        assert_eq!(
+            (over.prompt_tokens, over.max_tokens, over.class),
+            (6, 11, 16)
+        );
+        let (status, message) = crate::server::generate_error(refused);
+        assert_eq!(status, axum::http::StatusCode::PAYLOAD_TOO_LARGE);
+        assert!(message.contains("class of 16 tokens"), "{message}");
+        let before = rig.seen.lock().unwrap().len();
+        rig.model
+            .generate_with(&prompt(0), &GenerationParams::greedy(10))
+            .unwrap();
+        let grid = rig.grid();
+        let (steps, overruns) = rig.finish();
+        fixed("over class", &steps, s, VOCAB, grid, overruns);
+        let neighbour = [7, 8, 9];
+        let chunks: Vec<&Vec<u32>> = steps[..before]
+            .iter()
+            .filter_map(|s| s.chunk.as_ref().map(|c| &c.2))
+            .collect();
+        assert_eq!(chunks, [&neighbour.to_vec()], "the step thread heard of it");
+    }
+
+    /// SECURITY: a host token on its way to the step thread, and a word on
+    /// its way back, travel in a wiped buffer: the channel holds a pointer,
+    /// and the value is zeroed when its buffer drops. A failure, this test
+    /// no longer compiling, is a token or a word carried by value again.
+    #[test]
+    fn tokens_and_words_travel_in_wiped_buffers() {
+        fn value(carried: &wiped::Buf<u32>) -> Option<u32> {
+            carried.first().copied()
+        }
+        let (to, from) = std::sync::mpsc::channel();
+        to.send(In::Token {
+            id: 1,
+            token: wiped::buf(&[7]),
+        })
+        .unwrap();
+        let Ok(In::Token { id, token }) = from.recv() else {
+            panic!("not the token sent");
+        };
+        assert_eq!((id, value(&token)), (1, Some(7)));
+        let (to, from) = std::sync::mpsc::channel();
+        to.send(Out::Word(wiped::buf(&[9]))).unwrap();
+        let Ok(Out::Word(word)) = from.recv() else {
+            panic!("not the word sent");
+        };
+        assert_eq!(value(&word), Some(9));
+    }
+
+    /// The guard until receipts say so: the batched model declares that it
+    /// batches requests across clients, and the conformance suite refuses
+    /// it for that alone; every other rule holds, two requests at once
+    /// included. A failure is a batched model that passes as unbatched, a
+    /// receipt that would sign "not batched" during a batch.
+    #[test]
+    fn conformance_refuses_batch_until_receipt() {
+        let rig = Rig::new(shape(2), ms(2));
+        assert_eq!(
+            rig.model.isolation(),
+            Isolation {
+                requests_batched_across_clients: true,
+                ..Isolation::NONE_OF_IT
+            }
+        );
+        let probe = crate::conformance::Probe {
+            prompts: [prompt(0), prompt(1)],
+            max_tokens: 4,
+        };
+        let digest = rig.model.model_digest_hex();
+        let broken = crate::conformance::check_model(&rig.model, &digest, &probe).unwrap_err();
+        assert_eq!(
+            broken,
+            ["isolation: the backend does not declare Isolation::NONE_OF_IT"]
+        );
+    }
+
+    /// A batch of one slot whose step `fault`s at step 16, a request live
+    /// in the slot and another waiting for it, sent once the live one's
+    /// prompt is in a step: both answers and a later request's, and how many
+    /// times the engine's slots were scrubbed.
+    fn faulted(fault: Fault) -> ([anyhow::Error; 3], usize) {
+        let scrubs = Arc::<std::sync::atomic::AtomicUsize>::default();
+        let counted = scrubs.clone();
+        let rig = Rig::faking(
+            shape(1),
+            ms(2),
+            VOCAB,
+            crate::stepped::tests::tokenizer(VOCAB),
+            |fake| {
+                fake.fault = Some((16, fault));
+                fake.scrubs = counted;
+            },
+        );
+        let [live, waiting] = std::thread::scope(|scope| {
+            let model = &rig.model;
+            let live = scope.spawn(move || {
+                model
+                    .generate_with(&prompt(1), &GenerationParams::greedy(48))
+                    .unwrap_err()
+            });
+            // The live one holds the slot once its prompt is in a step; if
+            // the batch stopped before, it has its answer.
+            wait_for(
+                "the live prompt in a step",
+                || rig.seen.lock().unwrap().iter().any(|s| s.chunk.is_some()),
+                || live.is_finished(),
+            );
+            let waiting = model
+                .generate_with(&prompt(2), &GenerationParams::greedy(4))
+                .unwrap_err();
+            [live.join().unwrap(), waiting]
+        });
+        let later = rig
+            .model
+            .generate_with(&prompt(1), &GenerationParams::greedy(4))
+            .unwrap_err();
+        drop(rig);
+        (
+            [live, waiting, later],
+            scrubs.load(std::sync::atomic::Ordering::SeqCst),
+        )
+    }
+
+    /// SECURITY: a step that panics leaves no client's state on the
+    /// engine: its slots are scrubbed on that way out of the step thread
+    /// too, the request in the slot and the one waiting for it get an error,
+    /// and so does every later request, the batch closed for good. A failure
+    /// is a panic that leaves a slot as it was, or a session left waiting.
+    #[test]
+    fn a_step_that_panics_scrubs_the_slots_and_fails_every_session() {
+        let (failed, scrubs) = faulted(Fault::Panic);
+        assert!(scrubs >= 1, "the slots were not scrubbed");
+        for (who, e) in ["live", "waiting", "later"].iter().zip(&failed) {
+            assert_eq!(e.to_string(), STOPPED, "{who}: {e:#}");
+        }
+    }
+
+    /// SECURITY: a batch stopped by a step's error tells each request in it
+    /// or waiting for it the one fixed text, never the error, which names
+    /// another request's chunk: that text goes to the TD's log alone. A
+    /// failure is one client's answer that says why another's step failed.
+    #[test]
+    fn a_stop_tells_every_session_the_fixed_text_only() {
+        const MARKER: &str = "MARKER-of-another-request-0x5eed";
+        let (failed, scrubs) = faulted(Fault::Fail(MARKER));
+        assert!(scrubs >= 1, "the slots were not scrubbed");
+        for (who, e) in ["live", "waiting", "later"].iter().zip(&failed) {
+            let said = format!("{e:#}");
+            assert!(!said.contains(MARKER), "{who}: {said}");
+            assert_eq!(said, STOPPED, "{who}");
+        }
+    }
+
+    /// A slot the engine could not clear: the answer that released it is an
+    /// error, never returned, and the batch stops, every later request
+    /// refused. A failure is an answer over a slot left uncleared.
+    #[test]
+    fn a_slot_not_cleared_fails_its_answer_and_stops_the_batch() {
+        let tokenizer = crate::stepped::tests::tokenizer(VOCAB);
+        let rig = Rig::with(shape(1), ms(2), VOCAB, tokenizer, Some(0));
+        let failed = rig
+            .model
+            .generate_with(&prompt(1), &GenerationParams::greedy(4))
+            .unwrap_err();
+        assert!(failed.to_string().contains("not cleared"), "{failed:#}");
+        let later = rig
+            .model
+            .generate_with(&prompt(1), &GenerationParams::greedy(4))
+            .unwrap_err();
+        assert!(later.to_string().contains("stopped"), "{later:#}");
+    }
+}

@@ -22,14 +22,15 @@
 //! What stays visible to the host: the time the request came, the size
 //! bucket of the question, the count of chunks (a power of two, so the
 //! answer's duration to within a factor of two, its length too when the
-//! text sets the count), the model's turn, which ends at that same count
-//! of ticks ([`StreamTurn`](crate::e2e_stream::StreamTurn)), and a reader
-//! that leaves.
+//! text sets the count), the model's turn, which ends on the stream's own
+//! clock at that same count of chunks ([`TurnEnd`](crate::e2e_stream::TurnEnd),
+//! which says where it tells more), and a reader that leaves.
 //!
 //! No log macro in this file: it handles the text of the answer.
 
 use std::pin::Pin;
 use std::task::{Context, Poll};
+use std::time::Duration;
 
 use hyper::body::{Body, Bytes, Frame};
 use tokio::sync::mpsc::error::TryRecvError;
@@ -40,7 +41,9 @@ use x0ne_sdk::ohttp::ChunkedResponseWriter;
 use x0ne_sdk::sealed_stream::{self, Framer, MIN_CHUNKS};
 
 use crate::openai::error::ApiError;
-use crate::stream::{Broken, Cadence, Event, Finale, Shape, INTERNAL, STALL, STALLED, TOO_LONG};
+use crate::stream::{
+    Broken, Cadence, Event, Finale, Shape, INTERNAL, PREPARE_AHEAD, STALL, STALLED, TOO_LONG,
+};
 
 /// How a caller-sealed stream starts.
 pub enum Start {
@@ -65,36 +68,322 @@ pub fn cadence_of(config: &crate::cloud_config::CloudConfig) -> E2eStream {
 /// bound, which the caller reads it under.
 pub use x0ne_sdk::sealed_stream::cap;
 
-/// What a sealed stream's turn ends by: its request's instant, its tick,
-/// its cap of chunks.
-#[derive(Clone, Copy, Debug)]
-pub struct StreamTurn {
-    pub asked: Instant,
-    pub tick: std::time::Duration,
-    pub cap: u64,
+/// A sealed stream's turn (the model, and the queue place: a request that
+/// finds it taken is a busy 503), ended on the stream's own clock, which
+/// starts when the stream builds its first chunk, not when its request
+/// came, and which a chunk built late moves (`stream::Clock`):
+///
+/// - kept as the generation's last event goes, the turn ends when the
+///   clock sends chunk N, the later of two powers of two: the stream's own
+///   count of chunks, projected as the turn is kept from what the stream
+///   holds (the chunks built, the text still queued at the stream's chunk
+///   size, the end), and the first, [`MIN_CHUNKS`] at least, past the
+///   chunks built and at or after the chunk the clock builds once the turn
+///   is kept. For a reader that reads, N is its last chunk, and the turn
+///   ends as that chunk leaves. A turn that ends before the stream has
+///   built chunk N (a reader that stops reading, chunks built late) holds
+///   the stream to N chunks at least: the stream counts the chunks its turn
+///   does, its body polled or not;
+/// - a stream that ends before its generation (cut at its cap, its
+///   generation silent for [`STALL`]) holds the turn until the generation
+///   is over, then to the second of those chunks, or, past the cap, to the
+///   generation's end, which its chunks do not show;
+/// - a refusal's queue place is kept at once, and ends as a 16-chunk
+///   answer's turn.
+///
+/// `supervise` keeps the turn ([`TurnEnd::keeping`]) and tells it what the
+/// generation sent ([`Keeping::ends`]); the body builds each chunk under it,
+/// and tells it when its last leaves ([`SealedStream::ending`]).
+#[derive(Clone)]
+pub struct TurnEnd(std::sync::Arc<std::sync::Mutex<Ending>>);
+
+/// What a [`TurnEnd`] knows of its stream.
+struct Ending {
+    tick: Duration,
+    cap: u64,
+    /// Chunks built, the last aside.
+    built: u64,
+    /// When the stream's clock builds the next chunk.
+    next: Instant,
+    /// The last chunk, once built: its number, and whether the turn was
+    /// kept by then.
+    last: Option<(u64, bool)>,
+    turn: Option<crate::padding::Turn>,
+    /// When the turn was kept.
+    kept: Option<Instant>,
+    /// What the stream held after the latest chunk it built, and whether it
+    /// still heard its generation: a copy of its queued text, kept until
+    /// the count is final.
+    plan: Option<(Plan, bool)>,
+    /// What the generation sent, as the turn was kept.
+    rest: Option<Rest>,
+    /// The stream's count of chunks, projected from `plan` and `rest`, and
+    /// whether `plan` had heard the generation's end: then it is final.
+    count: Option<(u64, bool)>,
+    /// The chunk the turn ended at, on the clock, before the stream built
+    /// its last: the stream ends there at the earliest.
+    floor: u64,
 }
 
-impl StreamTurn {
-    /// The turn's end, the generation done at `done`: the first count of
-    /// ticks after the request that is a power of two, [`MIN_CHUNKS`] at
-    /// least, as a count of chunks; past the cap, `done`. The queue place
-    /// goes back then: a host that probes the queue reads the generation's
-    /// time to a factor of two, as from the chunks, not to a Padme size.
-    pub fn end(&self, done: Instant) -> Instant {
-        let tick_ns = self.tick.as_nanos().max(1);
-        let ticks = done
-            .saturating_duration_since(self.asked)
-            .as_nanos()
-            .div_ceil(tick_ns);
-        let ticks = u64::try_from(ticks).unwrap_or(u64::MAX).max(MIN_CHUNKS);
-        match ticks.checked_next_power_of_two() {
-            Some(n) if n <= self.cap => {
-                self.asked
-                    + self
-                        .tick
-                        .saturating_mul(u32::try_from(n).unwrap_or(u32::MAX))
+impl Ending {
+    /// When the stream's clock sends chunk `n`, past those built, if it
+    /// keeps its time from here: built at its tick, sent [`PREPARE_AHEAD`]
+    /// after (`stream::Clock`).
+    fn sends(&self, n: u64) -> Instant {
+        let ahead = n.saturating_sub(self.built.saturating_add(1));
+        self.next
+            + self
+                .tick
+                .saturating_mul(u32::try_from(ahead).unwrap_or(u32::MAX))
+            + PREPARE_AHEAD
+    }
+
+    /// The first chunk the stream's clock builds at or after `at`.
+    fn chunk_at(&self, at: Instant) -> u64 {
+        let late = at.saturating_duration_since(self.next).as_nanos();
+        let ticks = late.div_ceil(self.tick.as_nanos().max(1));
+        self.built
+            .saturating_add(1)
+            .saturating_add(u64::try_from(ticks).unwrap_or(u64::MAX))
+    }
+
+    /// When the kept turn ends, unless the last chunk ends it first, and the
+    /// chunk the clock sends then (0: none, past the cap).
+    fn end(&self) -> Option<(Instant, u64)> {
+        self.turn.as_ref()?;
+        let kept = self.kept?;
+        let (past, count) = match self.last {
+            Some((n, true)) => return Some((self.sends(n), n)),
+            Some((n, false)) => (n.saturating_add(1), 0),
+            None => (
+                self.built.saturating_add(1),
+                self.count.map_or(0, |(n, _)| n),
+            ),
+        };
+        let n = self.chunk_at(kept).max(past).max(MIN_CHUNKS).max(count);
+        match n.checked_next_power_of_two() {
+            Some(n) if n <= self.cap => Some((self.sends(n), n)),
+            _ => Some((kept, 0)),
+        }
+    }
+
+    /// Projects the stream's count once the turn is kept, again at each
+    /// chunk built until the plan has heard the generation's end; then lets
+    /// the copies go.
+    fn project(&mut self) {
+        if self.kept.is_none() || self.last.is_some() || matches!(self.count, Some((_, true))) {
+            return;
+        }
+        self.count = None;
+        let Some((plan, listening)) = &self.plan else {
+            return;
+        };
+        let heard = !listening || plan.finale.is_some() || plan.failure.is_some();
+        let rest = match &self.rest {
+            _ if heard => None,
+            Some(rest) => Some(rest),
+            None => return,
+        };
+        self.count = plan.clone().last_chunk(rest).map(|n| (n, heard));
+        if heard {
+            self.plan = None;
+            self.rest = None;
+        }
+    }
+}
+
+impl TurnEnd {
+    /// The turn of a stream whose clock builds its first chunk at `first`,
+    /// then one every `tick`, `cap` chunks at most.
+    pub fn new(first: Instant, tick: Duration, cap: u64) -> Self {
+        Self(std::sync::Arc::new(std::sync::Mutex::new(Ending {
+            tick,
+            cap: cap.max(MIN_CHUNKS),
+            built: 0,
+            next: first,
+            last: None,
+            turn: None,
+            kept: None,
+            plan: None,
+            rest: None,
+            count: None,
+            floor: 0,
+        })))
+    }
+
+    /// Keeps `turn` now: a refusal's place at once, an answer's turn as its
+    /// generation's last event goes. Once per stream: a second turn kept
+    /// drops the first, which gives its places back at its own end, as any
+    /// `padding::Turn` dropped does.
+    pub fn keep(&self, turn: crate::padding::Turn) {
+        self.keep_with(turn, None);
+    }
+
+    fn keep_with(&self, turn: crate::padding::Turn, rest: Option<Rest>) {
+        self.update(|e| {
+            e.turn = Some(turn);
+            e.kept = Some(Instant::now());
+            e.rest = rest;
+        });
+    }
+
+    /// Keeps `turn` when the guard is dropped: as the generation's last
+    /// event goes, or as a panic unwinds.
+    pub fn keeping(&self, turn: crate::padding::Turn) -> Keeping {
+        Keeping {
+            turn: Some((turn, self.clone())),
+            rest: None,
+        }
+    }
+
+    /// The body holds `plan`, `listening` still to its generation, before
+    /// its first chunk.
+    fn holds(&self, plan: &Plan, listening: bool) {
+        self.update(|e| e.plan = Some((plan.clone(), listening)));
+    }
+
+    /// Builds the body's next chunk from `plan`, `listening` still to its
+    /// generation, its clock to build the one after at `next`. Under the
+    /// lock: a turn that ended on the clock first holds the stream to its
+    /// chunk, and one not ended yet hears of the chunk before it can end.
+    fn build(
+        &self,
+        plan: &mut Plan,
+        listening: bool,
+        next: Instant,
+    ) -> Result<(Vec<u8>, bool), Broken> {
+        self.update(|e| {
+            plan.floor = e.floor;
+            let chunk = plan.step();
+            match &chunk {
+                Ok((_, true)) => {
+                    e.last = Some((plan.built, e.kept.is_some()));
+                    e.plan = None;
+                    e.rest = None;
+                }
+                Ok((_, false)) => {
+                    e.built = plan.built;
+                    e.next = next;
+                    if !matches!(e.count, Some((_, true))) {
+                        let listening = listening && plan.failure.is_none();
+                        e.plan = Some((plan.clone(), listening));
+                    }
+                }
+                Err(_) => {}
             }
-            _ => done,
+            chunk
+        })
+    }
+
+    /// The last chunk leaves: a turn kept before it was built ends now.
+    fn sent_last(&self) {
+        let turn = {
+            let mut e = self.lock();
+            if matches!(e.last, Some((_, true))) {
+                e.turn.take()
+            } else {
+                None
+            }
+        };
+        if let Some(turn) = turn {
+            turn.end_at(Instant::now());
+        }
+    }
+
+    /// Applies `change` and projects the count again, then watches the
+    /// turn's end again if it came earlier: kept, or its clock found later
+    /// than it was told.
+    fn update<R>(&self, change: impl FnOnce(&mut Ending) -> R) -> R {
+        let (changed, earlier) = {
+            let mut e = self.lock();
+            let before = e.end().map(|(at, _)| at);
+            let changed = change(&mut e);
+            e.project();
+            let earlier = match (before, e.end().map(|(at, _)| at)) {
+                (None, Some(_)) => true,
+                (Some(before), Some(after)) => after < before,
+                _ => false,
+            };
+            (changed, earlier)
+        };
+        if earlier {
+            self.watch();
+        }
+        changed
+    }
+
+    /// Gives the kept turn back at its end: a task that sleeps to it, and
+    /// again while it moves later. Without a runtime, the last clone
+    /// dropped gives it back, as a `Turn` dropped does.
+    fn watch(&self) {
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let end = self.clone();
+        runtime.spawn(async move {
+            loop {
+                let at = {
+                    let mut e = end.lock();
+                    match e.end() {
+                        None => return,
+                        Some((at, _)) if at > Instant::now() => at,
+                        Some((at, n)) => {
+                            let turn = e.turn.take();
+                            e.floor = n;
+                            drop(e);
+                            if let Some(turn) = turn {
+                                turn.end_at(at);
+                            }
+                            return;
+                        }
+                    }
+                };
+                tokio::time::sleep_until(at).await;
+            }
+        });
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, Ending> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
+/// What a generation sent its stream, as `supervise` knows it once the
+/// generation is over.
+struct Rest {
+    started: bool,
+    /// All its text, zeroed when dropped.
+    text: crate::wiped::Text,
+    /// The event it ends with; none when cancelled, its channel closed.
+    last: Option<Event>,
+}
+
+/// A turn its [`TurnEnd`] keeps when this is dropped
+/// ([`TurnEnd::keeping`]).
+pub struct Keeping {
+    turn: Option<(crate::padding::Turn, TurnEnd)>,
+    rest: Option<Rest>,
+}
+
+impl Keeping {
+    /// The generation is over: it `started` or not, sent `text`, and ends
+    /// with `last` (none: cancelled). The turn, once kept, counts what the
+    /// stream has not heard of it yet.
+    pub fn ends(&mut self, started: bool, text: crate::wiped::Text, last: Option<&Event>) {
+        self.rest = Some(Rest {
+            started,
+            text,
+            last: last.cloned(),
+        });
+    }
+}
+
+impl Drop for Keeping {
+    fn drop(&mut self) {
+        if let Some((turn, end)) = self.turn.take() {
+            end.keep_with(turn, self.rest.take());
         }
     }
 }
@@ -104,6 +393,7 @@ fn json(s: &str) -> String {
 }
 
 /// OpenAI's SSE chunks of one stream, unpadded: the chunk pads.
+#[derive(Clone)]
 struct Events {
     /// `data: {"id":…,"model":…,"choices":[{"index":0,"delta":`
     head: String,
@@ -134,12 +424,21 @@ impl Events {
         )
     }
 
-    fn content(&self, text: &str) -> String {
-        format!(
-            "{}{{\"content\":{}}},\"finish_reason\":null}}]}}\n\n",
-            self.head,
-            json(text)
-        )
+    /// SECURITY: written in one buffer of its size, zeroed when dropped
+    /// ([`crate::wiped`]). The framer's and the sealing's copies are theirs.
+    fn content(&self, text: &str) -> crate::wiped::Buf<u8> {
+        const CLOSE: &[u8] = b"},\"finish_reason\":null}]}\n\n";
+        let open = b"{\"content\":";
+        // Each character escaped as JSON writes it, at most 6 bytes.
+        let room = self.head.len() + open.len() + 2 + 6 * text.len() + CLOSE.len();
+        let mut event = crate::wiped::Buf::new(Vec::with_capacity(room));
+        crate::wiped::extend(&mut event, self.head.as_bytes());
+        crate::wiped::extend(&mut event, open);
+        if serde_json::to_writer(crate::wiped::Writer(&mut event), text).is_err() {
+            crate::wiped::extend(&mut event, b"\"\"");
+        }
+        crate::wiped::extend(&mut event, CLOSE);
+        event
     }
 
     /// The final chunk with its receipt, the usage chunk if asked, `[DONE]`.
@@ -173,130 +472,66 @@ fn error_event(message: &str, status: Option<u16>) -> Vec<u8> {
     .into_bytes()
 }
 
-/// The body of one caller-sealed stream, read by hyper one chunk at a time.
-pub struct SealedStream<C: Cadence> {
-    cadence: C,
+/// What a stream builds from here, its clock aside: its queue, the text
+/// still to queue, how it ends. The body builds from it; its turn projects
+/// the stream's count from a copy ([`TurnEnd`]).
+#[derive(Clone)]
+struct Plan {
     tick: E2eStream,
-    writer: Option<ChunkedResponseWriter>,
     framer: Option<Framer>,
     events: Option<Events>,
-    rx: Option<UnboundedReceiver<Event>>,
-    pending: String,
+    /// Text not yet queued: zeroed when dropped and when it grows.
+    pending: crate::wiped::Text,
     finale: Option<Box<Finale>>,
     /// What ends the stream instead of its receipt: an error event, or
     /// nothing after a refusal's body.
     failure: Option<Vec<u8>>,
     started: bool,
-    heard: Option<Instant>,
+    /// Bytes of text heard from the generation.
+    heard_text: usize,
     /// Chunks built so far, the one being built included.
     built: u64,
     cap: u64,
-    prepared: Option<(Bytes, bool)>,
-    ended: bool,
-    _place: Option<tokio::sync::OwnedSemaphorePermit>,
+    /// The chunk the stream ends at the earliest: its turn's ([`TurnEnd`]).
+    floor: u64,
 }
 
-impl<C: Cadence> SealedStream<C> {
-    /// `start` answered at cadence `tick`, `cap` chunks at most (a power of
-    /// two, [`MIN_CHUNKS`] at least), sealed by `writer`, its chunks timed
-    /// by `cadence`.
-    pub fn new(
-        start: Start,
-        tick: E2eStream,
-        cap: u64,
-        writer: ChunkedResponseWriter,
-        cadence: C,
-    ) -> Self {
-        let mut body = Self {
-            cadence,
-            tick,
-            writer: Some(writer),
-            framer: None,
-            events: None,
-            rx: None,
-            pending: String::new(),
-            finale: None,
-            failure: None,
-            started: false,
-            heard: None,
-            built: 0,
-            cap: cap.max(MIN_CHUNKS),
-            prepared: None,
-            ended: false,
-            _place: None,
-        };
-        match start {
-            Start::Refused(e) => {
-                let retry = e.retry_after.map(|s| s.to_string());
-                let headers: Vec<(&str, &str)> =
-                    retry.iter().map(|s| ("retry-after", s.as_str())).collect();
-                let mut framer = Framer::new(tick, e.status.as_u16(), "application/json", &headers);
-                framer.push(e.body().to_string().as_bytes());
-                body.framer = Some(framer);
-                body.failure = Some(Vec::new());
-            }
-            Start::Running { rx, shape } => {
-                body.framer = Some(Framer::new(tick, 200, "text/event-stream", &[]));
-                body.events = Some(Events::new(&shape));
-                body.rx = Some(rx);
-            }
-        }
-        body
-    }
-
-    /// The body holds `place`, a place among the open streams, to its end.
-    #[must_use]
-    pub fn holding(self, place: Option<tokio::sync::OwnedSemaphorePermit>) -> Self {
-        Self {
-            _place: place,
-            ..self
-        }
-    }
-
-    /// Ends the stream with `event`: the text not queued is dropped, the
-    /// generation cancelled (its channel closed). The queue stays: it holds
-    /// whole events, some maybe half sent.
+impl Plan {
+    /// Ends the stream with `event`: the text not queued is dropped. The
+    /// queue stays: it holds whole events, some maybe half sent.
     fn fail(&mut self, event: Vec<u8>) {
         if self.failure.is_none() {
             self.failure = Some(event);
         }
         self.pending.clear();
         self.finale = None;
-        self.rx = None;
     }
 
-    fn drain(&mut self, now: Instant) {
-        loop {
-            let Some(rx) = self.rx.as_mut() else {
-                return;
-            };
-            match rx.try_recv() {
-                Ok(event) => {
-                    self.heard = Some(now);
-                    match event {
-                        Event::Started => {
-                            self.started = true;
-                            if let (Some(f), Some(e)) = (self.framer.as_mut(), &self.events) {
-                                f.push(e.role().as_bytes());
-                            }
-                        }
-                        Event::Delta(text) => self.pending.push_str(&text),
-                        Event::Final(finale) => self.finale = Some(finale),
-                        Event::Failed(status, message) => {
-                            self.fail(error_event(&message, Some(status.as_u16())));
-                        }
-                        Event::Error(message) => self.fail(error_event(message, None)),
-                    }
-                }
-                Err(TryRecvError::Empty) => return,
-                Err(TryRecvError::Disconnected) => {
-                    if self.finale.is_none() {
-                        self.fail(error_event(INTERNAL, None));
-                    }
-                    self.rx = None;
-                    return;
+    /// One event of the generation, heard.
+    fn hear(&mut self, event: Event) {
+        match event {
+            Event::Started => {
+                self.started = true;
+                if let (Some(f), Some(e)) = (self.framer.as_mut(), &self.events) {
+                    f.push(e.role().as_bytes());
                 }
             }
+            Event::Delta(text) => {
+                self.heard_text = self.heard_text.saturating_add(text.len());
+                crate::wiped::push_str(&mut self.pending, &text);
+            }
+            Event::Final(finale) => self.finale = Some(finale),
+            Event::Failed(status, message) => {
+                self.fail(error_event(&message, Some(status.as_u16())));
+            }
+            Event::Error(message) => self.fail(error_event(message, None)),
+        }
+    }
+
+    /// The generation's channel closed: without its end, an error.
+    fn closed(&mut self) {
+        if self.finale.is_none() {
+            self.fail(error_event(INTERNAL, None));
         }
     }
 
@@ -313,18 +548,8 @@ impl<C: Cadence> SealedStream<C> {
     }
 
     /// The next chunk's plaintext, and whether it is the last.
-    fn prepare(&mut self, now: Instant) -> Result<(Vec<u8>, bool), Broken> {
-        self.drain(now);
+    fn step(&mut self) -> Result<(Vec<u8>, bool), Broken> {
         self.built = self.built.saturating_add(1);
-        if self.failure.is_none()
-            && self.finale.is_none()
-            && self.started
-            && self
-                .heard
-                .is_some_and(|h| now.saturating_duration_since(h) >= STALL)
-        {
-            self.fail(error_event(STALLED, None));
-        }
         // One event of text per tick, and only while the queue is short:
         // the rest waits here, where the carrier does not see it.
         let framer = self.framer.as_ref().ok_or(Broken)?;
@@ -337,13 +562,13 @@ impl<C: Cadence> SealedStream<C> {
             let text = crate::stream::take_fitting(&mut self.pending, room);
             match (&self.events, self.framer.as_mut()) {
                 (Some(events), Some(framer)) if !text.is_empty() => {
-                    framer.push(events.content(&text).as_bytes());
+                    framer.push(&events.content(&text));
                 }
                 // A character wider than a chunk's room: never from a model.
                 _ => self.fail(error_event(crate::stream::FRAME_SIZE, None)),
             }
         }
-        let may_end = sealed_stream::may_end_at(self.built, self.cap);
+        let may_end = sealed_stream::may_end_at(self.built, self.cap) && self.built >= self.floor;
         let framer = self.framer.as_ref().ok_or(Broken)?;
         let ready = self.tail().filter(|t| framer.fits_last(t.len()));
         let tail = match ready {
@@ -366,10 +591,179 @@ impl<C: Cadence> SealedStream<C> {
         }
     }
 
+    /// The number of the stream's last chunk, once it has heard `rest` (all
+    /// of it before its next chunk, as a generation over has sent it) and
+    /// its generation's channel has closed. `None` if a chunk would not
+    /// build.
+    fn last_chunk(mut self, rest: Option<&Rest>) -> Option<u64> {
+        if let Some(rest) = rest.filter(|_| self.failure.is_none()) {
+            if rest.started && !self.started {
+                self.hear(Event::Started);
+            }
+            let text = rest.text.get(self.heard_text..)?;
+            if !text.is_empty() {
+                self.hear(Event::Delta(crate::wiped::text(text)));
+            }
+            if let Some(last) = &rest.last {
+                self.hear(last.clone());
+            }
+        }
+        if self.failure.is_none() {
+            self.closed();
+        }
+        loop {
+            if self.step().ok()?.1 {
+                return Some(self.built);
+            }
+        }
+    }
+}
+
+/// The body of one caller-sealed stream, read by hyper one chunk at a time.
+pub struct SealedStream<C: Cadence> {
+    cadence: C,
+    writer: Option<ChunkedResponseWriter>,
+    plan: Plan,
+    rx: Option<UnboundedReceiver<Event>>,
+    heard: Option<Instant>,
+    prepared: Option<(Bytes, bool)>,
+    ended: bool,
+    _place: Option<tokio::sync::OwnedSemaphorePermit>,
+    /// The stream's turn, told what the stream holds at each chunk built,
+    /// and when the last leaves.
+    turn: Option<TurnEnd>,
+}
+
+impl<C: Cadence> SealedStream<C> {
+    /// `start` answered at cadence `tick`, `cap` chunks at most (a power of
+    /// two, [`MIN_CHUNKS`] at least), sealed by `writer`, its chunks timed
+    /// by `cadence`.
+    pub fn new(
+        start: Start,
+        tick: E2eStream,
+        cap: u64,
+        writer: ChunkedResponseWriter,
+        cadence: C,
+    ) -> Self {
+        let mut body = Self {
+            cadence,
+            writer: Some(writer),
+            plan: Plan {
+                tick,
+                framer: None,
+                events: None,
+                pending: crate::wiped::Text::default(),
+                finale: None,
+                failure: None,
+                started: false,
+                heard_text: 0,
+                built: 0,
+                cap: cap.max(MIN_CHUNKS),
+                floor: 0,
+            },
+            rx: None,
+            heard: None,
+            prepared: None,
+            ended: false,
+            _place: None,
+            turn: None,
+        };
+        match start {
+            Start::Refused(e) => {
+                let retry = e.retry_after.map(|s| s.to_string());
+                let headers: Vec<(&str, &str)> =
+                    retry.iter().map(|s| ("retry-after", s.as_str())).collect();
+                let mut framer = Framer::new(tick, e.status.as_u16(), "application/json", &headers);
+                framer.push(e.body().to_string().as_bytes());
+                body.plan.framer = Some(framer);
+                body.plan.failure = Some(Vec::new());
+            }
+            Start::Running { rx, shape } => {
+                body.plan.framer = Some(Framer::new(tick, 200, "text/event-stream", &[]));
+                body.plan.events = Some(Events::new(&shape));
+                body.rx = Some(rx);
+            }
+        }
+        body
+    }
+
+    /// The body holds `place`, a place among the open streams, to its end.
+    #[must_use]
+    pub fn holding(self, place: Option<tokio::sync::OwnedSemaphorePermit>) -> Self {
+        Self {
+            _place: place,
+            ..self
+        }
+    }
+
+    /// The body builds each chunk under `turn`, on its clock, which tells
+    /// the turn what it holds, and holds the stream to the chunk the turn
+    /// ended at, if the turn ended first; it ends the turn as its last
+    /// chunk leaves, if the turn was kept before that chunk was built: the
+    /// queue place is back before the caller reads the end.
+    #[must_use]
+    pub fn ending(self, turn: TurnEnd) -> Self {
+        turn.holds(&self.plan, self.rx.is_some());
+        Self {
+            turn: Some(turn),
+            ..self
+        }
+    }
+
+    /// Ends the stream with `event`, its generation cancelled (its channel
+    /// closed).
+    fn fail(&mut self, event: Vec<u8>) {
+        self.plan.fail(event);
+        self.rx = None;
+    }
+
+    fn drain(&mut self, now: Instant) {
+        while let Some(rx) = self.rx.as_mut() {
+            match rx.try_recv() {
+                Ok(event) => {
+                    self.heard = Some(now);
+                    self.plan.hear(event);
+                    if self.plan.failure.is_some() {
+                        self.rx = None;
+                    }
+                }
+                Err(TryRecvError::Empty) => return,
+                Err(TryRecvError::Disconnected) => {
+                    self.plan.closed();
+                    self.rx = None;
+                }
+            }
+        }
+    }
+
+    /// The next chunk's plaintext, and whether it is the last; the clock
+    /// builds the one after at `next`.
+    fn prepare(&mut self, now: Instant, next: Instant) -> Result<(Vec<u8>, bool), Broken> {
+        self.drain(now);
+        let plan = &self.plan;
+        if plan.failure.is_none()
+            && plan.finale.is_none()
+            && plan.started
+            && self
+                .heard
+                .is_some_and(|h| now.saturating_duration_since(h) >= STALL)
+        {
+            self.fail(error_event(STALLED, None));
+        }
+        let chunk = match &self.turn {
+            Some(turn) => turn.build(&mut self.plan, self.rx.is_some(), next),
+            None => self.plan.step(),
+        };
+        if self.plan.failure.is_some() {
+            self.rx = None;
+        }
+        chunk
+    }
+
     /// The chunk built and sealed: its bytes on the wire, and whether it is
     /// the last.
-    fn sealed(&mut self, now: Instant) -> Result<(Bytes, bool), Broken> {
-        let (pt, last) = self.prepare(now)?;
+    fn sealed(&mut self, now: Instant, next: Instant) -> Result<(Bytes, bool), Broken> {
+        let (pt, last) = self.prepare(now, next)?;
         let bytes = if last {
             self.rx = None;
             self.writer.take().ok_or(Broken)?.last(&pt)
@@ -394,7 +788,9 @@ impl<C: Cadence> Body for SealedStream<C> {
         }
         if this.prepared.is_none() {
             let now = std::task::ready!(this.cadence.poll_prepare(cx));
-            match this.sealed(now) {
+            let tick = Duration::from_millis(u64::from(this.plan.tick.tick_ms));
+            let next = this.cadence.next_build().unwrap_or(now + tick);
+            match this.sealed(now, next) {
                 Ok(chunk) => this.prepared = Some(chunk),
                 Err(broken) => {
                     this.ended = true;
@@ -407,6 +803,11 @@ impl<C: Cadence> Body for SealedStream<C> {
             return Poll::Ready(Some(Err(Broken)));
         };
         this.ended = last;
+        if last {
+            if let Some(turn) = &this.turn {
+                turn.sent_last();
+            }
+        }
         Poll::Ready(Some(Ok(Frame::data(chunk))))
     }
 }
@@ -566,7 +967,7 @@ mod tests {
         let n = words.len() as u32;
         for w in words {
             at += every;
-            script.push((at, Event::Delta(w)));
+            script.push((at, Event::Delta(w.into())));
         }
         script.push((at + every, finale(n)));
         script
@@ -691,7 +1092,7 @@ mod tests {
             running,
             vec![
                 (ms(100), Event::Started),
-                (ms(200), Event::Delta("par".into())),
+                (ms(200), Event::Delta(crate::wiped::text("par"))),
                 (ms(400), Event::Error(crate::stream::GENERATION_FAILED)),
             ],
             ms(0),
@@ -708,7 +1109,7 @@ mod tests {
             running,
             vec![
                 (ms(100), Event::Started),
-                (ms(150), Event::Delta("a".into())),
+                (ms(150), Event::Delta(crate::wiped::text("a"))),
             ],
             ms(0),
             8192,
@@ -739,7 +1140,8 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_stream_ends_at_its_cap_and_cancels_its_generation() {
         let mut script = vec![(ms(100), Event::Started)];
-        script.extend((1..200).map(|i| (ms(100 + 50 * i), Event::Delta("go ".into()))));
+        script
+            .extend((1..200).map(|i| (ms(100 + 50 * i), Event::Delta(crate::wiped::text("go ")))));
         let ran = run(running, script, ms(20_000), 64).await;
         assert_eq!(ran.trace, expected(64));
         assert!(ran.content.contains(TOO_LONG));
@@ -788,9 +1190,9 @@ mod tests {
             f.chunk().unwrap();
             let room = f.room();
             let overhead = events.content("").len();
-            f.push(events.content(&"a".repeat(room - 1 - overhead)).as_bytes());
+            f.push(&events.content(&"a".repeat(room - 1 - overhead)));
             assert_eq!(f.queued(), room - 1);
-            f.push(events.content(&"a".repeat(4096)).as_bytes());
+            f.push(&events.content(&"a".repeat(4096)));
             let tail = events.last(&finale).len();
             let used = chunk_len(f.queued() + tail) + END.len();
             let margin = FINAL as i64 - used as i64;
@@ -835,7 +1237,7 @@ mod tests {
             for (block, chunks) in [largest, 7322, 64].into_iter().zip(sizes) {
                 let script = vec![
                     (ms(50), Event::Started),
-                    (ms(60), Event::Delta(text.clone())),
+                    (ms(60), Event::Delta(text.clone().into())),
                     (ms(70), finale_of(block)),
                 ];
                 let ran = run_at(c, running, script, ms(0), 8192).await;
@@ -849,41 +1251,491 @@ mod tests {
         }
     }
 
-    /// A sealed stream's turn ends at the first power of two of ticks after
-    /// its request that its generation fits, 16 at least, as its chunks; past
-    /// its cap, when the generation ended. The cost, against the Padme turn
-    /// of a whole answer begun at the request, is the table (docs/sdk-e2e.md).
-    #[test]
-    fn a_sealed_streams_turn_ends_at_a_power_of_two_of_ticks_after_its_request() {
+    /// The turn of a stream as the TD makes it (`e2e_gateway::answer_stream`):
+    /// its clock builds its first chunk a tick after `asked`, `cap` chunks at
+    /// most.
+    fn turn_end(asked: Instant, cap: u64) -> TurnEnd {
+        TurnEnd::new(asked + T, T, cap)
+    }
+
+    /// How long the TD takes, the generation over, to sign its receipt and
+    /// send the stream its last event.
+    const SIGNING: Duration = Duration::from_millis(4);
+
+    /// A refusal's `place`, kept as the TD keeps it, at once
+    /// (`e2e_gateway::answer_stream`).
+    fn keep(end: &TurnEnd, place: tokio::sync::OwnedSemaphorePermit) {
+        end.keep(crate::padding::Turn::of_place(Some(place)));
+    }
+
+    /// An answer's `place`, its generation over now, kept as the TD keeps
+    /// it (`server::supervise`), told the generation started, sent `text`
+    /// and ends with `last`, until the stream may be sent that event,
+    /// [`SIGNING`] later.
+    async fn over(
+        end: &TurnEnd,
+        place: tokio::sync::OwnedSemaphorePermit,
+        text: &str,
+        last: &Event,
+    ) {
+        let mut kept = end.keeping(crate::padding::Turn::of_place(Some(place)));
+        tokio::time::sleep(SIGNING).await;
+        kept.ends(true, crate::wiped::text(text), Some(last));
+        drop(kept);
+    }
+
+    /// A stream as its carrier records it, and when its queue place came back.
+    struct Placed {
+        /// When each chunk the reader took left, after the request.
+        sent: Vec<Duration>,
+        /// When the queue place came back, after the request.
+        back: Duration,
+    }
+
+    impl Placed {
+        /// The stream's start on its own clock, as the wire shows it: from
+        /// its second chunk on, chunk k leaves k ticks after it.
+        fn start(&self) -> Duration {
+            self.sent[1].saturating_sub(T * 2)
+        }
+    }
+
+    /// One stream whose first chunk is built `late` after its tick (its
+    /// request took that long to start: a long template, a large body, a
+    /// loaded host), whose generation ends `done` after the request (`None`:
+    /// refused before the model), and whose reader takes every chunk, or
+    /// leaves after `leaves`. Its queue place is kept as the TD keeps it
+    /// ([`keep`], [`over`]).
+    async fn placed(late: Duration, done: Option<Duration>, leaves: Option<usize>) -> Placed {
+        const CAP: u64 = 8192;
         let asked = Instant::now();
-        let turn = |cap| StreamTurn {
-            asked,
-            tick: T,
-            cap,
+        let place = std::sync::Arc::new(tokio::sync::Semaphore::new(1));
+        let held = place.clone().try_acquire_owned().unwrap();
+        let back = tokio::spawn(async move {
+            let _back = place.acquire().await.unwrap();
+            asked.elapsed()
+        });
+        let (writer, _client) = exchange();
+        let (tx, rx) = unbounded_channel();
+        let end = turn_end(asked, CAP);
+        let start = match done {
+            None => {
+                keep(&end, held);
+                Start::Refused(ApiError::new(StatusCode::BAD_REQUEST, "messages is empty"))
+            }
+            Some(done) => {
+                let end = end.clone();
+                tokio::spawn(async move {
+                    tokio::time::sleep_until(asked + ms(1)).await;
+                    let _ = tx.send(Event::Started);
+                    let _ = tx.send(Event::Delta(crate::wiped::text("?")));
+                    tokio::time::sleep_until(asked + done).await;
+                    let last = finale(1);
+                    over(&end, held, "?", &last).await;
+                    let _ = tx.send(last);
+                });
+                running(rx)
+            }
         };
-        let end = |done: u64, cap| turn(cap).end(asked + ms(done)).duration_since(asked);
-        assert_eq!(end(0, 8192), ms(1600));
-        assert_eq!(end(50, 8192), ms(1600));
-        assert_eq!(end(1600, 8192), ms(1600));
-        assert_eq!(end(1601, 8192), ms(3200));
-        assert_eq!(end(6500, 8192), ms(12_800));
-        assert_eq!(end(6500, 64), ms(6500), "past its cap: when it ended");
+        let clock = Clock::every(asked + T, T);
+        let body = SealedStream::new(start, E2eStream::DEFAULT, CAP, writer, clock).ending(end);
+        tokio::time::sleep_until(asked + T + late).await;
+        let mut body = Box::pin(body);
+        let mut sent = Vec::new();
+        while let Some(frame) = std::future::poll_fn(|cx| body.as_mut().poll_frame(cx)).await {
+            frame.unwrap();
+            sent.push(asked.elapsed());
+            if Some(sent.len()) == leaves {
+                break;
+            }
+        }
+        drop(body);
+        Placed {
+            sent,
+            back: back.await.unwrap(),
+        }
+    }
+
+    /// SECURITY: a stream's queue place, which another caller (the host
+    /// among them) probes with requests of its own (a place taken is a busy
+    /// 503), comes back on the stream's own clock, at a time the wire shows
+    /// already: as its last chunk leaves for a reader that reads, when that
+    /// chunk would have left for one that leaves, and a refusal's as a
+    /// 16-chunk answer's. Swept over a first chunk built late (not, under
+    /// PREPARE_AHEAD on either side of the 5 ms past which a late tick
+    /// moves the clock, a tick, several) and over generation ends around
+    /// the 16th and 32nd ticks after the request and the 16th and 32nd
+    /// chunks: within the two windows where the request's clock and the
+    /// stream's disagree, a generation over after the 16th tick but in time
+    /// for the 16th chunk, and one over by the 16th tick whose last event
+    /// comes after the 16th chunk is built. A failure is a place that comes
+    /// back on another clock, the request's: it tells a prober when the
+    /// generation ended within a window the chunks do not show.
+    #[tokio::test(start_paused = true)]
+    async fn a_streams_queue_place_comes_back_on_its_own_clock() {
+        let (mut wrong, mut windows) = (Vec::new(), [0; 2]);
+        for late in [ms(0), ms(3), ms(7), T, T * 3 + T / 2] {
+            // A first chunk built more than 5 ms late moves the clock by as
+            // much (`Clock`, as tokio's `MissedTickBehavior::Delay`).
+            let shift = if late > ms(5) { late } else { ms(0) };
+            let built = |k: u32| T * k + shift;
+            let before = |at: Duration, by: u64| at.saturating_sub(ms(by));
+            let mut ends = vec![ms(50), before(T * 16, 1), T * 16 + ms(1)];
+            ends.extend([before(T * 32, 1), T * 32 + ms(1)]);
+            for k in [16, 32] {
+                ends.extend([7, 3, 1].map(|by| before(built(k), by)));
+                ends.extend([1, 5, 11].map(|by| built(k) + ms(by)));
+            }
+            ends.sort();
+            ends.dedup();
+            for done in ends {
+                let read = placed(late, Some(done), None).await;
+                let (start, n) = (read.start(), read.sent.len() as u32);
+                let last = *read.sent.last().unwrap();
+                let case = format!("first chunk {late:?} late, generation over at {done:?}");
+                assert_eq!(last, start + T * n, "{case}: the stream keeps its clock");
+                // The windows, reached: 16 chunks where the request's clock
+                // counts 32 ticks; 32 where it counts 16.
+                if done > T * 16 && done + SIGNING < built(16) {
+                    assert_eq!(n, 16, "{case}");
+                    windows[0] += 1;
+                }
+                if done <= T * 16 && done + SIGNING > built(16) {
+                    assert_eq!(n, 32, "{case}");
+                    windows[1] += 1;
+                }
+                if read.back != last {
+                    wrong.push(format!(
+                        "{case}: {n} chunks, the last at {last:?}, the place back at {:?}",
+                        read.back
+                    ));
+                }
+                let left = placed(late, Some(done), Some(3)).await;
+                if left.back != start + T * n {
+                    wrong.push(format!(
+                        "{case}, reader gone after 3 chunks: the place back at {:?}, \
+                         chunk {n} due at {:?}",
+                        left.back,
+                        start + T * n
+                    ));
+                }
+            }
+            let refused = placed(late, None, None).await;
+            let answer = placed(late, Some(ms(50)), None).await;
+            assert_eq!(refused.sent.len(), 16);
+            assert_eq!(answer.sent.len(), 16);
+            let offset = |p: &Placed| p.back.checked_sub(p.start());
+            if offset(&refused) != Some(T * 16) || offset(&answer) != Some(T * 16) {
+                wrong.push(format!(
+                    "first chunk {late:?} late: the place back {:?} after the stream's \
+                     start for a refusal, {:?} for a 16-chunk answer, not 16 ticks",
+                    offset(&refused),
+                    offset(&answer)
+                ));
+            }
+            let refused_left = placed(late, None, Some(3)).await;
+            if offset(&refused_left) != Some(T * 16) {
+                wrong.push(format!(
+                    "first chunk {late:?} late, refused, reader gone after 3 chunks: \
+                     the place back {:?} after the stream's start, not 16 ticks",
+                    offset(&refused_left)
+                ));
+            }
+        }
+        assert!(
+            windows[0] > 0 && windows[1] > 0,
+            "windows reached: {windows:?}"
+        );
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
+    /// How a reader takes a stream's chunks.
+    #[derive(Clone, Copy, Debug)]
+    enum Reader {
+        /// Every chunk as it leaves.
+        OnTime,
+        /// Every chunk, chunk `k` asked for `by` past its tick: built late,
+        /// as a loaded host, or one that holds the TD back, builds it.
+        LateAt(usize, Duration),
+        /// `k` chunks, then none until `until` after the request (a reader
+        /// that stops reading, its connection kept), then the rest.
+        Stalls(usize, Duration),
+    }
+
+    /// One stream whose generation sends `text` at once, 1 ms after the
+    /// request, and ends `done` after it with that text still queued (text
+    /// that outruns the chunks), `cap` chunks at most, read by `reader`. Its
+    /// queue place is kept as the TD keeps it ([`over`]).
+    async fn queued(text: &str, done: Duration, reader: Reader, cap: u64) -> Placed {
+        let asked = Instant::now();
+        let place = std::sync::Arc::new(tokio::sync::Semaphore::new(1));
+        let held = place.clone().try_acquire_owned().unwrap();
+        let back = tokio::spawn(async move {
+            let _back = place.acquire().await.unwrap();
+            asked.elapsed()
+        });
+        let (writer, _client) = exchange();
+        let (tx, rx) = unbounded_channel();
+        let end = turn_end(asked, cap);
+        let player = {
+            let (end, text) = (end.clone(), text.to_string());
+            tokio::spawn(async move {
+                tokio::time::sleep_until(asked + ms(1)).await;
+                let _ = tx.send(Event::Started);
+                if !text.is_empty() {
+                    let _ = tx.send(Event::Delta(text.clone().into()));
+                }
+                tokio::time::sleep_until(asked + done).await;
+                let last = finale(1);
+                over(&end, held, &text, &last).await;
+                let _ = tx.send(last);
+            })
+        };
+        let clock = Clock::every(asked + T, T);
+        let body = SealedStream::new(running(rx), E2eStream::DEFAULT, cap, writer, clock);
+        let mut body = Box::pin(body.ending(end));
+        let mut sent = Vec::new();
+        loop {
+            let next = sent.len() + 1;
+            match reader {
+                Reader::LateAt(k, by) if next == k => {
+                    let tick = T * u32::try_from(k).unwrap();
+                    tokio::time::sleep_until(asked + tick + by).await;
+                }
+                Reader::Stalls(k, until) if next == k + 1 => {
+                    tokio::time::sleep_until(asked + until).await;
+                }
+                _ => {}
+            }
+            match std::future::poll_fn(|cx| body.as_mut().poll_frame(cx)).await {
+                Some(frame) => {
+                    frame.unwrap();
+                    sent.push(asked.elapsed());
+                }
+                None => break,
+            }
+        }
+        player.await.unwrap();
+        drop(body);
+        Placed {
+            sent,
+            back: back.await.unwrap(),
+        }
+    }
+
+    /// SECURITY: a stream whose generation ends with its text still queued
+    /// (text that outruns the chunks) counts that text in its turn: its
+    /// queue place, which another caller (the host among them) probes with
+    /// requests of its own, comes back when the stream's own count of
+    /// chunks says, however its chunks are read. On time, as its last chunk
+    /// leaves; built 30 ms late at the 16th chunk, as its last chunk leaves
+    /// on the clock moved by as much; read to the 5th chunk, then not until
+    /// 30 s, at the stream's start plus its count of ticks. Swept over text
+    /// that takes 16 to 128 chunks, a cap of 64 it outruns, and generations
+    /// over before the first chunk and at 1 s, both before the 16th. A
+    /// failure is a place back at the count the generation's end gives, 16,
+    /// while the queued text takes the stream past it: it tells a prober
+    /// when the generation ended, which the chunks do not show.
+    #[tokio::test(start_paused = true)]
+    async fn a_streams_queued_text_counts_in_its_turn_however_it_is_read() {
+        let (mut wrong, mut counts) = (Vec::new(), std::collections::BTreeSet::new());
+        let mut cases: Vec<(usize, u64)> = (0..=12).map(|i| (i * 900, 8192)).collect();
+        cases.push((10_800, 64));
+        for (bytes, cap) in cases {
+            let text = "word ".repeat(bytes / 5);
+            for done in [ms(50), ms(1_000)] {
+                let case = format!("{bytes} bytes queued, cap {cap}, generation over at {done:?}");
+                let read = queued(&text, done, Reader::OnTime, cap).await;
+                let (start, n) = (read.start(), read.sent.len());
+                let last = *read.sent.last().unwrap();
+                let ticks = T * u32::try_from(n).unwrap();
+                assert_eq!(last, start + ticks, "{case}: the stream keeps its clock");
+                counts.insert(n);
+                if read.back != last {
+                    wrong.push(format!(
+                        "{case}, read: {n} chunks, the last at {last:?}, the place back at {:?}",
+                        read.back
+                    ));
+                }
+                let late = queued(&text, done, Reader::LateAt(16, ms(30)), cap).await;
+                let late_last = *late.sent.last().unwrap();
+                assert_eq!(late.sent.len(), n, "{case}, built late: the same count");
+                // Late at its last chunk, the stream leaves it past its time:
+                // the place is back at that time, as for a reader gone.
+                let due = if n > 16 { late_last } else { start + ticks };
+                if late.back != due {
+                    wrong.push(format!(
+                        "{case}, built 30 ms late at chunk 16: {n} chunks, the last at \
+                         {late_last:?}, the place back at {:?}, not {due:?}",
+                        late.back
+                    ));
+                }
+                let stalled = queued(&text, done, Reader::Stalls(5, ms(30_000)), cap).await;
+                assert_eq!(stalled.sent.len(), n, "{case}, stalled: the same count");
+                if stalled.back != start + ticks {
+                    wrong.push(format!(
+                        "{case}, read to chunk 5 then stalled: {n} chunks, the place back at \
+                         {:?}, not {:?}",
+                        stalled.back,
+                        start + ticks
+                    ));
+                }
+            }
+        }
+        assert!(
+            [16, 32, 64, 128].iter().all(|n| counts.contains(n)),
+            "counts reached: {counts:?}"
+        );
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
+    /// SECURITY: a stream not read from before its generation is over to
+    /// past the time of its last chunk (a reader that stops reading, its
+    /// connection kept, or a stream built that late) counts as many chunks
+    /// as a reader that reads, and its queue place comes back at its start
+    /// plus that count of ticks. Generations over at 5 s, past the 50th
+    /// tick, with 0 to 10.8 KB still queued, under a cap of 8192 and of 64;
+    /// read to the 5th chunk then not until 30 s, or the 6th chunk built
+    /// 13 s late. A failure is a stream that counts the chunks of its text
+    /// alone, or a place back at another time: together they tell the
+    /// text's class and the generation's, which the chunks of a reader that
+    /// reads do not.
+    #[tokio::test(start_paused = true)]
+    async fn a_stream_read_past_its_end_counts_as_many_chunks_as_its_turn() {
+        let (mut wrong, done) = (Vec::new(), ms(5_000));
+        for (bytes, cap) in [(0, 8192), (2_700, 8192), (10_800, 8192), (10_800, 64)] {
+            let text = "word ".repeat(bytes / 5);
+            let read = queued(&text, done, Reader::OnTime, cap).await;
+            let (start, n) = (read.start(), read.sent.len());
+            let due = start + T * u32::try_from(n).unwrap();
+            for reader in [Reader::Stalls(5, ms(30_000)), Reader::LateAt(6, ms(13_000))] {
+                let late = queued(&text, done, reader, cap).await;
+                if late.sent.len() != n || late.back != due {
+                    wrong.push(format!(
+                        "{bytes} bytes queued, cap {cap}, {reader:?}: {} chunks, the place \
+                         back at {:?}; read, {n} chunks, the place back at {due:?}",
+                        late.sent.len(),
+                        late.back
+                    ));
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
+    /// A sealed stream's turn, kept on a clock that keeps time and not
+    /// read (a reader that left), ends when the clock sends the first chunk
+    /// that is a power of two, 16 at least, at or after the one it was kept
+    /// at: the time the last chunk leaves for a reader that reads. Past the
+    /// cap, when it was kept. The cost, against the Padme turn of a whole
+    /// answer begun at the request, is the table (docs/sdk-e2e.md).
+    #[tokio::test(start_paused = true)]
+    async fn a_kept_turn_ends_at_a_power_of_two_of_its_streams_chunks() {
         let table = [
-            (50, 1_600, 1_000),
-            (1_000, 1_600, 1_000),
-            (1_700, 3_200, 1_800),
-            (3_300, 6_400, 3_600),
-            (6_500, 12_800, 7_200),
-            (13_000, 25_600, 14_400),
-            (100_000, 102_400, 102_400),
+            (0, 8192, 1_610, None),
+            (50, 8192, 1_610, Some(1_000)),
+            (1_000, 8192, 1_610, Some(1_000)),
+            (1_600, 8192, 1_610, None),
+            (1_601, 8192, 3_210, None),
+            (1_700, 8192, 3_210, Some(1_800)),
+            (3_300, 8192, 6_410, Some(3_600)),
+            (6_500, 8192, 12_810, Some(7_200)),
+            (6_500, 64, 6_500, None),
+            (13_000, 8192, 25_610, Some(14_400)),
+            (100_000, 8192, 102_410, Some(102_400)),
         ];
-        for (done, turn, padme) in table {
-            let padded = crate::padding::release_after(ms(done), T);
-            assert_eq!(
-                (end(done, 8192), padded),
-                (ms(turn), ms(padme)),
-                "{done} ms"
-            );
+        for (done, cap, back, padme) in table {
+            let asked = Instant::now();
+            let place = std::sync::Arc::new(tokio::sync::Semaphore::new(1));
+            let end = TurnEnd::new(asked + T, T, cap);
+            tokio::time::sleep(ms(done)).await;
+            let held = place.clone().try_acquire_owned().ok();
+            end.keep(crate::padding::Turn::of_place(held));
+            let _back = place.acquire().await.unwrap();
+            assert_eq!(asked.elapsed(), ms(back), "{done} ms, cap {cap}");
+            if let Some(padme) = padme {
+                let padded = crate::padding::release_after(ms(done), T);
+                assert_eq!(padded, ms(padme), "{done} ms: a whole answer's");
+            }
+        }
+    }
+
+    /// A reader that stops reading, its connection kept open (the host can
+    /// stall it), has the place back when the stream's clock would send
+    /// the last chunk, as a reader that leaves. A failure is a place held
+    /// while the reader stalls, or back at another time.
+    #[tokio::test(start_paused = true)]
+    async fn a_reader_that_stops_reading_has_the_place_back_on_the_clock() {
+        let asked = Instant::now();
+        let place = std::sync::Arc::new(tokio::sync::Semaphore::new(1));
+        let held = place.clone().try_acquire_owned().unwrap();
+        let (writer, _client) = exchange();
+        let (tx, rx) = unbounded_channel();
+        let end = TurnEnd::new(asked + T, T, 8192);
+        let clock = Clock::every(asked + T, T);
+        let body = SealedStream::new(running(rx), E2eStream::DEFAULT, 8192, writer, clock)
+            .ending(end.clone());
+        tx.send(Event::Started).unwrap();
+        tx.send(Event::Delta(crate::wiped::text("?"))).unwrap();
+        let mut body = Box::pin(body);
+        for _ in 0..3 {
+            let frame = std::future::poll_fn(|cx| body.as_mut().poll_frame(cx)).await;
+            assert!(matches!(frame, Some(Ok(_))));
+        }
+        tokio::time::sleep_until(asked + ms(900)).await;
+        end.keep(crate::padding::Turn::of_place(Some(held)));
+        tx.send(finale(1)).unwrap();
+        let _back = place.acquire().await.unwrap();
+        assert_eq!(asked.elapsed(), ms(1_610), "chunk 16's time");
+        drop(body);
+    }
+
+    /// A stream that ends before its generation (cut at its cap, or 90 s
+    /// without a token) holds the turn until the generation is over, then
+    /// to the next power of two of its clock's chunks; past the cap, to the
+    /// generation's end. A failure is a place back while the model runs.
+    #[tokio::test(start_paused = true)]
+    async fn a_stream_that_ends_before_its_generation_holds_the_turn_past_it() {
+        let mut talks = vec![(ms(100), Event::Started)];
+        talks.extend((1..150).map(|i| (ms(100 + 50 * i), Event::Delta(crate::wiped::text("go ")))));
+        let cases = [
+            (64, talks, ms(8_000), ms(6_410), ms(8_000)),
+            (
+                8192,
+                vec![(ms(100), Event::Started)],
+                ms(150_000),
+                ms(102_410),
+                ms(204_810),
+            ),
+        ];
+        for (cap, script, over, last, back) in cases {
+            let asked = Instant::now();
+            let place = std::sync::Arc::new(tokio::sync::Semaphore::new(1));
+            let held = place.clone().try_acquire_owned().unwrap();
+            let (writer, _client) = exchange();
+            let (tx, rx) = unbounded_channel();
+            let end = TurnEnd::new(asked + T, T, cap);
+            let kept = end.clone();
+            tokio::spawn(async move {
+                for (at, event) in script {
+                    tokio::time::sleep_until(asked + at).await;
+                    let _ = tx.send(event);
+                }
+                tokio::time::sleep_until(asked + over).await;
+                kept.keep(crate::padding::Turn::of_place(Some(held)));
+            });
+            let clock = Clock::every(asked + T, T);
+            let body =
+                SealedStream::new(running(rx), E2eStream::DEFAULT, cap, writer, clock).ending(end);
+            let mut body = Box::pin(body);
+            let mut sent = Duration::ZERO;
+            while let Some(frame) = std::future::poll_fn(|cx| body.as_mut().poll_frame(cx)).await {
+                frame.unwrap();
+                sent = asked.elapsed();
+            }
+            assert_eq!(sent, last, "cap {cap}: the last chunk");
+            let _back = place.acquire().await.unwrap();
+            assert_eq!(asked.elapsed(), back, "cap {cap}: the place");
         }
     }
 

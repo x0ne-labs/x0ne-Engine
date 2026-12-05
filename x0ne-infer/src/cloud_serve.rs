@@ -33,6 +33,7 @@ use crate::channel_key::{ClientKeyBroker, KeyRequest, KEY_ID};
 use crate::cloud_config::Loaded;
 use crate::keys::ReleasedKey;
 use crate::server::{RawEvidence, ServerState, Serving};
+use crate::startup::Stage;
 use axum::extract::State;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
@@ -71,10 +72,10 @@ pub struct QuoteLimits {
 }
 
 impl QuoteLimits {
-    /// Sized on the chat queue (`--max-queue`): the TD runs at most
-    /// `max_queue + 1` chats at once, so an honest relay never needs more
-    /// fresh connections at once than that, plus the document's.
-    /// Default queue 8: burst 10, so a burst of 8 is served.
+    /// Sized on a chat queue of `max_queue`: a server that runs at most
+    /// `max_queue + 1` chats at once needs no more fresh connections at once
+    /// than that, plus the document's. Queue 8: burst 10, so a burst of 8 is
+    /// served.
     #[must_use]
     pub fn for_queue(max_queue: usize) -> Self {
         let burst = u32::try_from(max_queue.saturating_add(2)).unwrap_or(u32::MAX);
@@ -88,6 +89,8 @@ impl QuoteLimits {
     }
 }
 
+/// The cloud TD's: it keeps no chat queue, and these guard the quoting
+/// hardware, 8 waiting and a burst of 10, not the model.
 impl Default for QuoteLimits {
     fn default() -> Self {
         Self::for_queue(crate::server::DEFAULT_MAX_QUEUE)
@@ -431,6 +434,9 @@ pub struct CloudParts {
     pub recipient: Option<crate::model_key::Recipient>,
     /// The OHTTP gateway of the caller-sealed path, its key born at boot.
     pub e2e: crate::e2e_gateway::E2e,
+    /// The start-up timeline `main` began: the key, the load, the warm-up
+    /// and ready are marked here (`startup`).
+    pub timeline: Arc<crate::startup::Timeline>,
 }
 
 pub struct CloudState {
@@ -465,6 +471,7 @@ pub struct CloudState {
     /// used it up: a wrapped key names one not yet used.
     issued: Mutex<Vec<([u8; 32], bool)>>,
     model_key_failures: AtomicU32,
+    timeline: Arc<crate::startup::Timeline>,
 }
 
 impl CloudState {
@@ -536,6 +543,7 @@ impl CloudState {
             recipient: Mutex::new(p.recipient),
             issued: Mutex::new(Vec::new()),
             model_key_failures: AtomicU32::new(0),
+            timeline: p.timeline,
         })
     }
 
@@ -889,6 +897,7 @@ fn start_loading(
     raw: RawEvidence,
     not_after_unix: Option<u64>,
 ) -> Response {
+    st.timeline.mark(Stage::Key);
     st.set_phase(Phase::Loading);
     let st2 = st.clone();
     tokio::spawn(async move {
@@ -1107,8 +1116,8 @@ async fn model_key(State(st): State<Arc<CloudState>>, body: axum::body::Bytes) -
 /// One generation before ready, so no question pays the first one's setup.
 /// Core ships cubins, no PTX to JIT (x0ne-core/kernels/build.rs, 2026-11-04).
 /// Fixed text, output dropped; the KV cache is cleared after every generation.
-const WARM_UP_PROMPT: &str = "Hello";
-const WARM_UP_TOKENS: usize = 2;
+pub(crate) const WARM_UP_PROMPT: &str = "Hello";
+pub(crate) const WARM_UP_TOKENS: usize = 2;
 
 /// The model load, off the reactor. The digest the document promised is
 /// enforced on what the backend reports: a mismatch never serves.
@@ -1138,8 +1147,15 @@ async fn load(
     .await
     .map_err(|_| (72, "model load panicked".to_string()))?;
     let (model, key) = loaded.map_err(|e| (72, format!("model load failed: {e:#}")))?;
+    st.timeline.mark(Stage::ModelLoad);
     crate::backend::enforce_expected_digest(Some(&st.model.digest_hex), &model.model_digest_hex())
         .map_err(|e| (77, format!("{e:#}")))?;
+    // A model that batches requests is served only under the config's batch,
+    // and one at a time only without it.
+    let engine = crate::core_backend::CoreEngine::of(st.config.config.batch.as_ref());
+    engine
+        .serves(model.isolation())
+        .map_err(|e| (72, format!("model load refused: {e}")))?;
     let model = tokio::task::spawn_blocking(move || {
         model
             .generate(&crate::prompt::Prompt::text(WARM_UP_PROMPT), WARM_UP_TOKENS)
@@ -1148,6 +1164,7 @@ async fn load(
     .await
     .map_err(|_| (72, "warm-up generation panicked".to_string()))?
     .map_err(|e| (72, format!("warm-up generation failed: {e:#}")))?;
+    st.timeline.mark(Stage::WarmUp);
     // The owner's grant ends the lease at its own expiry, if sooner.
     let lease = match not_after_unix {
         Some(t) => crate::model_key::bound_lease(key.lease(), t),
@@ -1157,6 +1174,11 @@ async fn load(
         crate::serving_lease::ServingLease::new(lease, key.released_at()).on(st.standing.clone());
     #[cfg(test)]
     let lease = lease.ticking(st.serving.tick());
+    // One turn per slot of the batch, started on tick edges.
+    let lease = match engine.lanes() {
+        Some(lanes) => lease.with_lanes(lanes),
+        None => lease,
+    };
     drop(key);
     let salt = st.salt_source.clone();
     let server = ServerState {
@@ -1169,6 +1191,8 @@ async fn load(
         salt_source: Box::new(move || salt()),
         challenge_source: Arc::new(crate::attest_v2::TdQuotes(st.evidence.clone())),
     };
+    // The line first: whoever hears ready finds the whole timeline written.
+    st.timeline.mark(Stage::Ready);
     st.set_phase(Phase::Ready(Arc::new(server)));
     Ok(())
 }
@@ -1214,14 +1238,12 @@ async fn chat(
     body: Result<Json<serde_json::Value>, axum::extract::rejection::JsonRejection>,
 ) -> Response {
     use crate::openai::error::ApiError;
-    let asked = tokio::time::Instant::now();
     // Before the count, as when axum's extractor refused it; padded as the
-    // chat handler's refusals: its sentence names where the JSON broke.
+    // chat handler's refusals: its sentence names where the JSON broke. At
+    // once, as a whole answer's error: nothing says it is a stream.
     let body = match body {
         Ok(Json(body)) => body,
-        Err(rejected) => {
-            return crate::server::whole_refused(asked, st.serving.tick(), rejected).await
-        }
+        Err(rejected) => return crate::server::error_padded(rejected),
     };
     st.stats.chat_posts.fetch_add(1, Ordering::SeqCst);
     let server = {
@@ -1238,6 +1260,32 @@ async fn chat(
         }
     };
     crate::server::chat_as(server, slot, Ok(Json(body)), &st.model.name).await
+}
+
+/// [`chat`] under a config with a batch, whose lanes start each turn on a
+/// tick edge: once `Ready`, the request's arrival is taken before its body
+/// is read, and the body is read and parsed only from the edge after then,
+/// in its turn (`server::chat_in_turn`), counted once it parses. Before
+/// `Ready`, as [`chat`]: its body parsed first.
+async fn chat_on_edges(
+    State(st): State<Arc<CloudState>>,
+    slot: Option<axum::Extension<crate::server::AdmissionSlot>>,
+    request: axum::extract::Request,
+) -> Response {
+    use axum::extract::FromRequest as _;
+    match st.serving_state() {
+        Ok(server) if server.lease.on_edges() => {
+            let posts = &st.stats.chat_posts;
+            let counted = || {
+                posts.fetch_add(1, Ordering::SeqCst);
+            };
+            crate::server::chat_in_turn(server, slot, request, &st.model.name, counted).await
+        }
+        _ => {
+            let body = Json::<serde_json::Value>::from_request(request, &st).await;
+            chat(State(st), slot, body).await
+        }
+    }
 }
 
 /// `GET /v2/e2e/key?nonce=N`, once `Ready`, or before while a sealed
@@ -1382,7 +1430,7 @@ async fn e2e_key(
 /// chat's (`server::admit`); the response nonce is a fresh draw. A body past
 /// its type's largest (`x0ne_sdk::e2e::MAX_SEALED_REQUEST`,
 /// `MAX_SEALED_STREAM_REQUEST`) is refused as any other, unopened; past the
-/// larger, unread.
+/// larger, read no further than that limit and refused.
 async fn e2e_chat(
     State(st): State<Arc<CloudState>>,
     slot: Option<axum::Extension<crate::server::AdmissionSlot>>,
@@ -1412,7 +1460,9 @@ async fn e2e_chat(
     };
     let sealed = match body {
         Ok(b) if (whole || chunked) && b.len() <= largest => b,
-        _ => return crate::e2e_gateway::refused(asked, server.lease.tick()).await,
+        // A stream's refusal at its floor; any other at once, as a whole answer's.
+        _ if chunked => return crate::e2e_gateway::refused(server.lease.refusal_at(asked)).await,
+        _ => return crate::e2e_gateway::refusal(),
     };
     // The carrier's reference: a usage record is signed for a whole answer
     // only, so a malformed one, or one on a chunked request, is refused.
@@ -1420,11 +1470,30 @@ async fn e2e_chat(
         None => None,
         Some(v) => match v.to_str().map(x0ne_sdk::usage::parse_reference) {
             Ok(Ok(r)) if whole => Some(r),
-            _ => return crate::e2e_gateway::refused(asked, server.lease.tick()).await,
+            _ if chunked => {
+                return crate::e2e_gateway::refused(server.lease.refusal_at(asked)).await
+            }
+            _ => return crate::e2e_gateway::refusal(),
         },
     };
+    // The response nonce, drawn before the request is opened. A panic of
+    // the draw leaves as the refusals decided before the opening do, a
+    // stream's at its floor and any other at once, and padded as a whole
+    // answer's error: out of this handler it would be a 500 in clear at
+    // once, under a stream's floor. Nothing was opened, so nothing can be
+    // sealed.
+    let drawn = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| (st.salt_source)()));
+    let Ok(salt) = drawn else {
+        if chunked {
+            tokio::time::sleep_until(server.lease.refusal_at(asked).at()).await;
+        }
+        return crate::server::error_padded((
+            StatusCode::INTERNAL_SERVER_ERROR,
+            crate::stream::INTERNAL.to_string(),
+        ));
+    };
     let mut nonce = [0u8; x0ne_sdk::ohttp::RESPONSE_NONCE_LEN];
-    nonce.copy_from_slice(&(st.salt_source)()[..x0ne_sdk::ohttp::RESPONSE_NONCE_LEN]);
+    nonce.copy_from_slice(&salt[..x0ne_sdk::ohttp::RESPONSE_NONCE_LEN]);
     if chunked {
         let config = &st.config.config;
         let terms = crate::e2e_gateway::StreamTerms {
@@ -1461,6 +1530,12 @@ async fn e2e_chat(
 pub fn router(state: Arc<CloudState>) -> Router {
     let admitted =
         axum::middleware::from_fn_with_state(state.serving.clone(), crate::server::admit);
+    // A batch's lanes read a chat's body in its turn; without, as ever.
+    let v1 = if state.config.config.batch.is_some() {
+        post(chat_on_edges)
+    } else {
+        post(chat)
+    };
     Router::new()
         .route("/v2/attestation", get(attestation))
         .route("/v2/attestation/session", get(session_attestation))
@@ -1470,16 +1545,18 @@ pub fn router(state: Arc<CloudState>) -> Router {
         .route("/v2/ready", get(ready))
         .route("/v2/e2e/key", get(e2e_key))
         // The largest request the SDK seals, chunked, and no byte more: past
-        // it, `e2e_chat`'s one refusal, unread.
+        // it, `e2e_chat`'s one refusal, its body read no further than the
+        // limit. Outside `admit`, which, busy, reads a body up to the limit
+        // and leaves one declared past it unread.
         .route(
             "/v2/e2e/chat",
             post(e2e_chat)
+                .layer::<_, std::convert::Infallible>(admitted.clone())
                 .layer(axum::extract::DefaultBodyLimit::max(
                     x0ne_sdk::e2e::MAX_SEALED_STREAM_REQUEST,
-                ))
-                .layer(admitted.clone()),
+                )),
         )
-        .route("/v1/chat/completions", post(chat).layer(admitted))
+        .route("/v1/chat/completions", v1.layer(admitted))
         .with_state(state)
         .layer(axum::middleware::from_fn(crate::server::isolate_panics))
 }

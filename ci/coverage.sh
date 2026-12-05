@@ -18,9 +18,10 @@
 #         Exit 0 green, 1 red, 2 setup or baseline missing or unreadable.
 # update  writes ci/coverage-baseline.json in the working tree from the measure of HEAD: the
 #         report of HEAD when it is clean and its tests passed, else a new run. Raises each crate
-#         to the measure and keeps a value the measure is under within the tolerance. Refuses a
-#         modified tree, a failed test, and a drop past the tolerance or a crate gone, unless
-#         CI_COVERAGE_ALLOW_DROP=1, which writes the measure as it is. Commit the file after.
+#         to the measure, keeps a value the measure is under within the tolerance, and adds a
+#         crate the baseline does not have at its measure. Refuses a modified tree, a failed
+#         test, and a drop past the tolerance or a crate gone, unless CI_COVERAGE_ALLOW_DROP=1,
+#         which writes the measure as it is. Commit the file after.
 # status  the last report, short.
 # check   <report> <baseline>: the comparison alone. 0 green, 1 red, 2 unreadable.
 # summarize <llvm-cov export> <members.tsv>: counts per crate, JSON on stdout.
@@ -74,7 +75,7 @@ compare() {
     $b[0] as $b | ($b.tolerance_pt * 100 | round) as $tol | .crates as $m
     | [([($b.crates | keys[]), ($m | keys[])] | unique)[] as $c
       | if $m[$c] == null then {crate: $c, verdict: "red", reason: "absent from the measure"}
-        elif $b.crates[$c] == null then {crate: $c, verdict: "red", reason: "not in the baseline (make coverage-update adds it)"}
+        elif $b.crates[$c] == null then {crate: $c, verdict: "red", added: true, reason: "not in the baseline (make coverage-update adds it)"}
         else {crate: $c, lines: {now: ($m[$c].lines.percent // 0), base: $b.crates[$c].lines},
                          regions: {now: ($m[$c].regions.percent // 0), base: $b.crates[$c].regions}}
           | .drops = [("lines", "regions") as $k | select(((.[$k].base - .[$k].now) * 100 | round) > $tol) | $k]
@@ -242,7 +243,13 @@ update() {
   if [ -e "$base" ]; then
     check "$REPORT" "$base" >&2 || rc=$?
     [ $rc != 2 ] || { clog "refused: $base is unreadable; fix or remove it"; exit 2; }
-    if [ $rc = 1 ] && [ "$allow" != 1 ]; then clog "refused: the measure is under the baseline past the tolerance; CI_COVERAGE_ALLOW_DROP=1 writes it as it is"; exit 1; fi
+    # A crate of the measure only is an addition, written at its measure: not a drop. A crate
+    # under its value past the tolerance, or gone from the measure, refuses.
+    local cmp; cmp=$(compare "$REPORT" "$base")
+    if [ $rc = 1 ] && [ "$allow" != 1 ] && jq -e 'any(.[]; .verdict != "ok" and .added != true)' <<<"$cmp" > /dev/null; then
+      clog "refused: the measure is under the baseline past the tolerance, or a crate is gone; CI_COVERAGE_ALLOW_DROP=1 writes it as it is"; exit 1
+    fi
+    for c in $(jq -r '.[] | select(.added == true) | .crate' <<<"$cmp"); do clog "adds $c at its measure: a crate the baseline did not have"; done
     prev=$(cat "$base")
   fi
   jq --argjson prev "$prev" --argjson allow "$([ "$allow" = 1 ] && echo true || echo false)" '

@@ -41,6 +41,64 @@ pub struct CloudConfig {
     /// the caller reads it before sealing, the host knows it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub e2e_stream: Option<E2eStream>,
+    /// The blind batch: the session's requests served together, in steps of
+    /// one fixed shape. Absent: one request at a time, and the config's
+    /// bytes are those of a config written before the field existed. Bound
+    /// into every quote with the rest: the caller reads the shape its
+    /// requests are batched in, the host knows it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub batch: Option<Batch>,
+}
+
+/// The shape of the blind batch, public: what every step's timing, transfers
+/// and launches follow, and nothing else. All of it or none: a config that
+/// names `batch` names every field, and none has a default.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Batch {
+    /// Slots of a step: requests served together.
+    pub slots: u32,
+    /// Tokens a slot holds, prompt and completion together: a request whose
+    /// prompt and `max_completion_tokens` need more is refused.
+    pub class: u32,
+    /// Rows of a prefill step: one chunk of one request's prompt, padded.
+    pub chunk: u32,
+    /// One prefill step every `cadence` steps; the others decode.
+    pub cadence: u32,
+    /// Rows of logits every step sends back to the host: one per slot.
+    pub host_rows: u32,
+    /// Milliseconds between the starts of two steps: the steps keep to a
+    /// grid of this period. A token the host picks and hands over too late
+    /// for a step goes into the next one, its slot held meanwhile.
+    pub host_window_ms: u32,
+}
+
+impl Batch {
+    /// Bounds a parser cannot judge, each refusal naming its field.
+    pub fn check(&self) -> Result<(), String> {
+        let at_least = |name: &str, value: u32, least: u64| {
+            if u64::from(value) < least {
+                Err(format!("batch.{name} {value}: at least {least}"))
+            } else {
+                Ok(())
+            }
+        };
+        at_least("slots", self.slots, 1)?;
+        if self.host_rows != self.slots {
+            return Err(format!(
+                "batch.host_rows {}: one row per slot, batch.slots {}",
+                self.host_rows, self.slots
+            ));
+        }
+        at_least("cadence", self.cadence, 2)?;
+        at_least("chunk", self.chunk, 1)?;
+        at_least(
+            "class",
+            self.class,
+            u64::from(self.chunk) + u64::from(self.slots),
+        )?;
+        at_least("host_window_ms", self.host_window_ms, 1)
+    }
 }
 
 /// What every caller-sealed stream of the session looks like on the wire,

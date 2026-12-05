@@ -1134,6 +1134,8 @@ async fn drive(live: &mut Live<'_>, config: &[u8], stops: &mut Stops) -> Result<
         return Err(Failure::RelayFailed(format!("sending connect: {e}")));
     }
     let mut verified = false;
+    // The relay said `releasing`: from there on a key may have reached the VM.
+    let mut releasing = false;
     let mut deadline = boot_deadline + Duration::from_secs(30).min(knobs.boot_timeout);
     // Nothing is waited for past the session's end: the token may expire soon after it.
     let run_end =
@@ -1154,6 +1156,7 @@ async fn drive(live: &mut Live<'_>, config: &[u8], stops: &mut Stops) -> Result<
             ev = live.proxy.next_event() => match ev {
                 Ok(Some(Event::Progress { stage, detail })) => {
                     if stage == "releasing" {
+                        releasing = true;
                         sayln!("{}", paint(on, Style::Bold, "[4/5] Releasing the session key to the verified VM ..."));
                     }
                     if !detail.is_empty() {
@@ -1171,11 +1174,26 @@ async fn drive(live: &mut Live<'_>, config: &[u8], stops: &mut Stops) -> Result<
                 Ok(Some(Event::Refused { code, reason, evidence_file })) => {
                     let (said, code) = refusal_codes(&mut live.proxy, code).await;
                     sayln!("      {}", paint(on, Style::Fail, &format!("REFUSED ({said}): {reason}")));
-                    sayln!("      No question and no session key were sent to the VM.");
+                    let failure = if verified && releasing {
+                        // A key refused by the TD, or a load that failed with the key
+                        // taken (the TD's `/v2/ready` says `failed`, read by the relay).
+                        sayln!(
+                            "      This came after the verdict, once the key release had started: \
+                             it is not a refusal of the proof."
+                        );
+                        sayln!("      No question was sent to the VM.");
+                        format!("after the key release started: {reason}")
+                    } else if releasing {
+                        // `releasing` with no verdict before it: whether a key left is not known.
+                        format!("the relay refused: {reason}")
+                    } else {
+                        sayln!("      No question and no session key were sent to the VM.");
+                        format!("proof refused: {reason}")
+                    };
                     if let Some(f) = evidence_file {
                         sayln!("      Evidence saved for review: {f} (public data only)");
                     }
-                    return Err(Failure::Relay(code, format!("proof refused: {reason}")));
+                    return Err(Failure::Relay(code, failure));
                 }
                 Ok(Some(Event::Serving { listen, key_file, context_tokens })) => {
                     if !verified {
@@ -1227,6 +1245,22 @@ async fn drive(live: &mut Live<'_>, config: &[u8], stops: &mut Stops) -> Result<
                 match console.take(r) {
                     td_console::Read::Nothing => {}
                     td_console::Read::Refused(t) => return Err(td_refused(live, &t, on).await),
+                    td_console::Read::Fetch(td_console::Fetch::GaveUp { code, restarts }) => {
+                        return Err(fetch_gave_up(live, code, restarts, on).await);
+                    }
+                    td_console::Read::EgressDown(down) => {
+                        return Err(egress_gave_up(live, &down, on).await);
+                    }
+                    td_console::Read::Fetch(f) => {
+                        let style = match f {
+                            td_console::Fetch::Retrying { .. } => Style::Warn,
+                            _ => Style::Dim,
+                        };
+                        sayln!("      {}", paint(on, style, &format!(
+                            "Model download in the VM: {} (serial console, unverified).",
+                            f.said()
+                        )));
+                    }
                     td_console::Read::GaveUp(e) => sayln!("      {}", paint(on, Style::Dim, &format!(
                         "(serial console unread {} times in a row, {e}; the wait goes on without it)",
                         td_console::MAX_FAILED_READS
@@ -1410,6 +1444,69 @@ async fn td_refused(live: &mut Live<'_>, t: &td_console::Refusal, on: bool) -> F
     Failure::TdRefused(format!(
         "x0ne-infer in the VM refused to serve (exit {}, {} restarts); {where_}",
         t.code, t.restarts
+    ))
+}
+
+/// The model download in the VM failed on an exit systemd does not start it
+/// again after: x0ne-infer requires it and never starts.
+async fn fetch_gave_up(live: &mut Live<'_>, code: Option<i32>, restarts: u64, on: bool) -> Failure {
+    let ended = td_console::Fetch::ended_with(code, restarts);
+    let read = match code {
+        Some(_) => "an unverified exit code",
+        None => "unverified text",
+    };
+    sayln!(
+        "      {}",
+        paint(
+            on,
+            Style::Fail,
+            &format!(
+                "REFUSED by the model download in the VM ({ended}): {}",
+                td_console::Fetch::reason(code)
+            )
+        )
+    );
+    sayln!(
+        "      systemd stopped restarting the download (ActiveState=failed): x0ne-infer requires \
+         it and does not start."
+    );
+    sayln!("      Read on the VM's serial console, {read}: it only ends the wait.");
+    sayln!("      No question and no session key were sent to the VM.");
+    let saved = crate::serial::save_boot_log(live.ctx.provider, &live.inst, live.ctx.paths).await;
+    let where_ = match saved {
+        Ok(p) => format!("serial console saved to {}", p.display()),
+        Err(e) => format!("serial console not saved: {e}"),
+    };
+    Failure::TdRefused(format!(
+        "the model download in the VM failed and is not started again ({ended}); {where_}"
+    ))
+}
+
+/// The egress socket in the VM failed: x0ne-infer starts only while it
+/// listens, and nothing starts it again before a new boot. x0ne-infer's
+/// restart then fails without a new exit, so its own line ends no wait.
+async fn egress_gave_up(live: &mut Live<'_>, down: &td_console::EgressDown, on: bool) -> Failure {
+    sayln!(
+        "      {}",
+        paint(
+            on,
+            Style::Fail,
+            &format!(
+                "STOPPED: the egress socket in the VM failed, {}.",
+                down.reason()
+            )
+        )
+    );
+    sayln!("      Read on the VM's serial console, unverified text: it only ends the wait.");
+    sayln!("      No question and no session key were sent to the VM.");
+    let saved = crate::serial::save_boot_log(live.ctx.provider, &live.inst, live.ctx.paths).await;
+    let where_ = match saved {
+        Ok(p) => format!("serial console saved to {}", p.display()),
+        Err(e) => format!("serial console not saved: {e}"),
+    };
+    Failure::TdRefused(format!(
+        "the egress socket in the VM failed ({}); {where_}",
+        down.result_said()
     ))
 }
 
@@ -1619,13 +1716,36 @@ pub fn status(paths: &Paths, limits: bool) -> Result<(), Failure> {
     Ok(())
 }
 
+/// How long `down` gives a process that holds the session without a control
+/// socket to end: `up` removes its socket, leaves 2 s to the `down` it answers
+/// (`Stops::finish`), and exits.
+const ENDING_WAIT: Duration = Duration::from_secs(4);
+
+/// Waits until the lock is free or a control socket is there: true then,
+/// false when neither came by `until`.
+async fn settled(paths: &Paths, until: Instant) -> bool {
+    loop {
+        if !session::is_locked(paths) || paths.socket().exists() {
+            return true;
+        }
+        if Instant::now() >= until {
+            return false;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
 /// `down`: ask a live `up` to stop, or delete by name after a crash.
 pub async fn down<F>(paths: &Paths, make_provider: F) -> Result<(), Failure>
 where
     F: FnOnce(&str) -> Result<Box<dyn Provider>, Failure>,
 {
-    let read = session::read_state(paths);
-    if session::is_locked(paths) {
+    let mut until = None;
+    let read = loop {
+        let read = session::read_state(paths);
+        if !session::is_locked(paths) {
+            break read;
+        }
         // The lock may be another process's: a second `up` serves its socket
         // before it writes its state, and `stop` would end that one instead.
         let live = read
@@ -1657,36 +1777,43 @@ where
             }
             _ => {}
         }
-        if !paths.socket().exists() {
+        if paths.socket().exists() {
+            let d = session::request_stop(paths, Duration::from_mins(15)).await?;
+            let on = color::stderr_on();
+            let line = format!("x0ne-engine cloud: {}", d.message);
+            match d.code {
+                0 | 130 => sayln!("{line}"),
+                _ => sayln!("{}", paint(on, Style::Fail, &line)),
+            }
+            return match d.code {
+                0 | 130 => Ok(()),
+                94 => Err(Failure::DeleteUnconfirmed(d.message)),
+                c => {
+                    sayln!(
+                        "{}",
+                        paint(
+                            on,
+                            Style::Fail,
+                            &format!("x0ne-engine cloud: the session ended with code {c}")
+                        )
+                    );
+                    Ok(())
+                }
+            };
+        }
+        // No control socket under the lock: an `up` before its "yes", or one
+        // at its end, its last state written and its socket removed. An `up`
+        // at its end gives the lock back within `ENDING_WAIT`: the state is
+        // then read again, and decides.
+        let until = *until.get_or_insert_with(|| Instant::now() + ENDING_WAIT);
+        if !settled(paths, until).await {
             return Err(Failure::Preflight(
                 "another x0ne-engine cloud process is preparing a session (nothing created yet): \
                  answer or stop it in its own terminal"
                     .into(),
             ));
         }
-        let d = session::request_stop(paths, Duration::from_mins(15)).await?;
-        let on = color::stderr_on();
-        let line = format!("x0ne-engine cloud: {}", d.message);
-        match d.code {
-            0 | 130 => sayln!("{line}"),
-            _ => sayln!("{}", paint(on, Style::Fail, &line)),
-        }
-        return match d.code {
-            0 | 130 => Ok(()),
-            94 => Err(Failure::DeleteUnconfirmed(d.message)),
-            c => {
-                sayln!(
-                    "{}",
-                    paint(
-                        on,
-                        Style::Fail,
-                        &format!("x0ne-engine cloud: the session ended with code {c}")
-                    )
-                );
-                Ok(())
-            }
-        };
-    }
+    };
     let st = read.map_err(|e| Failure::Preflight(format!("session state: {e}")))?;
     let Some(mut st) = st.filter(|s| s.live()) else {
         sayln!("x0ne-engine cloud: no session to stop.");

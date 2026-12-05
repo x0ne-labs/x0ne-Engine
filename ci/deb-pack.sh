@@ -6,7 +6,7 @@
 #
 #   SOURCE_DATE_EPOCH=<commit time> ci/deb-pack.sh <bin dir> <output .deb>
 #
-# <bin dir> holds what the Files: lines name under /out/bin/ (the three binaries and
+# <bin dir> holds what the Files: lines name under /out/bin/ (the four binaries and
 # x0ne-engine.version). Version: the ctl's, refused unless it is the crate version in
 # Debian form (0.2.0-beta.7 -> 0.2.0~beta.7). /usr/share/doc/x0ne-engine gets the licence
 # files the archive ships (copyright = LICENSE). Tested by ci/tests/deb-pack.sh.

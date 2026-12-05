@@ -174,7 +174,10 @@ In this order:
 3. the whole file is hashed from disk, resumed prefix included; a mismatch
    deletes the partial and fails the pull with exit 65 (a TD in cloud mode
    hashes the weight files after step 4 instead, in `staging/`, on the
-   mappings it will serve, and refuses the same way before step 6's rename);
+   mappings it will serve, and refuses the same way before step 6's rename;
+   `x0ne-infer fetch` hashes them during step 1 instead, in order from byte
+   0 as their ranges are written, never writes again a byte it has hashed,
+   and refuses the same way before step 4);
 4. only when every file has passed are they moved to `staging/`;
 5. `config.json` is refused if it carries `auto_map` (code shipped with the
    model, what `trust_remote_code` would run) or names another architecture

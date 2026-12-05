@@ -15,7 +15,7 @@ pub use crate::hex::{hex_array, hex_bytes, unhex};
 
 // The types moved to cloud_config_types.rs (2026-10-30): x0ne-sdk compiles that file.
 pub use crate::cloud_config_types::{
-    CloudConfig, E2eStream, SealedSource, SealedWeights, ATTEST_VALUES, MAX_BYTES, SCHEMA,
+    Batch, CloudConfig, E2eStream, SealedSource, SealedWeights, ATTEST_VALUES, MAX_BYTES, SCHEMA,
 };
 
 /// Per-completion ceiling a config may ask for (the TD clamps requests to it).
@@ -50,6 +50,7 @@ impl CloudConfig {
             max_completion_tokens,
             sealed: None,
             e2e_stream: None,
+            batch: None,
         }
     }
 
@@ -62,6 +63,13 @@ impl CloudConfig {
 
     pub fn is_sealed(&self) -> bool {
         self.sealed.is_some()
+    }
+
+    /// The same session, its requests served in the blind batch of `batch`.
+    #[must_use]
+    pub fn with_batch(mut self, batch: Batch) -> Self {
+        self.batch = Some(batch);
+        self
     }
 
     /// Everything a parser cannot judge: schema, hex shapes, enumerations,
@@ -97,6 +105,9 @@ impl CloudConfig {
         }
         if let Some(stream) = &self.e2e_stream {
             stream.check()?;
+        }
+        if let Some(batch) = &self.batch {
+            batch.check()?;
         }
         if let Some(s) = &self.sealed {
             unhex32(&s.sealed_sha256).map_err(|e| format!("sealed.sealed_sha256: {e}"))?;
@@ -209,6 +220,100 @@ mod tests {
         let back = parse(&l.bytes).unwrap();
         assert_eq!(back.config, l.config);
         assert_eq!(back.sha256, l.sha256);
+    }
+
+    /// A config without `batch` is the config written before the field
+    /// existed: the same 326 bytes, the same hash, so the same quote. A
+    /// failure is a field that serializes when absent, or moved the others.
+    #[test]
+    fn a_config_without_batch_keeps_its_bytes() {
+        let l = sample().to_loaded().unwrap();
+        let want = format!(
+            r#"{{"schema":"x0ne-engine/cloud-config/v1","model":"qwen3:0.6b","client_spki_sha256":"{}","client_nonce":"{}","expires_at_unix":1760303100,"attest":"cpu+gpu","listen_port":443,"max_completion_tokens":4096}}"#,
+            "ab".repeat(32),
+            "cd".repeat(32)
+        );
+        assert_eq!(String::from_utf8(l.bytes.clone()).unwrap(), want);
+        assert_eq!(
+            hex(&l.sha256),
+            "b3c98a3dec4966fcab8a53d84ebc36b909b6c976d8a4e8d6bcbd6cd44c3f6968"
+        );
+        assert_eq!(parse(&l.bytes).unwrap().config.batch, None);
+    }
+
+    fn batch() -> Batch {
+        Batch {
+            slots: 4,
+            class: 4096,
+            chunk: 512,
+            cadence: 4,
+            host_rows: 4,
+            host_window_ms: 3,
+        }
+    }
+
+    /// A batch travels last, every field named, and is read back as sent.
+    /// Half a batch, or a field it does not know, is no config: all of it
+    /// or none. A failure is a default filled in for a field the relay did
+    /// not write, or a batch the quote binds that the TD reads otherwise.
+    #[test]
+    fn a_batch_is_carried_whole_or_refused() {
+        let l = sample().with_batch(batch()).to_loaded().unwrap();
+        let text = String::from_utf8(l.bytes.clone()).unwrap();
+        assert!(
+            text.ends_with(
+                r#""max_completion_tokens":4096,"batch":{"slots":4,"class":4096,"chunk":512,"cadence":4,"host_rows":4,"host_window_ms":3}}"#
+            ),
+            "{text}"
+        );
+        assert_eq!(parse(&l.bytes).unwrap().config.batch, Some(batch()));
+        let half = text.replace(r#","host_window_ms":3"#, "");
+        assert!(
+            parse(half.as_bytes())
+                .unwrap_err()
+                .contains("missing field `host_window_ms`"),
+            "{half}"
+        );
+        let more = text.replace(r#""slots":4,"#, r#""slots":4,"lanes":4,"#);
+        assert!(parse(more.as_bytes())
+            .unwrap_err()
+            .contains("unknown field"));
+    }
+
+    /// Each bound of a batch, one past it: refused, the field named. At
+    /// each bound: taken. A failure is a shape the batched engine refuses
+    /// that the config let through, or a field the refusal does not name.
+    #[test]
+    fn every_invalid_batch_field_is_named() {
+        let cases: Vec<(&str, Box<dyn Fn(&mut Batch)>)> = vec![
+            ("batch.slots", Box::new(|b| (b.slots, b.host_rows) = (0, 0))),
+            ("batch.host_rows", Box::new(|b| b.host_rows = 3)),
+            ("batch.host_rows", Box::new(|b| b.host_rows = 5)),
+            ("batch.cadence", Box::new(|b| b.cadence = 1)),
+            ("batch.chunk", Box::new(|b| b.chunk = 0)),
+            ("batch.class", Box::new(|b| b.class = 515)),
+            ("batch.host_window_ms", Box::new(|b| b.host_window_ms = 0)),
+        ];
+        for (field, mutate) in cases {
+            let mut b = batch();
+            mutate(&mut b);
+            let err = sample().with_batch(b).validate().expect_err(field);
+            assert!(err.starts_with(field), "{field}: {err}");
+        }
+        let least = Batch {
+            slots: 1,
+            class: 2,
+            chunk: 1,
+            cadence: 2,
+            host_rows: 1,
+            host_window_ms: 1,
+        };
+        sample().with_batch(least).validate().unwrap();
+        let tight = Batch {
+            class: 516,
+            ..batch()
+        };
+        sample().with_batch(tight).validate().unwrap();
     }
 
     /// SECURITY: the hash is over the bytes as sent. A re-serialization

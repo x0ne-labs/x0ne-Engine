@@ -42,6 +42,7 @@ confidence-threshold = 0.8
 exceptions = [
   { allow = ["AGPL-3.0-only"], crate = "x0ne-infer" },
   { allow = ["AGPL-3.0-only"], crate = "x0ne-engine-cloud" },
+  { allow = ["AGPL-3.0-only"], crate = "x0ne-cli" },
   # x0ne Core's crates, linked by x0ne-infer's `cuda` feature (x0ne-core/).
   { allow = ["AGPL-3.0-only"], crate = "x0ne-core-kernels" },
   { allow = ["AGPL-3.0-only"], crate = "x0ne-core-runtime" },

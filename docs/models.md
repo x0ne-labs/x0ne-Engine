@@ -31,8 +31,9 @@ card, not a published benchmark: it holds one run, Qwen3-0.6B on an RTX 5090
 (2026-11-10). A run without a GPU marks those steps skipped
 (`out/core-gpu/<sha>.json`). Where the card is held for a microVM and no
 container can have it, `CORE_GPU_RUNNER` names a launcher that runs one
-program on the card (x0ne OS's `scripts/microvm-gpu-run.sh`; x0ne OS is not
-public yet): the GPU steps then run the binaries the build
+program on the card (for example one that starts a microVM the card is
+passed to; none ships in this repository): the GPU steps then run the
+binaries the build
 step left, one by one, through it. In that mode compute-sanitizer is not in
 the guest and its step is skipped unless a copy of the tool is given, the
 tests that need Qwen3-8B are named and left out when it is not given (the

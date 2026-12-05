@@ -280,6 +280,7 @@ impl Lab {
             root_crl_url: self.pcs.root_crl_url.clone(),
             snp: crate::snp::SnpAnchors::production(),
             snp_policy: crate::snp::SnpPolicy::default(),
+            egress: crate::nras_http::Egress::Direct,
         }
     }
 
@@ -367,6 +368,8 @@ impl Lab {
             quiet: false,
             model_key: None,
             owner_key_from_client: None,
+            busy_wait_at_most: crate::local_api::TD_BUSY_WAIT_AT_MOST,
+            sealed_busy_wait_at_most: crate::local_api::SEALED_BUSY_WAIT_AT_MOST,
         }
     }
 
@@ -472,6 +475,19 @@ struct Td {
     /// The platform's standing under Intel's live verdict: what the hourly
     /// re-read renews or loses (a test applies an outcome by hand).
     standing: Arc<crate::tcb_standing::PlatformStanding>,
+    /// With [`TdOpts::egress_pcs`], the TD's Intel PCS on its Unix socket.
+    egress_pcs: Option<EgressPcs>,
+}
+
+/// The lab's Intel PCS on a Unix socket, the TD's only way to it
+/// ([`TdOpts::egress_pcs`]).
+struct EgressPcs {
+    /// Holds the socket while the TD lives.
+    _dir: tempfile::TempDir,
+    /// The requests the PCS on the socket answered.
+    answered: Arc<AtomicUsize>,
+    /// The connections to the decoy the TD's PCS URLs name.
+    dialed: Arc<AtomicUsize>,
 }
 
 type Tweak = Box<dyn FnOnce(&mut Attestation, &BindingV2) + Send>;
@@ -484,7 +500,7 @@ struct TdOpts {
     session_source: Option<SessionSource>,
     /// The client SPKI the TD's TLS accepts instead of the config's.
     accept_client_spki: Option<[u8; 32]>,
-    /// Quote limits instead of those of the TD's chat queue.
+    /// Quote limits instead of the TD's, `QuoteLimits::default()` as `main.rs`.
     quote_limits: Option<cloud_serve::QuoteLimits>,
     /// Handshake limits instead of the production ones.
     handshake_limits: Option<cloud_serve::HandshakeLimits>,
@@ -492,9 +508,7 @@ struct TdOpts {
     generate_fails: bool,
     /// The model behind the promised digest, instead of the echo.
     model: Option<Box<dyn Fn() -> Box<dyn LoadedModel> + Send + Sync>>,
-    /// `--max-queue`: questions that may wait behind the one generating (2).
-    max_queue: Option<usize>,
-    /// The `Retry-After` of the TD's full queue, instead of [`crate::server::Admission`]'s.
+    /// The `Retry-After` of the TD's busy model, instead of [`crate::server::Admission`]'s.
     retry_after_seconds: Option<u32>,
     /// `/v2/ready` without `streaming`: a TD from before the streaming release.
     old_ready: bool,
@@ -512,6 +526,13 @@ struct TdOpts {
     /// The TD's wall clock after its boot evidence, instead of the real one:
     /// what its key lease and its grant check are judged on.
     clock: Option<Clock>,
+    /// The TD reads the lab's Intel PCS through a Unix socket only: its
+    /// anchors' egress is that socket, and its PCS and root CRL URLs name a
+    /// counting decoy, at start-up and at each refresh. The relay keeps the
+    /// lab's PCS on TCP.
+    egress_pcs: bool,
+    /// The start-up timeline the TD marks, instead of a quiet one.
+    timeline: Option<Arc<crate::startup::Timeline>>,
 }
 
 type Clock = Arc<dyn Fn() -> u64 + Send + Sync>;
@@ -556,8 +577,45 @@ async fn start_td(
     let bound_spki = binding_tls.as_ref().unwrap_or(&tls).spki_sha256();
     let binding = BindingV2::of(&identity, bound_spki, config.sha256);
     let gpu = config.config.gpu_required();
-    let anchors = lab.td_anchors();
-    let pcs = lab.pcs.base_url.clone();
+    let mut anchors = lab.td_anchors();
+    let mut pcs = lab.pcs.base_url.clone();
+    let egress_pcs = opts.egress_pcs.then(|| {
+        let t = now();
+        let intel = &lab.intel;
+        let issued = fresh(t).0;
+        let answered = Arc::new(AtomicUsize::new(0));
+        let count = answered.clone();
+        let router = fake_pcs_router(
+            intel,
+            Some(t),
+            Some(intel.pck_crl(&[], fresh(t))),
+            Some(intel.root_crl_wide()),
+            (
+                intel.tcb_info_with(issued, STANDARD_EVALUATION, "UpToDate"),
+                intel.tcb_info(issued),
+            ),
+            (
+                intel.qe_identity_with(issued, STANDARD_EVALUATION),
+                intel.qe_identity(issued),
+            ),
+        )
+        .layer(axum::middleware::from_fn(
+            move |req: axum::extract::Request, next: axum::middleware::Next| {
+                count.fetch_add(1, SeqCst);
+                next.run(req)
+            },
+        ));
+        let (dir, path) = serve_unix(router);
+        let (decoy, dialed) = counting_decoy();
+        anchors.egress = crate::nras_http::Egress::socket(&path);
+        anchors.root_crl_url = format!("{decoy}/rootcacrl.der");
+        pcs = decoy;
+        EgressPcs {
+            _dir: dir,
+            answered,
+            dialed,
+        }
+    });
     let mut attestation = attest_td(&td, &binding, gpu, &pcs, &anchors, &|| now())
         .await
         .unwrap_or_else(|e| panic!("the fake TD attests honestly: {e}"));
@@ -611,7 +669,8 @@ async fn start_td(
     let client_spki = opts
         .accept_client_spki
         .unwrap_or_else(|| config.config.client_spki());
-    let mut admission = crate::server::Admission::new(opts.max_queue.unwrap_or(2));
+    // As `main.rs`: no queue, a busy model is a 503 at once.
+    let mut admission = crate::server::Admission::cloud();
     if let Some(secs) = opts.retry_after_seconds {
         admission.retry_after_seconds = secs;
     }
@@ -639,18 +698,21 @@ async fn start_td(
         gpu_ready: Box::new(|| Some(cloud_serve::NVML_CC_ACCEPTING_CLIENT_REQUESTS_TRUE)),
         serving: crate::server::Serving {
             admission,
+            // As `main.rs`: a stream's 200 a tick after admission.
+            stream_head: crate::server::StreamHead::AtFirstTick,
             tick: lab.tick,
             ..crate::server::Serving::default()
         },
         salt_source: Arc::new(test_random),
         clock: opts.clock.unwrap_or_else(|| Arc::new(now)),
-        quote_limits: opts
-            .quote_limits
-            .unwrap_or_else(|| cloud_serve::QuoteLimits::for_queue(2)),
+        quote_limits: opts.quote_limits.unwrap_or_default(),
         handshake_limits: opts.handshake_limits.unwrap_or_default(),
         standing: standing.clone(),
         recipient,
         e2e,
+        timeline: opts
+            .timeline
+            .unwrap_or_else(|| Arc::new(crate::startup::Timeline::quiet())),
     });
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let endpoint = listener.local_addr().unwrap().to_string();
@@ -691,6 +753,7 @@ async fn start_td(
         prompts,
         digest,
         standing,
+        egress_pcs,
     }
 }
 
@@ -730,16 +793,29 @@ async fn bring_up_with(lab: &Lab, attest: &str, env: Env) -> Up {
 /// reaches the TD through a [`Wire`] the test can cut.
 async fn bring_up_on(lab: &Lab, attest: &str, env: Env, opts: TdOpts, wire: bool) -> Up {
     let td = FakeTd::honest(lab.intel.clone(), lab.nvidia.clone(), now());
-    bring_up_td(lab, attest, env, opts, wire, td).await
+    let middle = if wire { Middle::Wire } else { Middle::None };
+    bring_up_td(lab, attest, env, opts, middle, td).await
 }
 
-/// [`bring_up_on`] with the fake TD `fake`.
+/// What carries the relay's connections to the TD.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Middle {
+    /// Nothing: the relay connects to the TD.
+    None,
+    /// A [`Wire`], which the test can cut.
+    Wire,
+    /// A [`Wire`] that carries the relay's bytes to the TD at
+    /// `bytes_per_sec` at most, as a slow uplink would.
+    Paced { bytes_per_sec: usize },
+}
+
+/// [`bring_up_on`] with the fake TD `fake`, the relay reaching it through `middle`.
 async fn bring_up_td(
     lab: &Lab,
     attest: &str,
     env: Env,
     opts: TdOpts,
-    wire: bool,
+    middle: Middle,
     fake: FakeTd,
 ) -> Up {
     let mode = env.anchors.tcb_policy.mode;
@@ -756,10 +832,12 @@ async fn bring_up_td(
         opts,
     )
     .await;
-    let wire = if wire {
-        Some(Wire::to(td.endpoint.clone()).await)
-    } else {
-        None
+    let wire = match middle {
+        Middle::None => None,
+        Middle::Wire => Some(Wire::to(td.endpoint.clone()).await),
+        Middle::Paced { bytes_per_sec } => {
+            Some(Wire::paced(td.endpoint.clone(), Some(bytes_per_sec)).await)
+        }
     };
     let endpoint = wire
         .as_ref()
@@ -896,20 +974,22 @@ pub(crate) struct ContractUp {
 }
 
 /// [`ContractUp`] on a TD that pads at `tick` and serves what `model` makes,
-/// with `--max-queue` `max_queue` (2 by default).
+/// its relay holding a request at most `busy_wait_at_most` from its
+/// arrival, for its turn and through a busy TD's answers.
 pub(crate) async fn contract_up(
     tick: crate::padding::Tick,
     model: Box<dyn Fn() -> Box<dyn LoadedModel> + Send + Sync>,
-    max_queue: Option<usize>,
+    busy_wait_at_most: Duration,
 ) -> ContractUp {
     let mut lab = Lab::new().await;
     lab.tick = tick;
     let opts = TdOpts {
         model: Some(model),
-        max_queue,
         ..TdOpts::default()
     };
-    let up = bring_up_on(&lab, "cpu", lab.env(), opts, false).await;
+    let mut env = lab.env();
+    env.busy_wait_at_most = busy_wait_at_most;
+    let up = bring_up_on(&lab, "cpu", env, opts, false).await;
     ContractUp {
         relay: format!("http://{}", up.listen),
         bearer: up.bearer.clone(),
@@ -1348,6 +1428,40 @@ async fn the_cpu_product_serves_without_a_gpu_document() {
         .await
         .unwrap();
     assert_eq!(resp.status(), 200);
+    up.relay.send(json!({ "v": 1, "cmd": "stop" })).await;
+    assert_eq!(up.relay.next_outcome().await["event"], "stopped");
+    assert_eq!(up.relay.exit().await, 0);
+}
+
+/// SECURITY: a TD whose Intel PCS is reachable through a Unix socket only
+/// is verified and serves a completion; the PCS on the socket answered its
+/// collateral and CRLs, and no connection went to the host of its URLs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn egress_socket_simulated_td_serves_with_pcs_only_on_the_socket() {
+    let lab = Lab::new().await.short_tick();
+    let opts = TdOpts {
+        egress_pcs: true,
+        ..TdOpts::default()
+    };
+    let mut up = bring_up_on(&lab, "cpu", lab.env(), opts, false).await;
+    assert_eq!(up.verified["event"], "verified", "{}", up.verified);
+    let resp = http()
+        .post(format!("http://{}/v1/chat/completions", up.listen))
+        .bearer_auth(&up.bearer)
+        .json(&chat_body())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    assert_eq!(up.td.state.stats.chat_posts.load(SeqCst), 1);
+    let egress = up.td.egress_pcs.as_ref().expect("PCS on a socket");
+    assert_eq!(
+        egress.dialed.load(SeqCst),
+        0,
+        "connections to the TD's PCS URL host"
+    );
+    let answered = egress.answered.load(SeqCst);
+    assert!(answered >= 3, "{answered} requests on the socket");
     up.relay.send(json!({ "v": 1, "cmd": "stop" })).await;
     assert_eq!(up.relay.next_outcome().await["event"], "stopped");
     assert_eq!(up.relay.exit().await, 0);
@@ -2036,6 +2150,99 @@ async fn the_td_runs_a_warm_up_generation_before_it_says_ready() {
     assert_eq!(up.td.state.stats.chat_posts.load(SeqCst), 0);
 }
 
+/// The TD's half of the start-up timeline: the key, the model load, the
+/// warm-up and ready each write their line, once and in that order, and the
+/// lines are out by the time the relay hears ready. Nothing of the session is
+/// in them: a stage name and times (`startup`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_td_marks_the_key_the_load_the_warm_up_and_ready_in_order() {
+    let lab = Lab::new().await;
+    let lines = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let kept = lines.clone();
+    let began = std::time::Instant::now();
+    let timeline = crate::startup::Timeline::with(
+        Box::new(move || crate::startup::Reading {
+            process: began.elapsed(),
+            boot: None,
+        }),
+        Box::new(move |stage, took, at| {
+            kept.lock()
+                .unwrap()
+                .push(crate::startup::line(stage, took, at));
+            Ok(())
+        }),
+    );
+    let opts = TdOpts {
+        timeline: Some(Arc::new(timeline)),
+        ..TdOpts::default()
+    };
+    let up = bring_up_on(&lab, "cpu+gpu", lab.env(), opts, false).await;
+    assert_eq!(up.td.state.phase_name(), "ready");
+    let lines = lines.lock().unwrap().clone();
+    let stages: Vec<&str> = lines
+        .iter()
+        .map(|l| {
+            let l = l.strip_prefix("start-up: ").expect("a start-up line");
+            &l[..l.find(" +").expect("the stage's time")]
+        })
+        .collect();
+    assert_eq!(
+        stages,
+        ["key", "model load", "warm-up", "ready"],
+        "{lines:?}"
+    );
+    let config = &up.td.state.config;
+    for l in &lines {
+        for secret in [
+            hex(&config.sha256),
+            config.config.client_spki_sha256.clone(),
+            up.td.identity_pubkey_hex.clone(),
+            digest(),
+        ] {
+            assert!(!l.contains(&secret), "{l}");
+        }
+    }
+}
+
+/// A journal that refuses every line of the timeline (stderr closed, a pipe
+/// nobody reads) changes neither the key's outcome nor the load's: the key is
+/// accepted, the model loads, the TD is ready and answers. A line written
+/// with `eprintln!` panicked there: in the key's handler after the key was
+/// taken, so every later key was a 409, and in the load's task, so the phase
+/// stayed on loading.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_journal_that_refuses_the_timeline_changes_neither_the_key_nor_the_load() {
+    let lab = Lab::new().await;
+    let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let kept = asked.clone();
+    let timeline = crate::startup::Timeline::with(
+        Box::new(|| crate::startup::Reading {
+            process: Duration::ZERO,
+            boot: None,
+        }),
+        Box::new(move |stage, _, _| {
+            kept.lock().unwrap().push(stage);
+            Err(std::io::Error::from(std::io::ErrorKind::BrokenPipe))
+        }),
+    );
+    let opts = TdOpts {
+        timeline: Some(Arc::new(timeline)),
+        ..TdOpts::default()
+    };
+    let up = bring_up_on(&lab, "cpu+gpu", lab.env(), opts, false).await;
+    assert_eq!(up.td.state.phase_name(), "ready");
+    {
+        use crate::startup::Stage;
+        assert_eq!(
+            *asked.lock().unwrap(),
+            [Stage::Key, Stage::ModelLoad, Stage::WarmUp, Stage::Ready],
+            "each line was tried, and each was refused"
+        );
+    }
+    let (status, body) = ask_whole(&up, 4).await;
+    assert_eq!(status, 200, "{body}");
+}
+
 /// A model that cannot generate is not ready: 72, before any question.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_failed_warm_up_is_a_load_failure_before_any_question() {
@@ -2364,13 +2571,14 @@ async fn every_new_connection_is_checked_and_a_replayed_quote_stops_the_session(
             handshake_limits: None,
             generate_fails: false,
             model: None,
-            max_queue: None,
             retry_after_seconds: None,
             old_ready: false,
             own_runtime: false,
             sealed: None,
             wrap_app: None,
             clock: None,
+            egress_pcs: false,
+            timeline: None,
         },
     )
     .await;
@@ -2403,7 +2611,11 @@ async fn every_new_connection_is_checked_and_a_replayed_quote_stops_the_session(
     assert_eq!(td.state.stats.session_quotes.load(SeqCst), 3);
     let refusal = client.refusal().expect("the session is stopped");
     assert_eq!(refusal.code, 88);
-    let err = client.chat(&chat_body()).await.unwrap_err().to_string();
+    let err = client
+        .chat(&chat_body(), None)
+        .await
+        .unwrap_err()
+        .to_string();
     assert!(err.contains("session stopped"), "{err}");
     assert_eq!(td.state.stats.chat_posts.load(SeqCst), 0);
     assert_eq!(td.state.stats.key_posts.load(SeqCst), 0);
@@ -2613,13 +2825,14 @@ async fn quoting_td_for(
             handshake_limits: None,
             generate_fails: false,
             model: None,
-            max_queue: None,
             retry_after_seconds: None,
             old_ready: false,
             own_runtime: false,
             sealed: None,
             wrap_app: None,
             clock: None,
+            egress_pcs: false,
+            timeline: None,
         },
     )
     .await
@@ -3002,13 +3215,29 @@ async fn the_session_quote_reports_its_time_inside_the_td() {
     }
 }
 
-/// Two completions at once through one checked session, both served,
-/// and the cost per token computed from what was served.
+/// Two completions at once through one checked session: the TD keeps no
+/// queue, so one is served and the other is told busy (503) before the chat
+/// handler; the cost per token is computed from what was served. Until
+/// 2026-11-23 the TD queued the second and both were served. The model
+/// holds its answer for one second after the first request reaches the TD,
+/// the time an answer was held before: an answer leaves when it is ready,
+/// and one ready at once would be gone before the second request came.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn two_clients_at_once_are_served_and_priced() {
     let lab = Lab::new().await;
     let relay_tls = TlsIdentity::generate("relay").unwrap();
-    let (td, client, config) = honest_session(&lab, &relay_tls, TdOpts::default()).await;
+    let held = Latch::default();
+    let words = Words {
+        hold_whole: Some(held.clone()),
+        ..Words::default()
+    };
+    let opts = TdOpts {
+        model: Some(Box::new(move || -> Box<dyn LoadedModel> {
+            Box::new(words.clone())
+        })),
+        ..TdOpts::default()
+    };
+    let (td, client, config) = honest_session(&lab, &relay_tls, opts).await;
     let doc = client.attestation().await.unwrap();
     let reference = lab.reference();
     let catalog = crate::registry::Catalog::embedded();
@@ -3029,11 +3258,23 @@ async fn two_clients_at_once_are_served_and_priced() {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     let client = Arc::new(client);
+    let opens = held.guard();
+    let state = td.state.clone();
+    tokio::spawn(async move {
+        // Counted from the first request's arrival, not from here.
+        while state.stats.chat_posts.load(SeqCst) == 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        drop(opens);
+    });
     let two = crate::cloud_probe::chats(client.clone(), chat_body(), 2).await;
-    assert_eq!(two.statuses, [200, 200], "{two:?}");
+    let mut statuses = two.statuses.clone();
+    statuses.sort_unstable();
+    assert_eq!(statuses, [200, 503], "{two:?}");
     assert!(two.completion_tokens > 0, "{two:?}");
     assert!(two.usd_per_million_tokens(6.6).unwrap() > 0.0);
-    assert_eq!(td.state.stats.chat_posts.load(SeqCst), 2);
+    assert_eq!(td.state.stats.chat_posts.load(SeqCst), 1);
 }
 
 /// SECURITY: a failed quote answers a fixed message; the cause (paths,
@@ -3265,6 +3506,15 @@ async fn eventually(what: &str, cond: impl Fn() -> bool) {
     }
 }
 
+/// Until the TD's model is free: its last turn ended, a size of ticks after
+/// it began, which may be after its stream's last byte or its cut. The TD
+/// keeps no queue: a question asked of it before is a busy 503, which the
+/// relay sends again.
+async fn model_free(up: &Up) {
+    let admission = &up.td.state.serving.admission;
+    eventually("the TD's model free", || admission.in_flight() == 0).await;
+}
+
 /// SECURITY: a client that never sends its ClientHello does not hold
 /// up the next one, and is closed at the production timeout (10 s), counted.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -3488,7 +3738,7 @@ async fn measure_a_request_racing_the_close_of_an_idle_connection() {
         quote_limits: Some(cloud_serve::QuoteLimits {
             burst: u32::MAX,
             refill_every: Duration::from_millis(1),
-            ..cloud_serve::QuoteLimits::for_queue(8)
+            ..cloud_serve::QuoteLimits::default()
         }),
         ..TdOpts::default()
     };
@@ -3980,7 +4230,7 @@ async fn the_relay_serves_a_td_whose_rtmr0_is_pinned() {
         "cpu",
         lab.env(),
         TdOpts::default(),
-        false,
+        Middle::None,
         honest_td(&lab),
     )
     .await;
@@ -4599,6 +4849,7 @@ async fn a_td_whose_platform_goes_out_of_date_after_boot_answers_no_more_questio
         &up.td.state.quote(),
         "http://127.0.0.1:1",
         "http://127.0.0.1:1/root.der",
+        &crate::nras_http::Egress::Direct,
         &anchor,
         &policy,
         now(),
@@ -4634,6 +4885,7 @@ async fn a_td_whose_platform_goes_out_of_date_after_boot_answers_no_more_questio
         &up.td.state.quote(),
         &early_only.base_url,
         &early_only.root_crl_url,
+        &crate::nras_http::Egress::Direct,
         &anchor,
         &policy,
         t,
@@ -4677,6 +4929,7 @@ async fn a_td_whose_platform_goes_out_of_date_after_boot_answers_no_more_questio
         &up.td.state.quote(),
         &pcs.base_url,
         &pcs.root_crl_url,
+        &crate::nras_http::Egress::Direct,
         &anchor,
         &policy,
         t,
@@ -4751,6 +5004,7 @@ async fn a_strict_relay_stops_on_a_receipt_naming_what_it_refuses() {
         &up.td.state.quote(),
         &pcs.base_url,
         &pcs.root_crl_url,
+        &crate::nras_http::Egress::Direct,
         &intel.anchor(),
         &crate::tcb::TcbPolicy::production(),
         t,
@@ -5157,7 +5411,11 @@ async fn gpu_evidence_of_an_earlier_connection_is_refused_and_stops_the_session(
     assert!(err.contains("eat_nonce"), "{err}");
     let refusal = client.refusal().expect("the session is stopped");
     assert_eq!(refusal.code, 75, "{refusal}");
-    let err = client.chat(&chat_body()).await.unwrap_err().to_string();
+    let err = client
+        .chat(&chat_body(), None)
+        .await
+        .unwrap_err()
+        .to_string();
     assert!(err.contains("session stopped"), "{err}");
     assert_eq!(source.asked().len(), 2);
     assert_eq!(td.state.stats.chat_posts.load(SeqCst), 0);
@@ -5382,6 +5640,8 @@ fn word(n: usize) -> String {
 
 /// `max_tokens` steps, one [`word`] each, `pause` apart (whole: all at once). Waits on `hold`
 /// after the first word, on `hold_whole` before a whole answer; `fail` fails before any word.
+/// A streamed generation starts `late` milliseconds late, shared by every clone; a prompt
+/// of `context` words or more is refused as past the context, before any word.
 /// Counts steps, streamed generations once they return however they do, whole answers begun.
 #[derive(Clone, Default)]
 struct Words {
@@ -5389,9 +5649,26 @@ struct Words {
     hold: Option<Latch>,
     hold_whole: Option<Latch>,
     fail: bool,
+    late: Arc<std::sync::atomic::AtomicU64>,
+    context: Option<usize>,
     steps: Arc<AtomicUsize>,
     ended: Arc<AtomicUsize>,
     whole: Arc<AtomicUsize>,
+}
+
+impl Words {
+    /// [`crate::backend::PromptTooLong`] for a prompt of `context` words or more.
+    fn fits(
+        &self,
+        prompt: &crate::prompt::Prompt,
+        params: &GenerationParams,
+    ) -> anyhow::Result<()> {
+        if let Some(context) = self.context {
+            let words = prompt.split_whitespace().count();
+            crate::backend::generation_budget(words, params.max_tokens, context)?;
+        }
+        Ok(())
+    }
 }
 
 /// Counts one streamed generation as ended when dropped.
@@ -5423,6 +5700,7 @@ impl LoadedModel for Words {
         if self.fail {
             anyhow::bail!("scripted failure");
         }
+        self.fits(prompt, params)?;
         if let Some(hold) = &self.hold_whole {
             hold.wait();
         }
@@ -5446,6 +5724,8 @@ impl LoadedModel for Words {
         if self.fail {
             anyhow::bail!("scripted failure");
         }
+        self.fits(prompt, params)?;
+        std::thread::sleep(Duration::from_millis(self.late.load(SeqCst)));
         if sink.started().is_break() {
             return Err(Cancelled.into());
         }
@@ -5546,6 +5826,13 @@ struct Wire {
 
 impl Wire {
     async fn to(upstream: String) -> Self {
+        Self::paced(upstream, None).await
+    }
+
+    /// [`Self::to`], the relay's bytes carried to the TD at `up_rate` bytes
+    /// a second at most: each piece read, written, then the time it takes
+    /// at that rate.
+    async fn paced(upstream: String, up_rate: Option<usize>) -> Self {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let endpoint = listener.local_addr().unwrap().to_string();
         let links = Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -5571,7 +5858,25 @@ impl Wire {
                     let (mut up_r, mut up_w) = up.into_split();
                     let asked = close.clone();
                     let ask = async move {
-                        let _ = tokio::io::copy(&mut down_r, &mut up_w).await;
+                        match up_rate {
+                            None => {
+                                let _ = tokio::io::copy(&mut down_r, &mut up_w).await;
+                            }
+                            Some(rate) => {
+                                let mut buf = vec![0u8; 16 * 1024];
+                                loop {
+                                    let n = match down_r.read(&mut buf).await {
+                                        Ok(0) | Err(_) => break,
+                                        Ok(n) => n,
+                                    };
+                                    if up_w.write_all(&buf[..n]).await.is_err() {
+                                        break;
+                                    }
+                                    let takes = Duration::from_secs_f64(n as f64 / rate as f64);
+                                    tokio::time::sleep(takes).await;
+                                }
+                            }
+                        }
                         asked();
                         let _ = up_w.shutdown().await;
                     };
@@ -5794,6 +6099,11 @@ async fn relay_state(up: &Up) -> Value {
 
 /// Up on the CPU product, its TD serving `words`.
 async fn bring_up_words(lab: &Lab, words: &Words, opts: TdOpts, wire: bool) -> Up {
+    bring_up_words_on(lab, lab.env(), words, opts, wire).await
+}
+
+/// [`bring_up_words`] with the relay's `env`.
+async fn bring_up_words_on(lab: &Lab, env: Env, words: &Words, opts: TdOpts, wire: bool) -> Up {
     let words = words.clone();
     let opts = TdOpts {
         model: Some(Box::new(move || -> Box<dyn LoadedModel> {
@@ -5801,7 +6111,121 @@ async fn bring_up_words(lab: &Lab, words: &Words, opts: TdOpts, wire: bool) -> U
         })),
         ..opts
     };
-    bring_up_on(lab, "cpu", lab.env(), opts, wire).await
+    bring_up_on(lab, "cpu", env, opts, wire).await
+}
+
+/// `body` POSTed to the TD's `/v1/chat/completions` on its routes directly,
+/// as another caller of the TD would, not through the relay.
+async fn post_to_td(state: Arc<CloudState>, body: &Value) -> axum::response::Response {
+    use hyper::service::Service as _;
+    let svc = hyper_util::service::TowerToHyperService::new(cloud_serve::router(state));
+    let req = axum::http::Request::builder()
+        .method("POST")
+        .uri("/v1/chat/completions")
+        .header(axum::http::header::CONTENT_TYPE, "application/json")
+        .body(axum::body::Body::from(body.to_string()))
+        .unwrap();
+    svc.call(req).await.unwrap()
+}
+
+/// Another caller of the TD takes its model, not through the relay: a
+/// stream posted to its routes directly ([`post_to_td`]), which a model of
+/// [`Words`] holds after its first word until its `hold` opens. Returns once
+/// the model is taken; the task ends with that stream's body.
+async fn take_the_model(up: &Up) -> tokio::task::JoinHandle<()> {
+    let state = up.td.state.clone();
+    let held = tokio::spawn(async move {
+        let resp = post_to_td(state, &stream_body(2)).await;
+        assert_eq!(resp.status(), 200);
+        let _ = axum::body::to_bytes(resp.into_body(), 1 << 20).await;
+    });
+    let admission = &up.td.state.serving.admission;
+    eventually("the TD's model taken", || admission.in_flight() == 1).await;
+    held
+}
+
+/// What reaches the TD's chat routes (`/v1/chat/completions`,
+/// `/v2/e2e/chat`), before its admission: how many requests came, and how
+/// many were in flight at once at most, each from its arrival to the end of
+/// its answer's body, busy 503s included.
+#[derive(Clone, Default)]
+struct AtTheTd {
+    came: Arc<AtomicUsize>,
+    in_flight: Arc<AtomicUsize>,
+    most: Arc<AtomicUsize>,
+}
+
+/// One request in flight at the TD's chat routes, counted back when its
+/// answer's body is dropped.
+struct InFlight(Arc<AtomicUsize>);
+
+impl Drop for InFlight {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, SeqCst);
+    }
+}
+
+/// An answer's body at the TD, its request counted in flight until it is dropped.
+struct CountedBody {
+    body: axum::body::Body,
+    _in_flight: InFlight,
+}
+
+impl hyper::body::Body for CountedBody {
+    type Data = hyper::body::Bytes;
+    type Error = axum::Error;
+
+    fn poll_frame(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Result<hyper::body::Frame<Self::Data>, Self::Error>>> {
+        std::pin::Pin::new(&mut self.get_mut().body).poll_frame(cx)
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.body.is_end_stream()
+    }
+
+    fn size_hint(&self) -> hyper::body::SizeHint {
+        self.body.size_hint()
+    }
+}
+
+impl AtTheTd {
+    /// The layer that counts, for [`TdOpts::wrap_app`].
+    fn layer(&self) -> Box<dyn FnOnce(axum::Router) -> axum::Router + Send> {
+        let seen = self.clone();
+        Box::new(move |app: axum::Router| {
+            app.layer(axum::middleware::from_fn(
+                move |req: axum::extract::Request, next: axum::middleware::Next| {
+                    let seen = seen.clone();
+                    async move {
+                        if !matches!(req.uri().path(), "/v1/chat/completions" | "/v2/e2e/chat") {
+                            return next.run(req).await;
+                        }
+                        seen.came.fetch_add(1, SeqCst);
+                        let now = seen.in_flight.fetch_add(1, SeqCst) + 1;
+                        seen.most.fetch_max(now, SeqCst);
+                        let in_flight = InFlight(seen.in_flight.clone());
+                        next.run(req).await.map(|body| {
+                            axum::body::Body::new(CountedBody {
+                                body,
+                                _in_flight: in_flight,
+                            })
+                        })
+                    }
+                },
+            ))
+        })
+    }
+
+    fn came(&self) -> usize {
+        self.came.load(SeqCst)
+    }
+
+    fn most_in_flight(&self) -> usize {
+        self.most.load(SeqCst)
+    }
 }
 
 /// `stop`: the relay says `stopped` and exits 0.
@@ -5907,6 +6331,7 @@ async fn the_relay_streams_td_deltas_and_marks_the_receipt_verified_at_the_end()
         usage["usage"]["completion_tokens"],
         receipt.completion_tokens
     );
+    model_free(&up).await;
     let (status, whole) = ask_whole(&up, 4).await;
     assert_eq!(status, 200, "{whole}");
     assert_eq!(whole["choices"][0]["message"]["content"], text.as_str());
@@ -6064,10 +6489,12 @@ async fn a_stream_cut_on_the_wire_is_stream_cut_and_the_session_is_lost() {
     stop(up).await;
 }
 
-/// The cloud path with no queue (`--max-queue 0`): while a stream generates,
-/// a whole question and a second stream get the TD's 503 before its chat
-/// handler; once the stream's turn has ended, a size of ticks after it began
-/// (`crate::padding`), its place is free again.
+/// The cloud path, which keeps no queue: while a stream through the relay
+/// generates, a whole question and a second stream posted to the TD get its
+/// busy 503 before its chat handler. The stream's body may end before its
+/// turn, a size of ticks after it began (`crate::padding`), and until then
+/// its place is still taken: a question through the relay right after the
+/// stream's end is sent again while the TD answers busy, and served.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_cloud_queue_counts_a_stream_until_its_turn_ends() {
     let lab = Lab::new().await;
@@ -6077,41 +6504,28 @@ async fn the_cloud_queue_counts_a_stream_until_its_turn_ends() {
         hold: Some(hold.clone()),
         ..Words::default()
     };
-    let opts = TdOpts {
-        max_queue: Some(0),
-        ..TdOpts::default()
-    };
-    let up = bring_up_words(&lab, &words, opts, false).await;
+    let up = bring_up_words(&lab, &words, TdOpts::default(), false).await;
     let mut first = Events::open(&up, &stream_body(2)).await;
     assert_eq!(first.text().await, word(0));
-    let (status, answer) = ask_whole(&up, 2).await;
-    assert_eq!(status, 503, "{answer}");
-    assert!(
-        answer["error"]["message"]
-            .as_str()
-            .unwrap()
-            .contains("busy"),
-        "{answer}"
-    );
-    let second = ask(&up, &stream_body(2)).await;
-    assert_eq!(second.status(), 503);
-    drop(second);
+    let mut whole = chat_body();
+    whole["max_tokens"] = json!(2);
+    for body in [whole, stream_body(2)] {
+        let resp = post_to_td(up.td.state.clone(), &body).await;
+        let (status, headers) = (resp.status().as_u16(), resp.headers().clone());
+        let bytes = axum::body::to_bytes(resp.into_body(), 1 << 20)
+            .await
+            .unwrap();
+        let answer: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(status, 503, "{answer}");
+        assert_busy(&headers, &answer);
+    }
     hold.open();
     let (events, end) = first.rest().await;
     assert_eq!(end, BodyEnd::Clean);
     let fin = final_of(&events).expect("the final chunk");
     assert_eq!(fin["x0ne"]["receipt_verified"], true, "{fin}");
-    // The body may end before the turn: until then, the place is still taken.
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
-    let answer = loop {
-        let (status, answer) = ask_whole(&up, 2).await;
-        if status == 200 {
-            break answer;
-        }
-        assert_eq!(status, 503, "{answer}");
-        assert!(tokio::time::Instant::now() < deadline, "{answer}");
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    };
+    let (status, answer) = ask_whole(&up, 2).await;
+    assert_eq!(status, 200, "{answer}");
     assert_eq!(answer["x0ne"]["receipt_verified"], true, "{answer}");
     assert_eq!(
         up.td.state.stats.chat_posts.load(SeqCst),
@@ -6121,13 +6535,271 @@ async fn the_cloud_queue_counts_a_stream_until_its_turn_ends() {
     stop(up).await;
 }
 
-/// Eight local requests at once, whole and streamed, against a TD run with
-/// `--max-queue 2` and the quote limits it sizes: three chats at once, four
-/// fresh connections back to back. Every request the TD cannot take is a
-/// 503, from its queue or from its session quote; none is a 502, the
-/// session is not lost, and once the held answers end it serves again.
+/// The cloud TD's busy answer, at the TD or as the relay passes it on once
+/// its wait is over: `Retry-After: 5`, `code: "busy"`, "busy" in its words,
+/// and no `x-should-retry`.
+fn assert_busy(headers: &reqwest::header::HeaderMap, answer: &Value) {
+    let retry = headers.get("retry-after").map(|v| v.as_bytes());
+    assert_eq!(retry, Some(&b"5"[..]), "{headers:?} {answer}");
+    assert!(!headers.contains_key("x-should-retry"), "{headers:?}");
+    assert_eq!(
+        answer["error"]["code"],
+        crate::server::BUSY_CODE,
+        "{answer}"
+    );
+    let says = answer["error"]["message"].as_str().unwrap_or_default();
+    assert!(says.contains("busy"), "{answer}");
+}
+
+/// A full set of open streams is busy too, as a full model is: the cloud
+/// TD's two stream bodies held open by readers that read nothing, their
+/// generations done and the model free, a third stream is a 503 with
+/// `Retry-After: 5` and `code: "busy"` at the TD, so a caller retries it as
+/// it retries a full model. The relay does: a stream asked of it waits
+/// unanswered while the bodies are open, and once they end it is served.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_burst_past_what_the_td_runs_at_once_is_503_and_the_session_is_kept() {
+async fn a_full_set_of_open_streams_is_busy_too() {
+    use hyper::service::Service as _;
+    let lab = Lab::new().await.short_tick();
+    let up = bring_up_words(&lab, &Words::default(), TdOpts::default(), false).await;
+    let admission = &up.td.state.serving.admission;
+    let post = |body: &Value| {
+        let svc =
+            hyper_util::service::TowerToHyperService::new(cloud_serve::router(up.td.state.clone()));
+        let req = axum::http::Request::builder()
+            .method("POST")
+            .uri("/v1/chat/completions")
+            .header(axum::http::header::CONTENT_TYPE, "application/json")
+            .body(axum::body::Body::from(body.to_string()))
+            .unwrap();
+        svc.call(req)
+    };
+    let mut unread = Vec::new();
+    for open in 1..=2 {
+        let resp = post(&stream_body(2)).await.unwrap();
+        assert_eq!(resp.status(), 200);
+        unread.push(resp.into_body());
+        eventually("the model free again", || admission.in_flight() == 0).await;
+        assert_eq!(admission.streams_open(), open);
+    }
+    let resp = post(&stream_body(2)).await.unwrap();
+    let (status, headers) = (resp.status(), resp.headers().clone());
+    let bytes = axum::body::to_bytes(resp.into_body(), 1 << 20)
+        .await
+        .unwrap();
+    let answer: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(status, 503, "{answer}");
+    assert_eq!(
+        headers.get("retry-after").map(|v| v.as_bytes()),
+        Some(&b"5"[..])
+    );
+    assert_eq!(
+        answer["error"]["code"],
+        crate::server::BUSY_CODE,
+        "{answer}"
+    );
+    assert_eq!(
+        answer["error"]["message"],
+        crate::server::STREAMS_FULL_MESSAGE,
+        "{answer}"
+    );
+    let waiting = ask_apart(&up, stream_body(2));
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(!waiting.is_finished(), "the relay waits for a stream place");
+    drop(unread);
+    let (status, text) = waiting.await.unwrap();
+    assert_eq!(status, 200, "{text}");
+    assert!(text.ends_with("data: [DONE]\n\n"), "{text}");
+    assert!(text.contains("\"receipt_verified\":true"), "{text}");
+    assert_eq!(relay_state(&up).await, "serving");
+    stop(up).await;
+}
+
+/// The sealed route is busy alike. A whole sealed request sent to the TD
+/// while a stream holds the model is the plain busy 503 (`Retry-After: 5`,
+/// `code: "busy"`), as on `/v1`, before it is opened, and so is a chunked
+/// one; the same bytes, sent through the relay while the model is still
+/// taken, are sent again by it and served once the model is free. With the
+/// cloud TD's two stream bodies held open by readers that read nothing, a
+/// third chunked request on `/v2/e2e/chat` is the same busy 503 at once at
+/// the TD, before it is opened: its place is decided by the count of open
+/// streams on a request the wire names chunked, not by what was sealed. It
+/// holds no place and is not counted against replay: the same sealed bytes
+/// asked of the relay wait unanswered and unopened while the bodies are
+/// open, and once they end the relay's next send is served and its answer
+/// verifies. Until 2026-11-23 it was a refusal sealed inside a 200 of 16
+/// chunks that held the model for 16 ticks, which neither the relay nor a
+/// gateway could read or retry.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_full_set_of_open_streams_is_busy_on_the_sealed_route_too() {
+    use hyper::service::Service as _;
+    let lab = Lab::new().await;
+    let up = bring_up_on(&lab, "cpu", lab.env(), TdOpts::default(), false).await;
+    let caller = SealedCaller::of(&up, Exchanges::default());
+    let client = caller
+        .verified(&sdk_policy(&lab))
+        .await
+        .expect("the TD's key, verified by the caller");
+    let admission = &up.td.state.serving.admission;
+    let counts = &up.td.state.e2e.counts;
+    let question = serde_json::to_vec(
+        &json!({ "stream": true, "messages": [{ "role": "user", "content": "hi" }] }),
+    )
+    .unwrap();
+    let post_as = |ctype: &'static str, sealed: Vec<u8>| {
+        let svc =
+            hyper_util::service::TowerToHyperService::new(cloud_serve::router(up.td.state.clone()));
+        let req = axum::http::Request::builder()
+            .method("POST")
+            .uri("/v2/e2e/chat")
+            .header(axum::http::header::CONTENT_TYPE, ctype)
+            .body(axum::body::Body::from(sealed))
+            .unwrap();
+        svc.call(req)
+    };
+    let post = |sealed: Vec<u8>| post_as(x0ne_sdk::ohttp::MEDIA_TYPE_CHUNKED_REQUEST, sealed);
+    let busy_of = |resp: axum::response::Response| async move {
+        let (status, headers) = (resp.status(), resp.headers().clone());
+        let bytes = axum::body::to_bytes(resp.into_body(), 1 << 20)
+            .await
+            .unwrap();
+        let ctype = headers.get(axum::http::header::CONTENT_TYPE);
+        assert_eq!(status, 503, "{} bytes of {ctype:?}", bytes.len());
+        let answer: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(
+            headers.get("retry-after").map(|v| v.as_bytes()),
+            Some(&b"5"[..])
+        );
+        assert_eq!(
+            answer["error"]["code"],
+            crate::server::BUSY_CODE,
+            "{answer}"
+        );
+        answer
+    };
+    let mut unread = Vec::new();
+    for open in 1..=2 {
+        let (sealed, _) = client
+            .seal_chat_stream(&question, &test_random(), now())
+            .unwrap();
+        let resp = post(sealed).await.unwrap();
+        assert_eq!(resp.status(), 200);
+        unread.push(resp.into_body());
+        if open == 1 {
+            // The first stream's turn holds the model: a whole request is busy.
+            assert_eq!(admission.in_flight(), 1);
+            let whole =
+                serde_json::to_vec(&json!({ "messages": [{ "role": "user", "content": "hi" }] }))
+                    .unwrap();
+            let (sealed, pending) = client.seal_chat(&whole, &test_random(), now()).unwrap();
+            let opened = counts.opened.load(SeqCst);
+            let resp = post_as(x0ne_sdk::ohttp::MEDIA_TYPE_REQUEST, sealed.clone())
+                .await
+                .unwrap();
+            let answer = busy_of(resp).await;
+            assert_eq!(
+                answer["error"]["message"],
+                crate::server::BUSY_MESSAGE,
+                "{answer}"
+            );
+            assert_eq!(counts.opened.load(SeqCst), opened, "never opened");
+            // A chunked one too, whatever the stream places.
+            let (chunked, _) = client
+                .seal_chat_stream(&question, &test_random(), now())
+                .unwrap();
+            let answer = busy_of(post(chunked).await.unwrap()).await;
+            assert_eq!(
+                answer["error"]["message"],
+                crate::server::BUSY_MESSAGE,
+                "{answer}"
+            );
+            assert_eq!(counts.opened.load(SeqCst), opened, "never opened");
+            // The same bytes through the relay, the model still taken: sent
+            // again while the TD answers busy, served once it is free.
+            assert_eq!(admission.in_flight(), 1, "still taken");
+            let (status, _, bytes) = caller
+                .chat(sealed, x0ne_sdk::ohttp::MEDIA_TYPE_REQUEST)
+                .await;
+            assert_eq!(status, 200);
+            assert_eq!(pending.open(&bytes).unwrap().status, 200);
+        }
+        eventually("the model free again", || admission.in_flight() == 0).await;
+        assert_eq!(admission.streams_open(), open);
+    }
+    let (sealed, mut pending) = client
+        .seal_chat_stream(&question, &test_random(), now())
+        .unwrap();
+    let (opened, streams) = (counts.opened.load(SeqCst), counts.streams.load(SeqCst));
+    let asked = tokio::time::Instant::now();
+    let resp = post(sealed.clone()).await.unwrap();
+    let answer = busy_of(resp).await;
+    let took = asked.elapsed();
+    assert_eq!(
+        answer["error"]["message"],
+        crate::server::STREAMS_FULL_MESSAGE,
+        "{answer}"
+    );
+    // At once, before the first tick of a stream (100 ms) and the second of
+    // a refusal that does not open: no place held, nothing opened.
+    assert!(took < Duration::from_millis(500), "{took:?}");
+    assert_eq!(
+        admission.in_flight(),
+        0,
+        "the queue place came back at once"
+    );
+    assert_eq!(counts.opened.load(SeqCst), opened, "never opened");
+    assert_eq!(counts.streams.load(SeqCst), streams, "no stream started");
+    let waiting = {
+        let caller = SealedCaller::of(&up, Exchanges::default());
+        tokio::spawn(async move { caller.chat_stream(sealed).await })
+    };
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(!waiting.is_finished(), "the relay waits for a stream place");
+    assert_eq!(counts.opened.load(SeqCst), opened, "never opened");
+
+    drop(unread);
+    let back = waiting.await.unwrap();
+    assert_eq!(back.status, 200, "the same bytes, sent again by the relay");
+    for chunk in back.chunks() {
+        pending.push(&chunk).unwrap();
+    }
+    let (answer, checked) = pending.finish(&digest(), now()).unwrap();
+    assert_eq!(answer.status, 200, "{answer:?}");
+    assert!(
+        checked.is_some(),
+        "a 200 without an error carries a receipt"
+    );
+    stop(up).await;
+}
+
+/// `body` asked of the relay in a task of its own: the status and the body's text.
+fn ask_apart(up: &Up, body: Value) -> tokio::task::JoinHandle<(u16, String)> {
+    let (listen, bearer) = (up.listen.clone(), up.bearer.clone());
+    tokio::spawn(async move {
+        let resp = http()
+            .post(format!("http://{listen}/v1/chat/completions"))
+            .bearer_auth(&bearer)
+            .json(&body)
+            .send()
+            .await
+            .unwrap();
+        let status = resp.status().as_u16();
+        (status, resp.text().await.unwrap_or_default())
+    })
+}
+
+/// Eight local requests at once, whole and streamed, through the relay to
+/// the cloud TD, which keeps no queue, with its default quote limits: the
+/// relay sends them one at a time, in the order they came, and sends a
+/// busy one again, so all eight are answered 200 with a receipt it
+/// verified, while the first is held at the TD as long as the others are
+/// asked. The TD's chat routes never had two requests in flight, its chat
+/// handler ran each once, and the session is not lost. Until 2026-11-23
+/// the relay passed the TD's busy 503 on, and seven of the eight got it;
+/// before that the TD queued two, and eight at once against a queue of two
+/// lost the session on 2026-10-22.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn eight_local_callers_at_once_are_all_answered() {
     let lab = Lab::new().await.short_tick();
     let hold = Latch::default();
     let _open = hold.guard();
@@ -6136,13 +6808,12 @@ async fn a_burst_past_what_the_td_runs_at_once_is_503_and_the_session_is_kept() 
         hold_whole: Some(hold.clone()),
         ..Words::default()
     };
+    let at_the_td = AtTheTd::default();
     let opts = TdOpts {
-        max_queue: Some(2),
-        quote_limits: Some(cloud_serve::QuoteLimits::for_queue(2)),
+        wrap_app: Some(at_the_td.layer()),
         ..TdOpts::default()
     };
     let up = bring_up_words(&lab, &words, opts, false).await;
-    let done = Arc::new(AtomicUsize::new(0));
     let mut asked = Vec::new();
     for i in 0..8 {
         let body = if i % 2 == 0 {
@@ -6152,58 +6823,468 @@ async fn a_burst_past_what_the_td_runs_at_once_is_503_and_the_session_is_kept() 
             body["max_tokens"] = json!(2);
             body
         };
-        let (listen, bearer, done) = (up.listen.clone(), up.bearer.clone(), done.clone());
-        asked.push(tokio::spawn(async move {
-            let resp = http()
-                .post(format!("http://{listen}/v1/chat/completions"))
-                .bearer_auth(&bearer)
-                .json(&body)
-                .send()
-                .await
-                .unwrap();
-            let status = resp.status().as_u16();
-            let headers = resp.headers().clone();
-            done.fetch_add(1, SeqCst);
-            let text = resp.text().await.unwrap_or_default();
-            (status, headers, text)
-        }));
+        asked.push(ask_apart(&up, body));
     }
-    // Three are held at the TD; the five others are answered.
-    eventually("five requests answered", || done.load(SeqCst) >= 5).await;
+    eventually("one question at the TD", || at_the_td.came() >= 1).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
     hold.open();
-    let mut answers = Vec::new();
     for a in asked {
-        let (status, headers, text) = a.await.unwrap();
-        assert!(status == 200 || status == 503, "{status} {text}");
-        if status == 200 {
-            assert!(text.contains("\"receipt_verified\":true"), "{text}");
-        }
-        // Busy, from the queue or the quote limits: worth a retry, and said so.
-        if status == 503 {
-            assert!(headers.contains_key("retry-after"), "{headers:?} {text}");
-            assert!(
-                !headers.contains_key("x-should-retry"),
-                "{headers:?} {text}"
-            );
-        }
-        answers.push((status, text));
+        let (status, text) = tokio::time::timeout(Duration::from_secs(60), a)
+            .await
+            .expect("answered within 60 s")
+            .unwrap();
+        assert_eq!(status, 200, "{text}");
+        assert!(text.contains("\"receipt_verified\":true"), "{text}");
     }
-    // Seven fresh connections against a bucket of four: some quotes refused.
+    assert_eq!(up.td.state.stats.chat_posts.load(SeqCst), 8);
+    assert_eq!(at_the_td.most_in_flight(), 1, "one at a time at the TD");
+    assert_eq!(relay_state(&up).await, "serving");
+    stop(up).await;
+}
+
+/// A local caller who hangs up while it waits at the relay never reaches
+/// the TD, and the next one in line goes: a stream held at the TD, a second
+/// caller asks on a socket of its own, waits unanswered and closes it, a
+/// third asks and waits. Once the stream ends the third is answered, and
+/// the TD's chat handler ran two questions, the first's and the third's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_caller_who_leaves_while_waiting_frees_its_place() {
+    let lab = Lab::new().await.short_tick();
+    let hold = Latch::default();
+    let _open = hold.guard();
+    let words = Words {
+        hold: Some(hold.clone()),
+        ..Words::default()
+    };
+    let up = bring_up_words(&lab, &words, TdOpts::default(), false).await;
+    let mut first = Events::open(&up, &stream_body(2)).await;
+    assert_eq!(first.text().await, word(0));
+    let mut whole = chat_body();
+    whole["max_tokens"] = json!(2);
+    let body = whole.to_string();
+    let mut second = tokio::net::TcpStream::connect(&up.listen).await.unwrap();
+    second
+        .write_all(
+            format!(
+                "POST /v1/chat/completions HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer {}\r\n\
+                 Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                up.listen,
+                up.bearer,
+                body.len()
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+    let mut byte = [0u8; 1];
+    let answered = tokio::time::timeout(Duration::from_millis(300), second.read(&mut byte)).await;
     assert!(
-        answers
-            .iter()
-            .any(|(s, t)| *s == 503 && t.contains("the attested VM is busy, retry")),
-        "{answers:?}"
+        answered.is_err(),
+        "the second waits unanswered: {answered:?}"
+    );
+    drop(second);
+    let third = ask_apart(&up, whole);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(!third.is_finished(), "the third waits");
+    hold.open();
+    let (events, end) = first.rest().await;
+    assert_eq!(end, BodyEnd::Clean);
+    let fin = final_of(&events).expect("the final chunk");
+    assert_eq!(fin["x0ne"]["receipt_verified"], true, "{fin}");
+    let (status, text) = third.await.unwrap();
+    assert_eq!(status, 200, "{text}");
+    assert!(text.contains("\"receipt_verified\":true"), "{text}");
+    assert_eq!(
+        up.td.state.stats.chat_posts.load(SeqCst),
+        2,
+        "the first and the third; the second never reached the TD"
     );
     assert_eq!(relay_state(&up).await, "serving");
+    stop(up).await;
+}
+
+/// The relay's line is first come, first served, for requests whose body
+/// is in: a stream held at the TD holds the turn, and three whole
+/// questions asked 50 ms apart behind it,
+/// each its own words, wait at the relay; once the stream ends, the TD's
+/// model gets them in the order they were asked, one at a time at the TD's
+/// chat routes, its chat handler running each once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn callers_in_line_reach_the_td_in_the_order_they_came() {
+    const ASKED: [&str; 3] = ["first in line", "second in line", "third in line"];
+    let lab = Lab::new().await.short_tick();
+    let hold = Latch::default();
+    let _open = hold.guard();
+    let words = Words {
+        hold: Some(hold.clone()),
+        ..Words::default()
+    };
+    let at_the_td = AtTheTd::default();
+    let opts = TdOpts {
+        wrap_app: Some(at_the_td.layer()),
+        ..TdOpts::default()
+    };
+    let up = bring_up_words(&lab, &words, opts, false).await;
+    let mut first = Events::open(&up, &stream_body(2)).await;
+    assert_eq!(first.text().await, word(0));
+    let mut asked = Vec::new();
+    for text in ASKED {
+        let mut body = chat_body();
+        body["max_tokens"] = json!(2);
+        body["messages"][0]["content"] = json!(text);
+        asked.push(ask_apart(&up, body));
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(at_the_td.came(), 1, "the three wait at the relay");
+    hold.open();
+    let (_, end) = first.rest().await;
+    assert_eq!(end, BodyEnd::Clean);
+    for a in asked {
+        let (status, text) = tokio::time::timeout(Duration::from_secs(30), a)
+            .await
+            .expect("answered within 30 s")
+            .unwrap();
+        assert_eq!(status, 200, "{text}");
+        assert!(text.contains("\"receipt_verified\":true"), "{text}");
+    }
+    let prompts = up.td.prompts.lock().unwrap().clone();
+    let order: Vec<&str> = prompts
+        .iter()
+        .filter_map(|p| ASKED.into_iter().find(|t| p.as_str().contains(t)))
+        .collect();
+    assert_eq!(order, ASKED, "{prompts:?}");
+    assert_eq!(up.td.state.stats.chat_posts.load(SeqCst), 4);
+    assert_eq!(at_the_td.most_in_flight(), 1, "one at a time at the TD");
+    assert_eq!(relay_state(&up).await, "serving");
+    stop(up).await;
+}
+
+/// Only a busy TD is asked again. Behind the TD's chat routes, a stand-in
+/// answers 503 with `Retry-After: 5` and "busy" in its words but no `code`,
+/// as a stopped session's or a failure's 503: on each relayed path (whole,
+/// streamed, sealed whole, sealed chunked) it reaches the local caller after
+/// one attempt. The control: once the stand-in answers the busy 503 (`code:
+/// "busy"`) first, the relay sends the same request again, and the 503
+/// without the code that follows reaches the caller after two attempts.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn only_busy_is_retried() {
+    use crate::openai::error::ApiError;
+    use axum::response::IntoResponse as _;
+    let lab = Lab::new().await;
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let busy_first = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (counted, busy) = (attempts.clone(), busy_first.clone());
+    let opts = TdOpts {
+        wrap_app: Some(Box::new(move |app: axum::Router| {
+            app.layer(axum::middleware::from_fn(
+                move |req: axum::extract::Request, next: axum::middleware::Next| {
+                    let (counted, busy) = (counted.clone(), busy.clone());
+                    async move {
+                        if !matches!(req.uri().path(), "/v1/chat/completions" | "/v2/e2e/chat") {
+                            return next.run(req).await;
+                        }
+                        counted.fetch_add(1, SeqCst);
+                        let refused = ApiError::new(
+                            axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                            "busy, in words only",
+                        )
+                        .retry_after(5);
+                        if busy.swap(false, SeqCst) {
+                            return refused.code(crate::server::BUSY_CODE).into_response();
+                        }
+                        refused.into_response()
+                    }
+                },
+            ))
+        })),
+        ..TdOpts::default()
+    };
+    let up = bring_up_on(&lab, "cpu", lab.env(), opts, false).await;
+    let caller = SealedCaller::of(&up, Exchanges::default());
+    let client = caller
+        .verified(&sdk_policy(&lab))
+        .await
+        .expect("the TD's key, verified by the caller");
+    let mut whole = chat_body();
+    whole["max_tokens"] = json!(2);
+    let question = |stream: bool| {
+        serde_json::to_vec(
+            &json!({ "stream": stream, "messages": [{ "role": "user", "content": "hi" }] }),
+        )
+        .unwrap()
+    };
+    for (busy, tries) in [(false, 1), (true, 2)] {
+        let mut answers = Vec::new();
+        for path in ["whole", "streamed", "sealed whole", "sealed chunked"] {
+            busy_first.store(busy, SeqCst);
+            let before = attempts.load(SeqCst);
+            let (status, retry, body) = match path {
+                "whole" | "streamed" => {
+                    let asked = if path == "whole" {
+                        whole.clone()
+                    } else {
+                        stream_body(2)
+                    };
+                    let resp = ask(&up, &asked).await;
+                    let retry = resp.headers().get("retry-after").cloned();
+                    (resp.status().as_u16(), retry, resp.bytes().await.unwrap())
+                }
+                _ => {
+                    let chunked = path == "sealed chunked";
+                    let (sealed, ctype) = if chunked {
+                        let (sealed, _) = client
+                            .seal_chat_stream(&question(true), &test_random(), now())
+                            .unwrap();
+                        (sealed, x0ne_sdk::ohttp::MEDIA_TYPE_CHUNKED_REQUEST)
+                    } else {
+                        let (sealed, _) = client
+                            .seal_chat(&question(false), &test_random(), now())
+                            .unwrap();
+                        (sealed, x0ne_sdk::ohttp::MEDIA_TYPE_REQUEST)
+                    };
+                    let resp = http()
+                        .post(format!("{}/v2/e2e/chat", caller.base))
+                        .bearer_auth(&caller.bearer)
+                        .header("content-type", ctype)
+                        .body(sealed)
+                        .send()
+                        .await
+                        .unwrap();
+                    let retry = resp.headers().get("retry-after").cloned();
+                    (resp.status().as_u16(), retry, resp.bytes().await.unwrap())
+                }
+            };
+            let answer: Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(status, 503, "{path}: {answer}");
+            assert_eq!(
+                retry.as_ref().map(|v| v.as_bytes()),
+                Some(&b"5"[..]),
+                "{path}"
+            );
+            assert_eq!(answer["error"]["code"], Value::Null, "{path}: {answer}");
+            answers.push((path, attempts.load(SeqCst) - before));
+        }
+        let expected: Vec<_> = answers.iter().map(|(path, _)| (*path, tries)).collect();
+        assert_eq!(answers, expected, "busy first: {busy}");
+    }
+    assert_eq!(relay_state(&up).await, "serving");
+    stop(up).await;
+}
+
+/// The relay's wait counts from a request's arrival, its wait for a turn
+/// included: `busy_wait_at_most` shortened to 300 ms, and a first stream
+/// holding the turn, held open at the TD, a whole question and a stream
+/// asked behind it each get the busy 503 (`Retry-After: 5`, `code:
+/// "busy"`) some 300 ms after they were asked, not when the first ends, and
+/// never reach the TD. The session goes on: the first ends verified, and a
+/// question asked after it is answered.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_caller_still_in_line_when_the_wait_runs_out_is_told_busy() {
+    let lab = Lab::new().await.short_tick();
+    let hold = Latch::default();
+    let _open = hold.guard();
+    let words = Words {
+        hold: Some(hold.clone()),
+        ..Words::default()
+    };
+    let mut env = lab.env();
+    env.busy_wait_at_most = Duration::from_millis(300);
+    let up = bring_up_words_on(&lab, env, &words, TdOpts::default(), false).await;
+    let mut first = Events::open(&up, &stream_body(2)).await;
+    assert_eq!(first.text().await, word(0));
+    let mut whole = chat_body();
+    whole["max_tokens"] = json!(2);
+    for body in [whole, stream_body(2)] {
+        let asked = tokio::time::Instant::now();
+        let resp = tokio::time::timeout(Duration::from_secs(3), ask(&up, &body))
+            .await
+            .expect("told within 3 s, not when the first ends");
+        let took = asked.elapsed();
+        let (status, headers) = (resp.status().as_u16(), resp.headers().clone());
+        let answer: Value = resp.json().await.unwrap();
+        assert_eq!(status, 503, "{answer}");
+        assert_busy(&headers, &answer);
+        assert!(
+            took >= Duration::from_millis(300) && took < Duration::from_secs(2),
+            "{took:?}"
+        );
+    }
+    assert_eq!(
+        up.td.state.stats.chat_posts.load(SeqCst),
+        1,
+        "only the first reached the TD"
+    );
+    assert_eq!(relay_state(&up).await, "serving");
+    hold.open();
+    let (events, end) = first.rest().await;
+    assert_eq!(end, BodyEnd::Clean);
+    let fin = final_of(&events).expect("the final chunk");
+    assert_eq!(fin["x0ne"]["receipt_verified"], true, "{fin}");
     let (status, answer) = ask_whole(&up, 2).await;
     assert_eq!(status, 200, "{answer}");
     assert_eq!(answer["x0ne"]["receipt_verified"], true, "{answer}");
     stop(up).await;
 }
 
-/// The `Retry-After` the relay's client gets, whole then streamed, while the
-/// TD's one queue place is taken; the TD says `td_says`, or its default.
+/// The relay's wait has an end: `busy_wait_at_most` shortened to 300 ms,
+/// and the TD's model taken by another of its callers, a local question is
+/// sent again every 100 ms, then gets the TD's busy 503, `Retry-After: 5`
+/// and `code: "busy"`, some 300 ms after it was asked. The session goes on:
+/// once the model is free, the same question is answered.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_relay_gives_up_after_its_wait() {
+    let lab = Lab::new().await.short_tick();
+    let hold = Latch::default();
+    let _open = hold.guard();
+    let words = Words {
+        hold: Some(hold.clone()),
+        ..Words::default()
+    };
+    let at_the_td = AtTheTd::default();
+    let opts = TdOpts {
+        wrap_app: Some(at_the_td.layer()),
+        ..TdOpts::default()
+    };
+    let mut env = lab.env();
+    env.busy_wait_at_most = Duration::from_millis(300);
+    let up = bring_up_words_on(&lab, env, &words, opts, false).await;
+    let held = take_the_model(&up).await;
+    let came = at_the_td.came();
+    let mut whole = chat_body();
+    whole["max_tokens"] = json!(2);
+    let asked = tokio::time::Instant::now();
+    let resp = ask(&up, &whole).await;
+    let took = asked.elapsed();
+    let (status, headers) = (resp.status().as_u16(), resp.headers().clone());
+    let answer: Value = resp.json().await.unwrap();
+    assert_eq!(status, 503, "{answer}");
+    assert_busy(&headers, &answer);
+    assert!(
+        took >= Duration::from_millis(300) && took < Duration::from_secs(3),
+        "{took:?}"
+    );
+    let sent = at_the_td.came() - came;
+    // Every 100 ms for 300 ms: four times, fewer when an answer is slow.
+    assert!((2..=5).contains(&sent), "sent {sent} times in 300 ms");
+    assert_eq!(relay_state(&up).await, "serving");
+    hold.open();
+    held.await.unwrap();
+    let (status, answer) = ask_whole(&up, 2).await;
+    assert_eq!(status, 200, "{answer}");
+    assert_eq!(answer["x0ne"]["receipt_verified"], true, "{answer}");
+    stop(up).await;
+}
+
+/// A sealed request still in line when the sealed path's wait runs out gets
+/// the busy 503, never the TD's refusal of a request past its replay
+/// window. The waits shortened, the sealed path's to 500 ms and the plain
+/// path's to 3 s, and a stream holding the turn, held open at the TD: a
+/// whole sealed request asked behind it gets the busy 503 (`Retry-After:
+/// 5`, `code: "busy"`) some 500 ms after it was asked, not at 3 s nor when
+/// the stream ends, and never reaches the TD. At 1 s the TD's clock moves
+/// on by its replay window, as a late turn and a caller's clock behind the
+/// TD's could age a request; the stream ends at 1.5 s. The control: the
+/// same sealed bytes, sent once the turn is free, get the opaque 400 and
+/// are counted against replay, which is what the request would have got
+/// had the relay sent it after its wait; a request sealed on the TD's new
+/// clock is served.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_sealed_request_still_in_line_at_its_wait_is_told_busy_never_stale() {
+    let lab = Lab::new().await.short_tick();
+    let hold = Latch::default();
+    let _open = hold.guard();
+    let words = Words {
+        hold: Some(hold.clone()),
+        ..Words::default()
+    };
+    let offset = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let at_the_td = AtTheTd::default();
+    let opts = TdOpts {
+        clock: Some(shifted(&offset)),
+        wrap_app: Some(at_the_td.layer()),
+        ..TdOpts::default()
+    };
+    let mut env = lab.env();
+    env.busy_wait_at_most = Duration::from_secs(3);
+    env.sealed_busy_wait_at_most = Duration::from_millis(500);
+    let up = bring_up_words_on(&lab, env, &words, opts, false).await;
+    let caller = SealedCaller::of(&up, Exchanges::default());
+    let client = caller
+        .verified(&sdk_policy(&lab))
+        .await
+        .expect("the TD's key, verified by the caller");
+    let mut first = Events::open(&up, &stream_body(2)).await;
+    assert_eq!(first.text().await, word(0));
+    let (stats, counts) = (&up.td.state.stats, &up.td.state.e2e.counts);
+    let posts = stats.e2e_chat_posts.load(SeqCst);
+    let (sealed, _) = sealed_question(&client, "hi");
+    let asked = tokio::time::Instant::now();
+    let waiting = {
+        let (base, bearer, sealed) = (caller.base.clone(), caller.bearer.clone(), sealed.clone());
+        tokio::spawn(async move {
+            let resp = http()
+                .post(format!("{base}/v2/e2e/chat"))
+                .bearer_auth(&bearer)
+                .header("content-type", x0ne_sdk::ohttp::MEDIA_TYPE_REQUEST)
+                .body(sealed)
+                .send()
+                .await
+                .unwrap();
+            let took = asked.elapsed();
+            let (status, headers) = (resp.status().as_u16(), resp.headers().clone());
+            (status, headers, resp.bytes().await.unwrap(), took)
+        })
+    };
+    tokio::time::sleep_until(asked + Duration::from_secs(1)).await;
+    offset.store(x0ne_sdk::e2e::DEFAULT_WINDOW_SECS + 1, SeqCst);
+    tokio::time::sleep_until(asked + Duration::from_millis(1500)).await;
+    hold.open();
+    let (status, headers, body, took) = tokio::time::timeout(Duration::from_secs(10), waiting)
+        .await
+        .expect("answered within 10 s")
+        .unwrap();
+    let said = String::from_utf8_lossy(&body);
+    assert_eq!(status, 503, "after {took:?}: {said}");
+    let answer: Value = serde_json::from_slice(&body).unwrap();
+    assert_busy(&headers, &answer);
+    assert!(
+        took >= Duration::from_millis(500) && took < Duration::from_secs(1),
+        "{took:?}"
+    );
+    assert_eq!(at_the_td.came(), 1, "only the stream reached the TD");
+    assert_eq!(stats.e2e_chat_posts.load(SeqCst), posts);
+    assert_eq!(counts.refused_replay.load(SeqCst), 0);
+    let (events, end) = first.rest().await;
+    assert_eq!(end, BodyEnd::Clean);
+    let fin = final_of(&events).expect("the final chunk");
+    assert_eq!(fin["x0ne"]["receipt_verified"], true, "{fin}");
+    assert_eq!(relay_state(&up).await, "serving");
+    // The control: the same bytes, sent now, are past the TD's window.
+    let (status, _, said) = caller
+        .chat(sealed, x0ne_sdk::ohttp::MEDIA_TYPE_REQUEST)
+        .await;
+    let said: Value = serde_json::from_slice(&said).unwrap();
+    assert_eq!(status, 400, "{said}");
+    assert_eq!(said["error"], crate::e2e_gateway::REFUSED, "{said}");
+    assert_eq!(counts.refused_replay.load(SeqCst), 1);
+    let question =
+        serde_json::to_vec(&json!({ "messages": [{ "role": "user", "content": "hi" }] })).unwrap();
+    let (sealed, pending) = client
+        .seal_chat(&question, &test_random(), now() + offset.load(SeqCst))
+        .unwrap();
+    let (status, _, bytes) = caller
+        .chat(sealed, x0ne_sdk::ohttp::MEDIA_TYPE_REQUEST)
+        .await;
+    assert_eq!(status, 200);
+    assert_eq!(pending.open(&bytes).unwrap().status, 200);
+    assert_eq!(relay_state(&up).await, "serving");
+    stop(up).await;
+}
+
+/// The `Retry-After` the relay's client gets, whole then streamed, once the
+/// relay's wait (shortened to 200 ms) ends with the cloud TD's model still
+/// taken by another of its callers; the TD says `td_says`, or its default.
 /// Each is a 503 without `x-should-retry`, and none reaches the chat handler.
 async fn retry_after_of_a_full_td_queue(td_says: Option<u32>) -> Vec<Option<String>> {
     let lab = Lab::new().await;
@@ -6214,13 +7295,13 @@ async fn retry_after_of_a_full_td_queue(td_says: Option<u32>) -> Vec<Option<Stri
         ..Words::default()
     };
     let opts = TdOpts {
-        max_queue: Some(0),
         retry_after_seconds: td_says,
         ..TdOpts::default()
     };
-    let up = bring_up_words(&lab, &words, opts, false).await;
-    let mut first = Events::open(&up, &stream_body(2)).await;
-    assert_eq!(first.text().await, word(0));
+    let mut env = lab.env();
+    env.busy_wait_at_most = Duration::from_millis(200);
+    let up = bring_up_words_on(&lab, env, &words, opts, false).await;
+    let held = take_the_model(&up).await;
     let mut whole = chat_body();
     whole["max_tokens"] = json!(2);
     let mut got = Vec::new();
@@ -6237,19 +7318,19 @@ async fn retry_after_of_a_full_td_queue(td_says: Option<u32>) -> Vec<Option<Stri
         got.push(v);
     }
     hold.open();
-    let (_, end) = first.rest().await;
-    assert_eq!(end, BodyEnd::Clean);
+    held.await.unwrap();
     assert_eq!(up.td.state.stats.chat_posts.load(SeqCst), 1);
     stop(up).await;
     got
 }
 
-/// A full TD queue is a 503 that carries the TD's `Retry-After`, whole and
-/// streamed, and no `x-should-retry`: an OpenAI SDK waits that long, then
-/// retries. Nothing reaches the chat handler.
+/// A TD still busy when the relay's wait ends is a 503 that carries the
+/// TD's `Retry-After`, whole and streamed, and no `x-should-retry`: an
+/// OpenAI SDK waits that long, then retries. Nothing reaches the chat
+/// handler.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_full_td_queue_is_a_503_with_the_retry_after_of_the_td() {
-    let td_says = crate::server::Admission::new(0).retry_after_seconds;
+    let td_says = crate::server::Admission::cloud().retry_after_seconds;
     let td_says = Some(td_says.to_string());
     assert_eq!(
         retry_after_of_a_full_td_queue(None).await,
@@ -6298,6 +7379,212 @@ async fn a_failed_generation_is_a_500_that_says_not_to_retry() {
     stop(up).await;
 }
 
+/// Each data frame of a TD answer's body, with its time after `since`.
+async fn td_frames(
+    resp: axum::response::Response,
+    since: std::time::Instant,
+) -> Vec<(Duration, hyper::body::Bytes)> {
+    use hyper::body::Body as _;
+    let mut body = std::pin::pin!(resp.into_body());
+    let mut frames = Vec::new();
+    while let Some(frame) = std::future::poll_fn(|cx| body.as_mut().poll_frame(cx)).await {
+        if let Ok(data) = frame.expect("the TD's body ends clean").into_data() {
+            frames.push((since.elapsed(), data));
+        }
+    }
+    frames
+}
+
+/// The events of a TD stream's frames, comments skipped.
+fn td_events(frames: &[(Duration, hyper::body::Bytes)]) -> Vec<Data> {
+    let (mut reader, mut events) = (SseReader::new(), Vec::new());
+    for (_, frame) in frames {
+        reader.push(frame, &mut events).expect("strict SSE");
+    }
+    assert!(reader.at_boundary(), "the body ends between events");
+    events
+}
+
+/// On the cloud TD a `/v1` stream's 200 leaves a tick after the request,
+/// whatever the model does: a generation that starts 700 ms late sends it
+/// within half a tick of 100 ms, as one that starts at once. Until the
+/// generation starts, the frames are the stream's padding comments, of the
+/// one size of its frames of text; its text and its end are a stream's.
+/// Before, the 200 left once the generation started.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_cloud_streams_head_leaves_a_tick_after_admission() {
+    let lab = Lab::new().await;
+    let tick = lab.tick.period();
+    assert_eq!(tick, Duration::from_millis(100));
+    let words = Words::default();
+    let up = bring_up_words(&lab, &words, TdOpts::default(), false).await;
+    for late in [700, 0] {
+        model_free(&up).await;
+        words.late.store(late, SeqCst);
+        let asked = std::time::Instant::now();
+        let resp = post_to_td(up.td.state.clone(), &stream_body(2)).await;
+        let head = asked.elapsed();
+        assert_eq!(resp.status(), 200, "{late} ms late");
+        assert_eq!(resp.headers()["content-type"], "text/event-stream");
+        assert!(
+            head.abs_diff(tick) < tick / 2,
+            "{late} ms late: the 200 after {head:?}"
+        );
+        let frames = td_frames(resp, asked).await;
+        let (last, before) = frames.split_last().expect("frames");
+        assert_eq!(last.1.len(), crate::stream::FINAL_FRAME_BYTES);
+        let size = before[0].1.len();
+        assert!(before.iter().all(|(_, f)| f.len() == size), "one size");
+        // The padding: every frame before the generation started is a comment.
+        let padding = before.iter().take_while(|(_, f)| f[0] == b':').count();
+        let first = before[padding].0;
+        assert!(
+            first >= Duration::from_millis(late),
+            "{late} ms late: a chunk after {first:?}"
+        );
+        if late > 0 {
+            assert!(padding >= 5, "{padding} padding frames");
+        }
+        let events = td_events(&frames);
+        assert_eq!(texts(&events).concat(), format!("{}{}", word(0), word(1)));
+        assert!(final_of(&events).is_some(), "{events:?}");
+        assert!(matches!(events.last(), Some(Data::Done)), "{events:?}");
+    }
+    stop(up).await;
+}
+
+/// A refusal the model makes in its turn, a prompt past its context,
+/// reaches the relay's caller as when the TD answered it with a status: a
+/// 413, the whole answer's error, `code` and `param` null. On the TD's side
+/// the stream is a 200: frames of the one size of its successful streams,
+/// as many as a size of ticks, then a last frame of a stream's 16 KiB whose
+/// one event is OpenAI's error with `x0ne_status`. The session goes on
+/// serving.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_refusal_in_the_turn_reaches_the_local_caller_as_its_status() {
+    let lab = Lab::new().await.short_tick();
+    let words = Words {
+        context: Some(16),
+        ..Words::default()
+    };
+    let up = bring_up_words(&lab, &words, TdOpts::default(), false).await;
+    let long = "past ".repeat(20);
+    let mut whole = chat_body();
+    whole["max_tokens"] = json!(2);
+    whole["messages"][0]["content"] = json!(long);
+    let mut streamed = stream_body(2);
+    streamed["messages"][0]["content"] = json!(long);
+
+    // Through the relay: the whole answer's status and error, stream or not.
+    let mut refused = Vec::new();
+    for body in [&whole, &streamed] {
+        let resp = ask(&up, body).await;
+        let status = resp.status().as_u16();
+        assert!(!resp.headers().contains_key("retry-after"));
+        let v: Value = resp.json().await.unwrap();
+        assert_eq!(status, 413, "{v}");
+        refused.push(v);
+    }
+    let error = &refused[0]["error"];
+    assert!(
+        error["message"].as_str().unwrap().contains("context"),
+        "{error}"
+    );
+    assert_eq!(error["code"], Value::Null, "{error}");
+    assert_eq!(error["param"], Value::Null, "{error}");
+    assert_eq!(refused[1], refused[0]);
+
+    // On the TD's side: a 200 that ends as a stream's error does.
+    model_free(&up).await;
+    let at = std::time::Instant::now();
+    let ok = td_frames(post_to_td(up.td.state.clone(), &stream_body(2)).await, at).await;
+    model_free(&up).await;
+    let resp = post_to_td(up.td.state.clone(), &streamed).await;
+    assert_eq!(resp.status(), 200);
+    assert_eq!(resp.headers()["content-type"], "text/event-stream");
+    let frames = td_frames(resp, at).await;
+    let (last, before) = frames.split_last().expect("frames");
+    assert!(
+        before
+            .iter()
+            .all(|(_, f)| f.len() == ok[0].1.len() && f[0] == b':'),
+        "padding frames of a stream's size"
+    );
+    assert!(crate::padding::is_size(
+        frames.len() as u64,
+        crate::padding::MIN_TICKS
+    ));
+    assert_eq!(last.1.len(), crate::stream::FINAL_FRAME_BYTES);
+    assert_eq!(last.1.len(), ok.last().unwrap().1.len());
+    let events = td_events(&frames);
+    let [Data::Json(event)] = events.as_slice() else {
+        panic!("one event: {events:?}");
+    };
+    assert_eq!(event["x0ne_status"], 413, "{event}");
+    assert_eq!(event["error"], *error, "{event}");
+    let keys: Vec<&str> = event["error"]
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect();
+    assert_eq!(keys.len(), 4, "{event}");
+    assert_eq!(event.as_object().unwrap().len(), 2, "{event}");
+    assert_eq!(
+        words.steps.load(SeqCst),
+        2,
+        "only the successful stream ran"
+    );
+    assert_eq!(relay_state(&up).await, "serving");
+    stop(up).await;
+}
+
+/// The TD served directly in plain HTTP keeps its head at the first token:
+/// a stream whose generation starts 700 ms late sends its 200 once the
+/// generation starts, and a prompt past the context is an HTTP 413 and its
+/// error, not a stream.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn local_mode_keeps_its_head_at_the_first_token() {
+    let words = Words {
+        context: Some(16),
+        ..Words::default()
+    };
+    words.late.store(700, SeqCst);
+    let serving = crate::server::Serving::default();
+    assert_eq!(serving.stream_head, crate::server::StreamHead::AtFirstToken);
+    let addr = crate::server::tests::spawn_serving(Box::new(words.clone()), serving).await;
+    let post = |content: String| async move {
+        let asked = std::time::Instant::now();
+        let resp = http()
+            .post(format!("http://{addr}/v1/chat/completions"))
+            .json(&json!({
+                "stream": true,
+                "max_tokens": 2,
+                "messages": [{ "role": "user", "content": content }],
+            }))
+            .send()
+            .await
+            .unwrap();
+        (asked.elapsed(), resp)
+    };
+    let (head, resp) = post("hello local world".into()).await;
+    assert_eq!(resp.status(), 200);
+    assert_eq!(resp.headers()["content-type"], "text/event-stream");
+    assert!(head >= Duration::from_millis(700), "the 200 after {head:?}");
+    let text = resp.text().await.unwrap();
+    assert!(text.ends_with("data: [DONE]\n\n"), "{text}");
+
+    let (_, resp) = post("past ".repeat(20)).await;
+    assert_eq!(resp.status(), 413);
+    assert_eq!(resp.headers()["content-type"], "application/json");
+    let v: Value = resp.json().await.unwrap();
+    assert!(
+        v["error"]["message"].as_str().unwrap().contains("context"),
+        "{v}"
+    );
+    assert!(v.get("x0ne_status").is_none(), "{v}");
+}
+
 /// The local client hangs up after one word: the relay closes its TD
 /// connection, and the TD's generation stops at its next step, well before
 /// its 64 steps 100 ms apart. The session goes on serving.
@@ -6318,9 +7605,102 @@ async fn a_local_client_that_hangs_up_cancels_the_td_generation() {
     let steps = words.steps.load(SeqCst);
     assert!(steps < 64, "cancelled after {steps} steps");
     assert_eq!(relay_state(&up).await, "serving");
+    model_free(&up).await;
     let (status, answer) = ask_whole(&up, 2).await;
     assert_eq!(status, 200, "{answer}");
     assert_eq!(answer["x0ne"]["receipt_verified"], true, "{answer}");
+    stop(up).await;
+}
+
+/// A local caller who leaves a stream before its first event frees the
+/// TD's turn. At the production tick the TD sends its 200 a tick after the
+/// request, then only padding, its generation held back 2 s. The caller
+/// waits 400 ms after the TD took the request, then reads nothing for
+/// 100 ms, and closes its connection: within 250 ms of that close the
+/// relay closes its connection to the TD (the relay looks at its caller
+/// every 100 ms); a whole question asked then reaches the TD's chat route
+/// within 1 s, and is answered once the TD's model is free. The session
+/// still serves.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_caller_who_leaves_a_stream_before_its_first_event_frees_the_turn() {
+    let lab = Lab::new().await;
+    let words = Words::default();
+    words.late.store(2000, SeqCst);
+    let td = BusyTd::default();
+    let opts = TdOpts {
+        wrap_app: Some(td.layer()),
+        ..TdOpts::default()
+    };
+    let up = bring_up_words(&lab, &words, opts, true).await;
+    let wire = up.wire.as_ref().expect("a wire");
+    let body = stream_body(2).to_string();
+    let mut caller = tokio::net::TcpStream::connect(&up.listen).await.unwrap();
+    caller
+        .write_all(
+            format!(
+                "POST /v1/chat/completions HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer {}\r\n\
+                 Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                up.listen,
+                up.bearer,
+                body.len()
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+    eventually("the stream reached the TD", || {
+        td.sends.lock().unwrap().len() == 1
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    let mut byte = [0u8; 1];
+    let answered = tokio::time::timeout(Duration::from_millis(100), caller.read(&mut byte)).await;
+    assert!(
+        answered.is_err(),
+        "no first event, so nothing for the caller yet: {answered:?}"
+    );
+    let left = std::time::Instant::now();
+    drop(caller);
+    let closed = loop {
+        let at = wire
+            .records
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|(_, closed)| *closed.lock().unwrap())
+            .filter(|&at| at >= left)
+            .min();
+        if let Some(at) = at {
+            break at;
+        }
+        assert!(
+            left.elapsed() < Duration::from_secs(5),
+            "the relay kept its TD stream"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    };
+    let after = closed - left;
+    assert!(
+        after < Duration::from_millis(250),
+        "the relay closed its TD stream {after:?} after its caller left"
+    );
+    let mut whole = chat_body();
+    whole["max_tokens"] = json!(2);
+    let asked = tokio::time::Instant::now();
+    let next = ask_apart(&up, whole);
+    eventually("the next question reached the TD", || {
+        td.sends.lock().unwrap().len() >= 2
+    })
+    .await;
+    let reached = td.sends.lock().unwrap()[1] - asked;
+    assert!(
+        reached < Duration::from_secs(1),
+        "the next question reached the TD {reached:?} after it was asked"
+    );
+    let (status, text) = next.await.unwrap();
+    assert_eq!(status, 200, "{text}");
+    assert!(text.contains("\"receipt_verified\":true"), "{text}");
+    assert_eq!(relay_state(&up).await, "serving");
     stop(up).await;
 }
 
@@ -6342,6 +7722,7 @@ async fn a_stream_never_returns_its_connection_to_the_pool_early() {
         stats.handshakes.load(SeqCst),
         stats.session_quotes.load(SeqCst),
     );
+    model_free(&up).await;
     let (status, answer) = ask_whole(&up, 2).await;
     assert_eq!(status, 200, "{answer}");
     assert_eq!(stats.handshakes.load(SeqCst), handshakes, "reused");
@@ -6353,6 +7734,7 @@ async fn a_stream_never_returns_its_connection_to_the_pool_early() {
     assert!(first.starts_with(&word(0)), "{first:?}");
     drop(stream);
     eventually("the TD generation ended", || words.ended.load(SeqCst) == 2).await;
+    model_free(&up).await;
     let (status, answer) = ask_whole(&up, 2).await;
     assert_eq!(status, 200, "{answer}");
     assert_eq!(answer["x0ne"]["receipt_verified"], true, "{answer}");
@@ -7062,13 +8444,8 @@ async fn measure_stop_under_load_of_concurrent_and_slow_streams() {
         pause: Duration::from_millis(60),
         ..Words::default()
     };
-    // The quote limits main.rs derives from --max-queue 8.
-    let opts = TdOpts {
-        max_queue: Some(8),
-        quote_limits: Some(cloud_serve::QuoteLimits::for_queue(8)),
-        ..TdOpts::default()
-    };
-    let mut up = bring_up_words(&lab, &words, opts, false).await;
+    // The TD as main.rs builds it: no queue, `QuoteLimits::default()`.
+    let mut up = bring_up_words(&lab, &words, TdOpts::default(), false).await;
     let mut held = Events::open(&up, &stream_body(64)).await;
     assert!(held.text().await.starts_with(&word(0)));
     let mut clients = Vec::new();
@@ -7591,14 +8968,15 @@ fn apart(mut lens: Vec<usize>, head: usize, frame: usize) -> Vec<usize> {
 /// Length padding.
 /// Two answers of different lengths leave the same TLS records on the wire
 /// between the relay and the TD: whole, 1 byte and 4 KiB of content (one
-/// padded body of 16 KiB, a full record and the rest), sent no sooner than a
-/// second after the request; streamed, 1 and 6 steps 14 ms apart (the HTTP
+/// padded body of 16 KiB, a full record and the rest), sent when the answer
+/// is ready; streamed, 1 and 6 steps 14 ms apart (the HTTP
 /// head, nine frames, the final record pair; a frame written late riding
 /// whole with the next, split as in
 /// [`td_stream_records_on_the_wire_are_all_one_size`]). Attack: an answer of
-/// 16 KiB of content takes a larger body size, a different trace, and an
-/// instant answer does not leave before the floor. A failure is a length the
-/// host reads again from record sizes or counts.
+/// 16 KiB of content takes a larger body size, a different trace. A failure
+/// is a length the host reads again from record sizes or counts. When a
+/// whole answer leaves is not padded: an instant one leaves within the
+/// second it was held for.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn two_answers_of_different_lengths_leave_the_same_records_on_the_wire() {
     let lab = Lab::new().await;
@@ -7616,8 +8994,8 @@ async fn two_answers_of_different_lengths_leave_the_same_records_on_the_wire() {
         assert!(records.iter().all(|r| r.kind == 23), "{records:?}");
         let last = records.last().expect("records").at;
         assert!(
-            last.duration_since(asked) >= floor,
-            "{len} bytes left early"
+            last.duration_since(asked) < floor,
+            "{len} bytes held to the floor"
         );
         whole.push(records.iter().map(|r| r.len).collect::<Vec<_>>());
     }
@@ -7686,10 +9064,11 @@ async fn any_whole_on_the_wire(up: &Up, body: &Value) -> (u16, Vec<Record>, std:
 /// Length padding.
 /// A whole answer whose generation fails, and one the TD refuses before it
 /// runs (an adapter it does not serve), leave the TD as the records of an
-/// answer: a full record and the same short one, no sooner than a second
-/// after the request. Before, a 500 of a few dozen bytes and a 400 at once
-/// told the host that the answer failed or was refused. A failure is an
-/// error the host tells from an answer by its records.
+/// answer: a full record and the same short one, when it is decided, as an
+/// answer leaves, held to no floor. Before, a 500 of a few dozen bytes and
+/// a 400 told the host that the answer failed or was refused. A failure is
+/// an error the host tells from an answer by its records, or one held a
+/// second where an answer is not.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_failed_or_refused_whole_answer_leaves_the_records_of_an_answer() {
     let lab = Lab::new().await;
@@ -7712,7 +9091,7 @@ async fn a_failed_or_refused_whole_answer_leaves_the_records_of_an_answer() {
         let lens: Vec<usize> = records.iter().map(|r| r.len).collect();
         assert_eq!(lens, answer, "{what} leaves records of its own");
         let last = records.last().expect("records").at;
-        assert!(last.duration_since(asked) >= floor, "{what} left early");
+        assert!(last.duration_since(asked) < floor, "{what} was held");
     }
     assert_eq!(relay_state(&up).await, "serving");
     stop(up).await;
@@ -10950,6 +12329,663 @@ async fn before_ready_only_a_td_awaiting_its_owners_key_shows_its_key_document()
             assert!(body["schema"].is_string(), "{body}");
         }
     }
+}
+
+/// A large sealed request sent again while the TD is busy, over a slow
+/// uplink: a whole sealed request in the 1 MiB bucket, asked of the relay
+/// while another caller of the TD holds its model about 2 s, at the
+/// production tick, the relay's bytes carried to the TD at 4 MiB/s. The TD
+/// reads the body of each busy answer before the answer leaves, so the
+/// relay's connection stays open: the request is served once the model is
+/// free, the session still serves, and the TD took at most one more
+/// handshake and one more session quote. When the busy answer left the body
+/// unread, each one closed the connection, each send took a new handshake
+/// and session quote, and the TD's quote limits refused the eleventh about
+/// 1.3 s after the request was asked, which its caller got as a 503.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_large_sealed_request_sent_again_over_a_slow_uplink_keeps_its_connection() {
+    let middle = Middle::Paced {
+        bytes_per_sec: 4 * 1024 * 1024,
+    };
+    let m = request_while_busy(middle, Asked::Sealed, 600 * 1024, BusyTd::default()).await;
+    assert!(
+        m.sent_len > 1 << 19 && m.sent_len < (1 << 20) + 4096,
+        "{} bytes",
+        m.sent_len
+    );
+    let cost = m.cost();
+    assert_eq!(m.status, 200, "{cost}");
+    assert_eq!(m.opened, Some(200), "{cost}");
+    assert_eq!(m.state, "serving", "{cost}");
+    assert!(m.handshakes <= 1, "{cost}");
+    assert!(m.session_quotes <= 1, "{cost}");
+}
+
+/// The same on `/v1`: a question of 300 KiB asked of the relay while
+/// another caller of the TD holds its model about 2 s, at the production
+/// tick, is answered with a receipt the relay verified, the session still
+/// serves, and the TD took at most one more handshake and one more session
+/// quote.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_large_question_sent_again_while_the_td_is_busy_keeps_its_connection() {
+    let m = request_while_busy(Middle::None, Asked::V1, 300 * 1024, BusyTd::default()).await;
+    assert!(m.sent_len >= 256 * 1024, "{} bytes", m.sent_len);
+    let cost = m.cost();
+    assert_eq!(m.status, 200, "{cost}");
+    assert!(m.verified, "{cost}");
+    assert_eq!(m.state, "serving", "{cost}");
+    assert!(m.handshakes <= 1, "{cost}");
+    assert!(m.session_quotes <= 1, "{cost}");
+}
+
+/// A TD that closes the connection after each busy answer, once it has
+/// read the body: modelled by `Connection: close` on each busy 503 of the
+/// chat routes. A whole sealed request in the 1 MiB bucket, asked of the
+/// relay while another caller holds the TD's model about 2 s, at the
+/// production tick: the relay sends it again 100, 200, 400 and 800 ms
+/// after the busy answers, so at most five sends in the first 2 s, where
+/// one every 100 ms took a new handshake and session quote each and met
+/// the TD's quote limits after about a second. The request is served, its
+/// caller never told of a quote refusal, and the session still serves.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_large_request_to_a_td_that_closes_on_busy_is_sent_again_slower_and_served() {
+    let td = BusyTd {
+        close_on_busy: true,
+        ..BusyTd::default()
+    };
+    let m = request_while_busy(Middle::None, Asked::Sealed, 600 * 1024, td).await;
+    let cost = m.cost();
+    assert_eq!(m.status, 200, "{cost}");
+    assert_eq!(m.opened, Some(200), "{cost}");
+    assert_eq!(m.state, "serving", "{cost}");
+    assert!(
+        m.handshakes >= 2,
+        "no busy answer closed its connection; {cost}"
+    );
+    let early = m
+        .sends
+        .iter()
+        .filter(|t| **t < Duration::from_secs(2))
+        .count();
+    assert!(early <= 5, "{early} sends in the first 2 s; {cost}");
+}
+
+/// A quote refused while the relay waits for a busy TD is waited out, not
+/// passed on: a TD that closes the connection of each busy answer, and
+/// whose quote limits refuse the next new connection's session quote once
+/// it answered busy, with their 429 "too many quotes" and `Retry-After: 1`
+/// (both modelled at its routes). A question of 300 KiB on `/v1`, asked
+/// while another caller holds the TD's model about 2 s, at the production
+/// tick: the relay waits the second, sends again, and its caller gets the
+/// answer with a receipt the relay verified.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_quote_refused_while_the_td_is_busy_is_waited_out() {
+    let td = BusyTd {
+        close_on_busy: true,
+        refuse_quotes: 1,
+        ..BusyTd::default()
+    };
+    let m = request_while_busy(Middle::None, Asked::V1, 300 * 1024, td).await;
+    let cost = m.cost();
+    assert_eq!(m.status, 200, "{cost}");
+    assert!(m.verified, "{cost}");
+    assert_eq!(m.state, "serving", "{cost}");
+    assert_eq!(m.refused.len(), 1, "{cost}");
+    let next = m
+        .sends
+        .iter()
+        .find(|t| **t > m.refused[0])
+        .unwrap_or_else(|| panic!("no send after the refusal; {cost}"));
+    let after = next.saturating_sub(m.refused[0]);
+    assert!(
+        after >= Duration::from_secs(1),
+        "sent again {after:?} after the refusal; {cost}"
+    );
+}
+
+/// The cloud TD's busy answer on the sealed route reads the body up to that
+/// route's limit (`x0ne_sdk::e2e::MAX_SEALED_STREAM_REQUEST`, about 4 MiB),
+/// not the 2 MiB of a route that names none: a body of 3 MiB sent while
+/// the model is taken gets the busy 503, and its connection takes the next
+/// request without a new handshake.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_busy_sealed_request_is_read_up_to_the_sealed_routes_limit() {
+    let lab = Lab::new().await;
+    let source = SlowQuotes::new(&lab, Duration::ZERO);
+    let (td, relay_tls) = quoting_td(&lab, source, cloud_serve::QuoteLimits::default()).await;
+    let _taken = td.state.serving.admission.try_enter().unwrap();
+    let mut c = raw_conn(&td, &relay_tls).await;
+    let sealed = axum::http::Request::post("/v2/e2e/chat")
+        .header(axum::http::header::HOST, "td")
+        .header(
+            axum::http::header::CONTENT_TYPE,
+            x0ne_sdk::ohttp::MEDIA_TYPE_REQUEST,
+        )
+        .body(axum::body::Body::from(vec![0u8; 3 << 20]))
+        .unwrap();
+    c.ready().await.unwrap();
+    let resp = c.send_request(sealed).await.expect("the busy answer");
+    assert_eq!(resp.status(), 503);
+    let bytes = axum::body::to_bytes(axum::body::Body::new(resp.into_body()), 1 << 20)
+        .await
+        .unwrap();
+    let busy: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(busy["error"]["code"], crate::server::BUSY_CODE, "{busy}");
+    let handshakes = td.state.stats.handshakes.load(SeqCst);
+    let ready = axum::http::Request::get("/v2/ready")
+        .header(axum::http::header::HOST, "td")
+        .body(axum::body::Body::empty())
+        .unwrap();
+    let next = match c.ready().await {
+        Ok(()) => c.send_request(ready).await.ok().map(|r| r.status()),
+        Err(_) => None,
+    };
+    assert!(next.is_some(), "the connection took no second request");
+    assert_eq!(td.state.stats.handshakes.load(SeqCst), handshakes);
+}
+
+/// A send whose connection to the TD is not ready by the end of its wait
+/// never reaches the TD. The TD closes the connection of each busy answer,
+/// and once it answered busy its session quotes come 1.5 s late, as a slow
+/// attestation of a new connection. A question asked of the relay with a
+/// wait of 1 s, while another caller holds the TD's model about 2 s, at
+/// the production tick: the first send is answered busy; the second's new
+/// connection would be ready about 1.6 s after the question, so it is cut
+/// at the end of the wait, the question not handed to it, and the caller
+/// gets the TD's busy 503 within 250 ms of that end. The session still
+/// serves.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_send_whose_connection_is_ready_only_after_its_wait_never_reaches_the_td() {
+    let td = BusyTd {
+        close_on_busy: true,
+        quote_delay: Duration::from_millis(1500),
+        ..BusyTd::default()
+    };
+    let wait = Duration::from_secs(1);
+    let m = request_while_busy_within(Middle::None, Asked::V1, 1024, td, Some(wait)).await;
+    let cost = m.cost();
+    assert_eq!(m.status, 503, "{cost}");
+    let code = format!(r#""code":"{}""#, crate::server::BUSY_CODE);
+    assert!(m.said.contains(&code), "{cost}");
+    assert_eq!(
+        m.sends.len(),
+        1,
+        "a send reached the TD after its wait; {cost}"
+    );
+    assert!(m.took < wait + Duration::from_millis(250), "{cost}");
+    assert_eq!(m.state, "serving", "{cost}");
+}
+
+/// A caller who leaves while the relay attests a new connection for its
+/// request is not sent, and its turn goes to the next. The TD closes the
+/// connection of each busy answer, and once it answered busy its session
+/// quotes come 1.5 s late, as a slow attestation of a new connection. A
+/// whole request asked of the relay while another caller holds the TD's
+/// model, at the production tick: its first send is answered busy, and
+/// the relay opens a new connection for the next. Its caller closes its
+/// socket once that connection's session quote is asked, and a second
+/// caller asks a question. Within 500 ms of that close the relay asks the
+/// session quote of another connection, the second caller's: the turn is
+/// free. The TD's chat routes got the first request once, and get it no
+/// more; the model freed, the second caller is answered. The session still
+/// serves.
+async fn a_caller_gone_during_an_attestation_is_not_sent(asked: Asked) {
+    let lab = Lab::new().await;
+    let hold = Latch::default();
+    let _open = hold.guard();
+    let words = Words {
+        hold: Some(hold.clone()),
+        ..Words::default()
+    };
+    let td = BusyTd {
+        close_on_busy: true,
+        quote_delay: Duration::from_millis(1500),
+        ..BusyTd::default()
+    };
+    let opts = TdOpts {
+        model: Some(Box::new(move || -> Box<dyn LoadedModel> {
+            Box::new(words.clone())
+        })),
+        wrap_app: Some(td.layer()),
+        ..TdOpts::default()
+    };
+    let up = bring_up_td(&lab, "cpu", lab.env(), opts, Middle::None, honest_td(&lab)).await;
+    let mut whole = chat_body();
+    whole["max_tokens"] = json!(2);
+    let (path, ctype, body) = match asked {
+        Asked::Sealed => {
+            let client = SealedCaller::of(&up, Exchanges::default())
+                .verified(&sdk_policy(&lab))
+                .await
+                .expect("the TD's key, verified by the caller");
+            let (sealed, _) = sealed_question(&client, "hi");
+            ("/v2/e2e/chat", x0ne_sdk::ohttp::MEDIA_TYPE_REQUEST, sealed)
+        }
+        Asked::V1 => (
+            "/v1/chat/completions",
+            "application/json",
+            whole.to_string().into_bytes(),
+        ),
+    };
+    let held = take_the_model(&up).await;
+    let mut caller = tokio::net::TcpStream::connect(&up.listen).await.unwrap();
+    let head = format!(
+        "POST {path} HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer {}\r\n\
+         Content-Type: {ctype}\r\nContent-Length: {}\r\n\r\n",
+        up.listen,
+        up.bearer,
+        body.len()
+    );
+    caller.write_all(head.as_bytes()).await.unwrap();
+    caller.write_all(&body).await.unwrap();
+    let sends = || td.sends.lock().unwrap().len();
+    let quotes = || td.quotes.lock().unwrap().clone();
+    eventually("the request reached the TD", || sends() == 1).await;
+    eventually("a new connection's session quote asked", || {
+        quotes().len() == 1
+    })
+    .await;
+    let left = tokio::time::Instant::now();
+    drop(caller);
+    let next = ask_apart(&up, whole);
+    eventually("the session quote of the next caller's connection", || {
+        quotes().len() >= 2
+    })
+    .await;
+    assert_eq!(
+        sends(),
+        1,
+        "the TD got the request of a caller who had left"
+    );
+    let freed = quotes()[1].saturating_duration_since(left);
+    assert!(
+        freed < Duration::from_millis(500),
+        "the turn went to the next caller {freed:?} after the first left"
+    );
+    hold.open();
+    held.await.unwrap();
+    let (status, text) = tokio::time::timeout(Duration::from_secs(30), next)
+        .await
+        .expect("answered within 30 s")
+        .unwrap();
+    assert_eq!(status, 200, "{text}");
+    assert!(text.contains("\"receipt_verified\":true"), "{text}");
+    assert_eq!(sends(), 2, "the first caller's one send, and the next's");
+    assert_eq!(relay_state(&up).await, "serving");
+    stop(up).await;
+}
+
+/// [`a_caller_gone_during_an_attestation_is_not_sent`] for a whole question
+/// on `/v1/chat/completions`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_caller_who_leaves_while_a_new_connection_is_attested_is_not_sent_again() {
+    a_caller_gone_during_an_attestation_is_not_sent(Asked::V1).await;
+}
+
+/// [`a_caller_gone_during_an_attestation_is_not_sent`] for a whole sealed
+/// request on `/v2/e2e/chat`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_sealed_caller_who_leaves_while_a_new_connection_is_attested_is_not_sent_again() {
+    a_caller_gone_during_an_attestation_is_not_sent(Asked::Sealed).await;
+}
+
+/// A body sent in two parts, `rest` once `sleep` has run out.
+struct InTwo {
+    first: Option<hyper::body::Bytes>,
+    rest: Option<hyper::body::Bytes>,
+    sleep: std::pin::Pin<Box<tokio::time::Sleep>>,
+}
+
+impl hyper::body::Body for InTwo {
+    type Data = hyper::body::Bytes;
+    type Error = std::convert::Infallible;
+    fn poll_frame(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Result<hyper::body::Frame<Self::Data>, Self::Error>>> {
+        use std::future::Future as _;
+        if let Some(first) = self.first.take() {
+            return std::task::Poll::Ready(Some(Ok(hyper::body::Frame::data(first))));
+        }
+        std::task::ready!(self.sleep.as_mut().poll(cx));
+        std::task::Poll::Ready(
+            self.rest
+                .take()
+                .map(|rest| Ok(hyper::body::Frame::data(rest))),
+        )
+    }
+}
+
+/// A request's wait counts from its head's arrival at the relay, not from
+/// the end of its body. A whole sealed request whose body comes in two
+/// halves 800 ms apart, the sealed path's wait shortened to 500 ms and the
+/// TD's model free, at T = 5 ms: once its body is in, the caller gets the
+/// relay's busy 503 (`Retry-After: 5`, `code: "busy"`), and the request
+/// never reaches the TD, whose replay window it could be past. The session
+/// still serves.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_sealed_request_whose_body_comes_slower_than_its_wait_is_told_busy_never_sent() {
+    let lab = Lab::new().await.short_tick();
+    let words = Words::default();
+    let mut env = lab.env();
+    env.sealed_busy_wait_at_most = Duration::from_millis(500);
+    let up = bring_up_words_on(&lab, env, &words, TdOpts::default(), false).await;
+    let client = SealedCaller::of(&up, Exchanges::default())
+        .verified(&sdk_policy(&lab))
+        .await
+        .expect("the TD's key, verified by the caller");
+    let stats = &up.td.state.stats;
+    let posts = stats.e2e_chat_posts.load(SeqCst);
+    let (sealed, _) = sealed_question(&client, "hi");
+    let half = sealed.len() / 2;
+    let tcp = tokio::net::TcpStream::connect(&up.listen).await.unwrap();
+    let (mut send, conn) = hyper::client::conn::http1::handshake(hyper_util::rt::TokioIo::new(tcp))
+        .await
+        .unwrap();
+    tokio::spawn(conn);
+    let asked = tokio::time::Instant::now();
+    let body = InTwo {
+        first: Some(hyper::body::Bytes::copy_from_slice(&sealed[..half])),
+        rest: Some(hyper::body::Bytes::copy_from_slice(&sealed[half..])),
+        sleep: Box::pin(tokio::time::sleep(Duration::from_millis(800))),
+    };
+    let req = axum::http::Request::post("/v2/e2e/chat")
+        .header(axum::http::header::HOST, &up.listen)
+        .header(
+            axum::http::header::AUTHORIZATION,
+            format!("Bearer {}", up.bearer),
+        )
+        .header(
+            axum::http::header::CONTENT_TYPE,
+            x0ne_sdk::ohttp::MEDIA_TYPE_REQUEST,
+        )
+        .header(axum::http::header::CONTENT_LENGTH, sealed.len())
+        .body(body)
+        .unwrap();
+    let resp = tokio::time::timeout(Duration::from_secs(10), send.send_request(req))
+        .await
+        .expect("answered within 10 s")
+        .unwrap();
+    let took = asked.elapsed();
+    let headers = resp.headers().clone();
+    let status = resp.status().as_u16();
+    let bytes = axum::body::to_bytes(axum::body::Body::new(resp.into_body()), 1 << 20)
+        .await
+        .unwrap();
+    let said = String::from_utf8_lossy(&bytes);
+    assert_eq!(status, 503, "after {took:?}: {said}");
+    let answer: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_busy(&headers, &answer);
+    assert!(took >= Duration::from_millis(800), "{took:?}");
+    assert_eq!(
+        stats.e2e_chat_posts.load(SeqCst),
+        posts,
+        "the request reached the TD"
+    );
+    assert_eq!(relay_state(&up).await, "serving");
+    stop(up).await;
+}
+
+/// What [`request_while_busy`] asks of the relay.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Asked {
+    /// A whole sealed request, `/v2/e2e/chat`.
+    Sealed,
+    /// A whole question, `/v1/chat/completions`.
+    V1,
+}
+
+/// What the TD of [`request_while_busy`] does beyond its routes, and what
+/// it saw from the relay.
+#[derive(Clone, Default)]
+struct BusyTd {
+    /// Every busy 503 of the chat routes carries `Connection: close`.
+    close_on_busy: bool,
+    /// Session quotes refused, once the chat routes answered busy, with the
+    /// TD's own 429 "too many quotes" and `Retry-After: 1`.
+    refuse_quotes: usize,
+    /// How much later session quotes are answered once the chat routes
+    /// answered busy: a slow attestation of a new connection.
+    quote_delay: Duration,
+    answered_busy: Arc<std::sync::atomic::AtomicBool>,
+    /// When each request reached the chat routes.
+    sends: Arc<std::sync::Mutex<Vec<tokio::time::Instant>>>,
+    /// When each quote was refused.
+    refused: Arc<std::sync::Mutex<Vec<tokio::time::Instant>>>,
+    /// When each session quote not refused was asked, once the chat routes
+    /// answered busy: answered `quote_delay` later.
+    quotes: Arc<std::sync::Mutex<Vec<tokio::time::Instant>>>,
+}
+
+impl BusyTd {
+    /// The layer, for [`TdOpts::wrap_app`].
+    fn layer(&self) -> Box<dyn FnOnce(axum::Router) -> axum::Router + Send> {
+        use axum::response::IntoResponse as _;
+        let td = self.clone();
+        Box::new(move |app: axum::Router| {
+            app.layer(axum::middleware::from_fn(
+                move |req: axum::extract::Request, next: axum::middleware::Next| {
+                    let td = td.clone();
+                    async move {
+                        let at = tokio::time::Instant::now();
+                        match req.uri().path() {
+                            "/v1/chat/completions" | "/v2/e2e/chat" => {
+                                td.sends.lock().unwrap().push(at);
+                                let mut resp = next.run(req).await;
+                                let busy = resp.status() == 503
+                                    && resp.headers().contains_key(axum::http::header::RETRY_AFTER);
+                                if busy {
+                                    td.answered_busy.store(true, SeqCst);
+                                    if td.close_on_busy {
+                                        resp.headers_mut().insert(
+                                            axum::http::header::CONNECTION,
+                                            axum::http::HeaderValue::from_static("close"),
+                                        );
+                                    }
+                                }
+                                resp
+                            }
+                            "/v2/attestation/session" if td.answered_busy.load(SeqCst) => {
+                                let refuse = {
+                                    let mut refused = td.refused.lock().unwrap();
+                                    let refuse = refused.len() < td.refuse_quotes;
+                                    if refuse {
+                                        refused.push(at);
+                                    }
+                                    refuse
+                                };
+                                if !refuse {
+                                    td.quotes.lock().unwrap().push(at);
+                                    tokio::time::sleep(td.quote_delay).await;
+                                    return next.run(req).await;
+                                }
+                                (
+                                    axum::http::StatusCode::TOO_MANY_REQUESTS,
+                                    [(axum::http::header::RETRY_AFTER, "1")],
+                                    axum::Json(json!({ "error": "too many quotes" })),
+                                )
+                                    .into_response()
+                            }
+                            _ => next.run(req).await,
+                        }
+                    }
+                },
+            ))
+        })
+    }
+}
+
+/// What [`request_while_busy`] measured.
+#[derive(Debug)]
+struct WhileBusy {
+    /// The size of the request's body.
+    sent_len: usize,
+    status: u16,
+    took: Duration,
+    /// The status inside the sealed answer, when it opened.
+    opened: Option<u16>,
+    state: Value,
+    /// Counted on the TD, and connections through the middle, from the
+    /// request to its answer.
+    handshakes: u64,
+    session_quotes: u64,
+    handler_posts: u64,
+    connections: usize,
+    /// When the relay's sends reached the TD's chat routes, and when the
+    /// TD's routes refused a quote, from the request.
+    sends: Vec<Duration>,
+    refused: Vec<Duration>,
+    /// A `/v1` answer whose receipt the relay verified.
+    verified: bool,
+    said: String,
+}
+
+impl WhileBusy {
+    fn cost(&self) -> String {
+        format!(
+            "after {:?}: {} handshakes, {} session quotes, {} connections through the middle, \
+             {} posts at the TD's handler, sends at {:?}, quotes refused at {:?}; {}",
+            self.took,
+            self.handshakes,
+            self.session_quotes,
+            self.connections,
+            self.handler_posts,
+            self.sends,
+            self.refused,
+            self.said
+        )
+    }
+}
+
+/// A request of `content` bytes of text, asked of the relay as `asked`
+/// says through `middle`, while another caller of the TD holds its model
+/// 2 s, at the production tick, the TD's routes under `td`: what came back,
+/// and what it cost the TD.
+async fn request_while_busy(middle: Middle, asked: Asked, content: usize, td: BusyTd) -> WhileBusy {
+    request_while_busy_within(middle, asked, content, td, None).await
+}
+
+/// [`request_while_busy`], the relay's waits for the TD set to `wait` when
+/// given, on both paths.
+async fn request_while_busy_within(
+    middle: Middle,
+    asked: Asked,
+    content: usize,
+    td: BusyTd,
+    wait: Option<Duration>,
+) -> WhileBusy {
+    let lab = Lab::new().await;
+    let hold = Latch::default();
+    let _open = hold.guard();
+    let words = Words {
+        hold: Some(hold.clone()),
+        ..Words::default()
+    };
+    let opts = TdOpts {
+        model: Some(Box::new(move || -> Box<dyn LoadedModel> {
+            Box::new(words.clone())
+        })),
+        wrap_app: Some(td.layer()),
+        ..TdOpts::default()
+    };
+    let mut env = lab.env();
+    if let Some(wait) = wait {
+        env.busy_wait_at_most = wait;
+        env.sealed_busy_wait_at_most = wait;
+    }
+    let up = bring_up_td(&lab, "cpu", env, opts, middle, honest_td(&lab)).await;
+    let text = "a".repeat(content);
+    let (body, ctype, pending) = match asked {
+        Asked::Sealed => {
+            let client = SealedCaller::of(&up, Exchanges::default())
+                .verified(&sdk_policy(&lab))
+                .await
+                .expect("the TD's key, verified by the caller");
+            let question =
+                serde_json::to_vec(&json!({ "messages": [{ "role": "user", "content": text }] }))
+                    .unwrap();
+            let (sealed, pending) = client.seal_chat(&question, &test_random(), now()).unwrap();
+            (sealed, x0ne_sdk::ohttp::MEDIA_TYPE_REQUEST, Some(pending))
+        }
+        Asked::V1 => {
+            let mut body = chat_body();
+            body["messages"] = json!([{ "role": "user", "content": text }]);
+            (serde_json::to_vec(&body).unwrap(), "application/json", None)
+        }
+    };
+    let sent_len = body.len();
+    let stats = &up.td.state.stats;
+    let connections = || up.wire.as_ref().map_or(0, Wire::accepted);
+    let posts = || match asked {
+        Asked::Sealed => stats.e2e_chat_posts.load(SeqCst),
+        Asked::V1 => stats.chat_posts.load(SeqCst),
+    };
+    let before = (
+        stats.handshakes.load(SeqCst),
+        stats.session_quotes.load(SeqCst),
+        posts(),
+        connections(),
+    );
+    let held = take_the_model(&up).await;
+    let t0 = tokio::time::Instant::now();
+    let waiting = {
+        let url = match asked {
+            Asked::Sealed => format!("http://{}/v2/e2e/chat", up.listen),
+            Asked::V1 => format!("http://{}/v1/chat/completions", up.listen),
+        };
+        let bearer = up.bearer.clone();
+        tokio::spawn(async move {
+            let resp = http()
+                .post(url)
+                .bearer_auth(bearer)
+                .header(axum::http::header::CONTENT_TYPE, ctype)
+                .body(body)
+                .send()
+                .await
+                .unwrap();
+            let status = resp.status().as_u16();
+            let bytes = resp.bytes().await.unwrap();
+            (status, bytes, t0.elapsed())
+        })
+    };
+    tokio::time::sleep_until(t0 + Duration::from_secs(2)).await;
+    hold.open();
+    held.await.unwrap();
+    let (status, bytes, took) = tokio::time::timeout(Duration::from_secs(60), waiting)
+        .await
+        .expect("answered within 60 s")
+        .unwrap();
+    let state = relay_state(&up).await;
+    let after = (
+        stats.handshakes.load(SeqCst),
+        stats.session_quotes.load(SeqCst),
+        posts(),
+        connections(),
+    );
+    let since = |at: &Vec<tokio::time::Instant>| -> Vec<Duration> {
+        at.iter().map(|t| t.saturating_duration_since(t0)).collect()
+    };
+    let m = WhileBusy {
+        sent_len,
+        status,
+        took,
+        opened: pending
+            .filter(|_| status == 200)
+            .and_then(|p| p.open(&bytes).ok().map(|a| a.status)),
+        state,
+        handshakes: after.0 - before.0,
+        session_quotes: after.1 - before.1,
+        handler_posts: after.2 - before.2,
+        connections: after.3 - before.3,
+        sends: since(&td.sends.lock().unwrap()),
+        refused: since(&td.refused.lock().unwrap()),
+        verified: serde_json::from_slice::<Value>(&bytes)
+            .is_ok_and(|a| a["x0ne"]["receipt_verified"] == true),
+        said: String::from_utf8_lossy(&bytes[..bytes.len().min(300)]).into_owned(),
+    };
+    eprintln!("{asked:?} request while busy, {middle:?}: {}", m.cost());
+    stop(up).await;
+    m
 }
 
 /// Whole-system scenarios: the platform, the TD and the relay as three

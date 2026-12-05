@@ -1,5 +1,8 @@
 use std::fmt;
 
+/// The errors of the runtime. Their texts carry names, sizes and shapes, which the host sees
+/// by design; never a value taken from a request's content (a token, an activation, a logit,
+/// or where in the data a fault was found).
 #[derive(Debug)]
 pub enum Error {
     Io(std::io::Error),

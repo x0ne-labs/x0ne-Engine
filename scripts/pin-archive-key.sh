@@ -550,6 +550,37 @@ NEW
 # The texts that said no key is pinned without naming this tree's relay.
 # Those that name the log too say it is not pinned yet:
 # scripts/pin-transparency-log.sh finds them as written here.
+# The refusal README shows, captured from a build that pins no key: with the
+# key pinned the relay stops at the log, as captured on 2026-12-03, before
+# the key was pinned here, from a release build of these sources with an
+# archive key pinned as this script pins it.
+swap('README.md', <<'OLD', <<'NEW');
+Built from this source tree, `cloud run` goes no further than its relay: the
+relay has no archive key pinned yet and refuses every image reference, so
+nothing is asked and nothing is created. Captured on 2026-12-03 from a release
+build of this tree, in a container with no network and an empty home:
+
+```console
+$ x0ne cloud run qwen3:0.6b --project my-project
+x0ne-engine cloud: the relay refused (99): image reference: this build pins no x0ne archive key: it was built before the signing ceremony, so it verifies no image reference; a build made after the ceremony pins the key, and no flag replaces it; no token was asked, nothing was created
+$ echo $?
+95
+```
+OLD
+Built from this source tree, `cloud run` goes no further than its relay: the
+relay pins no transparency log yet and refuses every image reference, so
+nothing is asked and nothing is created. Captured on 2026-12-03, before the key
+was pinned here, from a release build of these sources with an archive key
+pinned as `scripts/pin-archive-key.sh` pins it, in a container with no network
+and an empty home:
+
+```console
+$ x0ne cloud run qwen3:0.6b --project my-project
+x0ne-engine cloud: the relay refused (100): image reference: not in the transparency log this build pins: this build pins no transparency log: no public log of x0ne image references exists yet, so it accepts no image reference; a build made once the log runs pins it, and no flag replaces it; no token was asked, nothing was created
+$ echo $?
+95
+```
+NEW
 swap('README.md', <<'OLD', <<'NEW');
   admits no image reference yet: it pins no release key and no log
 OLD
@@ -563,11 +594,11 @@ OLD
 > transparency log is pinned. [What is left](#what-is-left) lists what is missing,
 NEW
 swap('README.md', <<'OLD', <<'NEW');
-  TEST transparency log, not a release measurement: a relay that pins the
-  release archive key waits for the signing ceremony
+  predates the reference signature check: a relay that pins the release
+  archive key waits for the signing ceremony.
 OLD
-  TEST transparency log, not a release measurement: no relay that pins the
-  release archive key has run on real hardware
+  predates the reference signature check: no relay that pins the release
+  archive key has run on real hardware.
 NEW
 swap('README.md', <<'OLD', <<'NEW');
 path, the archive key's signing ceremony, a public transparency log and a

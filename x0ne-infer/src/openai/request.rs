@@ -467,6 +467,15 @@ pub struct ChatMessage {
     pub content: String,
 }
 
+/// SECURITY: a message's text is zeroed when the message is dropped
+/// ([`crate::wiped`]): the request's messages, and a whole answer's once its
+/// body is written. serde's and the HTTP stack's copies are theirs.
+impl Drop for ChatMessage {
+    fn drop(&mut self) {
+        zeroize::Zeroize::zeroize(&mut self.content);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{unquoted, WRONG_SHAPE};

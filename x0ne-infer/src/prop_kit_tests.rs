@@ -1066,6 +1066,9 @@ pub(crate) struct ScriptedModel {
     pub(crate) steps: Arc<AtomicUsize>,
     /// Slept at every step: a generation a test can leave half-way.
     pub(crate) step_delay: std::time::Duration,
+    /// Shut, no generation begins: a test holds the answers of a burst,
+    /// which leave when they are ready, until it has counted their places.
+    pub(crate) shut: Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>,
 }
 
 impl ScriptedModel {
@@ -1079,14 +1082,24 @@ impl ScriptedModel {
             context: 4096,
             steps: Arc::new(AtomicUsize::new(0)),
             step_delay: std::time::Duration::ZERO,
+            shut: Arc::default(),
         }
     }
+}
+
+/// Shuts or opens a [`ScriptedModel`]'s `shut`.
+pub(crate) fn set_shut(gate: &(std::sync::Mutex<bool>, std::sync::Condvar), shut: bool) {
+    *gate
+        .0
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = shut;
+    gate.1.notify_all();
 }
 
 impl LoadedModel for ScriptedModel {
     fn generate(&self, prompt: &Prompt, max_tokens: usize) -> anyhow::Result<(String, (u32, u32))> {
         let c = self.generate_with(prompt, &GenerationParams::greedy(max_tokens))?;
-        Ok((c.text, (c.prompt_tokens, c.completion_tokens)))
+        Ok((c.text.clone(), (c.prompt_tokens, c.completion_tokens)))
     }
     fn generate_with(
         &self,
@@ -1109,6 +1122,12 @@ impl LoadedModel for ScriptedModel {
         params: &GenerationParams,
         sink: &mut dyn TokenSink,
     ) -> anyhow::Result<Completion> {
+        {
+            let mut shut = (self.shut.0.lock()).unwrap_or_else(std::sync::PoisonError::into_inner);
+            while *shut {
+                shut = (self.shut.1.wait(shut)).unwrap_or_else(std::sync::PoisonError::into_inner);
+            }
+        }
         let req =
             crate::stepped::prepare(&self.tokenizer, prompt, params.max_tokens, self.context)?;
         let table = self.table.get(&self.tokenizer, &self.eos, params)?;

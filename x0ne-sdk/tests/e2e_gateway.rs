@@ -228,7 +228,7 @@ fn the_replay_guard_answers_each_request_once_and_only_in_its_window() {
         admit(&mut guard, NOW + 6),
         Err(E2eError::Replay(_))
     ));
-    // Past the window the entry is forgotten, and the date alone refuses it.
+    // Past the window its date refuses it, held or not.
     assert!(matches!(
         admit(&mut guard, NOW + 121),
         Err(E2eError::Replay(_))
@@ -251,14 +251,17 @@ fn a_clock_moved_back_does_not_reopen_a_dropped_request() {
     let gw = g();
     let inner = e2e::chat_request(&chat("hi"), NOW).unwrap();
     let (request, _) = ohttp::encapsulate_request(&config(&gw), &inner, &[1; 32]).unwrap();
-    let mut guard = e2e::ReplayGuard::new(120, 8);
+    let (guard, monotonic) = replay_on_a_clock(120, 8);
+    let mut guard = guard.into_inner().unwrap();
     let admit = |guard: &mut e2e::ReplayGuard, now: u64| {
         let (opened, responder) = gw.open(&request).unwrap();
         guard.admit(responder.replay_id(), opened.sent_at, now)
     };
     assert_eq!(admit(&mut guard, NOW + 5), Ok(()));
-    // The clock pushed 130 s on: a request admitted then drops the first entry.
-    guard.admit([7; 32], NOW + 130, NOW + 130).unwrap();
+    // The clock pushed 250 s on, 240 s on the monotonic clock gone: a request
+    // admitted then drops the first entry.
+    monotonic.store(240, std::sync::atomic::Ordering::SeqCst);
+    guard.admit([7; 32], NOW + 250, NOW + 250).unwrap();
     assert_eq!(guard.len(), 1, "the first request's entry is dropped");
     // The clock set back inside the first request's window.
     for back in [NOW + 10, NOW + 119, NOW] {
@@ -274,16 +277,17 @@ fn a_clock_moved_back_does_not_reopen_a_dropped_request() {
         Err(E2eError::Replay(_))
     ));
     // Inside the window of the highest time, and not ahead of this clock: once.
-    assert_eq!(guard.admit([9; 32], NOW + 20, NOW + 10), Ok(()));
+    assert_eq!(guard.admit([9; 32], NOW + 130, NOW + 10), Ok(()));
     assert!(matches!(
-        guard.admit([9; 32], NOW + 20, NOW + 10),
+        guard.admit([9; 32], NOW + 130, NOW + 10),
         Err(E2eError::Replay(_))
     ));
 }
 
 #[test]
 fn the_replay_guard_forgets_only_what_its_window_refuses_and_stays_bounded() {
-    let mut guard = e2e::ReplayGuard::new(60, 3);
+    let (guard, monotonic) = replay_on_a_clock(60, 3);
+    let mut guard = guard.into_inner().unwrap();
     for i in 0..3u8 {
         guard.admit([i; 32], NOW, NOW).unwrap();
     }
@@ -297,8 +301,16 @@ fn the_replay_guard_forgets_only_what_its_window_refuses_and_stays_bounded() {
         guard.admit([0; 32], NOW, NOW + 1),
         Err(E2eError::Replay(_))
     ));
-    // Once they age out, room again; the table never grows past capacity.
-    guard.admit([9; 32], NOW + 61, NOW + 61).unwrap();
+    // Two windows on by the wall clock alone: still full.
+    assert!(matches!(
+        guard.admit([9; 32], NOW + 121, NOW + 121),
+        Err(E2eError::Replay(_))
+    ));
+    assert_eq!(guard.len(), 3);
+    // Once they age out on both clocks, room again; the table never grows
+    // past capacity.
+    monotonic.store(120, std::sync::atomic::Ordering::SeqCst);
+    guard.admit([9; 32], NOW + 121, NOW + 121).unwrap();
     assert_eq!(guard.len(), 1);
 }
 
@@ -344,6 +356,553 @@ fn the_replay_id_is_the_requests_encapsulated_key() {
         id(&a).as_slice(),
         &a[ohttp::HEADER_LEN..ohttp::HEADER_LEN + 32]
     );
+}
+
+fn sealed_at(g: &Gateway, text: &str, sent_at: u64, ikm: u8) -> Vec<u8> {
+    let inner = e2e::chat_request(&chat(text), sent_at).unwrap();
+    ohttp::encapsulate_request(&config(g), &inner, &[ikm; 32])
+        .unwrap()
+        .0
+}
+
+type Replay = std::sync::Mutex<e2e::ReplayGuard>;
+
+/// A replay memory and the hand of its monotonic clock, in seconds.
+fn replay_on_a_clock(
+    window: u64,
+    capacity: usize,
+) -> (Replay, std::sync::Arc<std::sync::atomic::AtomicU64>) {
+    let secs = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let hand = secs.clone();
+    let guard = e2e::ReplayGuard::with_monotonic(window, capacity, move || {
+        std::time::Duration::from_secs(hand.load(std::sync::atomic::Ordering::SeqCst))
+    });
+    (std::sync::Mutex::new(guard), secs)
+}
+
+fn let_through(replay: &Replay) -> u64 {
+    replay.lock().unwrap().let_through()
+}
+
+fn bodies_read(replay: &Replay) -> u64 {
+    replay.lock().unwrap().bodies_read()
+}
+
+/// SECURITY: a carrier that sends a sealed request again and again reads
+/// nothing from how long its refusals take: while the memory holds it, it
+/// is refused on its encapsulated key, before anything is decrypted. A
+/// failure is a replay that was decrypted and parsed once more.
+#[test]
+fn a_request_sent_again_is_refused_without_being_opened() {
+    let gw = g();
+    let replay = std::sync::Mutex::new(e2e::ReplayGuard::new(120, 8));
+    let request = sealed_at(&gw, "hi", NOW, 1);
+    assert!(gw.open_once(&request, NOW + 5, &replay).is_ok());
+    assert_eq!(let_through(&replay), 1);
+    for _ in 0..3 {
+        assert!(matches!(
+            gw.open_once(&request, NOW + 6, &replay),
+            Err(E2eError::Replay(_))
+        ));
+    }
+    assert_eq!(let_through(&replay), 1, "a replay was decrypted");
+}
+
+/// SECURITY: the same for a request that authenticated and was refused
+/// after: a stale one, one dated ahead, one that is no chat. Each is
+/// decrypted once and then refused on its key. A failure is a refused
+/// request a carrier can have opened as often as it likes.
+#[test]
+fn a_request_refused_after_it_authenticated_is_not_opened_again() {
+    let gw = g();
+    let replay = std::sync::Mutex::new(e2e::ReplayGuard::new(120, 8));
+    let stale = sealed_at(&gw, "hi", NOW - 3600, 1);
+    let ahead = sealed_at(&gw, "hi", NOW + 3600, 2);
+    let get = bhttp::Request {
+        method: "GET".into(),
+        scheme: "https".into(),
+        authority: String::new(),
+        path: e2e::CHAT_PATH.into(),
+        headers: vec![],
+        content: vec![],
+    };
+    let no_chat = ohttp::encapsulate_request(&config(&gw), &get.encode(e2e::MIN_PADDED), &[3; 32])
+        .unwrap()
+        .0;
+    for (n, request) in [&stale, &ahead, &no_chat].into_iter().enumerate() {
+        let first = gw.open_once(request, NOW, &replay).err().expect("refused");
+        if n < 2 {
+            assert!(matches!(first, E2eError::Replay(_)), "{first}");
+        } else {
+            assert!(matches!(first, E2eError::Refused(_)), "{first}");
+        }
+        assert_eq!(let_through(&replay), n as u64 + 1);
+        assert!(matches!(
+            gw.open_once(request, NOW + 1, &replay),
+            Err(E2eError::Replay(_))
+        ));
+        assert_eq!(let_through(&replay), n as u64 + 1, "request {n} reopened");
+    }
+    assert_eq!(bodies_read(&replay), 0, "refused by the head, each of them");
+}
+
+/// SECURITY: a step of the wall clock does not move the monotonic one. An
+/// entry is held for two windows of both: a wall clock pushed forward drops
+/// nothing before 240 s on the monotonic clock, and the monotonic clock
+/// alone drops nothing either. A failure is a host that has a request
+/// decrypted again as often as it steps the wall clock.
+#[test]
+fn an_entry_is_held_for_two_windows_of_both_clocks() {
+    let gw = g();
+    let (replay, monotonic) = replay_on_a_clock(120, 8);
+    let request = sealed_at(&gw, "hi", NOW, 1);
+    assert!(gw.open_once(&request, NOW, &replay).is_ok());
+    let again = |now: u64| {
+        assert!(matches!(
+            gw.open_once(&request, now, &replay),
+            Err(E2eError::Replay(_))
+        ));
+        let_through(&replay)
+    };
+    // The wall clock a day on, the monotonic one where it was.
+    assert_eq!(again(NOW + 86_400), 1, "dropped on the wall clock alone");
+    assert_eq!(replay.lock().unwrap().len(), 1);
+    // The monotonic clock at two windows less a second: held.
+    monotonic.store(239, std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(again(NOW + 86_400), 1);
+    // Both past two windows: decrypted once more, stale, held again.
+    monotonic.store(240, std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(again(NOW + 86_400), 2);
+    assert_eq!(again(NOW + 86_400), 2);
+
+    // The monotonic clock alone: nothing dropped while the wall clock stays.
+    let (replay, monotonic) = replay_on_a_clock(120, 8);
+    assert!(gw.open_once(&request, NOW, &replay).is_ok());
+    monotonic.store(86_400, std::sync::atomic::Ordering::SeqCst);
+    for now in [NOW, NOW + 240] {
+        assert!(gw.open_once(&request, now, &replay).is_err());
+        assert_eq!(let_through(&replay), 1, "at NOW + {}", now - NOW);
+    }
+    assert!(gw.open_once(&request, NOW + 241, &replay).is_err());
+    assert_eq!(let_through(&replay), 2);
+}
+
+/// A monotonic clock that steps back does not stop eviction for good.
+/// Held on a clock that went back, an entry outlives one reserved after it,
+/// and the later one, sent again past its hold, is reserved anew while its
+/// first ticket still waits in line. Once that ticket reaches the head it
+/// names an entry another reservation wrote, then none: it is dropped and
+/// the line moves on. A failure is a line stopped at that ticket, behind
+/// which nothing is dropped again: the table fills and every new request is
+/// refused.
+#[test]
+fn a_ticket_whose_entry_is_gone_does_not_stop_eviction() {
+    let (replay, monotonic) = replay_on_a_clock(120, 3);
+    let at = |secs: u64| monotonic.store(secs, std::sync::atomic::Ordering::SeqCst);
+    let admit = |id: u8, now: u64| replay.lock().unwrap().admit([id; 32], now, now);
+    let len = || replay.lock().unwrap().len();
+    // A is held to 1240 s of the monotonic clock, which then steps back: B
+    // to 240 s.
+    at(1000);
+    assert!(admit(b'a', NOW).is_ok());
+    at(0);
+    assert!(admit(b'b', NOW).is_ok());
+    // B past its hold while A, older, is not: B is reserved anew, and its
+    // first ticket stays in line behind A's.
+    at(300);
+    assert!(admit(b'b', NOW + 300).is_ok());
+    assert_eq!(len(), 2);
+    // Everything past its hold: all of it is dropped, tickets included.
+    at(1300);
+    assert!(admit(b'c', NOW + 600).is_ok());
+    assert_eq!(len(), 1, "A and B dropped");
+    // Each later request finds the ones before it past their hold.
+    for (i, id) in b"defg".iter().copied().enumerate() {
+        let step = 300 * (i as u64 + 1);
+        at(1300 + step);
+        assert!(
+            admit(id, NOW + 600 + step).is_ok(),
+            "request {i} refused, {} held",
+            len()
+        );
+        assert_eq!(len(), 1, "request {i}: the one before it not dropped");
+    }
+}
+
+/// The padding scan names the first byte that is not zero, wherever it is
+/// and whatever follows it.
+#[test]
+fn a_padding_refusal_names_its_first_non_zero_byte() {
+    let padded = |marks: &[usize]| {
+        let mut padded = bhttp::Response {
+            status: 200,
+            headers: vec![],
+            content: b"x".to_vec(),
+        }
+        .encode(64);
+        for at in marks {
+            padded[*at] = 0x80;
+        }
+        bhttp::Response::decode(&padded)
+    };
+    let from = bhttp::Response {
+        status: 200,
+        headers: vec![],
+        content: b"x".to_vec(),
+    }
+    .encode(0)
+    .len();
+    // The byte at `from` is the trailer section's length: the padding starts after it.
+    for first in [from + 1, from + 2, 40, 62, 63] {
+        assert_eq!(padded(&[first]), Err(BhttpError::Padding(first)));
+        for second in [first + 1, 63] {
+            if second > first && second < 64 {
+                assert_eq!(
+                    padded(&[second, first]),
+                    Err(BhttpError::Padding(first)),
+                    "{first} then {second}"
+                );
+            }
+        }
+    }
+}
+
+/// SECURITY: the padding scan of a whole message has no early exit, on the
+/// path that accepts and on the one that refuses: its time follows the
+/// message's size, not where the padding starts nor where a byte that is not
+/// zero sits. Read in the source of `Reader::finish`: no search that stops
+/// at a byte. A failure is a refusal whose time tells where the first
+/// non-zero byte is.
+#[test]
+fn the_padding_scan_has_no_early_exit() {
+    let source = include_str!("../src/bhttp.rs");
+    let start = source.find("    fn finish(&mut self)").expect("finish");
+    let body = &source[start..];
+    let body = &body[..body.find("\n    }\n").expect("its end")];
+    // The whole line: an adapter after `enumerate()`, a `.skip(from)` among
+    // them, would start the pass where the padding starts.
+    assert!(body.contains("\n        for (i, b) in self.b.iter().enumerate() {\n"));
+    for stops in [
+        ".position(",
+        ".rposition(",
+        ".find(",
+        ".rfind(",
+        ".find_map(",
+        ".any(",
+        ".all(",
+        ".take_while(",
+        ".skip_while(",
+        ".map_while(",
+        ".scan(",
+        ".try_for_each(",
+        "try_fold",
+        "break",
+        "while",
+    ] {
+        assert!(!body.contains(stops), "finish: {stops}");
+    }
+    assert_eq!(body.matches("for ").count(), 1, "finish: one pass");
+    // Two ways out before the end, both outside the loop: the trailers'
+    // refusal before it, the padding's after it.
+    assert_eq!(body.matches("return").count(), 2, "finish: its returns");
+    let pass = &body[body.find("for (i, b)").unwrap()..];
+    let pass = &pass[..pass.find("\n        }\n").expect("the loop's end")];
+    for leaves in ["?", "return", "continue"] {
+        assert!(!pass.contains(leaves), "the loop: {leaves}");
+    }
+    // No branch on a byte: the loop's work is masks.
+    for branches in ["if ", "match ", "&&", "||"] {
+        assert!(!pass.contains(branches), "the loop: {branches}");
+    }
+}
+
+/// SECURITY: once its entry is dropped a request is decrypted again, and
+/// its date refuses it before its content is read: not the content, not its
+/// length, not the padding, not its JSON. What that refusal takes says
+/// nothing of what was sealed. A failure is a request whose body is read a
+/// second time, one more sample of its length for whoever replays it.
+#[test]
+fn a_request_decrypted_again_is_refused_before_its_body_is_read() {
+    let gw = g();
+    let (replay, monotonic) = replay_on_a_clock(120, 8);
+    let answered = sealed_at(&gw, "hi", NOW, 1);
+    // Fresh by its date, refused by its body: read once, never again.
+    let inner = e2e::chat_request(b"not json", NOW).unwrap();
+    let no_json = ohttp::encapsulate_request(&config(&gw), &inner, &[2; 32])
+        .unwrap()
+        .0;
+    assert!(gw.open_once(&answered, NOW, &replay).is_ok());
+    assert!(matches!(
+        gw.open_once(&no_json, NOW, &replay),
+        Err(E2eError::Refused(_))
+    ));
+    assert_eq!((let_through(&replay), bodies_read(&replay)), (2, 2));
+    for round in 1..=3u64 {
+        monotonic.store(240 * round, std::sync::atomic::Ordering::SeqCst);
+        let now = NOW + 241 * round;
+        for request in [&answered, &no_json] {
+            assert!(matches!(
+                gw.open_once(request, now, &replay),
+                Err(E2eError::Replay(_))
+            ));
+        }
+        assert_eq!(let_through(&replay), 2 + 2 * round, "decrypted again");
+        assert_eq!(bodies_read(&replay), 2, "a body was read again");
+    }
+}
+
+/// SECURITY: the date refuses a stale request whatever follows its headers:
+/// a trailer section, padding that is not zeros. Finding either means
+/// reading the content's length and the message to its end, which the date
+/// is judged before. A failure is a stale request refused as malformed: its
+/// refusal came after the reading its date was to spare.
+#[test]
+fn a_stale_request_is_refused_by_its_date_whatever_follows_its_headers() {
+    let gw = g();
+    let replay = std::sync::Mutex::new(e2e::ReplayGuard::new(120, 8));
+    let body = chat("hi");
+    let unpadded = bhttp::Request {
+        method: "POST".into(),
+        scheme: "https".into(),
+        authority: String::new(),
+        path: e2e::CHAT_PATH.into(),
+        headers: vec![
+            ("content-type".into(), "application/json".into()),
+            (e2e::SENT_AT_HEADER.into(), e2e::http_date(NOW - 3600)),
+        ],
+        content: body.clone(),
+    }
+    .encode(0)
+    .len();
+    let honest = e2e::chat_request(&body, NOW - 3600).unwrap();
+    let mut dirty_padding = honest.clone();
+    *dirty_padding.last_mut().unwrap() = 1;
+    let mut trailers = honest.clone();
+    // The trailer section's length, the last byte before the padding.
+    trailers[unpadded - 1] = 5;
+    for (n, inner) in [dirty_padding, trailers].into_iter().enumerate() {
+        // Malformed, as the opening without a memory says.
+        let sealed = ohttp::encapsulate_request(&config(&gw), &inner, &[n as u8 + 1; 32])
+            .unwrap()
+            .0;
+        assert!(matches!(gw.open(&sealed), Err(E2eError::Bhttp(_))), "{n}");
+        let refused = gw.open_once(&sealed, NOW, &replay).err().expect("refused");
+        assert!(
+            matches!(refused, E2eError::Replay(_)),
+            "case {n}: {refused}"
+        );
+    }
+    assert_eq!(bodies_read(&replay), 0);
+}
+
+/// SECURITY: a request that does not authenticate leaves nothing in the
+/// memory, so a carrier cannot fill it with keys it made up, nor spend an
+/// honest request by sending an altered copy first.
+#[test]
+fn an_altered_request_records_nothing_and_the_original_still_opens() {
+    let gw = g();
+    let replay = std::sync::Mutex::new(e2e::ReplayGuard::new(120, 8));
+    let request = sealed_at(&gw, "hi", NOW, 1);
+    let mut altered = request.clone();
+    *altered.last_mut().unwrap() ^= 1;
+    assert!(matches!(
+        gw.open_once(&altered, NOW, &replay),
+        Err(E2eError::Ohttp(_))
+    ));
+    let mut made_up = request.clone();
+    made_up[ohttp::HEADER_LEN] ^= 1;
+    assert!(gw.open_once(&made_up, NOW, &replay).is_err());
+    assert!(gw.open_once(&request[..20], NOW, &replay).is_err());
+    assert!(replay.lock().unwrap().is_empty());
+    assert!(gw.open_once(&request, NOW, &replay).is_ok());
+    assert_eq!(replay.lock().unwrap().len(), 1);
+}
+
+/// SECURITY: a replay's refusal reads one entry, whatever the memory holds,
+/// and drops none, even at a time that would: its time says nothing of how
+/// many requests the gateway saw. A failure is a refusal that walks the
+/// table.
+#[test]
+fn a_replay_is_refused_without_reading_the_rest_of_the_memory() {
+    let gw = g();
+    let (replay, monotonic) = replay_on_a_clock(120, 4096);
+    for i in 0..1000u32 {
+        let mut id = [0xee; 32];
+        id[..4].copy_from_slice(&i.to_be_bytes());
+        replay.lock().unwrap().admit(id, NOW, NOW).unwrap();
+    }
+    monotonic.store(100, std::sync::atomic::Ordering::SeqCst);
+    let request = sealed_at(&gw, "hi", NOW + 100, 1);
+    assert!(gw.open_once(&request, NOW + 100, &replay).is_ok());
+    assert_eq!(replay.lock().unwrap().len(), 1001);
+    // A replay at a time past both clocks for the thousand before it.
+    monotonic.store(300, std::sync::atomic::Ordering::SeqCst);
+    let read = replay.lock().unwrap().scanned();
+    for _ in 0..10 {
+        assert!(matches!(
+            gw.open_once(&request, NOW + 300, &replay),
+            Err(E2eError::Replay(_))
+        ));
+    }
+    assert_eq!(replay.lock().unwrap().scanned(), read);
+    assert_eq!(
+        replay.lock().unwrap().len(),
+        1001,
+        "a replay dropped entries"
+    );
+    // They go when a request is added.
+    replay
+        .lock()
+        .unwrap()
+        .admit([0xdd; 32], NOW + 300, NOW + 300)
+        .unwrap();
+    assert_eq!(replay.lock().unwrap().len(), 2);
+}
+
+/// A full memory refuses a new request before it is decrypted, and still
+/// refuses what it holds.
+#[test]
+fn a_full_memory_refuses_a_new_request_unopened() {
+    let gw = g();
+    let (replay, monotonic) = replay_on_a_clock(120, 1);
+    let first = sealed_at(&gw, "hi", NOW, 1);
+    let second = sealed_at(&gw, "hi", NOW, 2);
+    assert!(gw.open_once(&first, NOW, &replay).is_ok());
+    assert!(matches!(
+        gw.open_once(&second, NOW, &replay),
+        Err(E2eError::Replay(_))
+    ));
+    assert!(gw.open_once(&first, NOW, &replay).is_err());
+    assert_eq!(let_through(&replay), 1);
+    monotonic.store(240, std::sync::atomic::Ordering::SeqCst);
+    let later = sealed_at(&gw, "hi", NOW + 241, 3);
+    assert!(gw.open_once(&later, NOW + 241, &replay).is_ok());
+}
+
+/// A streamed chat request of two chunks, sealed at `NOW`.
+fn sealed_stream(g: &Gateway, ikm: u8) -> Vec<u8> {
+    sealed_stream_at(g, ikm, NOW)
+}
+
+/// [`sealed_stream`] sealed at `sent_at`.
+fn sealed_stream_at(g: &Gateway, ikm: u8, sent_at: u64) -> Vec<u8> {
+    let body = serde_json::to_vec(&serde_json::json!({
+        "stream": true,
+        "messages": [{ "role": "user", "content": "x".repeat(20_000) }],
+    }))
+    .unwrap();
+    let inner = e2e::chat_request(&body, sent_at).unwrap();
+    assert_eq!(inner.len(), 2 * ohttp::MAX_CHUNK_DATA);
+    let chunks: Vec<&[u8]> = inner.chunks(ohttp::MAX_CHUNK_DATA).collect();
+    ohttp::encapsulate_chunked_request(&config(g), &chunks, &[ikm; 32])
+        .unwrap()
+        .0
+}
+
+/// SECURITY: the chunked path shares the rule. A streamed request sent
+/// again is refused undecrypted, whole or chunked. One cut inside its first
+/// chunk authenticated nothing and leaves nothing; one cut after a chunk
+/// that opened is held as a request that opened, and the bytes it was cut
+/// from are refused undecrypted: no part of a request is opened twice while
+/// the memory holds it.
+#[test]
+fn a_chunked_request_is_opened_at_most_once() {
+    let gw = g();
+    let replay = std::sync::Mutex::new(e2e::ReplayGuard::new(120, 8));
+    let request = sealed_stream(&gw, 1);
+    assert!(gw.open_stream_once(&request, NOW, &replay).is_ok());
+    assert!(matches!(
+        gw.open_stream_once(&request, NOW, &replay),
+        Err(E2eError::Replay(_))
+    ));
+    assert!(matches!(
+        gw.open_once(&request, NOW, &replay),
+        Err(E2eError::Replay(_))
+    ));
+    assert_eq!(let_through(&replay), 1);
+
+    let other = sealed_stream(&gw, 2);
+    let in_the_first_chunk = &other[..ohttp::HEADER_LEN + 32 + 1000];
+    assert!(matches!(
+        gw.open_stream_once(in_the_first_chunk, NOW, &replay),
+        Err(E2eError::Ohttp(_))
+    ));
+    assert_eq!(replay.lock().unwrap().len(), 1, "nothing authenticated");
+    let after_the_first_chunk = &other[..other.len() - 10];
+    assert!(matches!(
+        gw.open_stream_once(after_the_first_chunk, NOW, &replay),
+        Err(E2eError::Ohttp(_))
+    ));
+    assert_eq!(replay.lock().unwrap().len(), 2, "a chunk of it opened");
+    assert_eq!(let_through(&replay), 3);
+    assert!(matches!(
+        gw.open_stream_once(&other, NOW, &replay),
+        Err(E2eError::Replay(_))
+    ));
+    assert_eq!(let_through(&replay), 3, "its first chunk was opened twice");
+    assert_eq!(bodies_read(&replay), 1);
+}
+
+/// SECURITY: a chunked copy cut after its first chunk holds its request's
+/// key, and its date is never judged. While the memory holds the key, two
+/// windows of both clocks, the original is refused unopened. Past them its
+/// date decides: an original dated when the copy came is stale by then, and
+/// one dated more than a window ahead of the clock the copy came at is in
+/// the window and opens, once. Either way the request gets one answer at
+/// most: the copy got none. A failure of the first half is an original
+/// opened while its key is held; of the second, an exception the texts do
+/// not say.
+#[test]
+fn a_cut_chunked_copy_holds_the_original_two_windows_then_its_date_decides() {
+    use std::sync::atomic::Ordering::SeqCst;
+    let gw = g();
+    let (replay, monotonic) = replay_on_a_clock(120, 8);
+    let on_time = sealed_stream_at(&gw, 1, NOW);
+    // Sealed by a caller whose clock runs 300 s ahead of the TD's.
+    let ahead = sealed_stream_at(&gw, 2, NOW + 300);
+    for request in [&on_time, &ahead] {
+        let cut = &request[..request.len() - 10];
+        assert!(matches!(
+            gw.open_stream_once(cut, NOW, &replay),
+            Err(E2eError::Ohttp(_))
+        ));
+    }
+    assert_eq!(replay.lock().unwrap().len(), 2, "a chunk of each opened");
+    assert_eq!(let_through(&replay), 2);
+
+    // Two windows less a second on both clocks: held, refused unopened.
+    // Only `ahead` is in the window there; `let_through` shows neither was
+    // opened.
+    monotonic.store(239, SeqCst);
+    for request in [&on_time, &ahead] {
+        assert!(matches!(
+            gw.open_stream_once(request, NOW + 240, &replay),
+            Err(E2eError::Replay(_))
+        ));
+    }
+    assert_eq!(let_through(&replay), 2, "opened while its key is held");
+
+    // Past the hold on both clocks, at NOW + 241: decrypted again, and the
+    // date decides.
+    monotonic.store(240, SeqCst);
+    let stale = gw.open_stream_once(&on_time, NOW + 241, &replay);
+    assert!(
+        matches!(&stale, Err(E2eError::Replay(why)) if why.contains("before the latest time")),
+        "{:?}",
+        stale.err()
+    );
+    assert_eq!(bodies_read(&replay), 0, "the stale one's body was read");
+    // Dated more than a window ahead of NOW, where the copy came: in the
+    // window at NOW + 241, it opens.
+    assert!(gw.open_stream_once(&ahead, NOW + 241, &replay).is_ok());
+    assert_eq!(let_through(&replay), 4);
+    assert_eq!(bodies_read(&replay), 1, "`ahead`'s body, read once");
+    // Once: held again from its opening.
+    assert!(matches!(
+        gw.open_stream_once(&ahead, NOW + 241, &replay),
+        Err(E2eError::Replay(_))
+    ));
+    assert_eq!(let_through(&replay), 4);
 }
 
 /// The TD's boot binding, as a key document names it.

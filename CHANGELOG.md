@@ -13,6 +13,194 @@ the first non-beta tag will freeze the receipt protocol below.
   and refuses every reference with 99.
 ### Security
 
+- `cargo audit` and `cargo deny` were run again on 2026-12-05, against the
+  RustSec database at its commit 7720381 of that day (`SECURITY.md`, Known
+  advisories). `cargo audit` (0.22.2, 1617 advisories, no network during
+  the run) finds no vulnerability in the root's lock (382 crates), x0ne
+  Core's (46) or the fuzz targets' (331), and one warning, `paste`,
+  unmaintained, in the root's and the fuzz targets'. `cargo deny check`
+  (0.20.2), online, passes on the root's workspace: advisories, bans,
+  licenses and sources ok, no yanked crate. Nothing in the locks changes
+  for it, and `THIRD_PARTY_LICENSES.html`, regenerated, is unchanged.
+- A whole answer, and its error, leave when they are decided (2026-12-04).
+  A whole answer of `/v1/chat/completions` and of the caller-sealed route
+  no longer waits for a Padme number of 100 ms ticks after its turn began,
+  one second at least: it leaves as soon as its body is built, and its
+  turn, its lane and its queue place come back then. An error or a refusal
+  of a whole answer leaves the same way, when it is decided: a body that
+  is not JSON or is no chat request, a model's name not served, a prompt
+  past the context, a failed generation, a panic, an answer that cannot be
+  sealed, and on the sealed route a whole request that does not open. Held
+  to the second while answers were not, an error would have been told from
+  an answer by that wait alone. The bytes are unchanged: the body padded to
+  a Padme size of 16 KiB at least, a head of one length. Streams are
+  unchanged: their frames, their count, the turn's size of ticks, and the
+  one-second floor of a refusal whose request says it is a stream
+  (`"stream": true` in its JSON, or the chunked media type on the sealed
+  route).
+
+  What this gives up: the time of a whole answer now shows its computation
+  to whoever reads the network, to the VM's host, and to another caller of
+  a TD that serves several, who reads it in when its own answer starts or
+  in when the busy 503s stop. It shows the prompt's length, the answer's
+  length, whether a turn continued a resident conversation, and where an
+  error happened. This is a known weakness, left open by choice and not
+  countered (`x0ne-infer/THREAT_MODEL.md`, the row "Network, host or
+  another caller of the same TD timing a whole answer";
+  `docs/limitations.md`, "A whole answer's time is not padded").
+
+  Measured on an RTX 5090 with Qwen3-8B, the TD's router over an in-memory
+  connection, two interleaved runs of each build. One caller, a prompt of
+  20 tokens, 20 requests a point: the time to the last byte fell from 1.002
+  to 0.015 s at `max_tokens` 1, from 1.001 to 0.162 s at 16, from 1.001 to
+  0.630 s at 64 and from 2.601 to 2.512 s at 256 (medians). Sixteen callers
+  at once, a prompt of 3827 tokens and 16 tokens asked, on a queue that
+  holds them all: all answered in 7.8 s instead of 16.0 s. Sixteen callers
+  in a closed loop for 30 s on a queue of 8: 2.05 answers a second instead
+  of 0.999, with 42 busy 503s both times. A 404 for a model's name not
+  served fell from 1.0015 s to under 0.1 ms, and a 413 for a prompt of
+  57237 tokens from 1.0015 and 1.0018 s to 0.051 and 0.067 s (medians of
+  20, two runs). Every 200, and each of those two errors, was 16556 bytes before
+  and after, a head of 172 and a body of 16384. Not measured: an H100, the
+  route through TLS and the relay, the sealed route, and lanes
+  (`server::tests::a_whole_answer_leaves_when_it_is_ready`,
+  `an_error_of_a_whole_answer_leaves_when_it_is_decided`,
+  `a_whole_answer_ends_its_turn_when_it_leaves`,
+  `a_whole_answer_gives_its_queue_place_back_when_it_leaves`,
+  `e2e_sdk_tests::a_sealed_whole_answer_s_error_leaves_when_it_is_decided`).
+- A sealed request is opened at most once while the replay memory holds it
+  (2026-12-04). On the caller-sealed route the TD decrypted every copy of a
+  request and read its plaintext before its replay memory refused it, and
+  the one-second wait of every refusal hid how long that took. With that
+  wait gone (the entry above), a carrier that sent a request again would
+  have read, in the refusal's time, how long the plaintext took to read.
+  The TD now asks the memory for the request's encapsulated key, which the
+  wire carries in clear, before it decrypts anything
+  (`x0ne_sdk::e2e::Gateway::open_once`, `open_stream_once`): a request the
+  memory holds is refused by one lookup. The memory holds a request from
+  the moment it authenticates, answered or refused; a request of which
+  nothing authenticates leaves nothing behind, so an altered copy does not
+  keep the original from opening. Two exceptions, both within the power of a
+  carrier, which can drop a request anyway: a chunked copy cut or altered
+  after its first authentic chunk is held as opened, and its date is not
+  judged: the original is refused while the memory holds its key, for two
+  windows, and its date decides after that, so an original dated more than
+  a window ahead of the highest time the TD's clock had shown when the copy
+  came can still open then; and while an altered copy is still being
+  decrypted, every copy
+  of the original is refused: once that copy's reservation is dropped, the
+  same bytes can open, if their date is still in the window and the other
+  checks pass. An entry is held for two windows, 240 s, counted from its
+  reservation, on both the highest time the TD's clock has shown and the
+  guest's monotonic clock; a reservation carries a ticket, so a copy that
+  fails late forgets only its own entry. Past the hold the same bytes are
+  decrypted again, at most once per two windows, and a request that was
+  admitted is then refused by its date, which is judged on the request's
+  control data and headers before its content, its length or its padding is
+  read. A request still gets one answer at most: the high-water clock alone
+  carries that. Entries past the hold are dropped when one is added; the
+  table holds 65 536 and refuses new requests when full, which about 273
+  sealed requests a second, sustained, would reach (65 536 over 240 s; not
+  measured).
+
+  As of 2026-12-04 the rate of the guest's monotonic clock is not protected
+  from the host: the TD's kernel takes its clock calibration from the
+  hypervisor, so the host can make that clock run fast (deduced from the
+  kernel's source, not measured on a TD). That raises how often the same
+  bytes are decrypted again, not what is answered nor what of a body is
+  read. The serving lease counts its 24 h on the same clock
+  (`x0ne-infer/THREAT_MODEL.md`, item 10).
+
+  Measured on one host, CPU only, the gateway alone, requests padded to the
+  4 MiB bucket, 200 samples a series, two interleaved runs of each build. A
+  replay's refusal took 2.4 to 2.9 ms (medians: 2.41 to 2.47 ms for 1 KiB
+  of content, 2.85 to 2.92 ms for 3 MiB) and takes about 50 ns for both,
+  with 2 or 10 002 entries held. A request reopened past its hold with a
+  stale date was refused 0.449 ms later for 3 MiB of content than for 1 KiB
+  (2.950 against 2.501 ms, and 2.941 against 2.492 ms); now there is no
+  difference beyond the spread (0.0001 and 0.0025 ms between the medians,
+  for 0.03 and 0.26 ms from the median to the 95th centile). Not measured:
+  the route under TLS, an H100's host, another bucket.
+- The padding of a sealed request is read whole (2026-12-04,
+  `x0ne_sdk::bhttp`). The check that the bytes after a Binary HTTP message
+  are zeros read the padding alone and stopped at the first byte that was
+  not zero; it now reads every byte of the message, those before the padding
+  masked out, with no branch on a byte, so its time follows the bucket and
+  not the padding's length. That holds on the path that refuses as on the
+  one that accepts: the offset a refusal names, of the first byte that is
+  not zero, is kept by masks in the same pass (2026-12-05; a search that
+  stopped at that byte until then). A refusal of trailers or of a message
+  cut short is given before the scan. Checked on the object code of the
+  release profile as shipped (2026-12-05:
+  `cargo build --release -p x0ne-sdk --lib` with no override, so its default
+  of 16 codegen units; x86-64, rustc 1.98.1), disassembled, in
+  `Reader::finish` and in the copy of it inlined in
+  `Request::decode_content`, which the TD runs on a sealed request's body:
+  the loop loads every byte, two a turn, zeroes those before the padding and
+  keeps the offset by conditional moves; its jumps are the loop's count and,
+  after it, whether that count is odd; before it, past the trailers' check,
+  those of `finish` are on the length only: whether it is 0 or 1. A build of
+  one codegen unit gives `Reader::finish` the same loop (2026-12-05). Not
+  checked: another target or compiler version. The TD's build compiles
+  x0ne-sdk from the same source and release profile (deduced, not read in a
+  binary). The body's reading still follows its length, once per request.
+- The fuzz target `sealed_request` drives the TD's path (2026-12-04): it
+  passes the sealed bytes of its cases through `Gateway::open_once` and
+  `open_stream_once` on one replay memory, and holds that they open as they
+  do without the memory, are held once they authenticate, and are refused
+  as a replay when sent again, which leaves the memory as it was
+  (`fuzz/README.md`). Run once for 300 s with cargo-fuzz 0.13.2 on a
+  nightly toolchain: 143 730 runs, no crash. The targets run in the fuzz
+  workflow; `make ci` does not build them.
+- The copy of x0ne Core zeroes a request's client bytes on every way out
+  (2026-11-28, 2026-12-01): x0ne Core's files of 2026-12-01 are copied
+  (fingerprint `3daa1e3263e0`, `x0ne-core/PROVENANCE.md`). Before, a panic
+  inside the prefill of `Engine::session`, before it returned the session,
+  skipped its zeroing and left that request's keys, values and logits on
+  the GPU and in the page-locked host buffers until a later request was
+  zeroed; a device zeroing that failed returned before the host buffers
+  were zeroed, and the memory it could not zero was freed as it was when
+  the engine was dropped. A copy between the GPU and a page-locked host
+  buffer (`HostWords`, `HostFloats`) whose event could not be recorded was
+  covered by no event: the buffer could be read or zeroed while the copy
+  still ran, and a session's logits stayed readable after its step had
+  failed. A copy between the GPU and a caller's buffer (`Arena::write`,
+  `Arena::read`: the weights, a request's tokens and position, the token
+  ids, logits and routing ids read back) handed that buffer to the driver
+  and returned when the drain after it failed, while the copy could still
+  read or write it. `Engine::set_decode_attention` and
+  `Engine::set_split_merge` captured the decode graph again on an engine
+  whose zeroing had failed, and that capture first runs a decode step on
+  the client buffers; a capture that failed left the engine unpoisoned,
+  and one whose last zeroing failed kept its graph; `x0ne-infer` does not
+  call them while it serves. The hooks x0ne Core's tests use to make the
+  driver's calls fail were compiled into every build.
+  `docs/limitations.md` said a session is zeroed on an error or a panic
+  too, which held for a session the caller held, not for that panic. Now
+  the session exists before its prefill and its drop zeroes; a panic
+  inside a request also poisons the engine, which serves again once
+  `Engine::session` has zeroed it; every zeroing is attempted whatever the
+  others did; device memory whose zeroing failed is kept, not freed; a
+  page-locked host buffer whose copy has no event is read, written and
+  zeroed only once the stream is drained, and refused while it cannot be,
+  which leaves the engine poisoned; a copy between the GPU and a caller's
+  buffer goes through page-locked memory of x0ne Core's own, in parts each
+  drained before the next, so the driver is never handed the caller's
+  buffer; that memory is zeroed once each copy through it is drained, and
+  if that drain fails it is neither used, zeroed nor freed until one
+  succeeds, and the request's zeroing, which drains it first, fails until
+  then; a session's logits are empty after a failed step; a poisoned
+  engine refuses both setters, and a failed capture keeps no graph and
+  leaves the engine poisoned; the fault hooks are compiled only with the
+  runtime's `fault-hooks` feature, which the tests turn on, and a build of
+  `x0ne-infer` with `cuda` that turns it on does not compile (an assertion
+  on the runtime's `FAULT_HOOKS` in `x0ne-infer/src/core_backend.rs`); the
+  host copies x0ne Core makes of client data are zeroed before they are
+  freed (`x0ne-core/runtime/src/wipe.rs`); an error text carries no token
+  or value of a request; a size that overflows the kernels' `u32` is
+  refused. Two diagnostics that only return a boolean,
+  `Engine::client_data_is_zero` and `Engine::host_buffers_are_zero`, still
+  copy from the GPU and read the host buffers on a poisoned engine.
 - `curve25519-dalek` moves from 5.0.0 to 5.1.0 in the root's lock
   (2026-12-02; x0ne Core's lock does not hold the crate), three days after
   its release, an exemption from the 7-day rule like `url` 2.5.9's: it
@@ -56,6 +244,49 @@ the first non-beta tag will freeze the receipt protocol below.
   `-p x0ne-infer -p x0ne-engine-cloud`). `THIRD_PARTY_LICENSES.html` is
   regenerated: it names 5.1.0 and carries the copyright line 5.1.0's
   license adds.
+- A lease that ends while a generation runs stops it unsigned
+  (2026-11-28). The key-release lease, and the platform's standing judged
+  with it, were checked when a request was admitted and when it took the
+  model, not while it ran: a generation begun just before the lease ended
+  ran to its end and its answer was signed, its receipt issued after the
+  lease. The lease is now judged again at every step of the generation and
+  once it is done, and a receipt leaves only if the lease is judged live
+  immediately before its signature and again immediately after it. Nothing
+  bounds the time between the two judgments: a standing that went stale
+  and was renewed in it is not seen, while the lease's end and a standing
+  lost to a verdict are. A lease that ends once the signed answer is being
+  written out does not recall it. A whole answer, or a stream before its
+  start, gets the 503 a request gets once the lease has ended; a stream
+  past its start ends with the `generation failed` error event after the
+  text it has sent, and without a receipt
+  (`server::tests::a_lease_that_ends_during_a_stream_ends_it_unsigned`).
+  A backend whose generation does not read its sink at each step runs to
+  its end, and is then refused.
+- The Engine's buffers of a request's text are zeroed when dropped
+  (2026-11-28): the rendered prompt and its ids, the messages of a request
+  and of a whole answer, the rows of logits copied to mask or to sample,
+  the sampler's probabilities, the generated ids and text, the text held
+  back for stop sequences, the decoded answer, and a stream's pending text
+  and frames. A buffer that grows zeroes the allocation it leaves. They
+  were freed as they were. `x0ne-infer/tests/wipe_on_drop.rs` reads every
+  block freed while they run; `docs/limitations.md` lists the copies made
+  by the code the Engine calls (tokenizer, serde, HTTP and TLS, `rand`),
+  which this does not reach.
+- `pin-project-lite` moves from 0.2.17 to 0.2.19 in the root's and fuzz
+  targets' locks (2026-12-03; x0ne Core's lock does not hold the crate),
+  hours after its release, an exemption from the 7-day rule like
+  `curve25519-dalek` 5.1.0's: 0.2.19 came out on 2026-12-02 and its author yanked 0.2.14 to
+  0.2.18 the same day, and `cargo deny` refuses a yanked crate
+  (`deny.toml`: `yanked = "deny"`). 0.2.19 fixes the macro, which accepted
+  `project_replace` together with `PinnedDrop`, an unsound pair
+  (taiki-e/pin-project-lite#100), and rejects three more forms that
+  `pin-project` rejects. No crate of this repository calls the macro;
+  twelve crates of the lock do (among them `axum`, `hyper`, `tokio` and
+  `tower`), and all of them build with 0.2.19, which refuses that pair.
+  0.2.19's package, read against 0.2.17's, changes the macros, their
+  documentation and tests, and a development dependency; it has no build
+  script. No other crate of the lock moves. `THIRD_PARTY_LICENSES.html` is
+  regenerated: it names 0.2.19.
 - A witness named as the log is refused (2026-11-26): a cosignature/v1 key
   that carries the log's origin as its name, with a key of its own, was
   taken as a witness by `transparency::pinned_shape` (a build's pin,
@@ -279,6 +510,184 @@ the first non-beta tag will freeze the receipt protocol below.
   temporary beside it (one left there is removed, never followed): before,
   a symbolic link planted at `<state file>.tmp` or `<log>/checkpoint.tmp`
   had the next write go to the file it named.
+- Under `--egress-socket`, x0ne-infer in cloud mode downloads nothing
+  (2026-11-25): it reads the catalog model and the owner's sealed file from
+  `--model-store`, each checked there as before against the catalog's
+  digests and pin or the config's SHA-256. A model or sealed file missing
+  from the store, or not the one pinned, exits 96 with a message that says
+  which (missing, incomplete, damaged, or another revision) and names
+  `x0ne-infer fetch`, before any lock is taken or anything is written in the
+  store. The store is filled by a new sub-command, `x0ne-infer fetch
+  --cloud-config <file> [--model-store <dir>] [--catalog-endpoint <url>]`:
+  it downloads the model the config names, by the same code and to the same
+  layout as cloud mode's own pull (for sealed weights, the base model's
+  files and, when the config names a source, the sealed file), then exits.
+  It collects no evidence and attests nothing. Its exit codes: 2 command
+  line, 95 cloud config invalid, 96 model unavailable, 71 unreadable, 72
+  index and shards disagree, 77 not the pinned bytes. Without
+  `--egress-socket`, cloud mode downloads the model after the attestation,
+  as before.
+- x0ne-infer has a sub-command, `x0ne-infer egress [--nras-key-file
+  <file>]` (2026-11-24): the egress process that `--egress-socket` sends
+  the attestation calls to. It serves on the Unix socket systemd passes it
+  (fd 3, `LISTEN_PID`, `LISTEN_FDS=1`) a closed table of six routes, NVIDIA
+  NRAS's attest call and JWKS, Intel PCS's tcbInfo, QE identity and PCK
+  CRL, and the CRL of Intel's root CA, each matched whole on its path, its
+  method and its query. Any other request is refused (404, 405, 400, 413)
+  and reaches no upstream. No header of a request is forwarded; the NVIDIA
+  key, when the process holds one, goes as a Bearer on the attest call
+  only. An answer keeps its status, `Content-Type`, `Date` and the three
+  PCS issuer-chain headers, and a body of at most 4 MiB, as received and again as sent after the
+  redaction (over it, 502 and no byte of the body); an answer with a
+  `Content-Encoding` other than `identity`, or a `Transfer-Encoding`
+  other than `chunked` listed once, is refused (502) and none of its body
+  passes. While the process holds a key, the key is replaced in every
+  answer, its body and its kept header values, on every route and every
+  status; only the exact key string is replaced, on bytes: every other
+  byte, UTF-8 or not, passes as it was. Without a key, NRAS's 401
+  or 403 becomes a 502: x0ne-infer then exits 75, which a later start may
+  pass, not 103, final, for a key it never sent. The upstream calls are
+  https only, follow no redirect, take no proxy from the environment and
+  give up after 25 s (504). What a caller of the socket holds is bounded:
+  a request head must arrive within 10 s of the connection's accept or of
+  the answer before, else the connection is closed; its body within 10 s
+  more, else 408; and a connection is closed 50 s after its accept
+  whatever it is doing, an answer its caller does not read included. At
+  most 16 connections are served at once; the next ones wait in the
+  socket's backlog, not yet accepted, until one closes. Exit codes: 2
+  command line, 101 key file, 105 no listening socket from systemd, 106
+  server error. Without the sub-command x0ne-infer is unchanged.
+- x0ne-infer takes `--egress-socket <path>` (2026-11-24): its attestation
+  calls, to NVIDIA NRAS, Intel PCS and Intel's root CA CRL, all go to the
+  process listening on that Unix socket, whatever host their URL names, at
+  start-up and in the hourly re-check of the platform's standing. No name
+  is resolved and no TCP connection is opened for them, no proxy of the
+  environment applies, and a redirect is not followed. The flag needs an
+  absolute path and is refused with `--nras-url`, `--nras-jwks-url`,
+  `--pcs-url`, `--root-crl-url`, `--nras-key-file` and
+  `--catalog-endpoint`. The model download is not one of these calls.
+  Without the flag nothing changes: each call dials its host, as before.
+- The cloud TD keeps no queue (2026-11-23): one answer runs, and a request
+  that finds the model taken, or a stream request that finds its two stream
+  bodies open, gets a 503 at once with `Retry-After: 5` and `code: "busy"`
+  (`server::BUSY_CODE`, also on the TD served directly when its queue is
+  full). Its message names no count, so it reads the same for one place or
+  many; it used to count the requests in flight. On the caller-sealed path
+  (`/v2/e2e/chat`) this 503 is plain and comes before the request is
+  opened: it depends on the model and the count of open streams, not on
+  what was sealed. A chunked sealed
+  request that found the two stream bodies open used to get its refusal
+  sealed inside a 200 of 16 chunks, which held the model 16 ticks and which
+  neither the relay nor a gateway could read or retry; it now gets the busy
+  503 at once, and as it was neither opened nor counted against replay, the
+  same sealed bytes are served once a stream place is free (tested on the
+  simulated TD and through the relay,
+  `cloud_e2e_tests::a_full_set_of_open_streams_is_busy_on_the_sealed_route_too`).
+  Until now a request queued behind another started when the other's turn
+  ended, so its own 200, end and count of chunks followed the other's
+  length: of two short sealed streams asked together, the second took 32
+  chunks instead of 16 (2026-10-30). Measured on the simulated TD with a
+  scripted model at T = 100 ms: a sealed stream asked alone and the same
+  stream with another sent 0, 50 or 100 ms after it took the model end
+  alike (16 chunks, head and end within half a tick), the other getting the
+  busy 503 before its first tick; of two sent together, one takes 16 chunks
+  and the other the busy 503. The relay waits for its local callers and
+  sends a busy request again ("Changed", below): they get this 503 only
+  once that wait runs out, whatever the size of the request (2026-11-24,
+  below). The busy 503s still tell another caller of the TD that an answer
+  runs and when its turn ends.
+  `x0ne-infer --cloud-config` refuses a `--max-queue` above 0 (exit 2, the
+  value not printed); `--max-queue` is for the TD served directly in plain
+  HTTP, which keeps its queue. The cloud TD's quote limits no longer follow
+  `--max-queue`: they are `QuoteLimits::default()`, 8 waiting and a burst
+  of 10, what the default `--max-queue` 8 gave.
+- The cloud TD, and the TD served directly in plain HTTP when its queue is
+  full, read a busy request's body and drop it before the busy 503 leaves
+  (2026-11-24), nothing of it parsed, logged or kept, so that the
+  connection takes the next request (`server::BUSY_BODY_DRAIN`). The 503
+  itself does not change: its status, headers and text are the same. The
+  body is read up to the route's limit, 2 MiB on `/v1/chat/completions`
+  and the largest chunked sealed request on `/v2/e2e/chat`, and for 30 s
+  at most, the time a request let in has for its body: a busy answer cuts
+  no body the TD would have read had the model been free. A body declared
+  past that limit gets the same 503 unread and a slower one the same 503
+  at 30 s, and their connection closes. Until now the 503 left the body
+  unread, and the TD's HTTP server closed the connection whenever the body
+  was not already in: the relay, which sends a busy request again, opened
+  and attested a new connection each time. Measured in the lab before the
+  change at the production tick (T = 100 ms), the model held about 2 s by
+  another caller of the TD: a whole sealed request in the 1 MiB bucket
+  carried to the TD at 4 MiB/s took eleven TLS handshakes and ten session
+  quotes, until the TD's quote limits refused the next, and its caller got
+  a 503 without the busy code after 1.26 s; a question of 300 KiB on `/v1`
+  the same, after 1.22 s. Now, at the same tick, both are answered, at
+  most one more handshake and one more quote taken
+  (`cloud_e2e_tests::a_large_sealed_request_sent_again_over_a_slow_uplink_keeps_its_connection`,
+  `cloud_e2e_tests::a_large_question_sent_again_while_the_td_is_busy_keeps_its_connection`),
+  and, also at the production tick, a sealed body of 3 MiB answered busy
+  leaves its connection open for the next request
+  (`cloud_e2e_tests::a_busy_sealed_request_is_read_up_to_the_sealed_routes_limit`).
+  On the plain-HTTP server's routes with no place free, a body of 1 MiB
+  answered busy leaves its connection open for the next request
+  (`server::tests::a_busy_answer_reads_the_body_and_keeps_the_connection`),
+  and, with the clock paused, a body that sends 1 KiB of a declared 1 MiB
+  and then nothing gets the busy 503 30 s after its head, one declared at
+  3 MiB gets it at once, and both connections close after it
+  (`server::tests::a_busy_answer_reads_a_body_for_its_time_and_up_to_its_limit_only`).
+  The connection and task of a busy answer are held while its body comes
+  in; the model's place is not. At most 16 bodies are read so at once on
+  one server (`server::BUSY_DRAINS_AT_MOST`): past that, the busy 503
+  leaves at once, the body unread, and the connection closes, as before.
+  Tested on the plain-HTTP server's routes with the cloud TD's admission,
+  the bound set to 2, at T = 5 ms: while two stalled bodies are read, two
+  more busy requests get the 503 at once and their connections close, and
+  a request sent once the model is free is answered while the two are
+  still read
+  (`server::tests::busy_answers_read_a_few_bodies_at_once_and_hold_no_place_of_the_model`).
+  The TD's TLS connections as a whole are still not counted: it bounds the
+  handshakes in flight (`--max-handshakes`, 256 by default), not the
+  connections they open.
+- On the cloud TD a `/v1` stream's 200 leaves a tick after the request,
+  whatever the model does before it starts (2026-11-24). It used to leave
+  once the generation started: the 200 of a generation that started 700 ms
+  late left at 700 ms. Until the generation starts, the frames are the
+  stream's padding comments. A refusal found in the model's turn (a prompt
+  past the context, a lease expired at the model, a failure or a panic
+  before the generation starts) is now the stream's last event,
+  `{"error": {...}, "x0ne_status": <status>}`, OpenAI's four keys and the
+  status it had, in a stream's 16 KiB last frame at a size of frames; it
+  used to be a padded HTTP status, which told a refusal from a stream. The
+  relay answers its caller with that status and error, as before, and its
+  own 200 now comes once the TD's first chunk is checked; the same event
+  after a chunk, or with a status that is not a 4xx or 5xx, is a protocol
+  error and the session stops. While the relay waits for that first chunk
+  it looks at its caller every 100 ms: a caller who has left is let go,
+  the TD's stream closed and the turn freed. Tested in the lab at the
+  production tick, the TD's model starting 2 s late: a caller who waits
+  400 ms after the TD took its stream, then reads nothing for 100 ms and
+  closes its connection, has the relay close its connection to the TD
+  within 250 ms of that close, and a whole question asked then reaches
+  the TD within 1 s
+  (`cloud_e2e_tests::a_caller_who_leaves_a_stream_before_its_first_event_frees_the_turn`).
+  Tested on the simulated TD: at T = 100 ms, a
+  generation that starts 700 ms late sends its 200 within half a tick of
+  100 ms, as one that starts at once; at T = 5 ms, a prompt past the
+  context gets the same 413, `code` and `param` through the relay as a
+  whole answer, and on the TD a 200 whose frames before the last are a
+  successful stream's size and whose last frame is 16 KiB, at the body, not
+  on the wire
+  (`cloud_e2e_tests::a_cloud_streams_head_leaves_a_tick_after_admission`,
+  `a_refusal_in_the_turn_reaches_the_local_caller_as_its_status`). The TD
+  served directly in plain HTTP is unchanged: its 200 waits for the
+  generation, and a refusal in the turn is an HTTP status
+  (`local_mode_keeps_its_head_at_the_first_token`). Compatibility: a relay
+  from before reads that last event as an error out of place, so the first
+  refusal in the turn of a `/v1` stream gives its caller `stream_protocol`
+  after the 200 and stops the session (65), and it passes the TD's busy 503
+  on to its callers instead of waiting: deploy the relay with or before the
+  TD image. A relay from now passes on the refusals of a TD from before as
+  it did: an HTTP status, and a 503 without the busy `code` after one
+  attempt.
 - THREAT_MODEL: a client who exploits a flaw in the engine is an adversary
   (2026-11-23). It runs code inside the TD with the engine's rights and
   reads what the engine holds, other clients' requests included. The
@@ -566,9 +975,251 @@ the first non-beta tag will freeze the receipt protocol below.
   unchanged; the place is free. A body whole in time is read as before,
   however slowly it came. The relay's local endpoint has no queue and is
   unchanged. Tested in memory with a scripted model and the clock paused.
+- `install.sh` asks gh for the build provenance only from gh 2.102.0
+  (2026-12-03); it asked from 2.56. Before 2.97.0, gh matched
+  `--signer-workflow` as an unescaped regular expression
+  ([GHSA-mm27-mwq9-fr5g](https://github.com/cli/cli/security/advisories/GHSA-mm27-mwq9-fr5g)),
+  and before 2.102.0 as a prefix of the workflow's identity
+  ([GHSA-wjmr-j3rp-mh2g](https://github.com/cli/cli/security/advisories/GHSA-wjmr-j3rp-mh2g)):
+  a workflow whose path extends the release workflow's passed. An older gh,
+  or one whose version cannot be read (a development build), now counts as
+  no gh: the script says the provenance is not checked and
+  why, and the signed `SHA256SUMS` stays the check. `docs/install.md` names
+  the same floor for the check by hand. The parts of gh's version and the
+  release tag are read as ASCII in every locale.
 
 ### Changed
 
+- `x0ne-infer fetch` hashes each weight file while it downloads
+  (2026-12-05). The sha256 of a weight file is taken in order, from byte 0
+  up to the first byte range not yet whole, as its ranges are written,
+  instead of in one pass over the mapped files once the last file has
+  arrived. What is left to hash after the last byte is what came after the
+  slowest range, and any part of what came before it that the hash had not
+  reached yet: the download does not wait for the hash, which can lag
+  behind the bytes written. The hash covers every byte, those a resumed
+  download kept included, and is compared to the catalog's before the file
+  leaves `partial/`, as for any other file: a file whose bytes differ is
+  deleted, nothing is installed, and the fetch exits 96 as before. No byte
+  it has hashed is written again: such a write fails the fetch the same
+  way and deletes the file. The headers' check (72), the served digest's
+  (77) and their codes are unchanged, and the TD that serves maps and
+  hashes the installed files again before it serves, as before.
+  `x0ne-infer pull` and cloud mode's own pull hash as before
+  (`docs/pull-run.md`, step 3).
+  Measured on a workstation and not on an H100 in a TD: Qwen3-8B (16.4 GB)
+  from a mirror on the loopback held to 63 MB/s a connection, 16
+  connections, into a store on disk, three runs of each build, alternated
+  with the build before. The time from the last byte sent to the fetch's
+  exit fell from 2.82 s to 0.51 s (medians; 2.27 to 3.10 s before, 0.51 to
+  0.63 s after); the last byte came at 18.3 s instead of 19.9 s, which is
+  within the spread of the runs (17.98 to 24.79 s).
+- In cloud mode under `--egress-socket`, x0ne-infer exits 107 when an
+  attestation call through the socket connects nowhere (2026-12-01):
+  nothing listens on the socket's path (ECONNREFUSED), or nothing is there
+  (ENOENT). This holds for NRAS's attest call and JWKS, Intel PCS's
+  tcbInfo, QE identity and PCK CRL, and the CRL of Intel's root CA, at
+  start-up; such a call exited 75 or 76 before. Every other failure keeps
+  its code: an answer of the egress process (its 502 and 504 included), a
+  connection reset once made, a socket whose backlog is full (EAGAIN), a
+  timeout, and any call without `--egress-socket`. The hourly re-check of
+  the platform's standing exits nothing, as before, and outside cloud mode
+  the codes are unchanged. `up` counts 107 among the final exits
+  (`x0ne-engine-cloud/src/td_console.rs`).
+- `up` reads a status block's `egress_socket=` line (2026-12-02): systemd's
+  account of the VM's egress socket, which x0ne-OS prints since x0ne-infer
+  starts only while that socket listens (`Requisite=`). A block whose
+  socket is `ActiveState=failed SubState=failed` ends the wait: `up` prints
+  systemd's result for the socket, saves the console, deletes the VM and
+  exits 97. Without the line, x0ne-infer's restart failing on that socket
+  leaves it `activating` after one restart, a state that ends no wait;
+  with `Requires=` before, each restart started the socket again, 10 s
+  apart, and x0ne-infer exited 75, which is not final. Either way `up`
+  waited to the boot timeout. A block without the line is read as before.
+- The decode's residual add and RMSNorm run faster (2026-12-01), with the
+  copy of x0ne Core above (`x0ne-core/kernels/cuda/rmsnorm.cu`). A row of
+  whole 8-value chunks, at most 8,192 values on 16-byte aligned memory, is
+  loaded with 16-byte accesses before any arithmetic and kept in registers;
+  its sum of squares keeps the order of the scalar loop, which runs as
+  before for any other row. The output has the same bits as before: every
+  GPU suite of x0ne Core gives the same measured values. Measured on one
+  RTX 5090 and not on an H100 in a TD: Qwen3-8B in BF16, x0ne Core alone
+  (`make bench`, its `core` tier), prompts of ids drawn from a fixed seed,
+  256 tokens decoded, three runs of three repetitions each, alternated with
+  the build before, the median of the three runs' medians. The decode ran
+  at 101.96, 97.49 and 88.15 tok/s instead of 99.39, 93.07 and 84.55 after
+  prompts of 64, 4,000 and 16,000 tokens; the first token took 0.0112 s,
+  0.331 s and 1.707 s instead of 0.0119 s, 0.333 s and 1.716 s. Not
+  measured through this Engine's server; the rows are not in this
+  repository.
+- A dense model's prefill attention runs on the tensor cores (2026-11-28),
+  with the copy of x0ne Core above: FlashAttention-2's tiling on
+  `mma.sync`, bf16 in, f32 accumulation and softmax, 64 query rows by 64
+  keys per tile (`x0ne-core/runtime/src/ops.rs`, `PrefillAttention::Mma`,
+  the value of `engine::DEFAULT_PREFILL_ATTENTION`). The decode, and the
+  prefill of a mixture of experts, do not change. Measured once, on one
+  RTX 5090 and not on an H100 in a TD: Qwen3-8B in BF16, x0ne Core alone
+  (`make bench`, its `core` tier), prompts of ids drawn from a fixed seed,
+  256 tokens decoded, three runs of three repetitions each, the median of
+  the three runs' medians. The first token took 0.333 s instead of
+  0.637 s after a 4,000-token prompt and 1.71 s instead of 6.70 s after a
+  16,000-token one, 0.012 s after a 64-token one in both; the decode ran
+  at 99.4, 93.1 and 84.5 tok/s before, 99.4, 93.1 and 84.6 after. Not
+  measured through this
+  Engine's server; the rows are not in this repository.
+- The relay waits for its local callers instead of passing the TD's busy
+  503 on (2026-11-23). It sends their chat requests to the TD one at a
+  time, in the order in which their bodies were fully received, whole,
+  streamed, sealed whole and sealed chunked alike, each holding its turn
+  until its local answer's body ends or its caller leaves. A request
+  whose body comes slowly may see a later one go first; its wait still
+  counts from its head's arrival. A request the TD answers with a 503 of
+  `code: "busy"` is sent again, the same bytes, every 100 ms
+  (`local_api::TD_BUSY_RETRY_EVERY`) when its body is 64 KiB or less
+  (`local_api::TD_BUSY_LARGE_BODY`); a larger one, since 2026-11-24, 100 ms
+  after the first busy answer, then twice the wait before, at most 1 s
+  apart (below). A request waits 120 s at most from
+  its arrival at the relay (its head's, since 2026-11-24, below), its wait
+  for a turn included
+  (`local_api::TD_BUSY_WAIT_AT_MOST`), and a sealed request 60 s, half of
+  the TD's replay window (`local_api::SEALED_BUSY_WAIT_AT_MOST`,
+  `x0ne_sdk::e2e::DEFAULT_WINDOW_SECS`): the TD refuses a sealed request
+  dated more than 120 s before its clock with the opaque 400, and the other
+  half is left for a caller's clock behind the TD's and the way to it. Then
+  its caller gets the TD's busy 503 as before, `Retry-After` and `code`
+  kept, or, still waiting for its turn, the same busy 503 from the relay
+  (`Retry-After: 5`, `code: "busy"`), and the session goes on; no send
+  starts once the wait has run out. Any other 503 is passed on after one
+  attempt. A request whose caller the relay has seen hang up while it
+  waits is not handed to a connection to the TD, and the next one goes
+  (since 2026-11-25 while a connection is attested for a send too,
+  below). Tested in the lab: eight local requests at once, whole and
+  streamed, are all answered with a verified receipt, never two at the
+  TD's chat routes at once, and the session is kept
+  (`cloud_e2e_tests::eight_local_callers_at_once_are_all_answered`); a
+  whole question whose caller leaves while it waits never reaches the TD,
+  and the next caller is answered
+  (`cloud_e2e_tests::a_caller_who_leaves_while_waiting_frees_its_place`);
+  a 503 without the busy code reaches the caller after one attempt on each
+  of the four paths (`cloud_e2e_tests::only_busy_is_retried`); with the
+  wait shortened to 300 ms and the model held by another caller of the TD,
+  the local caller gets the busy 503 some 300 ms after it asked, and the
+  session goes on (`cloud_e2e_tests::the_relay_gives_up_after_its_wait`);
+  with the same 300 ms and a stream holding the turn, a whole question and
+  a stream asked behind it get the busy 503 some 300 ms after they were
+  asked, not when the stream ends, and never reach the TD
+  (`cloud_e2e_tests::a_caller_still_in_line_when_the_wait_runs_out_is_told_busy`);
+  at T = 5 ms, with the sealed wait shortened to 500 ms, the other to 3 s
+  and a stream holding the turn, a whole sealed request asked behind it
+  gets the busy 503 some 500 ms after it was asked and never reaches the
+  TD, while the same bytes sent once the TD's clock has moved a window on
+  get the 400
+  (`cloud_e2e_tests::a_sealed_request_still_in_line_at_its_wait_is_told_busy_never_stale`);
+  at T = 5 ms, three whole questions asked 50 ms apart behind a held stream
+  reach the TD's model in the order they were asked
+  (`cloud_e2e_tests::callers_in_line_reach_the_td_in_the_order_they_came`).
+  The four-process test no longer sends its sealed request again itself.
+  Since 2026-11-25 the relay also looks at its caller, every 100 ms,
+  while it opens and attests a connection to the TD for a send, and once
+  more, with the clock, right before it hands the request over: a
+  request whose caller is seen gone by then is not handed over, a
+  connection still in its handshake or session quote is dropped, and the
+  turn goes to the next request. Until then a caller who left during
+  that attestation, as after a busy answer that closed the previous
+  connection, still had its request sent once the new connection was
+  ready, and a whole request then held the turn until the TD had
+  answered it. A request already handed over is not cut by its caller
+  leaving; the relay's call timeout of 15 minutes still ends it, and its
+  caller, if still there, then gets a 502 and nothing is sent again. Tested in the lab at the production tick (T = 100 ms),
+  the TD closing the connection after each busy answer and its session
+  quotes coming 1.5 s late: a whole question, and a whole sealed request,
+  whose caller closes its socket while the session quote of the next
+  connection is awaited reaches the TD's chat routes once and no more,
+  where it used to reach them a second time, and within 500 ms of that
+  close the relay asks the session quote of a connection for the next
+  caller, who is answered
+  (`cloud_e2e_tests::a_caller_who_leaves_while_a_new_connection_is_attested_is_not_sent_again`,
+  `cloud_e2e_tests::a_sealed_caller_who_leaves_while_a_new_connection_is_attested_is_not_sent_again`);
+  over an in-memory pipe, a connection not ready whose caller leaves
+  250 ms on gives up within 150 ms of that, one ready at once, its
+  caller already gone, gives up on each of the relay's five sends, no
+  byte reaching the TD's end of the pipe
+  (`remote_verify::tests::nothing_is_handed_to_a_connection_once_the_caller_has_left`),
+  and a question of 1 MiB whose caller leaves once the TD's end has read
+  its first bytes still arrives whole
+  (`remote_verify::tests::a_request_handed_over_goes_out_whole_when_its_caller_leaves`);
+  with the clock paused, a send not handed over because its caller had
+  left ends the request, no send after it and the turn free
+  (`local_api::tests::streams::a_send_whose_caller_left_before_the_hand_over_frees_the_turn`).
+- The relay sends a large busy request again less often, and waits out the
+  TD's quote limits during a busy wait (2026-11-24). A request whose body
+  is 64 KiB or less is still sent again 100 ms after each busy answer
+  (`local_api::TD_BUSY_LARGE_BODY`); a larger one, which takes the user's
+  uplink each time, 100 ms after the first busy answer, then twice the
+  wait before after each further one, at most 1 s apart
+  (`local_api::TD_BUSY_RETRY_AT_MOST`). A new connection that the TD's
+  quote limits refuse once the TD has answered busy (429 "too many
+  quotes", or their 503) is no longer passed on: the relay waits the
+  refusal's `Retry-After`, 1 s when it names none
+  (`local_api::TD_QUOTE_WAIT`), and sends again. The 120 s and 60 s waits
+  do not change and hold these waits too; no send starts at or past them,
+  and the caller then gets the TD's last busy 503. A quote refusal before
+  any busy answer, and any other error, are handled as before. Tested in
+  the lab at the production tick (T = 100 ms), the model held about 2 s by
+  another caller of the TD and the lab TD closing the connection after each
+  busy answer, once it has read the body: a whole sealed request in the
+  1 MiB bucket is sent
+  five times in the first 2 s, at about 0, 100, 300, 700 and 1500 ms, and
+  served, where it used to be sent eleven times and get a 503 without the
+  busy code after 1.16 s
+  (`cloud_e2e_tests::a_large_request_to_a_td_that_closes_on_busy_is_sent_again_slower_and_served`);
+  a question of 300 KiB whose next connection the TD refuses with a 429
+  "too many quotes" is sent again 1 s after the refusal and answered, where
+  its caller used to get the 503 that carries the 429
+  (`cloud_e2e_tests::a_quote_refused_while_the_td_is_busy_is_waited_out`).
+  Unit-tested: the waits of a 64 KiB request are 100 ms each and those of a
+  1 MiB one 100, 200, 400, 800, 1000 and 1000 ms
+  (`local_api::tests::streams::a_busy_request_waits_more_between_sends_the_larger_its_body`);
+  with the clock paused, no send starts at or past the end of the wait
+  (`local_api::tests::streams::a_busy_request_is_sent_again_at_its_pace_until_its_wait`),
+  and a refusal's `Retry-After` of 2 s, or 1 s when it names none, is
+  waited, one past the end of the wait not
+  (`local_api::tests::streams::a_quote_refused_during_a_busy_wait_is_waited_out_within_the_wait`).
+  The wait now counts from the request's head at the relay, the time its
+  body takes to come in included: it counted from once the body was in,
+  so a body that came slowly had the whole wait again after it. Nor is a
+  request handed to a connection to the TD once the wait has run out: the
+  relay looks at the clock last, right before it hands the request over,
+  and a new connection whose handshake or session quote has not ended by
+  then is dropped, the request not handed to it, and the caller gets the
+  busy 503 at once, the TD's last one or, before any busy answer, the
+  relay's own; the request used to leave once that connection was ready,
+  past its wait. A request handed over in time has its first byte written
+  as soon as the connection's task runs, and the end of the wait does not cut
+  a request whose first byte is written (the relay's call timeout of 15
+  minutes still does); a sealed request's 60 s wait so leaves 60 s
+  of its 120 s replay window. Tested in the lab at the production tick,
+  the TD closing the connection after each busy answer and its session
+  quotes coming 1.5 s late: a question with a wait of 1 s is sent once,
+  its next connection cut at the end of the wait, the question never
+  reaching the TD again, and its caller gets the busy 503 within 250 ms
+  of that end, where the question used to be sent a second time 1.65 s
+  after it was asked
+  (`cloud_e2e_tests::a_send_whose_connection_is_ready_only_after_its_wait_never_reaches_the_td`);
+  at T = 5 ms, the sealed wait shortened to 500 ms, a whole sealed request
+  whose body comes in two halves 800 ms apart gets the busy 503 once its
+  body is in and never reaches the TD, where it used to be served
+  (`cloud_e2e_tests::a_sealed_request_whose_body_comes_slower_than_its_wait_is_told_busy_never_sent`);
+  with the clock paused, a send whose connection is not ready in time
+  ends the wait, the relay's busy 503 on a first send and the TD's last
+  busy 503 after one, no send after it
+  (`local_api::tests::streams::a_send_too_late_to_be_handed_over_ends_the_wait`);
+  over an in-memory pipe, a connection not ready by a deadline 200 ms on
+  gives up at that deadline, and one ready at once, given a deadline
+  already reached, gives up on each of the relay's five sends (whole and
+  streamed chat; whole, referenced and chunked sealed chat), no byte
+  reaching the TD's end of the pipe
+  (`remote_verify::tests::nothing_is_handed_to_a_connection_once_the_deadline_has_passed`).
 - The phrases of `x0ne-infer/tests/public_claims.rs` move to a data file,
   `x0ne-infer/tests/public_claims/rules.tsv` (2026-11-20): one line per
   phrase, the rule then the phrase, which the test reads at its start. A
@@ -665,6 +1316,49 @@ the first non-beta tag will freeze the receipt protocol below.
 
 ### Fixed
 
+- A sealed stream's turn, and the queue place it holds, end on the
+  stream's own clock (2026-11-27). They ended at the first power of two of
+  ticks after the request, counted on the TD's clock from the request,
+  while the chunks are counted from the first chunk, which leaves late
+  when a request takes more than a tick to start: the two counts differed
+  when the generation ended between them. A stream of 16 chunks then held
+  the place to its 32nd tick, so the next request of a caller that had
+  read the end got a busy 503, and the time the place came back told a
+  host on which side of the window the generation ended. The turn is now
+  kept as the generation's last event goes and ends as the stream's last
+  chunk leaves, a count the turn projects as it is kept from what the
+  stream holds: the chunks built, the text still queued, the end. For a
+  reader that stops reading, or a stream built late at a chunk, while its
+  generation ends within its cap, it ends when the stream's clock would
+  send that last chunk, and a stream not read until past that time counts
+  as many chunks as its turn; for a reader that leaves before the
+  generation is over, when the clock would send the first power of two of
+  chunks, 16 at least, past the chunks already built and at or after the
+  chunk it builds once the generation is over. A refused stream holds the
+  place as an answer of 16 chunks, to the same time after the stream's
+  start. A stream whose last chunk leaves while its generation still runs
+  (cut at its cap, or 90 s without a token) holds the place until the
+  generation is over, then to the next power of two of its clock's
+  chunks, or past the cap to the generation's end; a stream not read
+  while its generation outlasts its cap gets its place back at the
+  generation's end. When the text, not the model, sets the count, the
+  model is held until the queued text has left.
+- `x0ne-engine cloud down` run while an `up` ends no longer says that
+  another process is preparing a session (2026-12-02). `up` writes its last
+  state and removes its control socket, then leaves up to 2 s to the `down`
+  it answers before it exits and gives the session lock back. A second
+  `down` that came in that time, from another terminal or run twice, found
+  the lock held with no control socket, took the `up` for one that had not
+  created anything yet, and exited 91; the session ended as it should, and
+  the first `down` exited 0. `down` now waits up to 4 s for a process that
+  holds the lock without a control socket, then reads the state again: for
+  an `up` that ended with its VM deleted it says there is no session to
+  stop (exit 0). A process still there after 4 s without a control socket
+  is said to be preparing a session, as before (exit 91), 4 s later than
+  before (`x0ne-engine-cloud/tests/chaos.rs`,
+  `a_down_that_meets_an_up_at_its_end_waits_and_says_the_session_is_over`;
+  `x0ne-engine-cloud/tests/fake_gcp.rs`,
+  `down_says_a_process_that_holds_the_lock_with_no_socket_is_preparing`).
 - docs/cloud.md, `x0ne-infer/src/archive_key.rs` and
   `scripts/pin-archive-key.sh` say what the archive key is (an Ed25519
   primary and one Ed25519 signing subkey bound to it, generated offline)
@@ -686,6 +1380,39 @@ the first non-beta tag will freeze the receipt protocol below.
   `.sig`; the recipe named the image, the reference and its signature only.
   `tests/doc_claims_follow_code.rs` holds the recipe to the two files the
   relay reads next to a reference.
+- `x0ne-engine cloud up` no longer says "No question and no session key
+  were sent to the VM" when the relay ends the session after the key
+  release started (2026-11-26): a key the TD refuses, or a model load or
+  warm-up that fails in the TD, which ends no process there and is read by
+  the relay on `/v2/ready` (`state: failed`, the TD's code and line). `up`
+  now prints the relay's code and reason, says that this came after the
+  verdict and is not a refusal of the proof, and that no question was
+  sent; its error no longer starts with "proof refused". An evidence file
+  the refusal names is printed there as before it. The wait itself already
+  ended there, with the relay's code.
+- The serial console's status block is read for the model download too
+  (2026-11-26). On an image that runs `x0ne-infer fetch` before x0ne-infer
+  starts, the block carries a `fetch=` line, which `up` ignored: a download
+  that failed and was started again showed nothing until the boot timeout.
+  `up` now prints the download's state when it changes, running, done, or
+  retrying with its restarts and what its last exit code means, and again
+  each time the restarts have doubled; the wait goes on as before. A
+  download systemd will not start again ends the wait, since x0ne-infer
+  requires it: `up` prints the exit code and its meaning, or that systemd
+  gave none, saves the console, deletes the VM and exits 97. `td_console` gains `Fetch`, `fetch_why`,
+  `Watch::fetch` and `Read::Fetch`. The console stays unverified text that
+  can only end a wait.
+- `td_console::why` says what 96 and 72 stand for today (2026-11-26). 96
+  read "the pull failed (network, the source)": it now names the catalog's
+  refusal, a store that does not hold the model as pinned on a TD that
+  downloads nothing itself, and sealed weights that cannot be served, with
+  the failed pull for a TD that pulls the model itself. 72 read "the
+  model's shards disagree, after the pull": it now names the index and
+  shards as read from the store, which is what an exit with 72 proves. Its
+  other source, a load or warm-up that fails after the key release, ends
+  no process and comes through the relay. docs/cloud.md follows, and its
+  list of final codes names 90 in place of 85 and 86, which x0ne-infer
+  does not exit with.
 - `install.sh` still refuses a release without `SHA256SUMS.sig`, and now
   says what to do: install a signed release (`sh install.sh`, or
   `--version X.Y.Z`), or build from source; and where to report privately
@@ -776,8 +1503,153 @@ the first non-beta tag will freeze the receipt protocol below.
 
   Tested against the fake Google Cloud only.
 
+- A projection written in bf16 adds the parts cuBLAS splits it into in f32
+  (2026-12-04): x0ne Core's files of 2026-12-04 are copied (fingerprint
+  `44ccdf6ebfc7`, `x0ne-core/PROVENANCE.md`). The copy set cuBLAS's
+  default math mode, in which the library may add the parts of a product
+  it splits along K in the output type: each partial sum was rounded to
+  bf16 before the addition, which costs a bf16 step of the partial sum,
+  not of the result. The handle now sets
+  `CUBLAS_MATH_DISALLOW_REDUCED_PRECISION_REDUCTION`. Local mode runs its
+  GPU products through the same handle (`x0ne-core/quant/src/hybrid.rs`),
+  so the mode applies there too; not measured there. Measured on an RTX
+  5090 with the guest's cuBLAS, 13.4.0 as x0ne Core's tools print in the
+  same guest (the test does not print it), on random weights at the shapes
+  of the bf16 projections of Qwen3-0.6B, Qwen3-8B and Qwen3-30B-A3B, 2 to
+  512 rows per product
+  (`gemm_is_the_reference_on_prefill_chunks_of_served_shapes`,
+  `x0ne-core/oracle/tests/gpu_kernels.rs`): before, 2.8 % to 9.0 % of the
+  outputs of each of the 11 cases were further from an f64 dot product
+  than the bound of the kernel tests, the worst at 5.0 to 14.3 times the
+  bound; now none is, the worst at 0.49 of it. The products of one row, a
+  decode step, were within the bound before and after on the shapes
+  `gemv_is_the_reference_on_random_shapes` draws, which are not the served
+  ones. Speed, measured with x0ne Core's own tools on the same card, 3
+  interleaved passes, medians: the first token of Qwen3-8B comes later,
+  39.3 to 41.0 ms at 512 tokens, 343.7 to 353.5 ms at 4096 and 759.2 to
+  778.6 ms at 8192 (2.6 % to 4.3 %). At 16384 tokens `x0ne-core-itl` does
+  not establish a change (1799.7 to 1817.9 ms, inside the spread of its
+  passes), and `x0ne-core-bench` shows about 2 % at 16120 tokens (1.733,
+  1.757 and 1.754 s before; 1.782, 1.973 and 1.796 s after). The first
+  token of Qwen3-0.6B, that of Qwen3-30B-A3B cut to 20 layers, and the
+  decode rate of the three do not move beyond the spread of the passes
+  (decode: under 0.1 %). Not measured: an H100, another cuBLAS version,
+  and the speed of `x0ne-infer` itself.
+
 ### Added
 
+- The `x0ne` command (2026-12-03), one name for the programs of x0ne:
+  `x0ne <command>` replaces itself with the `x0ne-engine` installed next to
+  it, with the same command line (`x0ne list` is `x0ne-engine list`), and
+  `x0ne run` and `x0ne code` with `x0ne-run` and `x0ne-code`. It takes each
+  program from the real directory of its own file, never from `PATH`, and
+  refuses one that is not an ELF program for this processor, that group or
+  others can write, it or its directory, that belongs, it or its directory,
+  to an account other than the user's and root's, or that is x0ne's own
+  file, a hard link under the program's name. A copy of x0ne under a
+  program's name never runs itself without end: it refuses every command
+  it is given (126), and a copy named `x0ne-engine` gets only commands
+  from `x0ne <command>`; a copy named `x0ne-run` or `x0ne-code` gets only
+  the arguments after `run` or `code`, and answers them as x0ne does, with
+  its usage when there is none (exit 2), its help, "unknown command", that
+  refusal when the first is a command, or, for `--version`, its own
+  version, then a line for each program next to it: the first line of its
+  `--version`, or why there is none; none is run more than once. Run by
+  `x0ne --version`, a copy prints its own line only, which x0ne reports as
+  an unexpected version line. It runs the file it checked,
+  through its descriptor, never by its path again; `x0ne --version` names
+  x0ne, then each program or why it was not run. Of an unknown command, it
+  prints only the name of a `--flag`, never its value nor any other
+  argument. It ships in the release archive, the `.deb` and its checks, and
+  `install.sh`, which now puts the four binaries in a directory of their
+  own, `~/.local/lib/x0ne/bin` (`X0NE_ENGINE_BINARIES_DIR`): it refuses one
+  of another account, and removes there the write permission of group and
+  others and adds none. Under a binary's name there, it removes a link
+  without following it, and refuses a directory or anything else that is
+  not a regular file. It copies the binaries into a new directory it makes
+  there, and makes the links of the commands in it under names of its own,
+  then renames each onto its name, never into
+  a directory: the binaries there, and the links `x0ne`, `x0ne-engine` and
+  `x0ne-engine-proxy` in `~/.local/bin` (`X0NE_ENGINE_INSTALL_DIR`), whose
+  mode it leaves as it is: x0ne then works when that directory is
+  group-writable. It ends with
+  `x0ne --version` run from the binaries' directory, never through a link,
+  and fails without the version line of `x0ne-engine`. An earlier
+  install's `x0ne-engine` and `x0ne-engine-proxy` there become links, its
+  `x0ne-engine-cloud` is removed, and `--uninstall` takes back both layouts.
+  A release without `x0ne`, 0.2.0-beta.7 and those before it, installs the
+  other three binaries and two links, and removes an earlier install's
+  `x0ne` and its link.
+
+- A cloud start writes its timeline in the TD's journal (2026-12-04): one
+  line per stage, `x0ne-infer: start-up: <stage> +<seconds> s (<seconds> s
+  since the process began, <seconds> s since boot)`, for `process`,
+  `attestation`, `weight pull`, `hashing`, `listening`, `key`, `model load`,
+  `warm-up` and `ready`, in that order. The first time is the time since
+  the line before, the second is monotonic from the top of `main`, the
+  third is `CLOCK_BOOTTIME`, which places the process in the machine's
+  boot. A line holds a stage name of that closed list and those three
+  numbers, or `boot clock unreadable` in place of the third when the
+  kernel does not give that clock, and nothing else: no model, digest, address
+  or key, nothing of a request. A stage has one line, and a line whose
+  write fails is lost: the lines are written with `writeln!`, whose error
+  is dropped, not `eprintln!`, which panics when the write fails, so the
+  timeline adds no panic. A stderr that blocks still blocks the stage that
+  writes to it. Before, a cold start was read on the client's clock only, as
+  three sums (`bench/results/2026-11-04-h100-tdx-cc-core-e2e/up-steps.json`).
+  To read these lines a measurement needs a test image that copies them
+  out: the production image does not print its journal on the serial
+  console (x0ne-OS, `boot-report`). Where a stage's
+  time is not what its name says: when `x0ne-infer fetch` downloaded the
+  model before this process, `weight pull` is about 0 and the download
+  is in none of these lines; an installed copy
+  that fails its check is downloaded again inside `hashing`; under sealed
+  weights the hashing is in `weight pull` when the file comes from the
+  config's source, and in `attestation` when it is given by
+  `--sealed-weights`, which is read and checked before the evidence is
+  collected. `registry::Progress::fetched` is the intake's word that every
+  file is in the store, before it hashes the weights. Nothing is measured
+  on an H100 by this change.
+
+- A blind batch, off by default (2026-12-02): the cloud config takes a
+  `batch` field (`slots`, `class`, `chunk`, `cadence`, `host_rows`,
+  `host_window_ms`), all or none; a field out of its bounds fails the
+  config's read, which names it. A config without it is the same bytes as
+  before, so its hash in the quote is unchanged; x0ne-sdk reads the field
+  too. `x0ne-infer` serves requests together in steps of that one shape
+  (`core_batch`): an op for every slot at every step, steps going on with
+  no slot live, a host slot whose token is late held rather than waited
+  for, and a request whose prompt and `max_completion_tokens` pass the
+  class answered 413 under its turn, before any step. The model declares
+  requests batched across clients, so the conformance suite fails it, and
+  a cloud config that names a batch exits 80: this build links no engine
+  that steps one. With lanes, the turns (`padding::Turns`) let as many
+  answers in at once as there are slots, each started on a tick edge, and
+  the cloud TD's admission takes one answer per slot, still with no queue.
+- A batch of several clients' requests, off by default, which no build
+  serves yet (2026-12-02). The cloud config takes an optional `batch` field
+  (`slots`, `class`, `chunk`, `cadence`, `host_rows`, `host_window_ms`),
+  all or none; a field out of its bounds fails the config's read, which
+  names it. A config without it is the same bytes as before, so its hash in
+  the quote is unchanged. A cloud config that names a batch exits 80: this
+  build links no engine that steps one. `x0ne-infer` holds the Engine's
+  side of such an engine (`core_batch`): a thread that hands it an op for
+  every slot at every step, steps on a fixed grid of the host window, holds
+  a host slot whose token is late rather than waiting for it, and clears
+  every slot when it stops. The code keeps that grid for the thread's own
+  work. How late the operating system wakes the thread is not bounded by
+  the code, and is yet to be measured. A request whose prompt and
+  `max_completion_tokens` pass the class gets a 413 in its turn, before any
+  step. This side is tested against a stand-in engine only; whether a real
+  step's time and transfers follow nothing but its shape is not measured.
+  The model declares requests batched across clients, so the conformance
+  suite fails it. With lanes, the turns (`padding::Turns`) let as many
+  answers in at once as there are slots, each begun on the tick edge after
+  its request arrived, and the cloud TD's admission takes one answer per
+  slot, still with no queue. `x0ne-sdk`'s public `CloudConfig` gained the
+  `batch` field: code that builds one with a struct literal must add
+  `batch: None`. The SDK reads a session config that sets it, and stops it
+  at `session` until a caller can ask for a batch.
 - A fleet seen from the client (2026-11-20): x0ne-sdk chooses one of
   several TDs behind an untrusted gateway and verifies each one itself.
   `x0ne_sdk::fleet::Directory` reads the gateway's directory,
@@ -844,8 +1716,8 @@ the first non-beta tag will freeze the receipt protocol below.
   compute-sanitizer.
 - `make core-gpu` on a machine whose GPU no container can have
   (2026-11-10). `CORE_GPU_RUNNER` names a launcher that runs one program on
-  the card and hands back its output and exit code (such as x0ne OS's
-  `scripts/microvm-gpu-run.sh`, a GPU microVM; x0ne OS is not public yet):
+  the card and hands back its output and exit code (for example one that
+  starts a microVM the card is passed to; none ships in this repository):
   the steps `test`, `reference`, `sanitize` and `perf` then run the binaries
   the `build` step left, with `x0ne-infer/` and `x0ne-core/` read-only under
   `/src` and the models under `/data`. A launcher that refuses, or no card,
@@ -904,6 +1776,27 @@ the first non-beta tag will freeze the receipt protocol below.
     and the scenario of bodies past their cap reads the 413 through a client
     that keeps what came before a reset: both failed now and then under load
     with no defect of the server.
+- Coverage-guided fuzzing (2026-11-14, extended 2026-12-01): twelve
+  cargo-fuzz targets in `fuzz/`, a workspace of its own with its own lock
+  file, which the root's builds and `make ci` do not see; `make ci` runs
+  none of them. `chat_request` (a chat body, the chat templates, an
+  accepted `json_schema`), `sealed_request` (what opens on
+  `/v2/e2e/chat`, sealed under the gateway's public key), `prompt_tokens`
+  (a message that types a control marker), `attestation` (the quote, the
+  event log, an SEV-SNP report and the whole verdict of `verify_quote` with
+  one piece replaced) and `answer_stream` (a streamed sealed answer as the
+  SDK reads it); since 2026-12-01, `openpgp` (OpenPGP keys and the check of
+  a file against them), `tlog` (the notes, checkpoints and proofs of a log,
+  and the offline check of a logged file), `ohttp_key_config` (OHTTP key
+  configurations and x0ne-ohttp's node sets), `bhttp` (Binary HTTP under
+  the OHTTP layer), `sse` (the event streams the relay and the local client
+  read), `relay_event` (the lines between the cloud CLI and its relay) and
+  `documents` (the JSON documents the hostile-text suite reads, receipts
+  among them). Each holds an oracle besides "no panic", such as the TD and
+  the SDK reading the same decoding from one body.
+  `.github/workflows/fuzz.yml` runs the first five 2 minutes on every pull
+  request and push to `main`, 30 minutes every night; the seven later ones
+  run by hand. `fuzz/README.md` says how to run one.
 
 ## 0.2.0-beta.7 — 2026-11-07
 
@@ -1155,7 +2048,8 @@ history: candle has been the CPU reference of the tests since 2026-11-04.
   of an earlier build (sources of 2026-10-31), the image booted in a TD on
   an H100 in CC mode: verdict VERIFIED under the transparent TCB policy,
   RTMR1 and RTMR2 as predicted; the SDK sealed one question and verified the
-  answer's receipt (its record is kept outside this repository); 36 answers streamed through the relay, every receipt
+  answer's receipt (`docs/hardware-runs.md`, the run of 2026-11-04 on x0ne
+  Core); 36 answers streamed through the relay, every receipt
   verified by it (`bench/results/2026-11-04-h100-tdx-cc-core-e2e/`). A TEST
   measurement, with the TEST archive key and the TEST transparency log, not
   a release measurement: a release relay waits for the signing ceremony. x0ne
@@ -1203,7 +2097,7 @@ history: candle has been the CPU reference of the tests since 2026-11-04.
   and `qwen3:32b` (2026-10-17, 2026-10-18, 2026-10-22) were measured without
   the padding and stand.
 
-- Before publication, after three exposure audits (2026-11-03):
+- Before publication (2026-11-03):
   `x0ne-engine-proxy pins` says `"test": true` for the TEST archive key and
   log of a debug build, and `cloud up` refuses that relay before the token
   (95), except against a test build's loopback fake. `cloud up` and the relay
@@ -1425,10 +2319,10 @@ history: candle has been the CPU reference of the tests since 2026-11-04.
   cache is dropped, not zeroed), say that CUDA zeroing is candle's
   `const_set` not yet run on a GPU, and that a handle presented twice
   opens a new conversation that evicts the first.
-- RTMR0 is pinned, never only reported (2026-10-31, labs audit of
-  2026-10-30). The relay and the SDK admit an image reference only with
-  `rtmr0.policy` `gce-endorsed`: a `report` reference is refused when
-  loaded, before anything is created, with the new code 104
+- RTMR0 is pinned, never only reported (2026-10-31). The relay and the SDK
+  admit an image reference only with `rtmr0.policy` `gce-endorsed`: a
+  `report` reference is refused when loaded, before anything is created,
+  with the new code 104
   (`reference::EXIT_RTMR0_UNPINNED`; `x0ne-engine cloud up` shows it as
   95 with the relay's reason). Every verdict fetches the firmware binary
   Google's endorsement names and pins RTMR0 to the reference's events with
@@ -1920,22 +2814,22 @@ history: candle has been the CPU reference of the tests since 2026-11-04.
   200's length, a size of ticks after the turn began. It left at once,
   unpadded: a 413 of 122 or 130 bytes for prompts of 9 or 123456789
   tokens, a panic's 500 when it happened; 16 KiB at 1.00 s for all three
-  now (2026-10-27, found in an internal review).
+  now (2026-10-27).
 
 - A field of the wrong type is a 422 that no longer quotes its value.
   serde's sentence did (`invalid type: string "…", expected a sequence`),
   and a stream's refusal left at once, unpadded: 122 and 716 bytes for
-  values of 6 and 600 bytes, 111 for both now (2026-10-27, found in an
-  internal review). The sentence keeps the kind found and the type expected
-  (`openai/request.rs`); one it does not know is `a field of the request
-  has the wrong type`. The TD, the relay and the lab share this validator.
+  values of 6 and 600 bytes, 111 for both now (2026-10-27). The sentence
+  keeps the kind found and the type expected (`openai/request.rs`); one it
+  does not know is `a field of the request has the wrong type`. The TD, the
+  relay and the lab share this validator.
 
 - A whole answer's panic on `/v1/chat/completions`, the model's or the
   receipt's salt draw after it (no `/dev/urandom`), is contained as on the
   sealed path: a 500 padded to 16 KiB, a head of a 200's length, at the
   turn's end. It unwound to a 134-byte 500 that left when the generation
   ended: 0.30 s and 0.60 s for generations of 300 and 600 ms, 1.00 s for
-  both now (2026-10-27, found in an internal review).
+  both now (2026-10-27).
 
 - The cloud TD serves the caller-sealed path of `x0ne-sdk`
   (`docs/sdk-e2e.md`, step 1): `GET /v2/e2e/key?nonce=` returns a key
@@ -1956,7 +2850,7 @@ history: candle has been the CPU reference of the tests since 2026-11-04.
   the sealed answer equals what the model generated). Not on TDX hardware;
   the README's statement stands.
 
-- The sealed path, after an internal security review (2026-10-27): a panic of the
+- The sealed path (2026-10-27): a panic of the
   model's code on `/v2/e2e/chat` is answered as any failure, a padded 500
   sealed inside a 200 at the turn's cadence, where it was a 500 in clear at
   once; `GET /v2/e2e/key` draws on a quote bucket of its own, so key
@@ -1982,8 +2876,7 @@ history: candle has been the CPU reference of the tests since 2026-11-04.
   "TCB Signing" end entity under it and sign an UpToDate tcbInfo:
   `verify_live` accepted it (measured on the bench, 2026-10-27), and only
   the root CA CRL check, which requires each collateral signer to be issued
-  by the root, refused it. Found in an internal review of the SDK
-  (2026-10-27).
+  by the root, refused it (2026-10-27).
 
 - SECURITY: a TDX quote's PCK chain must have Intel's shape: exactly the
   PCK, its CA and the root, each naming the next as its issuer, the CA and
@@ -1996,10 +2889,9 @@ history: candle has been the CPU reference of the tests since 2026-11-04.
   (`tcb::pck_crl_ca`, 65); the SDK did not call `pck_crl_ca` and accepted
   it (fixed, and the SDK now calls it). Both refuse it at the chain now.
   Lengths in the quote's signature section are added with checks, which a
-  32-bit build (the SDK's wasm32) needs. Found in an internal review of the
-  SDK (2026-10-27).
+  32-bit build (the SDK's wasm32) needs (2026-10-27).
 
-- x0ne-sdk, after an internal review (2026-10-27). The caller may shorten the
+- x0ne-sdk (2026-10-27). The caller may shorten the
   collateral's maximum age (`Policy::with_max_collateral_age`,
   `max_collateral_age_secs` in the ABI), never lengthen it past the relay's
   day: a longer one is refused, at `tcb` when set by hand. The served
@@ -2193,13 +3085,14 @@ history: candle has been the CPU reference of the tests since 2026-11-04.
   reason it is not that promise (`tests/public_claims/allowed.tsv`).
 - docs/cloud.md says what "not end-to-end confidential" covers, place by
   place: where the text is in plaintext and who can read it there.
-- README: three crates, not two. CUDA inference in the TD ran on the H100 on
-  2026-10-17 and 2026-10-18, every receipt kept from those runs naming
-  `cuda:0` (the responses are kept outside this repository); the README said
-  no run recorded it. `qwen3:32b`, 17 shards, was served on 2026-10-18; the
-  README said no sharded model had been. The H100 timings are this engine
-  alone, not a comparison with vLLM. AMD SEV-SNP is not built in this
-  version, and work on it has started; the README said it was not planned.
+- README: three crates, not two. CUDA inference in the TD ran on the H100
+  on 2026-10-17 and 2026-10-18: docs/hardware-runs.md gives the account of
+  both runs, and the event log and the TD report of each are in
+  `x0ne-infer/tests/ccel/`; the README said no run recorded it.
+  `qwen3:32b`, 17 shards, was served on 2026-10-18; the README said no
+  sharded model had been. The H100 timings are this engine alone, not a
+  comparison with vLLM. AMD SEV-SNP is not built in this version, and work
+  on it has started; the README said it was not planned.
 
 - `make ci`: the verdict carries the age of the RustSec database the `deny`
   step judged against (`advisory_db_age_s`). A fetch that fails, in a
@@ -2366,8 +3259,8 @@ history: candle has been the CPU reference of the tests since 2026-11-04.
   too. Both stop at 8704 ticks (870.4 s), the last size within the 15
   minutes a relay waits: a stream whose text is not out by then ends in
   error there, and a whole answer that ran longer leaves when done, its
-  time not rounded. Padme adds at most 11.6 % (15 on 129) and leaves 300
-  sizes up to 2^20. Measured on the loopback between the relay and a
+  time rounded to a tick. Padme adds at most 11.6 % (15 on 129) and leaves
+  300 sizes up to 2^20. Measured on the loopback between the relay and a
   simulated TD (2026-10-23): whole answers of 1 byte to 8 KiB of content,
   seven record traces before, leave as one trace of 16581 bytes at 1.00 s
   (2026-10-24); streams of 1 to 16 steps, three traces before, as one of nine
@@ -3525,8 +4418,9 @@ On 2026-10-18, when this version's number was set:
 
 - `SECURITY.md` said no feature lets a build serve unattested; the
   `not-confidential` feature builds `x0ne-infer-lab`, which does. Now said.
-- The README credited the 2026-08-20 record with a live Intel PCS check it
-  did not have, and linked it at the wrong path.
+- The README said the run of 2026-08-20 included a live Intel PCS check.
+  It did not: that check came the day after (2026-08-21, below). The link
+  the README gave for that run was to a wrong path.
 - Newly stated limitations: the TD attributes (debug bit included) are not
   checked; the v0 key is in the process environment from launch; the
   browser console's verdict and environment are the server's word.
@@ -3543,8 +4437,8 @@ On 2026-10-18, when this version's number was set:
 - The `cuda` feature compiles again: it called a candle method that no longer
   exists, in a `cfg` arm no machine without the CUDA toolkit ever built. First
   run on an RTX 5090 (compute capability 12.0, CUDA 13.4): byte-identical
-  output on Qwen3-0.6B across repeated requests (record not in this
-  repository).
+  output on Qwen3-0.6B across repeated requests (no record of that run is
+  published).
 - `x0ne-infer-lab`, built only with `--features not-confidential`: serves
   outside any enclave, for tests and classrooms without TEE hardware. No
   attestation, no signed receipt, sealed weights refused, NOT CONFIDENTIAL at
@@ -3604,10 +4498,11 @@ On 2026-10-18, when this version's number was set:
 - The TDX `report_data` is compared on the path that opens the gate: a
   genuine quote answering someone else's challenge is refused.
 - TCB status and QE identity verified against live Intel PCS, fail-closed.
-- CUDA inference measured on an H100 in CC mode (record not in this
-  repository).
+- CUDA inference measured on an H100 in CC mode (no record of that run is
+  published).
 
 ### 2026-08-20
 
-- First end-to-end run on real hardware (TDX + H100 CC); record not in this
-  repository.
+- First end-to-end run on real hardware (TDX + H100 CC). What is kept of it is
+  its recipe, `x0ne-infer/scripts/gcp-cvm.sh`, whose phases docs/running.md
+  lists; its output is not published.

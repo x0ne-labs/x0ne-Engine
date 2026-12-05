@@ -52,6 +52,8 @@ The cloud path:
 
 Running and using it:
 
+- [install.md](install.md): installing a release, what the script checks,
+  uninstalling, the Debian package, verifying a release by hand.
 - [running.md](running.md): building and running `x0ne-infer`.
 - [api.md](api.md): what the API honours and refuses, the token ceiling,
   Open WebUI.

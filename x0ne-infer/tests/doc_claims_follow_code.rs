@@ -911,6 +911,172 @@ fn no_public_text_cites_an_archive_key_document() {
     }
 }
 
+/// A planned feature has no run to show: its proof is the text that
+/// announces it, and a reader of this repository can open that text. No
+/// planned entry of FEATURES.toml is proven by a document of x0ne OS, which
+/// this tree does not hold.
+#[test]
+fn a_planned_feature_is_announced_by_a_text_of_this_tree() {
+    let toml = read("FEATURES.toml");
+    let mut planned = 0;
+    for entry in toml.split("[[feature]]").skip(1) {
+        let field = |name: &str| {
+            entry
+                .lines()
+                .find_map(|l| l.strip_prefix(&format!("{name} = \"")))
+                .unwrap_or_default()
+                .trim_end_matches('"')
+        };
+        if !field("level").starts_with("planned") {
+            continue;
+        }
+        planned += 1;
+        let proof = field("proof").to_lowercase();
+        assert!(
+            !proof.contains("x0ne-os") && !proof.contains("x0ne os"),
+            "FEATURES.toml, {}: a planned feature proven by an x0ne OS document: {proof}",
+            field("id")
+        );
+    }
+    assert!(planned > 0, "FEATURES.toml: no planned entry was read");
+}
+
+/// A text says what a thing is where a reader cannot open it: these
+/// passages pointed at a launcher script and at package files of x0ne OS,
+/// whose repository is not public, and at a record of a run kept elsewhere
+/// (the run is in docs/hardware-runs.md). They stay gone. The README's
+/// sentence moved to docs/hardware-runs.md on 2026-12-03, where it names
+/// the list of the runs on that page.
+#[test]
+fn three_pointers_a_reader_cannot_follow_stay_gone() {
+    for (rel, gone) in [
+        ("CHANGELOG.md", "scripts/microvm-gpu-run.sh"),
+        ("docs/models.md", "scripts/microvm-gpu-run.sh"),
+        (
+            "CHANGELOG.md",
+            "verified the answer's receipt (its record is kept outside this repository)",
+        ),
+        (
+            "README.md",
+            "verified the answer's receipt (its record is kept outside this repository)",
+        ),
+        (
+            "docs/hardware-runs.md",
+            "verified the answer's receipt (its record is kept outside this repository)",
+        ),
+        ("docs/cloud.md", "x0ne-os `packages/*.ctl`"),
+    ] {
+        assert!(
+            !flat(&read(rel)).contains(gone),
+            "{rel} points at {gone:?} again"
+        );
+    }
+    // The run whose record was kept elsewhere is named where it is told.
+    for (rel, record) in [
+        ("CHANGELOG.md", "docs/hardware-runs.md"),
+        (
+            "docs/hardware-runs.md",
+            "#proven-on-hardware-versus-merely-implemented",
+        ),
+    ] {
+        let text = flat(&read(rel));
+        let at = text
+            .find("the sdk sealed one question and verified the answer's receipt")
+            .unwrap_or_else(|| panic!("{rel}: the sentence about the SDK is gone"));
+        assert!(
+            text[at..at + 160].contains(record),
+            "{rel}: the SDK's sealed question names no record of this tree"
+        );
+    }
+}
+
+/// The passages of `text` that invoke evidence kept where a reader cannot
+/// reach it: a sentence that says "outside this repository", "not in the
+/// repo", "not part of this repository" or the like, in any case, and names a piece of evidence (an
+/// attestation, a record, a response, a console, a transcript, a journal, a
+/// quote, a receipt, a log) before or after those words. The sentence runs between
+/// full stops, parentheses included, and is read 300 bytes at most on each
+/// side.
+fn evidence_out_of_reach(text: &str) -> Vec<String> {
+    const EVIDENCE: [&str; 8] = [
+        "attestation",
+        "record",
+        "response",
+        "console",
+        "transcript",
+        "journal",
+        "quote",
+        "receipt",
+    ];
+    // "outside this repository" and its other wordings: one of WHERE, one
+    // of WHICH, one of WHAT, the last one ending its word ("the repo" and
+    // "the repository's", not "the reporting").
+    const WHERE: [&str; 9] = [
+        "outside of",
+        "outside",
+        "not in",
+        "not part of",
+        "not kept in",
+        "not stored in",
+        "not published in",
+        "absent from",
+        "missing from",
+    ];
+    const WHICH: [&str; 3] = ["this", "the", "our"];
+    const WHAT: [&str; 2] = ["repository", "repo"];
+    const OTHERWISE: [&str; 2] = ["kept elsewhere", "not published here"];
+    let text = flat(text).to_lowercase();
+    // The nearest character boundary at or after `i`.
+    let boundary = |mut i: usize| {
+        while !text.is_char_boundary(i) {
+            i += 1;
+        }
+        i
+    };
+    let mut markers: Vec<String> = OTHERWISE.iter().map(ToString::to_string).collect();
+    for place in WHERE {
+        for which in WHICH {
+            for what in WHAT {
+                markers.push(format!("{place} {which} {what}"));
+            }
+        }
+    }
+    // One finding per sentence, whatever the number of its markers.
+    let mut spans = std::collections::BTreeSet::new();
+    for marker in &markers {
+        for (at, _) in text.match_indices(marker.as_str()) {
+            let after = at + marker.len();
+            if text[after..]
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_ascii_alphanumeric())
+            {
+                continue;
+            }
+            let start = text[..at].rfind(". ").map_or(0, |i| i + 2);
+            let start = boundary(start.max(at.saturating_sub(300)));
+            let end = text[after..].find(". ").map_or(text.len(), |i| after + i);
+            let end = boundary(end.min(after + 300).min(text.len()));
+            let named = |part: &str| {
+                part.split(|c: char| !c.is_ascii_alphanumeric())
+                    .any(|word| {
+                        word == "log"
+                            || word == "logs"
+                            || EVIDENCE.iter().any(|e| word.starts_with(e))
+                    })
+            };
+            if named(&text[start..at]) || named(&text[after..end]) {
+                spans.insert((start, end));
+            }
+        }
+    }
+    let found = spans
+        .into_iter()
+        .map(|(start, end)| format!("\"{}\"", &text[start..end]))
+        .collect();
+    found
+}
+
 /// `x0ne-engine-tlog check-log-pin` reads a pin file through
 /// `transparency::pinned_shape`, which takes the pin of a rehearsal; a
 /// build reads its pin through `transparency::pinned`, which refuses one.
@@ -974,6 +1140,185 @@ fn check_log_pin_is_said_to_read_the_shape_of_a_pin() {
         assert!(
             told,
             "{rel}: no text names `transparency::pinned_shape` next to check-log-pin"
+        );
+    }
+}
+
+/// README.md and every Markdown file of this tree it reaches by links,
+/// through any number of documents: a Markdown link or an `href`, read
+/// from the directory of the document that holds it; a link to a directory
+/// of the tree is its README.md, the page a reader is shown there. Sorted,
+/// each once.
+fn readme_and_the_documents_it_links() -> Vec<String> {
+    let mut docs = std::collections::BTreeSet::from(["README.md".to_string()]);
+    let mut unread = vec!["README.md".to_string()];
+    while let Some(doc) = unread.pop() {
+        let text = read(&doc);
+        let dir = Path::new(&doc).parent().unwrap_or(Path::new(""));
+        for opening in ["](", "href=\""] {
+            for (at, _) in text.match_indices(opening) {
+                let target = &text[at + opening.len()..];
+                let end = target.find([')', '"', ' ', '#']).unwrap_or(target.len());
+                let target = &target[..end];
+                if target.is_empty() || target.contains("://") || target.starts_with('/') {
+                    continue;
+                }
+                // The path from the top of the tree, without . and ..; a
+                // link that leaves the tree is not followed.
+                let mut names: Vec<&str> = Vec::new();
+                let mut inside = true;
+                for name in dir
+                    .iter()
+                    .filter_map(|n| n.to_str())
+                    .chain(target.split('/'))
+                {
+                    match name {
+                        "" | "." => {}
+                        ".." => inside &= names.pop().is_some(),
+                        name => names.push(name),
+                    }
+                }
+                if !inside || names.is_empty() {
+                    continue;
+                }
+                let mut rel = names.join("/");
+                if workspace().join(&rel).is_dir() {
+                    rel.push_str("/README.md");
+                }
+                if Path::new(&rel).extension().is_some_and(|e| e == "md")
+                    && workspace().join(&rel).is_file()
+                    && docs.insert(rel.clone())
+                {
+                    unread.push(rel);
+                }
+            }
+        }
+    }
+    docs.into_iter().collect()
+}
+
+/// README.md and the documents it reaches by links (CHANGELOG.md,
+/// docs/hardware-runs.md, the README.md of a directory of results and the
+/// others) invoke no evidence a reader cannot reach: a
+/// record, a recording, the responses or a console of a run said to be
+/// kept outside this repository, or not in it, in whatever words. A run is
+/// told where its account is (docs/hardware-runs.md), or the text says
+/// that no record of it is published.
+#[test]
+fn no_evidence_is_invoked_that_a_reader_cannot_reach() {
+    let docs = readme_and_the_documents_it_links();
+    for must in [
+        "README.md",
+        "CHANGELOG.md",
+        "docs/hardware-runs.md",
+        "bench/results/2026-11-04-h100-tdx-cc-core-e2e/README.md",
+        "x0ne-infer/tests/VENDORED.md",
+    ] {
+        assert!(
+            docs.iter().any(|d| d == must),
+            "{must} is not read: {docs:?}"
+        );
+    }
+    let mut found = Vec::new();
+    for rel in &docs {
+        for passage in evidence_out_of_reach(&read(rel)) {
+            found.push(format!("{rel}: {passage}"));
+        }
+    }
+    assert!(
+        found.is_empty(),
+        "evidence a reader cannot reach is invoked:\n{}",
+        found.join("\n")
+    );
+}
+
+/// The guard above catches the ways of saying it, and no more: each
+/// sentence of the first list invokes a piece a reader cannot open, none of
+/// the second does. A character of several bytes near the words is read as
+/// any other.
+#[test]
+fn the_guard_on_evidence_out_of_reach_catches_the_variants() {
+    for caught in [
+        "The run passed; the records are kept outside this repository.",
+        "Every answer carried a receipt (the receipts are kept outside of the repository).",
+        "The event log of that run is not in this repository.",
+        "Kept outside this repository: the quote and the serial console.",
+        "The record (signed by the operator) is kept outside the repository.",
+        "The responses of the run, 49 of them, three at once, each verified by the relay \
+         before it answered the caller and counted by the client, are kept elsewhere.",
+        "Ran on H100 \u{2014} verdict VERIFIED \u{2026} the transcript, \u{2016}long\u{2016} as it \
+         is, with every line of the serial port of the machine, is not published here.",
+        "The Record Of That Run Is Kept Outside This Repository.",
+        "The run's attestation document is kept outside this repository.",
+    ] {
+        assert_eq!(evidence_out_of_reach(caught).len(), 1, "{caught}");
+    }
+    for quiet in [
+        "A check outside this repository, the site's, reads the same file.",
+        "The catalog lists models. Nothing outside this repository is needed to build it.",
+        "No record of that run is published.",
+        "The account of each run is in docs/hardware-runs.md, with its event log.",
+        "The changelog is not in this repository's archive.",
+        "The transparency log is read at its pinned location. A relay built outside this \
+         repository pins its own.",
+        "\u{2014}\u{2014}\u{2014}\u{2014}\u{2014}\u{2014}\u{2014}\u{2014}\u{2014}\u{2014}\u{2014}\u{2014}\u{2014}\u{2014}\u{2014}\u{2014}\u{2014}\u{2014}\u{2014}\u{2014}\u{2014}\u{2014}\u{2014}\u{2014}\u{2014}\u{2014}\u{2014}\u{2014}\u{2014}\u{2014}\u{2014}\u{2014}\u{2014}\u{2014}\u{2014}\u{2014}\u{2014}\u{2014}\u{2014}\u{2014}x a build outside this repository.",
+    ] {
+        assert_eq!(evidence_out_of_reach(quiet), Vec::<String>::new(), "{quiet}");
+    }
+}
+
+/// The guard reads other words for the same thing ("the repo", "not part
+/// of", "not kept in"), and a sentence longer than its window of 300 bytes:
+/// the window is cut at a character, wherever a character of several bytes
+/// falls, and a piece of evidence named further away than the window is
+/// not seen (the limit of the guard, stated here).
+#[test]
+fn the_guard_on_evidence_out_of_reach_reads_long_sentences_and_other_words() {
+    for caught in [
+        "The record of the run is kept outside the repo.",
+        "The receipts are outside of this repo, with the console.",
+        "The quote is not part of this repository.",
+        "The responses are not part of the repository.",
+        "The serial console is not kept in this repository.",
+        "The transcript is not in this repo.",
+        "The journal is absent from this repository.",
+        "The event log is stored outside our repository.",
+    ] {
+        assert_eq!(evidence_out_of_reach(caught).len(), 1, "{caught}");
+    }
+    for quiet in [
+        "The record is outside the reporting period of this page.",
+        "This crate is not part of the repository's default build.",
+    ] {
+        assert_eq!(
+            evidence_out_of_reach(quiet),
+            Vec::<String>::new(),
+            "{quiet}"
+        );
+    }
+    // Two-byte characters fill the window on each side: with one more byte
+    // before them or not, the edge of the window falls inside a character
+    // in one case and between two in the other.
+    let filler = "\u{e9}".repeat(200);
+    for shift in ["", "a"] {
+        let before = format!("{shift}The {filler} record is kept outside this repository.");
+        assert!(before.len() > 300);
+        assert_eq!(evidence_out_of_reach(&before).len(), 1, "{shift:?} before");
+        let after = format!("{shift}Kept outside this repository: the record {filler} of it.");
+        assert_eq!(evidence_out_of_reach(&after).len(), 1, "{shift:?} after");
+        let long_after =
+            format!("{shift}Kept outside this repository, {filler} x{shift} the record.");
+        assert_eq!(
+            evidence_out_of_reach(&long_after),
+            Vec::<String>::new(),
+            "{shift:?}: further than the window"
+        );
+        let long_before =
+            format!("{shift}The record {filler} x{shift} is kept outside this repository.");
+        assert_eq!(
+            evidence_out_of_reach(&long_before),
+            Vec::<String>::new(),
+            "{shift:?}: further than the window"
         );
     }
 }

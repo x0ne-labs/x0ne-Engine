@@ -57,7 +57,7 @@ fn generate(
     next_row: impl FnMut(&[u32]) -> Vec<f32>,
 ) -> (anyhow::Result<Completion>, SessionLog) {
     let req = Prepared {
-        prompt_ids: vec![0x41],
+        prompt_ids: vec![0x41].into(),
         max_tokens: params.max_tokens,
     };
     let log = Rc::new(RefCell::new(SessionLog::default()));
@@ -479,8 +479,9 @@ fn a_document_closed_on_its_last_budgeted_token_is_not_said_cut() {
 
 // ── 2. A message never becomes a control token ──────────────────────────────
 
-const ARCHITECTURES: [Architecture; 4] = [
+const ARCHITECTURES: [Architecture; 5] = [
     Architecture::Qwen3,
+    Architecture::Qwen3Moe,
     Architecture::Olmo2,
     Architecture::Olmo3,
     Architecture::Ministral3,
@@ -544,7 +545,7 @@ fn expected_pieces(arch: Architecture, messages: &[ChatMessage]) -> Vec<Piece> {
     let mut out = Vec::new();
     let last = messages.len() - 1;
     match arch {
-        Architecture::Qwen3 => {
+        Architecture::Qwen3 | Architecture::Qwen3Moe => {
             for m in messages {
                 out.push(control("<|im_start|>"));
                 out.push(Piece::Text(format!("{}\n{}", role_of(m), m.content)));
@@ -757,7 +758,10 @@ fn no_message_becomes_a_control_token_in_any_template() {
                     .collect(),
             );
             assert_eq!(got, want, "{} for {messages:?}", arch.name());
-            if matches!(arch, Architecture::Qwen3 | Architecture::Olmo3) {
+            if matches!(
+                arch,
+                Architecture::Qwen3 | Architecture::Qwen3Moe | Architecture::Olmo3
+            ) {
                 let mut turns: Vec<(String, String)> = Vec::new();
                 if *arch == Architecture::Olmo3 && messages.iter().all(|m| role_of(m) != "system") {
                     turns.push(("system".into(), String::new()));
@@ -1253,7 +1257,7 @@ fn a_kept_table_answers_token_for_token_as_a_table_read_for_the_request() {
         let params = constrained(&schema, budget, sampling);
         let seed = rng.next();
         let req = Prepared {
-            prompt_ids: vec![0x41],
+            prompt_ids: vec![0x41].into(),
             max_tokens: budget,
         };
         let answer = |table: Option<&TokenTable>| {

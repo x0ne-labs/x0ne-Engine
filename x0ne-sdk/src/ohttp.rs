@@ -230,6 +230,17 @@ pub fn decapsulate_request(
     key_id: u8,
     encapsulated: &[u8],
 ) -> Result<(Zeroizing<Vec<u8>>, ServerResponse), OhttpError> {
+    decapsulate_request_noting(sk, key_id, encapsulated, &mut false)
+}
+
+/// [`decapsulate_request`]; `authenticated` is set once the request opened
+/// under its key, whatever fails after.
+pub(crate) fn decapsulate_request_noting(
+    sk: &PrivateKey,
+    key_id: u8,
+    encapsulated: &[u8],
+    authenticated: &mut bool,
+) -> Result<(Zeroizing<Vec<u8>>, ServerResponse), OhttpError> {
     if encapsulated.len() < HEADER_LEN + N_ENC + TAG_LEN {
         return Err(OhttpError::Short(encapsulated.len()));
     }
@@ -242,6 +253,7 @@ pub fn decapsulate_request(
         .expect("length checked");
     let mut ctx = hpke::setup_base_r(&enc, sk, &request_info(header))?;
     let request = Zeroizing::new(ctx.open(b"", &encapsulated[HEADER_LEN + N_ENC..])?);
+    *authenticated = true;
     Ok((request, ServerResponse(ResponseSecret::of(enc, &ctx)?)))
 }
 
@@ -418,6 +430,19 @@ pub fn decapsulate_chunked_request_in(
     min_data: usize,
     max: usize,
 ) -> Result<(Zeroizing<Vec<u8>>, ChunkedServerResponse), OhttpError> {
+    decapsulate_chunked_request_noting(sk, key_id, encapsulated, min_data, max, &mut false)
+}
+
+/// [`decapsulate_chunked_request_in`]; `authenticated` is set once a chunk
+/// opened under the request's key, whatever fails after.
+pub(crate) fn decapsulate_chunked_request_noting(
+    sk: &PrivateKey,
+    key_id: u8,
+    encapsulated: &[u8],
+    min_data: usize,
+    max: usize,
+    authenticated: &mut bool,
+) -> Result<(Zeroizing<Vec<u8>>, ChunkedServerResponse), OhttpError> {
     if encapsulated.len() < HEADER_LEN + N_ENC + 1 + TAG_LEN {
         return Err(OhttpError::Short(encapsulated.len()));
     }
@@ -458,6 +483,7 @@ pub fn decapsulate_chunked_request_in(
             at = end;
             pt
         };
+        *authenticated = true;
         if request.len() + opened.len() > max {
             return Err(chunked("the request opens to more than its bound"));
         }

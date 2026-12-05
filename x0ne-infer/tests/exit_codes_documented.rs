@@ -54,7 +54,7 @@ fn the_help_describes_each_cloud_mode_exit_code() {
     let help =
         String::from_utf8_lossy(&out.stdout).into_owned() + &String::from_utf8_lossy(&out.stderr);
     let listed = described(&help);
-    for code in (95..=98).chain([101, 103]) {
+    for code in (95..=98).chain([101, 103, 105, 106, 107]) {
         assert!(
             listed.contains(&code),
             "--help does not describe exit {code}"

@@ -39,7 +39,7 @@
 # deb-repro  deb, then a second build in a new container, its own new target
 #         directory and no sccache: the .deb must match byte for byte, else diffoscope.
 # deb-check  dpkg -i of the staged x0ne-engine .deb (the client, without x0ne-infer) in a
-#         trixie container, no network; the --version of each of its three binaries must name
+#         trixie container, no network; the --version of each of its four binaries must name
 #         the commit.
 # deb-status  print the last deb verdict.
 # run-fixtures  the fixtures of one real boot from its run (examples/run_fixtures.rs):
@@ -562,7 +562,7 @@ diffoscope_run() {
 }
 
 # deb_check: dpkg -i of the staged x0ne-engine .deb in trixie (ci/Containerfile.check, no
-# network at run time); the --version of each of the three client binaries names the commit.
+# network at run time); the --version of each of the four client binaries names the commit.
 deb_check() {
   local sha; sha=$(git -C "$REPO" rev-parse HEAD); local short=${sha:0:7} stage=$DEB_STAGING/$sha
   local deb; deb=$(ls "$stage"/x0ne-engine_*.deb 2>/dev/null | head -1)
@@ -582,7 +582,7 @@ deb_check() {
     if dpkg-deb -c "$engine" | grep -E " \./usr/bin/x0ne-infer\$"; then echo "x0ne-engine ships x0ne-infer"; exit 5; fi
     dpkg -i "$engine" > /tmp/dpkg.log 2>&1 || { cat /tmp/dpkg.log; exit 3; }
     dpkg -s x0ne-engine | grep -E "^(Status|Version):"
-    for b in x0ne-engine x0ne-engine-cloud x0ne-engine-proxy; do
+    for b in x0ne x0ne-engine x0ne-engine-cloud x0ne-engine-proxy; do
       [ -x /usr/bin/$b ] || { echo "missing /usr/bin/$b"; exit 4; }
       echo "$b: $($b --version 2>&1 | head -1)"
     done
@@ -595,7 +595,7 @@ deb_check() {
     cat /usr/share/x0ne-engine/x0ne-engine.version' 2>&1) || { printf '%s\n' "$out" >&2; die "install check failed"; }
   printf '%s\n' "$out" >&2
   local b
-  for b in x0ne-engine x0ne-engine-cloud x0ne-engine-proxy; do
+  for b in x0ne x0ne-engine x0ne-engine-cloud x0ne-engine-proxy; do
     grep -qE "^$b: $b [^ ]+ \(git $sha\)\$" <<<"$out" || die "$b --version does not name $sha"
   done
   [ "$(grep -c "^Status: install ok installed" <<<"$out")" = 1 ] || die "x0ne-engine is not installed ok"

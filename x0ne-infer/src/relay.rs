@@ -108,6 +108,13 @@ pub struct Env {
     /// /v2/model-key`), whose bytes the relay carries and never reads. Never
     /// beside `model_key`.
     pub owner_key_from_client: Option<Arc<crate::model_key::ReleasePolicy>>,
+    /// How long a request waits at the local endpoint, from its arrival,
+    /// for its turn and through a busy TD's answers, before its caller gets
+    /// the busy 503 (`local_api::TD_BUSY_WAIT_AT_MOST`).
+    pub busy_wait_at_most: Duration,
+    /// The same for a sealed request, inside the TD's replay window
+    /// (`local_api::SEALED_BUSY_WAIT_AT_MOST`).
+    pub sealed_busy_wait_at_most: Duration,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -737,7 +744,13 @@ async fn session<W: AsyncWrite + Unpin>(
             )
         }),
     };
-    let (state, mut fatal) = LocalState::new(session, &bearer, env.clock.clone());
+    let (state, mut fatal) = LocalState::new(
+        session,
+        &bearer,
+        env.clock.clone(),
+        env.busy_wait_at_most,
+        env.sealed_busy_wait_at_most,
+    );
     drop(bearer);
     let server = match local_api::start(state.clone(), &args.listen).await {
         Ok(s) => s,

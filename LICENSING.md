@@ -26,6 +26,7 @@ Apache-2.0 crate depends on an AGPL-3.0-only crate.
 |---|---|---|---|
 | `x0ne-infer` | `x0ne-infer` | AGPL-3.0-only | the inference server, the `x0ne-engine` command and its relay |
 | `x0ne-engine-cloud` | `x0ne-engine-cloud` | AGPL-3.0-only | the cloud lifecycle behind `x0ne-engine cloud` |
+| `x0ne-cli` | `x0ne-cli` | AGPL-3.0-only | the `x0ne` command, which replaces itself with `x0ne-engine`, `x0ne-run` or `x0ne-code` from its own directory |
 | `x0ne-core-kernels` | `x0ne-core/kernels` | AGPL-3.0-only | x0ne Core's CUDA kernels |
 | `x0ne-core-runtime` | `x0ne-core/runtime` | AGPL-3.0-only | x0ne Core's runtime, the backend `core` of x0ne-infer |
 | `x0ne-core-oracle` | `x0ne-core/oracle` | AGPL-3.0-only | a CPU reference of x0ne Core's kernels and the tests of this copy; no binary ships it |

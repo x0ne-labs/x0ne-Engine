@@ -214,13 +214,15 @@ Accepted on 2026-10-30, and stated in [limitations.md](limitations.md#conversati
 and THREAT_MODEL.md:
 
 - **The host** sees when a request arrives and when its answer leaves. A
-  turn is held to a Padme number of 100 ms ticks, ten at least
-  (THREAT_MODEL.md, the rows on a whole answer and a stream). A continued
-  turn lasts as long as its new tokens and its answer, a turn from token 0
-  as long as the whole history: the host learns, to within a size, which
-  turns continued a resident conversation, and from that when one was
-  evicted. It already saw each request's size. Holding a continued turn to
-  the time of a cold one would cancel the gain; this design does not.
+  stream's turn is held to a Padme number of 100 ms ticks, ten at least; a
+  whole answer leaves when it is ready, since 2026-12-04, its time not
+  rounded (THREAT_MODEL.md, the rows on a whole answer and a stream). A
+  continued turn lasts as long as its new tokens and its answer, a turn
+  from token 0 as long as the whole history: the host learns which turns
+  continued a resident conversation, to within a size for a stream, and
+  from that when one was evicted. It already saw each request's size.
+  Holding a continued turn to the time of a cold one would cancel the gain;
+  this design does not.
 - **Callers behind one relay.** With one resident conversation, a turn of
   conversation B evicts A, and A's next turn is computed from token 0: its
   caller learns that another request ran between two of its turns

@@ -559,6 +559,36 @@ fn client_bytes_are_zero_after_every_way_out_of_a_request() {
     s.finish().expect("finish");
 }
 
+/// A panic inside a request, where the engine has read client data back to the host, leaves
+/// the client bytes zero on the device and on the host and poisons the engine: a greedy
+/// request is refused until `session` has zeroed it again, and the engine then serves.
+#[test]
+#[ignore = "needs the GPU"]
+fn a_panic_inside_a_request_leaves_its_client_bytes_zero() {
+    let f = Fixture::new(tiny(2, 4, 2, false), 11);
+    let mut e = f.engine(128);
+    let ids = f.tokens(23, 60);
+    // In the prefill of a session, before the caller holds it.
+    e.panic_after_reads(1);
+    let unwound = catch_unwind(AssertUnwindSafe(|| e.session(&ids).map(|_| ())));
+    assert!(unwound.is_err(), "the session's prefill panics");
+    assert!(scrubbed(&e), "after a panic inside a session's prefill");
+    assert!(e.greedy(&ids, 5).is_err(), "a poisoned engine refuses");
+    drop(e.session(&ids[..10]).expect("session zeroes, then opens"));
+    // In a greedy request, once its first token is on the host.
+    e.panic_after_reads(1);
+    let unwound = catch_unwind(AssertUnwindSafe(|| e.greedy(&ids, 5)));
+    assert!(unwound.is_err(), "the greedy request panics");
+    assert!(scrubbed(&e), "after a panic inside a greedy request");
+    let s = e.session(&ids[..50]).expect("a session after both panics");
+    assert_logits(
+        "after a panic inside a request",
+        s.logits(),
+        &f.model.logits(&ids[..50])[49],
+    );
+    s.finish().expect("finish");
+}
+
 /// A session against a model of it, on random operations: where it is, what it holds, what it
 /// refuses. The model is the reference forward and its cache.
 #[test]

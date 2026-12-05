@@ -78,8 +78,8 @@ use crate::cuda::{
 };
 use crate::error::{Error, Result};
 use std::ffi::{c_int, c_void, CString};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 /// Context and stream, shared by the `Gpu` and every `DeviceBacking` it allocated.
 pub struct Core {
@@ -88,6 +88,9 @@ pub struct Core {
     ctx: CUcontext,
     stream: CUstream,
     tally: Tally,
+    /// The page-locked memory every copy between a caller's buffer and the device goes
+    /// through (`DeviceBacking::write`, `read`).
+    stage: Mutex<Stage>,
 }
 
 /// Driver calls made through this context (see `Counts`).
@@ -100,6 +103,112 @@ struct Tally {
     dtoh: AtomicU64,
     memsets: AtomicU64,
     syncs: AtomicU64,
+    /// The counters of the fault hooks (`Faults`), which only a build with the `fault-hooks`
+    /// feature has: x0ne Core's tests, never a build that serves.
+    #[cfg(feature = "fault-hooks")]
+    hooks: Hooks,
+}
+
+/// Calls still to refuse, per kind (`Faults`).
+#[cfg(feature = "fault-hooks")]
+#[derive(Default)]
+struct Hooks {
+    /// Zeroings of device memory.
+    zeroings: AtomicU64,
+    /// Event records still to let through, then records still to refuse.
+    record_skips: AtomicU64,
+    records: AtomicU64,
+    /// Stream synchronizations.
+    syncs: AtomicU64,
+}
+
+/// The kinds of call a fault hook can refuse (`Core::hooked`).
+#[derive(Clone, Copy)]
+enum Hook {
+    Zeroing,
+    Record,
+    Sync,
+}
+
+/// The fault hooks of one Gpu (`Gpu::faults`), for the tests of what follows a failure of the
+/// driver: each makes the next calls of one kind fail without reaching the driver. Compiled
+/// only with the `fault-hooks` feature, which x0ne Core's tests turn on (the runtime's
+/// dev-dependency on itself) and no build that serves does.
+#[cfg(feature = "fault-hooks")]
+#[doc(hidden)]
+pub struct Faults {
+    core: Arc<Core>,
+}
+
+#[cfg(feature = "fault-hooks")]
+impl Faults {
+    /// The next `n` zeroings of device memory fail (as `Gpu::fail_zeroings`).
+    pub fn zeroings(&self, n: u64) {
+        self.core.tally.hooks.zeroings.store(n, Ordering::Relaxed);
+    }
+
+    /// After the next `after` event records, the `n` following ones fail: the work queued
+    /// before them, a copy to or from the host, has no event behind it.
+    pub fn event_records(&self, after: u64, n: u64) {
+        let h = &self.core.tally.hooks;
+        h.records.store(n, Ordering::Relaxed);
+        h.record_skips.store(after, Ordering::Relaxed);
+    }
+
+    /// The next `n` synchronizations of the stream (`Gpu::sync`, and those of the arena's
+    /// copies and zeroings) fail: the stream is not known drained.
+    pub fn syncs(&self, n: u64) {
+        self.core.tally.hooks.syncs.store(n, Ordering::Relaxed);
+    }
+}
+
+/// Takes one from `c` if it is not 0: true when it did.
+#[cfg(feature = "fault-hooks")]
+fn take_one(c: &AtomicU64) -> bool {
+    c.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1))
+        .is_ok()
+}
+
+/// Bytes of the staging memory (`Stage`): a copy longer than this goes through it in parts.
+const STAGE: usize = 8 << 20;
+
+/// The page-locked memory that every copy between a caller's buffer and the device goes
+/// through (`DeviceBacking::write`, `read`). The driver is never handed the caller's buffer: a
+/// copy whose end is not known (its drain failed) may still run once the call has returned,
+/// and the caller may change or free its buffer then. Such a copy runs on this memory, which
+/// the context owns: nothing reads, writes, zeroes or frees it until a drain succeeds.
+/// Allocated on the first copy; zeroed after each call that used it, and before it is freed
+/// with the context (`release_host`).
+struct Stage {
+    /// STAGE bytes of cuMemHostAlloc, or null before the first copy.
+    ptr: *mut u8,
+    /// A copy into or out of it may still run: the drain after it failed.
+    uncovered: bool,
+}
+
+impl Stage {
+    /// The end of one copy through this memory: `queued` is the call that queued it. The stream
+    /// is drained whether that call failed or not (a failed call may have queued it); if the
+    /// drain fails the copy may still run, and the memory stays out of reach until one does.
+    fn settle(&mut self, core: &Core, queued: Result<()>) -> Result<()> {
+        let drained = core.sync();
+        if drained.is_err() {
+            self.uncovered = true;
+        }
+        queued.and(drained)
+    }
+
+    /// Zeroes the first `n` bytes, unless a copy may still run on them: they are zeroed then
+    /// once a drain succeeds (`Core::stage`, `release_host`).
+    fn wipe(&mut self, n: usize) {
+        if self.uncovered || self.ptr.is_null() {
+            return;
+        }
+        // SAFETY: n <= STAGE bytes of this live allocation; no copy runs on it (not uncovered:
+        // the last copy through it was drained).
+        unsafe { std::ptr::write_bytes(self.ptr, 0, n.min(STAGE)) };
+        std::sync::atomic::compiler_fence(Ordering::SeqCst);
+    }
 }
 
 fn bump(c: &AtomicU64) {
@@ -114,6 +223,78 @@ unsafe impl Send for Core {}
 unsafe impl Sync for Core {}
 
 impl Core {
+    /// True when a fault hook (`Faults`) refuses this call. Without the `fault-hooks` feature
+    /// there is no hook: never.
+    #[cfg(feature = "fault-hooks")]
+    fn hooked(&self, kind: Hook) -> bool {
+        let h = &self.tally.hooks;
+        match kind {
+            Hook::Zeroing => take_one(&h.zeroings),
+            Hook::Record => !take_one(&h.record_skips) && take_one(&h.records),
+            Hook::Sync => take_one(&h.syncs),
+        }
+    }
+
+    #[cfg(not(feature = "fault-hooks"))]
+    fn hooked(&self, _kind: Hook) -> bool {
+        false
+    }
+
+    /// The staging memory, locked, once no copy may run on it: if the drain after the last copy
+    /// failed, the stream is drained now and the memory zeroed; if that fails too, an error.
+    fn settled(&self) -> Result<MutexGuard<'_, Stage>> {
+        let mut s = self.stage.lock().unwrap_or_else(|held| {
+            // A panic while it was held: a copy through it may not have been drained.
+            self.stage.clear_poison();
+            let mut s = held.into_inner();
+            s.uncovered = !s.ptr.is_null();
+            s
+        });
+        if s.uncovered {
+            self.sync().map_err(|e| {
+                Error::Gpu(format!(
+                    "a copy to or from the device is refused: one that failed may still run, \
+                     and the stream could not be drained ({e})"
+                ))
+            })?;
+            s.uncovered = false;
+            s.wipe(STAGE);
+        }
+        Ok(s)
+    }
+
+    /// The staging memory once no copy may run on it (`settled`), allocated on first use.
+    fn stage(&self) -> Result<MutexGuard<'_, Stage>> {
+        let mut s = self.settled()?;
+        if s.ptr.is_null() {
+            self.bind()?;
+            let mut p: *mut c_void = std::ptr::null_mut();
+            check(
+                // SAFETY: `p` is a live local; the allocation is freed by `Core::drop`.
+                unsafe { (self.drv.mem_host_alloc)(&mut p, STAGE, 0) },
+                "cuMemHostAlloc",
+            )?;
+            // SAFETY: STAGE fresh bytes, written before any copy can use them.
+            unsafe { std::ptr::write_bytes(p.cast::<u8>(), 0, STAGE) };
+            s.ptr = p.cast();
+        }
+        Ok(s)
+    }
+
+    /// True when the staging memory holds only zeros, or was never allocated; false while a
+    /// copy may still run on it and the stream does not drain.
+    fn stage_is_zero(&self) -> bool {
+        let Ok(s) = self.settled() else {
+            return false;
+        };
+        if s.ptr.is_null() {
+            return true;
+        }
+        // SAFETY: STAGE bytes of the live allocation; no copy runs on it (`settled`).
+        let bytes = unsafe { std::slice::from_raw_parts(s.ptr, STAGE) };
+        bytes.iter().all(|&b| b == 0)
+    }
+
     pub fn bind(&self) -> Result<()> {
         // SAFETY: the primary context retained in `Gpu::new`, released when the last Core goes.
         check(
@@ -123,6 +304,11 @@ impl Core {
     }
 
     pub fn sync(&self) -> Result<()> {
+        if self.hooked(Hook::Sync) {
+            return Err(Error::Gpu(
+                "cuStreamSynchronize: refused by Faults::syncs".into(),
+            ));
+        }
         self.bind()?;
         bump(&self.tally.syncs);
         // SAFETY: the stream of this context, current after `bind`.
@@ -149,6 +335,16 @@ impl Core {
 
 impl Drop for Core {
     fn drop(&mut self) {
+        let stage = match self.stage.get_mut() {
+            Ok(s) => s.ptr,
+            Err(held) => held.into_inner().ptr,
+        };
+        if !stage.is_null() {
+            // SAFETY: the STAGE bytes allocated by `stage`, as STAGE / 4 words, used by nothing
+            // after this: the last reference to the context. Drained, zeroed, then freed; kept
+            // if the stream cannot be drained.
+            unsafe { release_host(self, stage.cast(), STAGE / 4) };
+        }
         // SAFETY: the last reference to this context, so no Gpu, arena, graph, event or host
         // words remain; the stream is drained, destroyed, then the context released.
         // Errors cannot be returned from drop; the context is released either way.
@@ -188,51 +384,91 @@ impl Backing for DeviceBacking {
         self.len
     }
 
+    /// Through the staging memory (`Stage`), at most STAGE bytes per copy, each drained before
+    /// the next: `data` is never handed to the driver, so no copy reads it once this returns,
+    /// whatever failed.
     fn write(&mut self, offset: u64, data: &[u8]) -> Result<()> {
         range_ok(self.len, offset, data.len() as u64)?;
         let c = &self.core;
-        c.bind()?;
-        bump(&c.tally.htod);
-        check(
-            // SAFETY: `range_ok` keeps the device range inside this allocation; `data` stays
-            // borrowed until the synchronization below.
-            unsafe {
-                (c.drv.memcpy_htod_async)(
-                    self.ptr + offset,
-                    data.as_ptr().cast(),
-                    data.len(),
-                    c.stream,
+        let mut s = c.stage()?;
+        let mut done = 0;
+        let mut result = Ok(());
+        while done < data.len() && result.is_ok() {
+            let n = STAGE.min(data.len() - done);
+            // SAFETY: n <= STAGE bytes into the staging memory, on which no copy runs (`stage`,
+            // and each copy below is drained before the next).
+            unsafe { std::ptr::copy_nonoverlapping(data[done..].as_ptr(), s.ptr, n) };
+            let queued = c.bind().and_then(|()| {
+                bump(&c.tally.htod);
+                check(
+                    // SAFETY: `range_ok` keeps the device range inside this allocation; the
+                    // source is the staging memory, which the context owns and which nothing
+                    // uses again until this copy is drained (`Stage::settle`).
+                    unsafe {
+                        (c.drv.memcpy_htod_async)(
+                            self.ptr + offset + done as u64,
+                            s.ptr.cast(),
+                            n,
+                            c.stream,
+                        )
+                    },
+                    "cuMemcpyHtoDAsync",
                 )
-            },
-            "cuMemcpyHtoDAsync",
-        )?;
-        c.sync()
+            });
+            result = s.settle(c, queued);
+            done += n;
+        }
+        s.wipe(data.len());
+        result
     }
 
+    /// Through the staging memory, as `write`: the driver never writes into `out`, which
+    /// receives each part once its copy is drained. On an error `out` holds the parts copied
+    /// before it, and is not written again.
     fn read(&self, offset: u64, out: &mut [u8]) -> Result<()> {
         range_ok(self.len, offset, out.len() as u64)?;
         let c = &self.core;
-        c.bind()?;
-        bump(&c.tally.dtoh);
-        check(
-            // SAFETY: `range_ok` keeps the device range inside this allocation; `out` stays
-            // borrowed until the synchronization below.
-            unsafe {
-                (c.drv.memcpy_dtoh_async)(
-                    out.as_mut_ptr().cast(),
-                    self.ptr + offset,
-                    out.len(),
-                    c.stream,
+        let mut s = c.stage()?;
+        let mut done = 0;
+        let mut result = Ok(());
+        while done < out.len() && result.is_ok() {
+            let n = STAGE.min(out.len() - done);
+            let queued = c.bind().and_then(|()| {
+                bump(&c.tally.dtoh);
+                check(
+                    // SAFETY: `range_ok` keeps the device range inside this allocation; the
+                    // destination is the staging memory, which the context owns and which
+                    // nothing uses again until this copy is drained (`Stage::settle`).
+                    unsafe {
+                        (c.drv.memcpy_dtoh_async)(
+                            s.ptr.cast(),
+                            self.ptr + offset + done as u64,
+                            n,
+                            c.stream,
+                        )
+                    },
+                    "cuMemcpyDtoHAsync",
                 )
-            },
-            "cuMemcpyDtoHAsync",
-        )?;
-        c.sync()
+            });
+            result = s.settle(c, queued);
+            if result.is_ok() {
+                // SAFETY: n bytes of the staging memory, whose copy is drained, into `out`.
+                unsafe { std::ptr::copy_nonoverlapping(s.ptr, out[done..].as_mut_ptr(), n) };
+            }
+            done += n;
+        }
+        s.wipe(out.len());
+        result
     }
 
     fn zero(&mut self, offset: u64, len: u64) -> Result<()> {
         range_ok(self.len, offset, len)?;
         let c = &self.core;
+        if c.hooked(Hook::Zeroing) {
+            return Err(Error::Gpu(
+                "cuMemsetD8Async: refused by Gpu::fail_zeroings".into(),
+            ));
+        }
         c.bind()?;
         bump(&c.tally.memsets);
         check(
@@ -403,6 +639,7 @@ pub struct Funcs {
     pub attention_decode_split_group: [(u32, Kernel); 4],
     pub attention_merge: Kernel,
     pub attention_prefill: Kernel,
+    pub attention_prefill_mma: Kernel,
     pub swiglu: Kernel,
     pub argmax: Kernel,
     pub advance: Kernel,
@@ -456,6 +693,11 @@ pub struct Event {
 impl Event {
     pub fn record(&self) -> Result<()> {
         let c = &self.core;
+        if c.hooked(Hook::Record) {
+            return Err(Error::Gpu(
+                "cuEventRecord: refused by Faults::event_records".into(),
+            ));
+        }
         c.bind()?;
         // SAFETY: an event and the stream of this context, current after `bind`.
         check(
@@ -503,12 +745,17 @@ impl Drop for Event {
 ///     w.take(0)
 /// }
 /// ```
+///
+/// A copy whose event could not be recorded is covered by the stream instead: the call that
+/// failed drains it, and while no drain has succeeded every read, write and copy of the words
+/// is refused (`Uncovered`).
 pub struct HostWords {
     core: Arc<Core>,
     ptr: *mut u32,
     len: usize,
     /// Event `i` is recorded behind each copy into word `i`.
     events: Vec<Event>,
+    uncovered: Uncovered,
 }
 
 impl HostWords {
@@ -541,22 +788,26 @@ impl HostWords {
             return Err(Error::Gpu("host words and arena of two contexts".into()));
         }
         let src = arena.span(src, at, 4)?;
+        self.uncovered.check(&self.core)?;
         let c = &self.core;
         c.bind()?;
         bump(&c.tally.dtoh);
-        check(
+        let queued = check(
             // SAFETY: `dst` is one page-locked word of this allocation, freed only after a stream
             // synchronization (drop); `src..src + 4` lies in a slice of a frozen arena of this
-            // context. The word is read only by `take`, after the event recorded below.
+            // context. The word is read only by `take`, after the event recorded below, or after
+            // a drain of the stream if that record fails.
             unsafe { (c.drv.memcpy_dtoh_async)(dst.cast(), src, 4, c.stream) },
             "cuMemcpyDtoHAsync",
-        )?;
-        self.events[i].record()
+        )
+        .and_then(|()| self.events[i].record());
+        self.uncovered.after(c, queued)
     }
 
     /// Word `i` once the last copy into it is done: waits for the word's event, then reads it.
     pub fn take(&self, i: usize) -> Result<u32> {
         let w = self.word(i)?;
+        self.uncovered.check(&self.core)?;
         self.events[i].wait()?;
         // SAFETY: a word of this live page-locked allocation, aligned; the copies into it are
         // done (event waited). Volatile: the device wrote it outside the compiler's view.
@@ -566,6 +817,7 @@ impl HostWords {
     /// Writes word `i` once the last copy into or from it is done (waits for the word's event).
     pub fn set(&self, i: usize, v: u32) -> Result<()> {
         let w = self.word(i)?;
+        self.uncovered.check(&self.core)?;
         self.events[i].wait()?;
         // SAFETY: a word of this live page-locked allocation, aligned; no copy into or from it
         // is in flight (event waited). Volatile: a later copy reads it outside the compiler's view.
@@ -587,25 +839,30 @@ impl HostWords {
             return Err(Error::Gpu("host words and arena of two contexts".into()));
         }
         let dst = arena.span(dst, at, 4)?;
+        self.uncovered.check(&self.core)?;
         let c = &self.core;
         c.bind()?;
         bump(&c.tally.htod);
-        check(
+        let queued = check(
             // SAFETY: `src` is one page-locked word of this allocation, freed only after a stream
-            // synchronization (drop), written only by `set` after the event recorded below;
-            // `dst..dst + 4` lies in a slice of a frozen arena of this context.
+            // synchronization (drop), written only by `set` after the event recorded below, or
+            // after a drain of the stream if that record fails; `dst..dst + 4` lies in a slice
+            // of a frozen arena of this context.
             unsafe { (c.drv.memcpy_htod_async)(dst, src.cast(), 4, c.stream) },
             "cuMemcpyHtoDAsync",
-        )?;
-        self.events[i].record()
+        )
+        .and_then(|()| self.events[i].record());
+        self.uncovered.after(c, queued)
     }
 
-    /// Zeroes every word, each once its copies are done.
+    /// Zeroes every word, each once its copies are done; refused while a copy without its
+    /// event may run.
     pub fn zero(&self) -> Result<()> {
         (0..self.len).try_for_each(|i| self.set(i, 0))
     }
 
-    /// True when every word reads back as 0 once its copies are done; false if a wait fails.
+    /// True when every word reads back as 0 once its copies are done; false if a wait fails or
+    /// a copy without its event may run.
     pub fn is_zero(&self) -> bool {
         (0..self.len).all(|i| self.take(i).is_ok_and(|v| v == 0))
     }
@@ -613,13 +870,82 @@ impl HostWords {
 
 impl Drop for HostWords {
     fn drop(&mut self) {
-        // SAFETY: the stream is drained, so no copy into the words is pending; freed once, here.
-        unsafe {
-            (self.core.drv.ctx_set_current)(self.core.ctx);
-            (self.core.drv.stream_synchronize)(self.core.stream);
-            (self.core.drv.mem_free_host)(self.ptr.cast());
-        }
+        // SAFETY: the allocation of `host_words`, max(len, 1) words, not used after this.
+        unsafe { release_host(&self.core, self.ptr, self.len.max(1)) }
     }
+}
+
+/// Whether a copy to or from a page-locked buffer may run with no event behind it: queued, and
+/// then the record of its event failed. Such a copy is known done only once the whole stream
+/// is drained; until then nothing reads, writes or copies the buffer.
+struct Uncovered(AtomicBool);
+
+impl Uncovered {
+    fn new() -> Self {
+        Uncovered(AtomicBool::new(false))
+    }
+
+    /// Ok when every copy of the buffer is covered by its event, or the stream drains now.
+    fn check(&self, core: &Core) -> Result<()> {
+        if self.0.load(Ordering::Acquire) {
+            core.sync().map_err(|e| {
+                Error::Gpu(format!(
+                    "a host buffer is refused: a copy whose event failed may still run, and the \
+                     stream could not be drained ({e})"
+                ))
+            })?;
+            self.0.store(false, Ordering::Release);
+        }
+        Ok(())
+    }
+
+    /// The end of a copy call: `queued` is the copy and the record of its event. On a failure
+    /// the copy may be queued with no event behind it: the stream is drained, and if that
+    /// fails the buffer stays out of reach. The call's error is returned either way.
+    fn after(&self, core: &Core, queued: Result<()>) -> Result<()> {
+        if queued.is_err() {
+            self.0.store(true, Ordering::Release);
+            if core.sync().is_ok() {
+                self.0.store(false, Ordering::Release);
+            }
+        }
+        queued
+    }
+}
+
+/// The end of page-locked host memory that received client data (`HostWords`, `HostFloats`,
+/// the staging memory of `Stage`): the stream is drained, the words are zeroed, then the memory
+/// is freed. `zero` on these buffers can fail (it waits for an event), so the free does not
+/// rely on it. If the stream
+/// cannot be drained a copy may still be writing into the words: they are kept, not freed,
+/// and counted by `arena::kept_allocations`.
+///
+/// # Safety
+///
+/// `ptr` is a live cuMemHostAlloc allocation of `words` 4-byte words made under `core`'s
+/// context, and nothing uses it after this call.
+unsafe fn release_host(core: &Core, ptr: *mut u32, words: usize) {
+    // SAFETY: the context and the stream live as long as `core`.
+    let drained = unsafe {
+        (core.drv.ctx_set_current)(core.ctx);
+        (core.drv.stream_synchronize)(core.stream)
+    } == 0;
+    if !drained {
+        crate::arena::count_kept(words as u64 * 4);
+        eprintln!(
+            "x0ne-core: {} page-locked host bytes are kept, not freed: the stream could not be drained to zero them",
+            words * 4
+        );
+        return;
+    }
+    for i in 0..words {
+        // SAFETY: word i of the allocation; no copy is in flight (stream drained). Volatile:
+        // nothing reads the zeros before the free, and they must be written all the same.
+        unsafe { ptr.add(i).write_volatile(0) };
+    }
+    std::sync::atomic::compiler_fence(Ordering::SeqCst);
+    // SAFETY: freed once, here.
+    unsafe { (core.drv.mem_free_host)(ptr.cast()) };
 }
 
 /// Page-locked host f32 values, the landing zone of one logits row per decode step, with the
@@ -640,12 +966,16 @@ impl Drop for HostWords {
 ///     h.values()
 /// }
 /// ```
+///
+/// A copy whose event could not be recorded is covered by the stream instead, as for
+/// `HostWords`: until a drain has succeeded, `values`, `zero` and `fetch` are refused.
 pub struct HostFloats {
     core: Arc<Core>,
     ptr: *mut f32,
     len: usize,
     /// Recorded behind each copy into the values.
     event: Event,
+    uncovered: Uncovered,
 }
 
 // SAFETY: as for Graph: page-locked values and their event, used under `bind`; not Sync.
@@ -678,29 +1008,36 @@ impl HostFloats {
             return Err(Error::Gpu("host floats and arena of two contexts".into()));
         }
         let src = arena.span(src, at, n as u64 * 4)?;
+        self.uncovered.check(&self.core)?;
         let c = &self.core;
         c.bind()?;
         bump(&c.tally.dtoh);
-        check(
+        let queued = check(
             // SAFETY: the first `n` values of this page-locked allocation, freed only after a
             // stream synchronization (drop); `&mut self`: no slice of them is borrowed, and
-            // `values` waits for the event recorded below. The source is a checked arena span.
+            // `values` waits for the event recorded below, or for a drain of the stream if that
+            // record fails. The source is a checked arena span.
             unsafe { (c.drv.memcpy_dtoh_async)(self.ptr.cast(), src, n * 4, c.stream) },
             "cuMemcpyDtoHAsync",
-        )?;
-        self.event.record()
+        )
+        .and_then(|()| self.event.record());
+        self.uncovered.after(c, queued)
     }
 
-    /// The values once the last copy into them is done: waits for the event first.
+    /// The values once the last copy into them is done: waits for the event first; refused
+    /// while a copy without its event may run.
     pub fn values(&self) -> Result<&[f32]> {
+        self.uncovered.check(&self.core)?;
         self.event.wait()?;
         // SAFETY: len values of this live page-locked allocation, initialized (zeroed at
         // allocation); the last copy is done and the next one (`fetch`) needs `&mut self`.
         Ok(unsafe { std::slice::from_raw_parts(self.ptr, self.len) })
     }
 
-    /// Zeroes every value once the last copy is done.
+    /// Zeroes every value once the last copy is done; refused while a copy without its event
+    /// may run.
     pub fn zero(&mut self) -> Result<()> {
+        self.uncovered.check(&self.core)?;
         self.event.wait()?;
         // SAFETY: len values of this live allocation; no copy is in flight (event waited) and
         // `&mut self` excludes any borrowed slice.
@@ -708,7 +1045,8 @@ impl HostFloats {
         Ok(())
     }
 
-    /// True when every value reads back as +0.0 bits; false if the wait fails.
+    /// True when every value reads back as +0.0 bits; false if the wait fails or a copy
+    /// without its event may run.
     pub fn is_zero(&self) -> bool {
         self.values()
             .is_ok_and(|v| v.iter().all(|x| x.to_bits() == 0))
@@ -717,12 +1055,9 @@ impl HostFloats {
 
 impl Drop for HostFloats {
     fn drop(&mut self) {
-        // SAFETY: the stream is drained, so no copy into the values is pending; freed once, here.
-        unsafe {
-            (self.core.drv.ctx_set_current)(self.core.ctx);
-            (self.core.drv.stream_synchronize)(self.core.stream);
-            (self.core.drv.mem_free_host)(self.ptr.cast());
-        }
+        // SAFETY: the allocation of `host_floats`, max(len, 1) values of 4 bytes, aligned for
+        // u32 as for f32, not used after this.
+        unsafe { release_host(&self.core, self.ptr.cast(), self.len.max(1)) }
     }
 }
 
@@ -850,6 +1185,10 @@ impl Gpu {
             ctx,
             stream,
             tally: Tally::default(),
+            stage: Mutex::new(Stage {
+                ptr: std::ptr::null_mut(),
+                uncovered: false,
+            }),
         });
 
         let mut module: CUmodule = std::ptr::null_mut();
@@ -886,6 +1225,7 @@ impl Gpu {
             ],
             attention_merge: get("x0ne_attention_merge_bf16")?,
             attention_prefill: get("x0ne_attention_prefill_bf16")?,
+            attention_prefill_mma: get("x0ne_attention_prefill_mma_bf16")?,
             swiglu: get("x0ne_swiglu_bf16")?,
             argmax: get("x0ne_argmax_f32")?,
             advance: get("x0ne_advance_u32")?,
@@ -907,9 +1247,20 @@ impl Gpu {
         )?;
         // SAFETY: a live handle and the stream of the current context.
         check_blas(unsafe { (b.set_stream)(blas, stream) }, "cublasSetStream")?;
+        // Every projection is computed in f32 and most are written in bf16. In the default mode
+        // alone, cuBLAS adds the parts of a product it splits along K in the output type: a
+        // partial sum rounded to bf16 costs a bf16 step of the partial sum, far more than a step
+        // of a result that cancels. Which shapes it splits depends on its version and may depend
+        // on the device, so the flag is set for all of them.
         check_blas(
             // SAFETY: a live handle.
-            unsafe { (b.set_math_mode)(blas, cuda::CUBLAS_DEFAULT_MATH) },
+            unsafe {
+                (b.set_math_mode)(
+                    blas,
+                    cuda::CUBLAS_DEFAULT_MATH
+                        | cuda::CUBLAS_MATH_DISALLOW_REDUCED_PRECISION_REDUCTION,
+                )
+            },
             "cublasSetMathMode",
         )?;
         Ok(Gpu {
@@ -954,9 +1305,11 @@ impl Gpu {
     /// (grid kv_heads x P) when the GQA group size has a compiled kernel (1, 2, 4, 8), else one
     /// q head (grid q_heads x P). P is one wave of that kernel over the GPU: SMs times blocks
     /// per SM (driver occupancy) over the blocks along x, at least 1. Fixed per GPU and
-    /// geometry, so the result of a decode step depends on ctx only.
+    /// geometry, so the result of a decode step depends on ctx only. Refused: no q head or no
+    /// kv head (the grid would have no block along x), q heads that are not a multiple of the kv
+    /// heads, a head count beyond u32.
     pub fn split_plan(&self, q_heads: usize, kv_heads: usize) -> Result<SplitPlan> {
-        if kv_heads == 0 || !q_heads.is_multiple_of(kv_heads) {
+        if q_heads == 0 || kv_heads == 0 || !q_heads.is_multiple_of(kv_heads) {
             return Err(Error::Gpu(format!(
                 "{q_heads} q heads for {kv_heads} kv heads"
             )));
@@ -980,8 +1333,28 @@ impl Gpu {
             group,
             grouped,
             per_sm,
-            splits: (self.sms * per_sm / grid_x).max(1),
+            // grid_x is a head count, not 0 (checked above).
+            splits: (self.sms.saturating_mul(per_sm) / grid_x).max(1),
         })
+    }
+
+    /// The next `n` zeroings of device memory allocated by this Gpu fail without touching the
+    /// device (0: none). For the tests of what follows a zeroing that fails; only with the
+    /// `fault-hooks` feature.
+    #[cfg(feature = "fault-hooks")]
+    #[doc(hidden)]
+    pub fn fail_zeroings(&self, n: u64) {
+        self.core.tally.hooks.zeroings.store(n, Ordering::Relaxed);
+    }
+
+    /// The fault hooks of this Gpu, in a handle a test keeps while the Gpu is borrowed; only
+    /// with the `fault-hooks` feature.
+    #[cfg(feature = "fault-hooks")]
+    #[doc(hidden)]
+    pub fn faults(&self) -> Faults {
+        Faults {
+            core: self.core.clone(),
+        }
     }
 
     /// The single device allocation of an arena (`Arena::freeze`).
@@ -1271,6 +1644,7 @@ impl Gpu {
             ptr,
             len: n,
             events,
+            uncovered: Uncovered::new(),
         })
     }
 
@@ -1312,6 +1686,7 @@ impl Gpu {
             ptr,
             len: n,
             event,
+            uncovered: Uncovered::new(),
         })
     }
 
@@ -1342,6 +1717,20 @@ impl Gpu {
 
     pub fn sync(&self) -> Result<()> {
         self.core.sync()
+    }
+
+    /// True when the page-locked memory that copies between the host and this Gpu's arenas go
+    /// through holds only zeros, or was never allocated; false while a copy may still run on
+    /// it and the stream does not drain.
+    pub fn staging_is_zero(&self) -> bool {
+        self.core.stage_is_zero()
+    }
+
+    /// Zeroes that memory if a copy through it was left undrained (each copy that drains zeroes
+    /// it already): the stream is drained first, and if it cannot be, an error, the memory left
+    /// as it is.
+    pub fn zero_staging(&self) -> Result<()> {
+        self.core.settled().map(drop)
     }
 
     /// Driver calls made through this context so far.

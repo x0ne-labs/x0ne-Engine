@@ -18,9 +18,9 @@ pass() { printf 'ok    %s\n' "$1"; }
 fail() { printf 'FAIL  %s: %s\n' "$1" "$2"; FAILS=$((FAILS + 1)); }
 umask 022
 ELF=$(readlink -f "$(type -P true)")
-ENGINE="x0ne-engine x0ne-engine-cloud x0ne-engine-proxy"
+ENGINE="x0ne x0ne-engine x0ne-engine-cloud x0ne-engine-proxy"
 
-# fixture <case>: bin/ (three ELF files and SHA256SUMS.engine, as ci/inside-deb.sh writes them)
+# fixture <case>: bin/ (four ELF files and SHA256SUMS.engine, as ci/inside-deb.sh writes them)
 # and root/x0ne-engine/.
 fixture() {
   local d=$T/$1 b
@@ -51,7 +51,7 @@ red() {
 }
 
 fixture v0-control; pack v0-control
-if [ "$RC" = 0 ] && [ "$(grep -c '^same ' <<<"$OUT")" = 3 ]; then pass "v0-control: green, 3 binaries"
+if [ "$RC" = 0 ] && [ "$(grep -c '^same ' <<<"$OUT")" = 4 ]; then pass "v0-control: green, 4 binaries"
 else fail v0-control "exit $RC, $(tr '\n' ' ' <<<"$OUT")"; fi
 
 # SECURITY: a binary SHA256SUMS.engine does not name, or one it names missing.
@@ -65,6 +65,10 @@ fixture v3-modified-byte; printf '\x90' | dd of="$R/x0ne-engine/usr/bin/x0ne-eng
 pack v3-modified-byte; red v3-modified-byte "NOT THE BINARIES OF SHA256SUMS.engine: x0ne-engine"
 fixture v4-name-as-regex; mv "$R/x0ne-engine/usr/bin/x0ne-engine" "$R/x0ne-engine/usr/bin/x0ne.engine"; pack v4-name-as-regex; red v4-name-as-regex "NOT THE BINARIES OF SHA256SUMS.engine: x0ne-engine"
 fixture v9-swapped-content; cp "$R/x0ne-engine/usr/bin/x0ne-engine" "$R/x0ne-engine/usr/bin/x0ne-engine-cloud"; pack v9-swapped-content; red v9-swapped-content "NOT THE BINARIES OF SHA256SUMS.engine: x0ne-engine"
+# A script in usr/bin, even listed in SHA256SUMS.engine: every shipped binary is an ELF program.
+fixture v14-script-listed; printf '#!/bin/sh\necho x0ne\n' > "$R/x0ne-engine/usr/bin/x0ne"
+(cd "$T/v14-script-listed/bin" && cp "$R/x0ne-engine/usr/bin/x0ne" x0ne && sha256sum $ENGINE > SHA256SUMS.engine); pack v14-script-listed
+red v14-script-listed "NOT AN ELF PROGRAM: x0ne-engine /usr/bin/x0ne"
 # The TD's server in a .deb, even listed in SHA256SUMS.engine: the CVM image ships it (2026-11-04).
 fixture v13-server-in-client; cp "$ELF" "$R/x0ne-engine/usr/bin/x0ne-infer"
 (cd "$T/v13-server-in-client/bin" && cp "$ELF" x0ne-infer && sha256sum x0ne-infer >> SHA256SUMS.engine); pack v13-server-in-client

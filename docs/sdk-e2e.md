@@ -368,12 +368,52 @@ caller                                 carrier(s)                          TD
   rather than forgets. Since 2026-10-30 the window's old edge follows the
   highest time the TD's clock has shown, which never goes back (the
   high-water mark of IPsec's anti-replay window, RFC 4303 §3.4.3): an entry
-  is dropped only past that edge, where the request's date refuses it for
-  good, so a host that sets the TD's clock back reopens nothing. A request
-  dated ahead is judged on the clock as it reads. Pushed forward, the clock
-  makes the TD refuse honest requests until real time catches up: a denial
-  of service, which the host has anyway. The memory lives as long as the
-  key, one boot: a request sealed to an earlier boot's key does not open.
+  is dropped only past that edge, where the date of a request that was
+  admitted refuses it for good, so a host that sets the TD's clock back
+  reopens nothing. A request dated ahead is judged on the clock as it
+  reads. Pushed forward, the clock makes the TD refuse honest requests
+  until real time catches up: a denial of service, which the host has
+  anyway. The memory lives as long as the key, one boot: a request sealed
+  to an earlier boot's key does not open.
+- **Opened at most once** (`Gateway::open_once`, `open_stream_once`, since
+  2026-12-04). The TD asks the replay memory for the request's encapsulated
+  key, which the wire carries in clear, before it decrypts anything: a
+  request the memory holds is refused by one lookup, its bytes unopened.
+  Until then every copy was decrypted and read before it was refused. The
+  memory holds a request from the moment it authenticates, answered or
+  refused; a request of which nothing authenticates leaves nothing behind,
+  so an altered copy does not keep the original from opening. Two
+  exceptions, both within the power of a carrier, which can drop a request
+  anyway: a chunked copy cut or altered after its first authentic chunk is
+  held as opened, and its date is not judged: the original is refused while
+  the memory holds its key, for two windows, and its date decides after
+  that, so an original dated more than a window ahead of the high-water
+  clock when the copy came can still open then (tested,
+  `x0ne-sdk/tests/e2e_gateway.rs`:
+  `a_cut_chunked_copy_holds_the_original_two_windows_then_its_date_decides`);
+  and while an altered
+  copy is still being decrypted, every copy of the original is refused: once
+  that copy's reservation is dropped, the same bytes can open, if their date
+  is still in the window and the other checks pass. An entry is held for two
+  windows, 240 s, counted from its reservation, on both of two clocks: the
+  high-water clock above, and the guest's monotonic clock, which a step of
+  the wall clock does not move. Past two windows of the first, every date
+  the window admitted is stale: that clock alone is what answers a request
+  once. The second only keeps a wall clock pushed forward from dropping an
+  entry sooner. Past both, an entry is dropped when a new one is added, and
+  the same bytes are then decrypted again, at most once per two windows; a
+  request that was admitted is refused there by its date, which is judged on
+  the request's control data and headers (`chat_head`) before its content,
+  its length or its padding is read (`chat_body`). The padding scan reads
+  the whole message; the body's reading still follows its length, once per
+  request. As of 2026-12-04 the monotonic clock's rate is not protected from
+  the host: the TD's kernel takes its clock calibration from the hypervisor,
+  so the host can make that clock run fast (deduced from the kernel's
+  source, not measured on a TD). What falls then is how often the same bytes
+  are decrypted again, not what is answered nor what of a body is read. The
+  table holds 65 536 entries: about 273 sealed requests a second, sustained,
+  would fill it (65 536 over 240 s; not measured), and new requests are
+  refused while it is full.
 - **Receipts** (`receipt.rs`): the answer's signed payload must be signed by
   the session key the quote bound, name that key, commit to the text shown,
   and name the model digest the caller gave. Every field returned is read
@@ -459,7 +499,7 @@ above left open, each the stricter of two and each reversible:
 - **One quote per key document**, under the session quote's limits but not
   its bucket: one quote per TLS connection, a count that a session quote and
   a key document share; a bucket of the same size as the session's
-  (`--max-queue + 2`, one more per second) for key documents alone, so a flood
+  (10, one more per second) for key documents alone, so a flood
   of them does not close `/v1` to new sessions; one quote in flight.
   `report_data` is the binding above: the caller's nonce enters it hashed,
   never as chosen bytes.
@@ -484,17 +524,20 @@ above left open, each the stricter of two and each reversible:
   pass the scalar by value, which leaves stack copies that are not zeroed.
   The receipt key is the session
   key the boot binding names.
-- **The chat** opens the request (`Gateway::open`), admits it once
-  (`ReplayGuard`), and hands its JSON to the attested chat handler
-  (`server::chat_as`): the queue place, the padding to a size, the turn
-  cadence and the signed receipt of `/v1/chat/completions`. The answer is
-  sealed whole under 16 fresh bytes; the outer response is 200
-  `message/ohttp-res` whatever the inner status. A panic of the model's code
-  is such a status: a 500 padded to the same size as any whole answer,
-  sealed, at the turn's cadence (`server::chat_contained_as`), never a 500 in
-  clear when it happens. The panic report still writes one line to the TD's
-  stderr at that moment, its location and no payload: a host that reads the
-  console learns that, and when, a panic happened.
+- **The chat** opens the request and admits it once (`Gateway::open_once`,
+  `ReplayGuard`), and hands its JSON to the attested chat handler
+  (`server::chat_as`): the queue place, the padding to a size and the
+  signed receipt of `/v1/chat/completions`. The answer is sealed whole
+  under 16 fresh bytes and leaves when it is ready (since 2026-12-04; until
+  then at the turn's cadence, one second at least:
+  [limitations.md](limitations.md#a-whole-answers-time-is-not-padded)); the
+  outer response is 200 `message/ohttp-res` whatever the inner status. A
+  panic of the model's code is such a status: a 500 padded to the same size
+  as any whole answer, sealed, when it happens
+  (`server::chat_contained_as`), never a 500 in clear. The panic report
+  still writes one line to the TD's stderr at that moment, its location and
+  no payload: a host that reads the console learns that, and when, a panic
+  happened.
 - **Text only.** Every string of the question's JSON is text: a lone
   surrogate (`\ud800`), which the JSON grammar allows and the chat handler
   cannot read, is refused by the caller before anything is sent, and by the
@@ -504,10 +547,12 @@ above left open, each the stricter of two and each reversible:
   as `message/ohttp-req`, is larger than the largest the SDK seals
   (`e2e::MAX_SEALED_REQUEST`: the 4 MiB bucket and 55 bytes of OHTTP, the
   route's body limit) or is not whole 30 s after its head took its queue
-  place (since 2026-11-10; the place was held until the carrier left) gets 400 `{"error":"sealed request refused"}`, one
-  second after it arrived, as a whole answer refused before its turn. The
-  class is counted, not said; `e2e_gateway.rs` has no log macro
-  (`tests/no_log_on_answer_paths.rs`).
+  place (since 2026-11-10; the place was held until the carrier left) gets 400 `{"error":"sealed request refused"}`, at
+  once, as a whole answer's error (since 2026-12-04; one second after it
+  arrived until then). The class is counted, not said, but the refusal's
+  time is its own: a request the replay memory holds is refused by one
+  lookup, any other after the TD has tried to open it. `e2e_gateway.rs` has
+  no log macro (`tests/no_log_on_answer_paths.rs`).
 - **Collateral is relayed**, not served by the TD: the carrier fetches
   Intel's TCB info and QE identity from PCS for the platform of the TD's
   quote, with and without `update=early`, the PCK CRL, Intel's root CA CRL,
@@ -540,7 +585,7 @@ as it holds them. The caller is x0ne-sdk, under the image reference of
   carries for the relay;
 - a bit flipped in the sealed request, the request replayed, sent under
   another type, sealed an hour ago or dated an hour ahead: the same 400,
-  after the floor and less than 500 ms past it, and the model does not run;
+  at once, under the second it was held for, and the model does not run;
   a request answered, the TD's clock moved 130 s on (an honest request
   answered there drops the first one's entry), then set back inside the
   first request's window and the request replayed: the same 400, the model
@@ -552,11 +597,11 @@ as it holds them. The caller is x0ne-sdk, under the image reference of
   key that are no chat request (not Binary HTTP, another framing, padding
   not zero, unpadded, another method, path or content-type, `stream`, not
   JSON, an array, no date, two dates, a date that is not an IMF-fixdate):
-  the same 400 at the same cadence, the model not run;
+  the same 400, at once, the model not run;
 - a lone surrogate: refused by the caller before sending, and at opening;
 - a panic of the model, in the chat template or the generation: a 200 of the
-  size of an honest answer, after the floor, its inner 500 padded; the TD
-  answers the next question;
+  size of an honest answer, when it is decided, its inner 500 padded; the
+  TD answers the next question;
 - the largest request the SDK seals is read and answered, one byte more is
   refused unopened; the same for the largest chunked request;
 - one quote per connection, shared with the session quote; key documents
@@ -648,20 +693,43 @@ on the same route (`e2e_gateway::answer_stream`, `e2e_stream.rs`).
   line feeds; neither shows. The count of chunks, the last included, is a
   power of two, 16 at least: the last chunk goes at the first such count
   once the answer is out, with the receipt and `[DONE]`.
-- **Refusals and failures.** Every outcome is a stream of that shape. A
-  request refused before the model (a field the validator refuses, a model
-  not served, empty messages, a full set of open streams, a lease expired, a
-  panic of the chat template) is a stream of 16 chunks whose plaintext is
-  the status and its JSON error. A failure once admitted (a prompt past the
+- **Refusals and failures.** Every outcome is a stream of that shape, but
+  the busy 503. A request refused before the model (a field the validator
+  refuses, a model not served, empty messages, a lease expired, a panic of
+  the chat template) is a stream of 16 chunks whose plaintext is the
+  status and its JSON error. A request that finds the model taken, or a
+  chunked one that finds both open stream places taken, gets the plain
+  busy 503 at once, `Retry-After: 5` and `code: "busy"`, before it is
+  opened (since 2026-11-24 once its sealed bytes are in, read up to the
+  route's limit for 30 s at most and dropped unopened, so that the
+  connection takes the next request, [api.md](api.md)): it depends on the
+  TD's state, not on what was sealed, and as
+  nothing of it was opened or counted against replay, the same sealed
+  bytes are served once the model or a stream place is free (tested on
+  2026-11-23 at the TD for a whole request after a model taken and a
+  chunked one after both places taken; through the relay, which sends them
+  again, the same bytes are served:
+  `cloud_e2e_tests::a_full_set_of_open_streams_is_busy_on_the_sealed_route_too`).
+  Until then a chunked request that found both places taken got that 503
+  inside 16 sealed chunks, which held the model 16 ticks and which neither
+  the relay nor a gateway could read. A failure once admitted (a prompt past the
   context, a panic of the generation, an error, 90 s without a token) is an
   error event in a 200, at the next power of two. A request that does not
-  open, is replayed or is no chat request gets the whole path's one 400 one
-  second after it came, as the whole path: the TD holds no key to seal
-  anything to its sender. A refused stream holds its queue place 16 ticks
-  after its request, as the shortest stream's turn, and its open stream
-  place to its last chunk, as an answer: a host that probes either with
-  requests of its own (a full queue or a full set of open streams answers
-  503) does not tell a refusal from an answer by it.
+  open, is replayed or is no chat request gets the whole path's one 400,
+  one second after it came: a stream's refusal keeps that floor, which a
+  whole request's no longer waits (since 2026-12-04). The TD holds no key to
+  seal anything to its sender. A refused stream holds its queue place as an
+  answer of 16 chunks holds its turn, on the stream's clock
+  (`e2e_stream::TurnEnd`), and its open stream place to its last chunk,
+  as an answer: a host that probes either with requests of its own (a
+  model taken or a full set of open streams answers a busy 503) does not
+  tell a refusal from an answer of 16 chunks by it. Tested on a paused
+  clock for a first chunk up to 3.5 ticks late
+  (`e2e_stream::tests::a_streams_queue_place_comes_back_on_its_own_clock`):
+  the queue place of either came back 16 ticks after the stream's start,
+  read to its end or left after 3 chunks; and at the TD both places were
+  taken and freed alike
+  (`e2e_td_tests::a_refused_stream_holds_its_places_as_long_as_an_answer`).
 - **The session's end.** A stream is 8192 chunks at most at T = 100 ms
   (819.2 s, the largest power of two within the relay's 15 minutes), and
   fewer when the session ends sooner: its last chunk must leave a tick
@@ -705,18 +773,70 @@ on the same route (`e2e_gateway::answer_stream`, `e2e_stream.rs`).
   gives more than one event of L bytes a tick), it tells the length to
   within a factor of two as well. Not the text, nor its pace, nor success from
   failure. The host sees one thing more, the model's turn: a stream's
-  turn, and the queue place it holds (a full queue answers 503), end at
-  the first power of two of ticks after the request, 16 at least, that
-  the generation fits (`e2e_stream::StreamTurn`), as the chunks do, not a
-  Padme size after the generation (11.6 % at most), which told its time
-  finer than the count. The price is the model held up to twice a
-  generation's time: of two short streams asked together, the second's
-  generation started at 1.65 s instead of 1.05 s, and its answer took 32
-  chunks (3.2 s) instead of 16 (1.6 s), measured on 2026-10-30
-  (`e2e_td_tests::a_sealed_streams_turn_ends_at_a_power_of_two_of_ticks`,
-  scripted model, T = 100 ms); a generation of 1.7 s holds the model
-  3.2 s instead of 1.8 s, one of 6.5 s, 12.8 s instead of 7.2 s. Past the
-  stream's cap the turn ends with the generation.
+  turn, and the place it holds (a request that finds it taken is a busy
+  503), end on the stream's own clock (`e2e_stream::TurnEnd`), which
+  starts with its first chunk, not with the request, and counts the
+  chunks the stream sends; not a Padme size after the generation (11.6 %
+  at most), which told its time finer than the count. Kept as the
+  generation's last event goes, the turn ends as the stream's last chunk
+  leaves: it counts the stream's chunks as it is kept, from what the
+  stream holds (the chunks built, the text still queued at the stream's
+  chunk size, the end). For a reader that stops reading, its connection
+  open, or a stream built late at a chunk (a loaded host, or one that
+  delays the TD), while its generation ends within its cap, it ends when
+  the stream's clock would send that last chunk, read or not, and a
+  stream not read until past that time is held to as many chunks as its
+  turn; for a reader that leaves before the generation is over, when the
+  clock would send the first power of two of chunks, 16 at least, past
+  the chunks already built and at or after the chunk it builds once the
+  generation is over.
+  Tested on a paused clock
+  (`e2e_stream::tests::a_streams_queue_place_comes_back_on_its_own_clock`)
+  for a first chunk 0 to 3.5 ticks late and generations over on either
+  side of the 16th and 32nd ticks and chunks, a reader that read every
+  chunk or left after 3: the place came back as the last chunk left, or
+  at the stream's start plus its count of ticks, the time its last chunk
+  would have left, which a reader that reads sees. Tested on a paused
+  clock with text still queued as the generation ended at 50 ms or 1 s
+  (`e2e_stream::tests::a_streams_queued_text_counts_in_its_turn_however_it_is_read`:
+  0 to 10.8 KB, 16 to 128 chunks, and 10.8 KB under a cap of 64 chunks it
+  outruns): the place came back as the last chunk left for a reader that
+  read, at the stream's start plus its count of ticks for one that
+  stopped reading after 5 chunks, and, for a stream whose 16th chunk was
+  built 30 ms late, at that time if the 16th was its last, else as its
+  last chunk left, on the clock the delay moved. With generations over at
+  5 s, past the 50th tick
+  (`e2e_stream::tests::a_stream_read_past_its_end_counts_as_many_chunks_as_its_turn`:
+  0, 2.7 or 10.8 KB queued under a cap of 8192, and 10.8 KB under a cap
+  of 64), a stream read to its 5th chunk then not until 30 s, or whose
+  6th chunk was built 13 s late, counted as many chunks as one read on
+  time, and its place came back at its start plus that count of ticks. A
+  stream that ends while its generation still runs (cut at its cap, or
+  90 s without a token) holds the turn until the generation is over, then
+  to the next power of two of its clock's chunks, or past the cap to the
+  generation's end, which the chunks do not show
+  (`e2e_stream::tests::a_stream_that_ends_before_its_generation_holds_the_turn_past_it`).
+  A stream not read while its generation outlasts its cap gets its place
+  back at the generation's end, which the chunks do not show either
+  (`e2e_stream::tests::a_kept_turn_ends_at_a_power_of_two_of_its_streams_chunks`:
+  a turn left unread under a cap of 64, kept at 6.5 s, back at 6.5 s).
+  The price is the model held up to twice a
+  generation's time, and until its queued text has left: on a clock that
+  starts on time, a generation of 1.7 s holds the model 3.21 s instead
+  of 1.8 s, one of 6.5 s, 12.81 s
+  instead of 7.2 s (`e2e_stream::tests`), and longer by as much as the
+  first chunk is late. The TD keeps no queue
+  (since 2026-11-23): a stream asked while another holds the model gets a
+  503 at once, `Retry-After: 5` and `code: "busy"`, and is sent again by
+  its caller, the relay ("Through the relay"). Until then the TD queued it, and of two short streams asked
+  together the second's answer took 32 chunks (3.2 s) instead of 16
+  (1.6 s), measured on 2026-10-30. Measured on 2026-11-23
+  (`e2e_td_tests::a_sealed_stream_ends_on_its_own_time_whoever_else_asks`,
+  scripted model, T = 100 ms): a stream asked alone and the same stream
+  with another sent 0, 50 or 100 ms after it took the model had the same
+  head, end (within half a tick) and 16 chunks, the other a busy 503
+  before its first tick; of two sent together, one took 16 chunks and the
+  other the busy 503.
 - **The final chunk's room.** It holds the queue left and the receipt; at
   L = 4096, the fullest queue and the largest real `x0ne` block (10938
   bytes: an H100's, a strict TCB view, the decoding's claims, a
@@ -752,10 +872,11 @@ without running the model; a stream withheld its last chunk, cut inside a
 chunk, a bit flipped, two chunks swapped or one replayed: refused by the
 caller; a chunked request sent again: the one 400, the model not run again;
 a chunked request sent as a whole one and the converse: the one 400,
-unopened; a refused stream and an answered one hold the TD's queue and open
-stream places for the same time, sampled at 0.5 s, 1.3 s and after the end;
-of two short streams asked together, the second's generation waits for the
-first's 16th tick; the end of a text the final chunk carries reaches the
+unopened; a refused stream and an answered one hold the TD's model and its
+open stream place for the same time, sampled at 0.5 s, 1.3 s and after the
+end; of two short streams asked together, one is answered in 16 chunks and the
+other is a busy 503, and a stream ends alike whether or not another is
+asked after it; the end of a text the final chunk carries reaches the
 caller through `finish`; at L = 4096, the largest real receipt behind a full
 queue ends the stream a size later, whole; a request in chunks under 16 KiB
 is refused unopened; a stream past its session's count of chunks is refused
@@ -850,6 +971,86 @@ its own nonce. It carries `x0ne-usage-reference` to the TD and the TD's
 `x0ne-usage-record` back as it came, on a whole request only (a reference
 that is not 64 lowercase hex digits, or on a chunked request: 400); it does
 not verify the record.
+
+The relay sends sealed requests to the TD as it sends its other chat
+requests (since 2026-11-23, [api.md](api.md)): one at a time, in the order
+in which their bodies were fully received, each holding its turn until its
+local answer's body ends or its caller leaves. A sealed request whose body
+comes slowly may see a later request go first; its wait still counts from
+its head's arrival. A sealed request, whole or chunked, that the TD answers
+with the plain busy 503 (`code: "busy"`, before it is opened, so not
+counted against replay) is sent again, the same bytes: 100 ms after each
+busy answer when the sealed request is 64 KiB or less; when larger, 100 ms
+after the first busy answer, then twice the wait before after each
+further one, at most 1 s apart. Each send still uploads the whole
+request; a large one is sent fewer times: at most five in its first 2 s,
+then once a second. A new connection to the TD that its quote limits
+refuse during that wait (429 "too many quotes", or their 503) is not
+passed on: the relay waits the refusal's `Retry-After`, 1 s when it names
+none, and sends again. A sealed request waits 60 s at most from its
+arrival at the relay (since 2026-11-24 its head's arrival, the time its
+sealed bytes take to come in included; until then, once they were in),
+its wait for a turn and these waits included (the relay's other requests
+wait 120 s): half of the TD's replay window, as the TD refuses a request
+dated more than 120 s before its clock with the one 400, the other half
+left for the caller's clock behind the TD's and the way to the TD. Then
+the caller gets the TD's last busy 503,
+`Retry-After` kept, or, still waiting for its turn, the same busy 503
+from the relay, and no send starts once the wait has run out. Nor is
+the sealed request handed to a connection to the TD then (since
+2026-11-24): the relay looks at the clock last, right before it hands
+the request over, and a new connection whose handshake or session quote
+has not ended by then is dropped, the request not handed to it, and the
+caller gets the busy 503 at once, the TD's last one, or the relay's own
+when the TD had not answered busy yet. A request handed over in time has
+its first byte written as soon as the connection's task runs, and the
+end of the wait does not cut a request whose first byte is written; the
+relay's call timeout of 15 minutes still ends it, and its caller then
+gets a 502 and nothing is sent again. So a sealed request's 60 s wait leaves 60 s of its
+120 s replay window. Any other refusal is carried after
+one attempt, and so is a quote refusal before the TD answered busy.
+Tested in the lab at the production tick
+(T = 100 ms), the model held about 2 s by another caller: a whole sealed
+request in the 1 MiB bucket, carried to the TD at 4 MiB/s, is served and
+opened, at most one more TLS handshake and one more session quote taken
+at the TD
+(`cloud_e2e_tests::a_large_sealed_request_sent_again_over_a_slow_uplink_keeps_its_connection`;
+until 2026-11-24 it took eleven of each and got a 503 without the busy
+code after about 1.3 s); against a lab TD that closes the connection
+after each busy answer, once it has read the body, the same request is
+sent at most five times in the first 2 s and served
+(`cloud_e2e_tests::a_large_request_to_a_td_that_closes_on_busy_is_sent_again_slower_and_served`).
+Unit-tested: the waits between the sends of a 64 KiB request are 100 ms
+each and those of a 1 MiB one 100, 200, 400, 800, 1000 and 1000 ms
+(`local_api::tests::streams::a_busy_request_waits_more_between_sends_the_larger_its_body`);
+with the clock paused, no send starts at or past the end of its wait
+(`local_api::tests::streams::a_busy_request_is_sent_again_at_its_pace_until_its_wait`),
+and a quote refusal is waited out for its `Retry-After`, or 1 s, within
+that wait
+(`local_api::tests::streams::a_quote_refused_during_a_busy_wait_is_waited_out_within_the_wait`);
+a send whose connection is not ready in time ends the wait, no send
+after it
+(`local_api::tests::streams::a_send_too_late_to_be_handed_over_ends_the_wait`);
+over an in-memory pipe, a connection given a deadline already reached
+gives up on the whole, referenced and chunked sealed sends, no byte
+reaching the TD's end of the pipe
+(`remote_verify::tests::nothing_is_handed_to_a_connection_once_the_deadline_has_passed`).
+In the lab at T = 5 ms, the sealed wait shortened to 500 ms, a whole
+sealed request whose body comes in two halves 800 ms apart gets the busy
+503 once its body is in and never reaches the TD
+(`cloud_e2e_tests::a_sealed_request_whose_body_comes_slower_than_its_wait_is_told_busy_never_sent`).
+Also tested in the lab:
+a whole request sent while the model is taken and a chunked one sent while
+both stream places are taken are served once the TD is free, and their
+answers open, the chunked one's receipt checked
+(`cloud_e2e_tests::a_full_set_of_open_streams_is_busy_on_the_sealed_route_too`);
+a 503 without the busy code is carried after one attempt, whole and
+chunked (`cloud_e2e_tests::only_busy_is_retried`); at T = 5 ms, the waits
+shortened to 500 ms for a sealed request and 3 s for the others, a whole
+sealed request still in line behind a held stream gets the busy 503 some
+500 ms after it was asked and never reaches the TD, while the same bytes
+sent once the TD's clock has moved a window on get the 400
+(`cloud_e2e_tests::a_sealed_request_still_in_line_at_its_wait_is_told_busy_never_stale`).
 
 ```
 application + x0ne-sdk ──HTTP, loopback, bearer──▶ relay ──mutual TLS 1.3──▶ TD
@@ -1108,7 +1309,9 @@ and its own target directory, builds the wasm32 SDK with `test-anchor`, runs
    clock has shown. Until then, an entry was dropped once the TD's clock
    passed its window, and with the clock set back into that window the
    request was answered again, a second size and timing sample for the
-   host, still sealed to the caller.
+   host, still sealed to the caller. Since 2026-12-04 the memory is asked
+   before anything is decrypted, and holds an entry two windows on that
+   clock and on the guest's monotonic one ("Opened at most once" above).
 4. The key document's binding and the TD's session config. Done on
    2026-10-30 ("Binding", "Version 2" and "`session`" above): the quote
    binds the boot binding, the session config's digest among it; the SDK

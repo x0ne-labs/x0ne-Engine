@@ -22,20 +22,26 @@ ships.
 ## Known advisories
 
 `cargo audit` is the first command many readers run, so here is what it said
-and why. Last recorded run: 2026-11-26 (cargo-audit 0.22.2, 1568 advisories,
-381 crates; RustSec database at its commit c9f6c91 of 2026-11-26, cloned
+and why. Last recorded run: 2026-12-05 (cargo-audit 0.22.2, 1617 advisories,
+382 crates; RustSec database at its commit 7720381 of 2026-12-05, cloned
 that day, no fetch and no network during the run), on the root's lock and
 with nothing ignored (`.cargo/audit.toml` ignores nothing): no
 vulnerability, one warning (`paste`, below). The same run on x0ne Core's
-lock (46 crates): no vulnerability, no warning. Without the network the run
-could not read the crates.io index, so it says nothing about yanked crates.
-`cargo deny check` (cargo-deny 0.20.2, same database, offline against the
-vendored crates as `make ci` runs it; policy in `deny.toml`: advisories,
-licenses, bans, sources, with the one ignore described below, `paste`)
-passed the same day on the root's workspace: advisories, bans, licenses and
-sources ok, 17 duplicate-version warnings; offline, it could not read the
-crates.io index either, so that run says nothing about yanked crates (365
-`index-failure` warnings). The run before this one was of 2026-11-17
+lock (46 crates): no vulnerability, no warning; on the fuzz targets' lock
+(`fuzz/Cargo.lock`, 331 crates): no vulnerability, one warning (`paste`).
+Without the network the run could not read the crates.io index, so it says
+nothing about yanked crates. `cargo deny check` (cargo-deny 0.20.2, online:
+it read the crates.io index and fetched the database, still at its commit
+7720381; policy in `deny.toml`: advisories, licenses, bans, sources, with
+the one ignore described below, `paste`) passed the same day on the root's
+workspace, run as the `Security` workflow runs it
+(`cargo deny --locked --workspace check`): advisories, bans, licenses and
+sources ok, 17 duplicate-version warnings, no yanked crate. The run before
+this one was of 2026-11-26 (cargo-audit 0.22.2, 1568 advisories, 381
+crates; database at its commit c9f6c91 of 2026-11-26, no network during the
+run), on the root's lock and with nothing ignored: no vulnerability, one
+warning (`paste`); `cargo deny check`, offline against the vendored crates,
+passed that day. The one before was of 2026-11-17
 (cargo-audit 0.22.2, 1509 advisories, 380 crates; database at its commit
 02e2517 of 2026-11-15, no fetch during the run), on the lock with
 `rsa` 0.10.0 and with nothing ignored: no vulnerability, one warning

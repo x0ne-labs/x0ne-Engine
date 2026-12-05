@@ -8,7 +8,11 @@
 //!    deletes the partial file and fails the pull. Cloud mode's intake
 //!    (`pull_served`) hashes each weight file once instead, on the mapping it
 //!    serves, in `staging/` once every file is there: that one pass is this
-//!    check and the weights' part of the served digest;
+//!    check and the weights' part of the served digest. `x0ne-infer fetch`
+//!    (`fetch_served`) hashes each weight file in order while its bytes
+//!    arrive, from byte 0 up to the first range not yet whole, and never
+//!    writes a byte it hashed again; the sha256 of every byte is compared to
+//!    the catalog's as in this step;
 //! 3. refuse a `config.json` that asks for remote code (`auto_map`) or names
 //!    another architecture than the catalog;
 //! 4. keep shards as published: the engine maps each file (`shards.rs`);
@@ -34,6 +38,7 @@ use sha2::{Digest, Sha256};
 pub use catalog::{Catalog, Entry, FileSpec};
 pub use store::{Installed, Lock, Record, Store};
 pub use transfer::Transfer;
+use transfer::WeightHash;
 
 pub const DEFAULT_ENDPOINT: &str = "https://huggingface.co";
 
@@ -48,14 +53,21 @@ pub enum PullError {
     /// Local file system or configuration. Exit 74.
     #[error("{0}")]
     Local(String),
+    /// The store does not hold it, verified, and the source is offline
+    /// ([`Source::offline`]): nothing is downloaded, and a retry changes
+    /// nothing until `x0ne-infer fetch` brings it. The message says why the
+    /// store's copy, if any, is not served. Cloud mode exits 96.
+    #[error("{0}")]
+    Offline(String),
 }
 
 /// The download source. `https://huggingface.co` unless overridden; plain
-/// HTTP only towards the loopback (tests, a local mirror).
+/// HTTP only towards the loopback (tests, a local mirror). An offline source
+/// ([`Source::offline`]) has no HTTP client.
 #[derive(Debug, Clone)]
 pub struct Source {
     pub endpoint: String,
-    client: reqwest::Client,
+    client: Option<reqwest::Client>,
     transfer: Transfer,
 }
 
@@ -231,7 +243,8 @@ fn redirect_refusal(reach: Reach, to: &reqwest::Url) -> Option<String> {
 /// the whole, by the same `transfer` code. Returns the verified file's path,
 /// `partial/<sha256>.part`, which a later call finds complete and does not
 /// fetch again. `source` was made from this URL (its rule applies to redirects:
-/// `redirect_refusal`); `name` names the download in messages.
+/// `redirect_refusal`), or is offline and serves that complete file only;
+/// `name` names the download in messages.
 pub async fn fetch_file(
     store: &Store,
     source: &Source,
@@ -240,11 +253,38 @@ pub async fn fetch_file(
     spec: &FileSpec,
     progress: &mut dyn Progress,
 ) -> Result<std::path::PathBuf, PullError> {
+    // A complete, verified partial needs no lock and no network: the lock is
+    // only for writers, and a read-only store cannot make one.
+    if complete_partial(store, spec) {
+        return Ok(store.partial(&spec.sha256));
+    }
+    if source.is_offline() {
+        let held = std::fs::symlink_metadata(store.partial(&spec.sha256)).is_ok();
+        let why = if held {
+            "in the store but incomplete or not the pinned bytes"
+        } else {
+            NOT_IN_STORE
+        };
+        return Err(offline_refusal(name, why));
+    }
     let _lock = store.lock_file(&spec.sha256).map_err(PullError::Local)?;
     let partial = store.root.join("partial");
     std::fs::create_dir_all(&partial).map_err(local(partial.display()))?;
     transfer::fetch_one(store, source, name, url, spec, progress).await?;
     Ok(store.partial(&spec.sha256))
+}
+
+/// True when `partial/<sha256>.part` exists with exactly `spec.size` bytes, no
+/// `.ranges` file beside it, and a SHA-256 equal to `spec.sha256`.
+fn complete_partial(store: &Store, spec: &FileSpec) -> bool {
+    let path = store.partial(&spec.sha256);
+    let Ok(meta) = std::fs::metadata(&path) else {
+        return false;
+    };
+    meta.is_file()
+        && meta.len() == spec.size
+        && !store.partial_ranges(&spec.sha256).exists()
+        && store::sha256_file(&path).is_ok_and(|h| h == spec.sha256)
 }
 
 impl Source {
@@ -278,9 +318,33 @@ impl Source {
             .map_err(|e| format!("http client: {e}"))?;
         Ok(Self {
             endpoint,
-            client,
+            client: Some(client),
             transfer: Transfer::default(),
         })
+    }
+
+    /// A source that downloads nothing: it has no HTTP client. Given it,
+    /// [`pull`] and [`fetch_file`] serve what the store holds once it is
+    /// verified, as with any source, and refuse anything else before they take
+    /// a lock or write to the store (`x0ne-infer fetch` brings the files first).
+    pub fn offline() -> Self {
+        Self {
+            endpoint: String::new(),
+            client: None,
+            transfer: Transfer::default(),
+        }
+    }
+
+    /// True for [`Source::offline`].
+    pub fn is_offline(&self) -> bool {
+        self.client.is_none()
+    }
+
+    /// The HTTP client, for the download `name`; an offline source refuses.
+    fn client(&self, name: &str) -> Result<reqwest::Client, PullError> {
+        self.client
+            .clone()
+            .ok_or_else(|| offline_refusal(name, NOT_IN_STORE))
     }
 
     /// Other bounds than [`Transfer::default`].
@@ -298,10 +362,25 @@ impl Source {
     }
 }
 
+/// The reason an offline source gives when the store holds nothing of it.
+const NOT_IN_STORE: &str = "not in the store";
+
+/// What an offline source answers for `name` when the store does not hold it,
+/// verified: `why` says what the store holds instead.
+fn offline_refusal(name: &str, why: &str) -> PullError {
+    PullError::Offline(format!(
+        "{name}: {why}, and this process downloads nothing: x0ne-infer fetch brings it first"
+    ))
+}
+
 /// Progress lines on stderr. Kept out of the logic so tests stay quiet.
 pub trait Progress {
     fn file(&mut self, _path: &str, _done: u64, _total: u64) {}
     fn note(&mut self, _msg: &str) {}
+    /// Every file is in the store, downloaded or found there: what follows
+    /// is the check of the copy, the weights' hash pass (`startup`). Told
+    /// twice when an installed copy fails that check and is downloaded again.
+    fn fetched(&mut self) {}
 }
 pub struct Quiet;
 impl Progress for Quiet {}
@@ -408,15 +487,33 @@ fn verify_mapped(
     }))
 }
 
-/// The weight files `fetch_all` left unhashed (`defer_weights`), now in
-/// `staging`: mapped, hashed on the mapping, compared to the catalog. The
+/// The weight files in `staging`, mapped. With `hash`, those `fetch_all`
+/// left unhashed (`WeightHash::OnTheMapping`): hashed on the mapping and
+/// compared to the catalog. Without, those it hashed in order and found equal
+/// to the catalog's (`WeightHash::InOrder`): mapped for the headers' check,
+/// each named by the catalog's sha256, the one its hash equalled. The
 /// mappings outlive the renames that install the model (same files).
 ///
 /// On a refusal nothing stays in `staging`: the refused file is deleted, the
 /// others go back to `partial/` as a failed pull leaves them, whole files the
 /// next run hashes before it installs them.
-fn verify_staged(store: &Store, entry: &Entry, staging: &Path) -> Result<Vec<Mapped>, Intake> {
+fn verify_staged(
+    store: &Store,
+    entry: &Entry,
+    staging: &Path,
+    hash: bool,
+) -> Result<Vec<Mapped>, Intake> {
     let (refused, err) = match map_weights(staging, entry) {
+        Ok(maps) if !hash => {
+            let hashed = maps.into_iter().zip(entry.weight_files());
+            return Ok(hashed
+                .map(|((name, map), f)| Mapped {
+                    name,
+                    map,
+                    sha256: f.sha256.clone(),
+                })
+                .collect());
+        }
         Ok(maps) => match hash_mapped(maps, entry) {
             Ok(weights) => return Ok(weights),
             Err((f, got)) => {
@@ -443,7 +540,7 @@ pub async fn pull(
     entry: &Entry,
     progress: &mut dyn Progress,
 ) -> Result<Pulled, PullError> {
-    match pull_with(store, source, entry, progress, false).await {
+    match pull_with(store, source, entry, progress, WeightHash::AtTheEnd).await {
         Ok((pulled, _)) => Ok(pulled),
         Err(Intake::Pull(e)) => Err(e),
         // Nothing is mapped without `map`.
@@ -451,29 +548,34 @@ pub async fn pull(
     }
 }
 
-/// [`pull`]; with `map`, the weight files are verified on their mappings,
-/// once, and those mappings are returned (`pull_served`). Nothing enters
-/// `models/` before every file is verified, with `map` or without.
+/// [`pull`]; `weights` says when the weight files of a download are hashed.
+/// Other than `AtTheEnd`, their mappings are returned: hashed on them once
+/// (`OnTheMapping`, `pull_served`), or mapped only, the transfer having hashed
+/// them in order (`InOrder`, `fetch_served`). An installed copy is hashed on
+/// its mappings in both. Nothing enters `models/` before every file is
+/// verified, whatever `weights` says.
 async fn pull_with(
     store: &Store,
     source: &Source,
     entry: &Entry,
     progress: &mut dyn Progress,
-    map: bool,
+    weights: WeightHash,
 ) -> Result<(Pulled, Vec<Mapped>), Intake> {
+    let map = weights != WeightHash::AtTheEnd;
     let (family, tag) = entry.family_tag();
-    if let Some(i) = store.installed(family, tag).map_err(PullError::Local)? {
-        if i.record.is_merged() {
-            progress.note(
-                "installed copy has its shards merged (pulled before 0.2.0-beta.6): replacing",
-            );
-        } else if !i.record.matches(entry) {
-            progress.note(&format!(
-                "installed revision {} differs from the catalog's {}: replacing",
-                short(&i.record.revision),
-                short(&entry.revision)
-            ));
-        } else {
+    // Why the installed copy, if any, is not served as it is.
+    let replaced = match store.installed(family, tag).map_err(PullError::Local)? {
+        None => None,
+        Some(i) if i.record.is_merged() => {
+            Some("installed copy has its shards merged (pulled before 0.2.0-beta.6)".to_string())
+        }
+        Some(i) if !i.record.matches(entry) => Some(format!(
+            "installed revision {} differs from the catalog's {}",
+            short(&i.record.revision),
+            short(&entry.revision)
+        )),
+        Some(i) => {
+            progress.fetched();
             // The record says what was installed, not what is on disk now.
             let verified = if map {
                 verify_mapped(store, &i, entry)?
@@ -489,9 +591,18 @@ async fn pull_with(
                     };
                     return Ok((pulled, weights));
                 }
-                Err(e) => progress.note(&format!("installed copy is damaged ({e}): replacing")),
+                Err(e) => Some(format!("installed copy is damaged ({e})")),
             }
         }
+    };
+    // Not installed, or not as the catalog pins it: an offline source stops
+    // here, before the lock and before any write, and says why.
+    if source.is_offline() {
+        let why = replaced.as_deref().unwrap_or(NOT_IN_STORE);
+        return Err(offline_refusal(&entry.name, why).into());
+    }
+    if let Some(why) = &replaced {
+        progress.note(&format!("{why}: replacing"));
     }
     let _lock = store.lock(family, tag).map_err(PullError::Local)?;
     // partial/<sha256>.part is shared by every name listing that file.
@@ -511,7 +622,7 @@ async fn pull_with(
         std::fs::remove_dir_all(&staging).map_err(local(staging.display()))?;
     }
     std::fs::create_dir(&staging).map_err(local(staging.display()))?;
-    let result = assemble(store, source, entry, &staging, map, progress).await;
+    let result = assemble(store, source, entry, &staging, weights, progress).await;
     let downloaded_bytes = match result {
         Ok(v) => v,
         Err(e) => {
@@ -533,16 +644,18 @@ async fn pull_with(
             .map(|d| d.as_secs())
             .unwrap_or(0),
     };
+    progress.fetched();
     let rec_path = staging.join(store::RECORD);
     let json = serde_json::to_vec_pretty(&record).expect("record serializes");
     write_synced(&rec_path, &json).map_err(local(rec_path.display()))?;
     store::restrict(&staging).map_err(local(staging.display()))?;
     store::sync(&staging).map_err(local(staging.display()))?;
-    // The weights' one pass, last before the rename into models/.
-    let weights = if map {
-        verify_staged(store, entry, &staging)?
-    } else {
-        Vec::new()
+    // The weights' one pass, last before the rename into models/, unless
+    // the transfer hashed them in order.
+    let weights = match weights {
+        WeightHash::AtTheEnd => Vec::new(),
+        WeightHash::OnTheMapping => verify_staged(store, entry, &staging, true)?,
+        WeightHash::InOrder => verify_staged(store, entry, &staging, false)?,
     };
     let dir = store
         .install(&staging, family, tag)
@@ -593,12 +706,46 @@ pub async fn pull_served(
     entry: &Entry,
     progress: &mut dyn Progress,
 ) -> Result<Served, (i32, String)> {
+    intake(store, source, entry, progress, WeightHash::OnTheMapping).await
+}
+
+/// `x0ne-infer fetch`'s intake: what [`pull_served`] checks, with its codes,
+/// but each weight file of a download is hashed in order while its bytes
+/// arrive (`transfer::InOrder`), not in a pass once every file is there, and
+/// compared to the catalog's before anything is staged. No byte it hashed
+/// is written again: a write behind that hash fails the fetch (the pull's
+/// integrity error, 96) and deletes the file. The weights are mapped for the
+/// headers' check (72) only, and nothing is returned: the process that serves
+/// maps and hashes the installed files itself (`pull_served`), and its pass
+/// sets the served digest. A copy already installed is hashed on its
+/// mappings, as by `pull_served`.
+pub async fn fetch_served(
+    store: &Store,
+    source: &Source,
+    entry: &Entry,
+    progress: &mut dyn Progress,
+) -> Result<(), (i32, String)> {
+    intake(store, source, entry, progress, WeightHash::InOrder)
+        .await
+        .map(drop)
+}
+
+/// [`pull_served`] and [`fetch_served`], by when the weights are hashed.
+async fn intake(
+    store: &Store,
+    source: &Source,
+    entry: &Entry,
+    progress: &mut dyn Progress,
+    weights: WeightHash,
+) -> Result<Served, (i32, String)> {
     if let Some(why) = entry.cloud_refusal() {
         return Err((96, why));
     }
-    let (pulled, mapped) = pull_with(store, source, entry, progress, true)
+    let (pulled, mapped) = pull_with(store, source, entry, progress, weights)
         .await
         .map_err(|e| match e {
+            // Nothing was pulled: the refusal names the model and why.
+            Intake::Pull(PullError::Offline(m)) => (96, m),
             Intake::Pull(e) => (96, format!("pull {}: {e}", entry.name)),
             Intake::Unreadable(e) => (71, e),
         })?;
@@ -658,20 +805,20 @@ fn short(rev: &str) -> &str {
 }
 
 /// Download and verify every file into `staging`, shards as published; with
-/// `defer_weights`, every file but the weights. Returns the bytes transferred.
+/// `OnTheMapping`, every file but the weights. Returns the bytes transferred.
 async fn assemble(
     store: &Store,
     source: &Source,
     entry: &Entry,
     staging: &Path,
-    defer_weights: bool,
+    weights: WeightHash,
     progress: &mut dyn Progress,
 ) -> Result<u64, PullError> {
     // Every file verified in partial/ first: an interrupted pull leaves only
     // resumable partials behind, never half a staging directory. With
-    // `defer_weights` the weight files are whole but not hashed yet: the
+    // `OnTheMapping` the weight files are whole but not hashed yet: the
     // caller hashes them in staging (`verify_staged`).
-    let downloaded = transfer::fetch_all(store, source, entry, defer_weights, progress).await?;
+    let downloaded = transfer::fetch_all(store, source, entry, weights, progress).await?;
     for f in &entry.files {
         let dest = staging.join(&f.path);
         // Same file system (both under the root): a rename, not a copy.
@@ -737,4 +884,4 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

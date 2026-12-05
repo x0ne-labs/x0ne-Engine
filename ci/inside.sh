@@ -67,7 +67,7 @@ cp /vendor/config.toml "$CARGO_HOME/config.toml"
 # The read-only mount is copied: cargo-deny takes a write lock on the database even offline.
 cp -r /advisory-db "$CARGO_HOME/advisory-dbs"
 if [ -x /usr/local/bin/sccache ] && [ -d /sccache ]; then
-  export RUSTC_WRAPPER=/usr/local/bin/sccache SCCACHE_DIR=/sccache SCCACHE_CACHE_SIZE=${SCCACHE_CACHE_SIZE:-107374182400}
+  export RUSTC_WRAPPER=/usr/local/bin/sccache SCCACHE_DIR=/sccache SCCACHE_CACHE_SIZE=${SCCACHE_CACHE_SIZE:-21474836480}
   sccache --start-server >/dev/null 2>&1 || true
 fi
 cd /src
@@ -111,9 +111,9 @@ run_step() {
     test-release) step test-release env CARGO_TARGET_DIR="$TEST_RELEASE_TARGET" "$TEST_RUNNER" cargo test --locked --offline --release -p x0ne-infer --all-targets --features probe ;;
     # The client build of docs/cloud.md, in /target/release, which no other step writes:
     # x0ne-engine-proxy without the TEST key, as a user builds it.
-    build-cloud) step build-cloud bash -c 'cargo build --locked --release -p x0ne-infer --bin x0ne-engine --bin x0ne-engine-proxy -p x0ne-engine-cloud --bin x0ne-engine-cloud --offline && "$CARGO_TARGET_DIR"/release/x0ne-engine cloud --help >/dev/null' ;;
-    # The five binaries of the .deb, built as make deb builds them, then again after a comment
-    # appended at the end of three files: the same sha256 each (ci/comment-invariance.sh).
+    build-cloud) step build-cloud bash -c 'cargo build --locked --release -p x0ne-infer --bin x0ne-engine --bin x0ne-engine-proxy -p x0ne-engine-cloud --bin x0ne-engine-cloud -p x0ne-cli --bin x0ne --offline && "$CARGO_TARGET_DIR"/release/x0ne-engine cloud --help >/dev/null' ;;
+    # The four binaries of the .deb, built as make deb builds them, then again after a comment
+    # appended at the end of four files: the same sha256 each (ci/comment-invariance.sh).
     comment-invariance) step comment-invariance bash /src/ci/comment-invariance.sh ;;
     # x0ne-infer built with the release profile, run with no argument, refuses as a release build.
     release-refusal) step release-refusal release_refusal ;;

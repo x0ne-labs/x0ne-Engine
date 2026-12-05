@@ -31,6 +31,37 @@
 //! `RestartPreventExitStatus=`, or systemd's start limit): no start comes
 //! next, whatever the code and the restarts. Anything else, a console in
 //! another format included, leaves the wait as it was.
+//!
+//! An image that downloads the model before x0ne-infer starts adds systemd's
+//! account of that download, with the same fields:
+//!
+//! ```text
+//! x0ne-cvm-status: fetch=Result=exit-code NRestarts=3 ExecMainCode=1 ExecMainStatus=96 ActiveState=activating SubState=auto-restart
+//! ```
+//!
+//! The download is a unit x0ne-infer requires, and systemd starts a failed
+//! one again unless its unit lists the exit as final. While it runs or
+//! retries, x0ne-infer has not started and its own line shows no exit. A
+//! block's `fetch=` line is read at its `end` line ([`Fetch`]): `up` says a
+//! download that runs, retries or is done, and the wait goes on; a download
+//! systemd gave up on (`ActiveState=failed SubState=failed`, after an exit
+//! code other than 0 or a result that is not an exit code) ends the wait,
+//! since x0ne-infer will not start.
+//!
+//! An image whose x0ne-infer starts only while its egress socket listens
+//! (x0ne-OS, `Requisite=`) adds systemd's account of that socket:
+//!
+//! ```text
+//! x0ne-cvm-status: egress_socket=Result=service-start-limit-hit ActiveState=failed SubState=failed
+//! ```
+//!
+//! Nothing starts a failed socket again before a new boot, and x0ne-infer's
+//! restart then fails on it without a new exit: systemd 257.13 leaves
+//! x0ne-infer `activating`/`auto-restart-queued` after one restart, a line
+//! that ends no wait above. A block whose `egress_socket=` line says
+//! `ActiveState=failed SubState=failed` ends the wait at its `end` line
+//! ([`EgressDown`]), after x0ne-infer's own final exit if the block has one;
+//! any other state of the socket, or no such line, leaves the wait as it was.
 
 // Untrusted input: the guest writes the console and the host can forge it.
 // It only ends a wait (fail-closed: a forged refusal is a denial of service the
@@ -89,8 +120,13 @@ pub const NOT_THE_PIN: &[&str] = &["is not the catalog's pin"];
 
 /// Every exit code of x0ne-infer in cloud mode (its `main.rs` header, `run`
 /// before the cloud branch, `run_cloud`, `attest_v2::attest_td`,
-/// `registry::pull_served`), as of 0.2.0-beta.7. `tests/source_sweep.rs`
-/// fails on a code of that header this list does not judge.
+/// `registry::pull_served`, `cloud_serve::load`), as of 0.2.0-beta.7.
+/// `tests/source_sweep.rs` fails on a code of that header this list does not
+/// judge. An image whose unit lists a code as final has systemd stop there,
+/// which ends the wait whatever this list says of the code ([`Refusal::gave_up`]).
+/// Each reason is what a process that exited with the code met: a code's
+/// source that ends no process (72, a load after the key release) is not
+/// printed from here.
 pub const TD_EXITS: &[TdExit] = &[
     TdExit {
         code: 2,
@@ -136,7 +172,12 @@ pub const TD_EXITS: &[TdExit] = &[
     TdExit {
         code: 72,
         on_exit: OnExit::GoesOn,
-        why: "the model's shards disagree, after the pull: not judged",
+        // What an exit with 72 proves. 72 has a second source that exits
+        // nothing, so no status block shows it: a model load or warm-up
+        // generation that fails after the key release (`cloud_serve::load`).
+        // x0ne-infer stays up and answers state failed with that code on
+        // `/v2/ready`, which the relay reads and `up` prints.
+        why: "the model's index and shards disagree, as read from the store",
     },
     TdExit {
         code: 73,
@@ -211,8 +252,12 @@ pub const TD_EXITS: &[TdExit] = &[
     TdExit {
         code: 96,
         on_exit: OnExit::GoesOn,
-        why: "the pull failed (network, the source); a model the catalog refuses in cloud mode \
-              is refused by the relay before anything is created",
+        why: "the model is not available to the TD: the catalog does not serve it in cloud mode \
+              (the relay refuses that before anything is created), the store does not hold it \
+              as pinned on a TD that downloads nothing itself (missing, incomplete, damaged or \
+              another revision), or sealed weights cannot be served (their source refused or \
+              failed, or a guest that is not Intel TDX); on a TD that pulls the model itself, \
+              also a pull that failed (network, the source)",
     },
     TdExit {
         code: 97,
@@ -236,6 +281,12 @@ pub const TD_EXITS: &[TdExit] = &[
         why: "NRAS refused the key of --nras-key-file (401 or 403): the key is the VM's \
               metadata, set at its creation",
     },
+    TdExit {
+        code: 107,
+        on_exit: OnExit::Ends,
+        why: "the egress socket accepts no connection: its unit failed, and only a new boot of \
+              the VM brings it back",
+    },
 ];
 
 /// The row of `code`; a code the list does not name goes on.
@@ -249,6 +300,178 @@ pub fn on_exit(code: i32) -> OnExit {
 /// What `code` means, as [`TD_EXITS`] says; none for a code it does not name.
 pub fn why(code: i32) -> Option<&'static str> {
     TD_EXITS.iter().find(|e| e.code == code).map(|e| e.why)
+}
+
+/// What an exit code of the model download means (`x0ne-infer fetch`,
+/// `cloud_fetch::run`); none for a code it does not exit with.
+pub fn fetch_why(code: i32) -> Option<&'static str> {
+    Some(match code {
+        2 => "command line refused: the image's unit passes the same one at every start",
+        71 => "a file unreadable once downloaded",
+        72 => "the model's index and shards disagree",
+        77 => "the downloaded bytes are not the pinned ones",
+        95 => {
+            "cloud config invalid, or a model the catalog does not hold: the config is the \
+             VM's metadata, set at its creation"
+        }
+        96 => {
+            "model unavailable: the download failed (network, the source), a source is \
+             refused, or the catalog does not serve this model in cloud mode"
+        }
+        _ => return None,
+    })
+}
+
+/// The model download, as one `fetch=` line reports it: systemd's account
+/// of the unit that runs `x0ne-infer fetch` before x0ne-infer starts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Fetch {
+    /// Its first attempt is running.
+    Running,
+    /// It failed and is started again: `restarts` so far, and the exit code
+    /// of the last failed attempt when the line still holds one.
+    Retrying {
+        restarts: u64,
+        last_exit: Option<i32>,
+    },
+    /// It ended with success, after `restarts` restarts.
+    Done { restarts: u64 },
+    /// systemd will not start it again (`ActiveState=failed SubState=failed`):
+    /// x0ne-infer, which requires it, does not start. `code` is its exit
+    /// code; none when systemd's result is not an exit code (a signal, a
+    /// timeout).
+    GaveUp { code: Option<i32>, restarts: u64 },
+}
+
+/// `n` restarts, in words: "1 restart", "0 restarts", "3 restarts".
+pub fn restarts_said(n: u64) -> String {
+    if n == 1 {
+        "1 restart".into()
+    } else {
+        format!("{n} restarts")
+    }
+}
+
+impl Fetch {
+    /// One sentence for the terminal.
+    pub fn said(&self) -> String {
+        match *self {
+            Fetch::Running => "running, first attempt".into(),
+            Fetch::Retrying {
+                restarts,
+                last_exit,
+            } => {
+                let last = match last_exit {
+                    Some(code) => format!(", last exit {code}{}", meaning(code)),
+                    None => String::new(),
+                };
+                // Between the first failure and the first restart, none was made yet.
+                let count = match restarts {
+                    0 => "retrying after a first failure".to_string(),
+                    n => format!("retrying, {} so far", restarts_said(n)),
+                };
+                format!("{count}{last}. x0ne-infer starts once it succeeds; the wait goes on")
+            }
+            Fetch::Done { restarts: 0 } => "done".into(),
+            Fetch::Done { restarts } => format!("done after {}", restarts_said(restarts)),
+            Fetch::GaveUp { code, restarts } => format!(
+                "failed and not started again ({}): {}",
+                Fetch::ended_with(code, restarts),
+                Fetch::reason(code)
+            ),
+        }
+    }
+
+    /// A final failure's exit code, or that it has none, and its restarts:
+    /// `exit 95, 0 restarts`, `no exit code, 1 restart`.
+    pub fn ended_with(code: Option<i32>, restarts: u64) -> String {
+        let restarts = restarts_said(restarts);
+        match code {
+            Some(code) => format!("exit {code}, {restarts}"),
+            None => format!("no exit code, {restarts}"),
+        }
+    }
+
+    /// What a final failure's code means ([`fetch_why`]), or that the list
+    /// does not name it; without a code, that systemd gave none.
+    pub fn reason(code: Option<i32>) -> String {
+        match code.map(|c| (c, fetch_why(c))) {
+            Some((code, Some(why))) => format!("exit {code} means: {why}"),
+            Some((code, None)) => format!("exit {code} means: not in x0ne-engine's list"),
+            None => "systemd reports it failed without an exit code (its result is not \
+                     exit-code: a signal or a timeout, for instance)"
+                .into(),
+        }
+    }
+
+    /// Whether `up` says this state after having said `last`: a change of
+    /// kind or of exit code, and a retry count at least twice the one said,
+    /// so a download that retries for long is said at 1, 2, 4, 8 restarts and on
+    /// and not at every block.
+    fn news_after(&self, last: Option<&Fetch>) -> bool {
+        match (last, self) {
+            (None, _) => true,
+            (
+                Some(Fetch::Retrying {
+                    restarts: said,
+                    last_exit: said_exit,
+                }),
+                Fetch::Retrying {
+                    restarts,
+                    last_exit,
+                },
+            ) => {
+                (last_exit.is_some() && last_exit != said_exit)
+                    || *restarts >= said.saturating_mul(2).max(1)
+            }
+            (Some(last), now) => last != now,
+        }
+    }
+}
+
+/// The egress socket failed, as a status block's `egress_socket=` line
+/// reports it: systemd's account of the socket x0ne-infer's attestation
+/// calls go through. x0ne-infer starts only while it listens (x0ne-OS's
+/// `Requisite=`), and nothing starts a failed one again before a new boot.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EgressDown {
+    /// systemd's result for the socket, cleaned ([`clean_line`]) and
+    /// bounded; none when the line holds none.
+    pub result: Option<String>,
+}
+
+/// The most characters of the socket's result kept from the console.
+const MAX_RESULT_CHARS: usize = 40;
+
+impl EgressDown {
+    /// systemd's result, in words: `systemd's result service-start-limit-hit`.
+    pub fn result_said(&self) -> String {
+        match &self.result {
+            Some(r) => format!("systemd's result {r}"),
+            None => "no result from systemd".into(),
+        }
+    }
+
+    /// One sentence for the terminal: the result, what it means when this
+    /// reader knows it, and why the wait ends.
+    pub fn reason(&self) -> String {
+        let meant = match self.result.as_deref() {
+            Some("service-start-limit-hit") => {
+                " (the egress process failed at five starts within 10 s)"
+            }
+            _ => "",
+        };
+        format!(
+            "{}{meant}. x0ne-infer starts only while the socket listens, and nothing starts \
+             the socket again before a new boot of the VM",
+            self.result_said()
+        )
+    }
+}
+
+/// `: <what the code means>` for a download's exit code, or nothing.
+fn meaning(code: i32) -> String {
+    fetch_why(code).map_or(String::new(), |why| format!(": {why}"))
 }
 
 /// A final refusal, as the console reports it.
@@ -292,6 +515,14 @@ pub struct Watch {
     failed: Option<Exit>,
     /// x0ne-infer's line before that exit, from the block's tail.
     said: Option<String>,
+    /// The download's state in the block being read.
+    fetching: Option<Fetch>,
+    /// The download's state in the last block read to its `end` line.
+    fetch: Option<Fetch>,
+    /// The egress socket failed, in the block being read.
+    egress_failing: Option<EgressDown>,
+    /// The egress socket failed, in the last block read to its `end` line.
+    egress_down: Option<EgressDown>,
 }
 
 impl Watch {
@@ -327,7 +558,13 @@ impl Watch {
         if status.starts_with("begin ") {
             self.failed = None;
             self.said = None;
+            self.fetching = None;
+            self.egress_failing = None;
         } else if status == "end" {
+            if let Some(fetch) = self.fetching.take() {
+                self.fetch = Some(fetch);
+            }
+            self.egress_down = self.egress_failing.take();
             let said = self.said.take();
             let Exit {
                 code,
@@ -354,8 +591,24 @@ impl Watch {
         } else if let Some(tail) = status.strip_prefix("infer_tail=") {
             let code = self.failed?.code;
             self.said = said_before_exit(tail, code).map(str::to_string);
+        } else if let Some(unit) = status.strip_prefix("fetch=") {
+            self.fetching = fetch_state(unit);
+        } else if let Some(unit) = status.strip_prefix("egress_socket=") {
+            self.egress_failing = egress_failed(unit);
         }
         None
+    }
+
+    /// The egress socket failed, in the last whole block; none when that
+    /// block had no such line or the socket did not fail.
+    pub fn egress_down(&self) -> Option<&EgressDown> {
+        self.egress_down.as_ref()
+    }
+
+    /// The model download's state in the last whole block that had a
+    /// `fetch=` line this reader understands; none before one.
+    pub fn fetch(&self) -> Option<Fetch> {
+        self.fetch
     }
 
     /// The next text does not follow the last (the console dropped output).
@@ -364,6 +617,8 @@ impl Watch {
         self.skipping = false;
         self.failed = None;
         self.said = None;
+        self.fetching = None;
+        self.egress_failing = None;
     }
 }
 
@@ -406,32 +661,108 @@ struct Exit {
 /// once, and N at least [`MIN_RESTARTS`] unless systemd gave up
 /// (`ActiveState=failed SubState=failed`). Anything else: None.
 fn failed_exit(unit: &str) -> Option<Exit> {
-    let (mut result, mut code, mut restarts) = (None, None, None);
-    let (mut active, mut sub) = (None, None);
-    for pair in unit.split_ascii_whitespace() {
-        let (key, value) = pair.split_once('=')?;
-        let slot = match key {
-            "Result" => &mut result,
-            "ExecMainStatus" => &mut code,
-            "NRestarts" => &mut restarts,
-            "ActiveState" => &mut active,
-            "SubState" => &mut sub,
-            _ => continue,
-        };
-        if slot.replace(value).is_some() {
-            return None;
-        }
-    }
-    let code: i32 = code?.parse().ok()?;
-    let restarts: u64 = restarts?.parse().ok()?;
+    let f = UnitFields::of(unit)?;
+    let (code, restarts) = (f.code?, f.restarts?);
     // systemd 257.13 (2026-10-30): RestartPreventExitStatus= and the start limit
     // leave `failed`/`failed`, a pending restart `failed-before-auto-restart`.
     // A forged line only ends the wait sooner; the host can stop the VM anyway.
-    let gave_up = active == Some("failed") && sub == Some("failed");
-    (result? == "exit-code" && code != 0 && (gave_up || restarts >= MIN_RESTARTS)).then_some(Exit {
-        code,
-        restarts,
-        gave_up,
+    let gave_up = f.gave_up();
+    (f.result? == "exit-code" && code != 0 && (gave_up || restarts >= MIN_RESTARTS)).then_some(
+        Exit {
+            code,
+            restarts,
+            gave_up,
+        },
+    )
+}
+
+/// systemd's fields of one unit, as a status line gives them.
+struct UnitFields<'a> {
+    result: Option<&'a str>,
+    code: Option<i32>,
+    restarts: Option<u64>,
+    active: Option<&'a str>,
+    sub: Option<&'a str>,
+}
+
+impl<'a> UnitFields<'a> {
+    /// `Key=value` pairs, each key at most once and the numbers numbers;
+    /// anything else: None. A key this reader does not use is skipped.
+    fn of(unit: &'a str) -> Option<Self> {
+        let (mut result, mut code, mut restarts) = (None, None, None);
+        let (mut active, mut sub) = (None, None);
+        for pair in unit.split_ascii_whitespace() {
+            let (key, value) = pair.split_once('=')?;
+            let slot = match key {
+                "Result" => &mut result,
+                "ExecMainStatus" => &mut code,
+                "NRestarts" => &mut restarts,
+                "ActiveState" => &mut active,
+                "SubState" => &mut sub,
+                _ => continue,
+            };
+            if slot.replace(value).is_some() {
+                return None;
+            }
+        }
+        Some(UnitFields {
+            result,
+            code: code.map(str::parse).transpose().ok()?,
+            restarts: restarts.map(str::parse).transpose().ok()?,
+            active,
+            sub,
+        })
+    }
+
+    /// `ActiveState=failed SubState=failed`: systemd schedules no restart.
+    fn gave_up(&self) -> bool {
+        self.active == Some("failed") && self.sub == Some("failed")
+    }
+}
+
+/// The download's state, from one `fetch=` line. A unit that has not
+/// started (`inactive`), or fields that fit none of the states: None. The
+/// exit code is kept only when systemd's result is `exit-code`: after a
+/// signal the same field holds the signal's number.
+fn fetch_state(unit: &str) -> Option<Fetch> {
+    let f = UnitFields::of(unit)?;
+    let restarts = f.restarts?;
+    let failed_with = f.code.filter(|c| *c != 0 && f.result == Some("exit-code"));
+    match (f.active?, f.sub) {
+        // With an exit code other than 0, or with a result that is neither
+        // success nor an exit code: a signal, a timeout. A forged line only
+        // ends the wait sooner.
+        ("failed", _) if f.gave_up() => {
+            let coded = f.result == Some("exit-code");
+            (failed_with.is_some() || (!coded && f.result.is_some_and(|r| r != "success")))
+                .then_some(Fetch::GaveUp {
+                    code: failed_with,
+                    restarts,
+                })
+        }
+        ("active", _) if f.result == Some("success") => Some(Fetch::Done { restarts }),
+        // Between two attempts, or in one that follows a failed one.
+        ("activating", Some("auto-restart")) => Some(Fetch::Retrying {
+            restarts,
+            last_exit: failed_with,
+        }),
+        ("activating", _) if restarts > 0 => Some(Fetch::Retrying {
+            restarts,
+            last_exit: failed_with,
+        }),
+        ("activating", _) => Some(Fetch::Running),
+        _ => None,
+    }
+}
+
+/// The egress socket's state, from one `egress_socket=` line: failed
+/// (`ActiveState=failed SubState=failed`) gives its result; a socket that
+/// listens or has not started, or fields that fit nothing: None. A forged
+/// line only ends the wait sooner.
+fn egress_failed(unit: &str) -> Option<EgressDown> {
+    let f = UnitFields::of(unit)?;
+    f.gave_up().then(|| EgressDown {
+        result: f.result.map(|r| clean_line(r, MAX_RESULT_CHARS)),
     })
 }
 
@@ -457,6 +788,12 @@ fn said_before_exit(tail: &str, code: i32) -> Option<&str> {
 pub enum Read {
     Nothing,
     Refused(Refusal),
+    /// The model download's state, to say: it changed since the one said
+    /// last ([`Fetch`]). [`Fetch::GaveUp`] ends the wait, the others do not.
+    Fetch(Fetch),
+    /// The egress socket failed ([`EgressDown`]): x0ne-infer does not start
+    /// again. Ends the wait.
+    EgressDown(EgressDown),
     /// [`MAX_FAILED_READS`] reads failed in a row: `up` stops reading. The last error.
     GaveUp(String),
 }
@@ -467,6 +804,8 @@ pub struct Reader {
     watch: Watch,
     next: u64,
     failed: u32,
+    /// The download's state `take` returned last.
+    fetch_said: Option<Fetch>,
 }
 
 impl Reader {
@@ -498,9 +837,19 @@ impl Reader {
             self.watch.gap();
         }
         self.next = chunk.next;
-        self.watch
-            .feed(&chunk.contents)
-            .map_or(Read::Nothing, Read::Refused)
+        if let Some(refusal) = self.watch.feed(&chunk.contents) {
+            return Read::Refused(refusal);
+        }
+        if let Some(down) = self.watch.egress_down() {
+            return Read::EgressDown(down.clone());
+        }
+        match self.watch.fetch() {
+            Some(fetch) if fetch.news_after(self.fetch_said.as_ref()) => {
+                self.fetch_said = Some(fetch);
+                Read::Fetch(fetch)
+            }
+            _ => Read::Nothing,
+        }
     }
 
     fn fail(&mut self, error: String) -> Read {
@@ -930,6 +1279,426 @@ mod tests {
         assert_eq!(r.start(), 3);
     }
 
+    /// 96 has three causes on a TD that downloads nothing itself: the
+    /// catalog's refusal, a store that does not hold the model as pinned,
+    /// and sealed weights that cannot be served.
+    #[test]
+    fn exit_96_names_the_catalog_the_store_and_sealed_weights() {
+        let w = why(96).expect("96 is in the list");
+        for cause in [
+            "the catalog does not serve it in cloud mode",
+            "the store does not hold it as pinned",
+            "sealed weights",
+        ] {
+            assert!(w.contains(cause), "96 does not name {cause:?}: {w}");
+        }
+        assert!(!w.starts_with("the pull failed"), "{w}");
+    }
+
+    /// A process that exited 72 read index and shards that disagree. 72's
+    /// other source, a load that fails after the key release, ends no
+    /// process: a console refusal does not print it.
+    #[test]
+    fn a_console_refusal_of_72_names_the_store_only() {
+        let w = why(72).expect("72 is in the list");
+        assert!(w.contains("index and shards disagree"), "{w}");
+        let refusal = Refusal {
+            code: 72,
+            restarts: 0,
+            line: None,
+            gave_up: true,
+        };
+        let said = refusal.reason();
+        assert!(said.starts_with("exit 72 means: the model's index and shards disagree"));
+        for other in ["key release", "/v2/ready", "warm-up"] {
+            assert!(
+                !said.contains(other),
+                "a console refusal says {other:?}: {said}"
+            );
+        }
+    }
+
+    /// The count is worded for what it is: no "1 restarts", and a first
+    /// failure is not "0 restarts so far".
+    #[test]
+    fn a_retry_count_is_worded_for_its_number() {
+        let retrying = |restarts| {
+            Fetch::Retrying {
+                restarts,
+                last_exit: None,
+            }
+            .said()
+        };
+        assert!(
+            retrying(0).starts_with("retrying after a first failure. "),
+            "{}",
+            retrying(0)
+        );
+        assert!(
+            retrying(1).starts_with("retrying, 1 restart so far. "),
+            "{}",
+            retrying(1)
+        );
+        assert!(
+            retrying(2).starts_with("retrying, 2 restarts so far. "),
+            "{}",
+            retrying(2)
+        );
+        assert_eq!(Fetch::Done { restarts: 1 }.said(), "done after 1 restart");
+    }
+
+    /// A status block with a `fetch=` line, x0ne-infer not started yet.
+    fn fetch_block(fetch: &str) -> String {
+        format!(
+            "x0ne-cvm-status: begin uptime_s=30\r\n\
+             x0ne-cvm-status: infer=Result=success NRestarts=0 ExecMainCode=0 ExecMainStatus=0 ActiveState=inactive SubState=dead\r\n\
+             x0ne-cvm-status: fetch={fetch}\r\n\
+             x0ne-cvm-status: end\r\n"
+        )
+    }
+
+    fn fetch_of(fetch: &str) -> Option<Fetch> {
+        let mut w = Watch::default();
+        assert_eq!(
+            w.feed(&fetch_block(fetch)),
+            None,
+            "a download ends no wait here"
+        );
+        w.fetch()
+    }
+
+    #[test]
+    fn a_fetch_line_reads_as_running_retrying_done_or_given_up() {
+        assert_eq!(
+            fetch_of("Result=success NRestarts=0 ExecMainCode=0 ExecMainStatus=0 ActiveState=activating SubState=start"),
+            Some(Fetch::Running)
+        );
+        // Between two attempts: the failed exit is still on the line.
+        assert_eq!(
+            fetch_of("Result=exit-code NRestarts=0 ExecMainCode=1 ExecMainStatus=96 ActiveState=activating SubState=auto-restart"),
+            Some(Fetch::Retrying { restarts: 0, last_exit: Some(96) })
+        );
+        // In an attempt that follows a failed one: the restarts say so.
+        assert_eq!(
+            fetch_of("Result=success NRestarts=4 ExecMainCode=0 ExecMainStatus=0 ActiveState=activating SubState=start"),
+            Some(Fetch::Retrying { restarts: 4, last_exit: None })
+        );
+        assert_eq!(
+            fetch_of("ActiveState=active SubState=exited Result=success ExecMainCode=1 ExecMainStatus=0 NRestarts=2"),
+            Some(Fetch::Done { restarts: 2 })
+        );
+        assert_eq!(
+            fetch_of("Result=exit-code NRestarts=0 ExecMainCode=1 ExecMainStatus=95 ActiveState=failed SubState=failed"),
+            Some(Fetch::GaveUp { code: Some(95), restarts: 0 })
+        );
+    }
+
+    /// Failed for good on something other than an exit code: given up, and
+    /// the number in the status field (a signal's) is not taken for a code.
+    #[test]
+    fn a_fetch_line_failed_for_good_without_an_exit_code_is_given_up() {
+        for result in ["signal", "timeout", "oom-kill"] {
+            assert_eq!(
+                fetch_of(&format!(
+                    "Result={result} NRestarts=5 ExecMainCode=2 ExecMainStatus=9 ActiveState=failed SubState=failed"
+                )),
+                Some(Fetch::GaveUp { code: None, restarts: 5 }),
+                "{result}"
+            );
+        }
+        assert_eq!(Fetch::ended_with(None, 1), "no exit code, 1 restart");
+        assert_eq!(Fetch::ended_with(Some(95), 0), "exit 95, 0 restarts");
+        assert!(Fetch::reason(None).starts_with("systemd reports it failed without an exit code"));
+    }
+
+    #[test]
+    fn a_fetch_line_that_fits_no_state_says_nothing() {
+        for line in [
+            // Not started, or skipped off a TD.
+            "Result=success NRestarts=0 ExecMainCode=0 ExecMainStatus=0 ActiveState=inactive SubState=dead",
+            // No restart count, a count that is no number, a key twice.
+            "Result=success ExecMainStatus=0 ActiveState=activating SubState=start",
+            "Result=success NRestarts=many ExecMainStatus=0 ActiveState=activating SubState=start",
+            "Result=success NRestarts=1 NRestarts=2 ActiveState=activating SubState=start",
+            // Failed, with fields that contradict it: an exit code of 0, a
+            // result of success, no result.
+            "Result=exit-code NRestarts=0 ExecMainCode=1 ExecMainStatus=0 ActiveState=failed SubState=failed",
+            "Result=success NRestarts=0 ExecMainCode=1 ExecMainStatus=0 ActiveState=failed SubState=failed",
+            "NRestarts=0 ExecMainStatus=9 ActiveState=failed SubState=failed",
+            "",
+            "garbage",
+        ] {
+            assert_eq!(fetch_of(line), None, "{line:?}");
+        }
+    }
+
+    /// A `fetch=` line counts at its block's `end` line only; a console that
+    /// dropped output, or a new `begin`, forgets the unfinished block's.
+    #[test]
+    fn a_fetch_line_counts_at_the_end_of_its_block() {
+        let retrying = "x0ne-cvm-status: fetch=Result=exit-code NRestarts=1 ExecMainStatus=96 ActiveState=activating SubState=auto-restart\r\n";
+        let mut w = Watch::default();
+        w.feed("x0ne-cvm-status: begin uptime_s=30\r\n");
+        w.feed(retrying);
+        assert_eq!(w.fetch(), None, "no end line yet");
+        w.gap();
+        w.feed("x0ne-cvm-status: end\r\n");
+        assert_eq!(w.fetch(), None, "the line was before a gap");
+        w.feed(retrying);
+        w.feed("x0ne-cvm-status: begin uptime_s=60\r\nx0ne-cvm-status: end\r\n");
+        assert_eq!(w.fetch(), None, "the line was in a block that did not end");
+        w.feed(retrying);
+        w.feed("x0ne-cvm-status: end\r\n");
+        assert_eq!(
+            w.fetch(),
+            Some(Fetch::Retrying {
+                restarts: 1,
+                last_exit: Some(96)
+            })
+        );
+    }
+
+    fn take(r: &mut Reader, text: &str) -> Read {
+        let start = r.start();
+        r.take(Ok(SerialChunk {
+            start,
+            next: start + text.len() as u64,
+            contents: text.into(),
+        }))
+    }
+
+    /// `up` is told a download's state when it changes, and a retry count
+    /// when it has doubled: a download that retries for long is not silence,
+    /// and not a line per block either.
+    #[test]
+    fn the_reader_gives_a_download_state_when_it_is_news() {
+        let retry = |n: u64, code: i32| {
+            fetch_block(&format!(
+                "Result=exit-code NRestarts={n} ExecMainStatus={code} ActiveState=activating SubState=auto-restart"
+            ))
+        };
+        let retrying = |n, code| {
+            Read::Fetch(Fetch::Retrying {
+                restarts: n,
+                last_exit: Some(code),
+            })
+        };
+        let mut r = Reader::default();
+        let running = fetch_block(
+            "Result=success NRestarts=0 ExecMainStatus=0 ActiveState=activating SubState=start",
+        );
+        assert_eq!(take(&mut r, &running), Read::Fetch(Fetch::Running));
+        assert_eq!(take(&mut r, &running), Read::Nothing, "said once");
+        assert_eq!(take(&mut r, "boot text\r\n"), Read::Nothing);
+        assert_eq!(take(&mut r, &retry(1, 96)), retrying(1, 96));
+        assert_eq!(take(&mut r, &retry(2, 96)), retrying(2, 96));
+        assert_eq!(take(&mut r, &retry(3, 96)), Read::Nothing);
+        assert_eq!(take(&mut r, &retry(4, 96)), retrying(4, 96));
+        assert_eq!(take(&mut r, &retry(7, 96)), Read::Nothing);
+        assert_eq!(
+            take(&mut r, &retry(7, 71)),
+            retrying(7, 71),
+            "another exit code"
+        );
+        let done = fetch_block(
+            "ActiveState=active SubState=exited Result=success ExecMainStatus=0 NRestarts=7",
+        );
+        assert_eq!(
+            take(&mut r, &done),
+            Read::Fetch(Fetch::Done { restarts: 7 })
+        );
+        assert_eq!(take(&mut r, &done), Read::Nothing);
+    }
+
+    /// x0ne-infer's own final refusal comes before the download's state.
+    #[test]
+    fn a_refusal_of_x0ne_infer_comes_before_the_download_state() {
+        let text = "x0ne-cvm-status: begin uptime_s=90\r\n\
+             x0ne-cvm-status: infer=Result=exit-code NRestarts=0 ExecMainCode=1 ExecMainStatus=96 ActiveState=failed SubState=failed\r\n\
+             x0ne-cvm-status: fetch=ActiveState=active SubState=exited Result=success ExecMainStatus=0 NRestarts=0\r\n\
+             x0ne-cvm-status: end\r\n";
+        let mut r = Reader::default();
+        let Read::Refused(refusal) = take(&mut r, text) else {
+            panic!("the engine's exit 96, not restarted, ends the wait");
+        };
+        assert_eq!((refusal.code, refusal.gave_up), (96, true));
+        assert!(refusal
+            .reason()
+            .contains("the store does not hold it as pinned"));
+    }
+
+    /// A status block with an `egress_socket=` line, x0ne-infer's line as
+    /// x0ne-OS's test of that case printed it (systemd 257.13, its restart job
+    /// failed on the failed socket): one exit 75, one restart, no new run.
+    fn egress_block(socket: &str) -> String {
+        format!(
+            "x0ne-cvm-status: begin uptime_s=60\r\n\
+             x0ne-cvm-status: infer=Result=exit-code NRestarts=1 ExecMainCode=1 ExecMainStatus=75 ActiveState=activating SubState=auto-restart-queued\r\n\
+             x0ne-cvm-status: egress_socket={socket}\r\n\
+             x0ne-cvm-status: failed_units=x0ne-egress.service x0ne-egress.socket \r\n\
+             x0ne-cvm-status: end\r\n"
+        )
+    }
+
+    const SOCKET_FAILED: &str = "Result=service-start-limit-hit ActiveState=failed SubState=failed";
+
+    /// x0ne-infer's own line ends no wait here (75 goes on, one restart): the
+    /// socket's does, at the block's `end` line.
+    #[test]
+    fn a_failed_egress_socket_ends_the_wait_with_its_result() {
+        let mut r = Reader::default();
+        let block = egress_block(SOCKET_FAILED);
+        let at = block.find("x0ne-cvm-status: end").unwrap();
+        assert_eq!(take(&mut r, &block[..at]), Read::Nothing, "before end");
+        assert_eq!(
+            take(&mut r, &block[at..]),
+            Read::EgressDown(EgressDown {
+                result: Some("service-start-limit-hit".into())
+            })
+        );
+        let mut r = Reader::default();
+        assert_eq!(
+            take(&mut r, &egress_block("ActiveState=failed SubState=failed")),
+            Read::EgressDown(EgressDown { result: None })
+        );
+    }
+
+    /// A socket that listens or has not started, a state that is not failed
+    /// on both fields, fields this reader does not take, or no such line:
+    /// the wait goes on.
+    #[test]
+    fn an_egress_socket_line_other_than_failed_leaves_the_wait() {
+        for socket in [
+            "ActiveState=active SubState=listening Result=success",
+            "ActiveState=inactive SubState=dead Result=success",
+            "ActiveState=failed SubState=listening Result=resources",
+            "ActiveState=failed ActiveState=failed SubState=failed",
+            "ActiveState=failed SubState=failed Result",
+            "",
+        ] {
+            let mut r = Reader::default();
+            assert_eq!(
+                take(&mut r, &egress_block(socket)),
+                Read::Nothing,
+                "{socket}"
+            );
+        }
+        let mut r = Reader::default();
+        let without = egress_block(SOCKET_FAILED).replace(
+            &format!("x0ne-cvm-status: egress_socket={SOCKET_FAILED}\r\n"),
+            "",
+        );
+        assert_eq!(take(&mut r, &without), Read::Nothing, "an older image");
+    }
+
+    /// The block decides: a failed line in a block cut before its `end`,
+    /// then a gap in the console or a new block, then a whole block without
+    /// the line.
+    #[test]
+    fn only_a_whole_block_with_a_failed_egress_socket_ends_the_wait() {
+        let failed = egress_block(SOCKET_FAILED);
+        let at = failed.find("x0ne-cvm-status: end").unwrap();
+        let without = failed.replace(
+            &format!("x0ne-cvm-status: egress_socket={SOCKET_FAILED}\r\n"),
+            "",
+        );
+        let mut r = Reader::default();
+        assert_eq!(take(&mut r, &failed[..at]), Read::Nothing);
+        let start = r.start() + 1000;
+        assert_eq!(
+            r.take(Ok(chunk(
+                start,
+                &without[without.find("x0ne-cvm-status: end").unwrap()..]
+            ))),
+            Read::Nothing,
+            "a gap drops the block being read"
+        );
+        let mut r = Reader::default();
+        assert_eq!(take(&mut r, &failed[..at]), Read::Nothing);
+        assert_eq!(
+            take(&mut r, &without),
+            Read::Nothing,
+            "a new block starts afresh"
+        );
+    }
+
+    /// x0ne-infer's own final exit comes before the socket's state.
+    #[test]
+    fn a_final_exit_of_x0ne_infer_comes_before_the_egress_socket() {
+        let text = egress_block(SOCKET_FAILED).replace(
+            "Result=exit-code NRestarts=1 ExecMainCode=1 ExecMainStatus=75 ActiveState=activating SubState=auto-restart-queued",
+            "Result=exit-code NRestarts=0 ExecMainCode=1 ExecMainStatus=107 ActiveState=failed SubState=failed",
+        );
+        assert_ne!(text, egress_block(SOCKET_FAILED));
+        let mut r = Reader::default();
+        let Read::Refused(t) = take(&mut r, &text) else {
+            panic!("the engine's exit 107, not restarted, ends the wait");
+        };
+        assert_eq!((t.code, t.gave_up), (107, true));
+    }
+
+    /// A hostile result is cleaned ([`clean_line`]) and cut; the reason says
+    /// the result and why the wait ends.
+    #[test]
+    fn the_egress_socket_reason_says_the_result_and_what_follows() {
+        let down = EgressDown {
+            result: Some("service-start-limit-hit".into()),
+        };
+        assert_eq!(
+            down.reason(),
+            "systemd's result service-start-limit-hit (the egress process failed at five \
+             starts within 10 s). x0ne-infer starts only while the socket listens, and \
+             nothing starts the socket again before a new boot of the VM"
+        );
+        assert!(EgressDown { result: None }
+            .reason()
+            .starts_with("no result from systemd. x0ne-infer starts only"));
+        let hostile = format!(
+            "ActiveState=failed SubState=failed Result=\u{1b}[31m{}",
+            "x".repeat(100)
+        );
+        let mut r = Reader::default();
+        let Read::EgressDown(down) = take(&mut r, &egress_block(&hostile)) else {
+            panic!("a failed socket ends the wait");
+        };
+        // The escape character goes; the 40 characters kept get `…`.
+        assert_eq!(
+            down.result.as_deref(),
+            Some(format!("[31m{}…", "x".repeat(MAX_RESULT_CHARS - 4)).as_str())
+        );
+    }
+
+    #[test]
+    fn a_download_state_says_what_its_exit_code_means() {
+        let said = Fetch::Retrying {
+            restarts: 3,
+            last_exit: Some(96),
+        }
+        .said();
+        assert!(
+            said.starts_with("retrying, 3 restarts so far, last exit 96: model unavailable"),
+            "{said}"
+        );
+        assert!(said.ends_with("the wait goes on"), "{said}");
+        let said = Fetch::Retrying {
+            restarts: 3,
+            last_exit: None,
+        }
+        .said();
+        assert!(said.starts_with("retrying, 3 restarts so far. "), "{said}");
+        assert_eq!(Fetch::Done { restarts: 0 }.said(), "done");
+        assert_eq!(Fetch::Done { restarts: 2 }.said(), "done after 2 restarts");
+        assert!(Fetch::reason(Some(95)).starts_with("exit 95 means: cloud config invalid"));
+        assert_eq!(
+            Fetch::reason(Some(1)),
+            "exit 1 means: not in x0ne-engine's list"
+        );
+        for code in [2, 71, 72, 77, 95, 96] {
+            assert!(fetch_why(code).is_some(), "{code}");
+        }
+        assert_eq!(fetch_why(64), None, "the download collects no evidence");
+    }
+
     #[test]
     fn the_list_names_each_code_once_and_says_why() {
         let mut seen = std::collections::BTreeSet::new();
@@ -942,6 +1711,8 @@ mod tests {
         assert_eq!(on_exit(101), OnExit::Ends);
         assert_eq!(on_exit(103), OnExit::Ends);
         assert!(why(103).is_some_and(|w| w.contains("NRAS refused the key")));
+        assert_eq!(on_exit(107), OnExit::Ends);
+        assert!(why(107).is_some_and(|w| w.contains("egress socket accepts no connection")));
         assert_eq!(why(1000), None);
         assert_eq!(on_exit(1000), OnExit::GoesOn);
     }

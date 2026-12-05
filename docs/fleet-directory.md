@@ -142,6 +142,10 @@ by load.
   may have run. The client cannot check the gateway's word: a hostile
   gateway can make a request run at most twice, each time sealed to a
   verified TD; besides billing, the host sees the timing of both runs.
+  The second run is a second opening and a second computation: the body is
+  read twice and a sampled answer is drawn twice, so whatever a run's time
+  or size tells of the request is told twice, and never a third time
+  (`fleet::MAX_SENDS`).
 - **Bounded.** A request may last 600 s from its first step
   (`fleet::DEFAULT_REQUEST_SECS`) and wait 8 times
   (`fleet::DEFAULT_MAX_WAITS`), its key fetches' waits and its own

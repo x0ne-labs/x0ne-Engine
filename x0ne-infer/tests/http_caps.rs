@@ -95,12 +95,21 @@ async fn the_nras_answers_are_capped_as_they_arrive() {
         claims_version: "3.0".into(),
     };
     use x0ne_infer::nras_http as nras;
-    refused_at_the_cap("nras_http::attest_gpu", nras::attest_gpu(&url, &req, None)).await;
-    refused_at_the_cap("nras_http::fetch_jwks", nras::fetch_jwks(&url)).await;
+    let direct = nras::Egress::Direct;
     refused_at_the_cap(
-        "nras_http::fetch_pcs_collateral",
-        nras::fetch_pcs_collateral(&url),
+        "nras_http::attest_gpu",
+        nras::attest_gpu(&url, &req, None, &direct),
     )
     .await;
-    refused_at_the_cap("nras_http::fetch_pcs_der", nras::fetch_pcs_der(&url)).await;
+    refused_at_the_cap("nras_http::fetch_jwks", nras::fetch_jwks(&url, &direct)).await;
+    refused_at_the_cap(
+        "nras_http::fetch_pcs_collateral",
+        nras::fetch_pcs_collateral(&url, &direct),
+    )
+    .await;
+    refused_at_the_cap(
+        "nras_http::fetch_pcs_der",
+        nras::fetch_pcs_der(&url, &direct),
+    )
+    .await;
 }

@@ -91,6 +91,7 @@
 ++ claim_register/docs/cloud.md.txt
 ++ claim_register/docs/fleet-directory.md.txt
 ++ claim_register/docs/hardware-runs.md.txt
+++ claim_register/docs/install.md.txt
 ++ claim_register/docs/learn-manual-test.md.txt
 ++ claim_register/docs/limitations.md.txt
 ++ claim_register/docs/model-key.md.txt

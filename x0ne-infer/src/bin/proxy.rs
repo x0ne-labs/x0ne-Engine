@@ -592,6 +592,8 @@ fn main() {
         quiet: parsed.quiet,
         model_key,
         owner_key_from_client,
+        busy_wait_at_most: x0ne_infer::local_api::TD_BUSY_WAIT_AT_MOST,
+        sealed_busy_wait_at_most: x0ne_infer::local_api::SEALED_BUSY_WAIT_AT_MOST,
     };
     let code = runtime.block_on(async move {
         let stdin = tokio::io::BufReader::new(tokio::io::stdin());

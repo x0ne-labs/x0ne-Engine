@@ -390,12 +390,16 @@ pub fn check_sealed_file(
     Ok(())
 }
 
-/// The owner's sealed file from the config's source, after the attestation:
-/// the catalog's transfer code (ranges, resumes, the hash of the whole), the
-/// config's size and SHA-256 as the pin, kept under `<store_root>/sealed` for
-/// a restart. 96 the source is refused (`registry::check_source_url`) or
+/// The owner's sealed file from the config's source: the catalog's transfer
+/// code (ranges, resumes, the hash of the whole), the config's size and
+/// SHA-256 as the pin, kept under `<store_root>/sealed` for a restart. The
+/// TD calls it after the attestation, `x0ne-infer fetch` before the engine
+/// starts. With `offline` nothing is downloaded (`registry::Source::offline`):
+/// the file kept there is read, or refused (96) when it is not there, whole
+/// and verified. 96 the source is refused (`registry::check_source_url`) or
 /// failed, 77 other bytes than the config names or a file that is not an
-/// envelope (nothing kept), 71 unreadable once fetched. A transfer cut short
+/// envelope (deleted; the message says so when the deletion fails), 71
+/// unreadable once fetched. A transfer cut short
 /// keeps `partial/<sha256>.part` (and `.ranges`) for the next attempt: only
 /// bytes the source sent, at their offsets; the key and the unsealed weights
 /// never reach a file here (unsealed in memory after the release).
@@ -404,11 +408,16 @@ pub async fn fetch_sealed(
     src: &crate::cloud_config::SealedSource,
     sealed: &crate::cloud_config::SealedWeights,
     name: &str,
+    offline: bool,
 ) -> Result<Vec<u8>, (i32, String)> {
     use crate::registry;
     registry::check_source_url(&src.url).map_err(|e| (96, e))?;
     let store = registry::Store::new(store_root.join("sealed"));
-    let source = registry::Source::new(&src.url).map_err(|e| (96, e))?;
+    let source = if offline {
+        registry::Source::offline()
+    } else {
+        registry::Source::new(&src.url).map_err(|e| (96, e))?
+    };
     let spec = registry::FileSpec {
         path: SEALED_FILE.into(),
         size: src.size,
@@ -418,17 +427,28 @@ pub async fn fetch_sealed(
         .await
         .map_err(|e| match e {
             registry::PullError::Integrity(m) => (77, format!("sealed weights: {m}")),
+            registry::PullError::Offline(m) => (96, format!("sealed weights: {m}")),
             other => (96, format!("fetch of the sealed weights: {other}")),
         })?;
     let bytes = crate::fsread::read_capped(&path, crate::fsread::cap_for(SEALED_FILE))
         .map_err(|e| (71, format!("{}: {e}", path.display())))?;
     if let Err(e) = check_sealed_file(&bytes, sealed) {
         // The config pinned a file that is not an envelope: maybe plaintext weights.
-        let _ = std::fs::remove_file(&path);
+        let removed = removal(&path);
+        // A complete file has no `.ranges` beside it; one left by a crash goes too.
         let _ = std::fs::remove_file(store.partial_ranges(&sealed.sealed_sha256));
-        return Err((77, format!("sealed weights: {e}; the file was deleted")));
+        return Err((77, format!("sealed weights: {e}; {removed}")));
     }
     Ok(bytes)
+}
+
+/// Removes the file at `path`; says what happened, for a message: a file
+/// that could not be removed (a read-only store) is named as still there.
+fn removal(path: &std::path::Path) -> String {
+    match std::fs::remove_file(path) {
+        Ok(()) => "the file was deleted".into(),
+        Err(e) => format!("the file could not be deleted ({e}): {}", path.display()),
+    }
 }
 
 /// The key-release lease, ended at the owner's grant expiry if that comes
@@ -522,6 +542,24 @@ pub(crate) mod tests {
 
     fn parts(w: &Wrapped) -> WrappedParts {
         Wrapped::parse(serde_json::to_string(w).unwrap().as_bytes()).unwrap()
+    }
+
+    /// A removal that fails says so, with the path: a message never claims a
+    /// file is gone that is still there. A path under a regular file fails
+    /// to be removed (ENOTDIR), even for root.
+    #[test]
+    fn a_removal_that_fails_is_reported_as_such() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("model.sealed.part");
+        std::fs::write(&file, b"plain").unwrap();
+        assert_eq!(removal(&file), "the file was deleted");
+        assert!(!file.exists());
+        std::fs::write(&file, b"plain").unwrap();
+        let under = file.join("x");
+        let said = removal(&under);
+        assert!(said.starts_with("the file could not be deleted"), "{said}");
+        assert!(said.contains(&under.display().to_string()), "{said}");
+        assert!(!said.contains("was deleted"), "{said}");
     }
 
     /// A policy may say where the TD fetches the sealed file; the URL is

@@ -6,7 +6,7 @@
 //!
 //!   cloud_probe --out DIR --reference FILE [--measurements FILE]
 //!               [--model qwen3:0.6b] [--machine-type a3-highgpu-1g] [--ttl-secs 3600]
-//!               [--max-queue 8] [--usd-per-hour 6.60]
+//!               [--usd-per-hour 6.60]
 //! Writes DIR/config.json (the x0ne-config metadata), then reads "IP:PORT" on stdin.
 //!
 //! Phases, most information per VM second first, DIR/probe.json rewritten
@@ -91,7 +91,6 @@ async fn main() {
     let mut model = "qwen3:0.6b".to_string();
     let mut machine_type = "a3-highgpu-1g".to_string();
     let mut ttl: u64 = 3600;
-    let mut max_queue = x0ne_infer::server::DEFAULT_MAX_QUEUE;
     let mut usd_per_hour: Option<f64> = None;
     let mut it = std::env::args().skip(1);
     while let Some(a) = it.next() {
@@ -103,7 +102,6 @@ async fn main() {
             "--model" => model = v,
             "--machine-type" => machine_type = v,
             "--ttl-secs" => ttl = v.parse().expect("ttl"),
-            "--max-queue" => max_queue = v.parse().expect("max-queue"),
             "--usd-per-hour" => usd_per_hour = Some(v.parse().expect("usd-per-hour")),
             o => panic!("unknown flag {o}"),
         }
@@ -114,12 +112,12 @@ async fn main() {
         path: out.join("probe.json"),
         map: serde_json::Map::new(),
     };
-    // The TD's limits, from its `--max-queue` (x0ne-infer.service).
-    let limits = QuoteLimits::for_queue(max_queue);
+    // The TD's limits, as main.rs sets them: the cloud TD keeps no queue.
+    let limits = QuoteLimits::default();
     report.put(
         "quote_limits",
         serde_json::json!({
-            "max_queue": max_queue, "burst": limits.burst,
+            "waiting": limits.waiting, "burst": limits.burst,
             "refill_every_s": limits.refill_every.as_secs_f64(), "per_connection": limits.per_connection,
         }),
     );

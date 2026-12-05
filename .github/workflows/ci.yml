@@ -152,7 +152,7 @@ jobs:
       # The client build of docs/cloud.md (ci/inside.sh, step build-cloud).
       - name: build (cloud client, release)
         run: |
-          cargo build --locked --release -p x0ne-infer --bin x0ne-engine --bin x0ne-engine-proxy -p x0ne-engine-cloud --bin x0ne-engine-cloud
+          cargo build --locked --release -p x0ne-infer --bin x0ne-engine --bin x0ne-engine-proxy -p x0ne-engine-cloud --bin x0ne-engine-cloud -p x0ne-cli --bin x0ne
           target/release/x0ne-engine cloud --help >/dev/null
 
   doc:

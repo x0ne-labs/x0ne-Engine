@@ -225,7 +225,8 @@ pub fn judged_gpu_evidence(
 #[derive(Debug)]
 pub struct GpuError {
     /// 74 collection (the CC state included), 75 NRAS, 78 malformed request,
-    /// 83 local certificate, 103 NRAS refused the key.
+    /// 83 local certificate, 103 NRAS refused the key, 107 the egress socket
+    /// accepts no connection.
     pub code: i32,
     pub message: String,
 }
@@ -235,10 +236,23 @@ pub struct GpuError {
 /// refusal is final. 75 called NVIDIA in a loop (review of 2026-10-30).
 pub const EXIT_NRAS_KEY_REFUSED: i32 = 103;
 
+/// x0ne-infer's exit when a call through its egress socket
+/// (`--egress-socket`) connected nowhere: nothing listens on the socket's
+/// path, or nothing is there ([`crate::nras_http::EgressDown`]). The NRAS
+/// calls and the live TCB check end with it, in place of 75 and 76.
+pub const EXIT_EGRESS_DOWN: i32 = 107;
+
 /// A failed NRAS call: [`EXIT_NRAS_KEY_REFUSED`] when NRAS refused the key it
-/// was sent; 75 otherwise (no answer, 5xx, 429, a 401 or 403 without a key),
-/// which may pass on a later call.
+/// was sent; [`EXIT_EGRESS_DOWN`] when the call went to an egress socket that
+/// accepts no connection; 75 otherwise (no answer, 5xx, 429, a 401 or 403
+/// without a key), which may pass on a later call.
 fn nras_failed(e: &anyhow::Error) -> GpuError {
+    if e.downcast_ref::<crate::nras_http::EgressDown>().is_some() {
+        return GpuError {
+            code: EXIT_EGRESS_DOWN,
+            message: format!("NRAS not reached: {e:#}"),
+        };
+    }
     if e.downcast_ref::<crate::nras_http::KeyRefused>().is_some() {
         return GpuError {
             code: EXIT_NRAS_KEY_REFUSED,
@@ -313,6 +327,8 @@ pub struct SystemEvidence {
     /// `--nras-key-file`: a Bearer on the attest call; the JWKS stays anonymous.
     pub nras_key: Option<crate::nras_http::NrasKey>,
     pub gpu_arch: String,
+    /// How the NRAS calls leave: direct, or through a Unix socket.
+    pub egress: crate::nras_http::Egress,
 }
 
 impl TdEvidence for SystemEvidence {
@@ -364,8 +380,13 @@ impl TdEvidence for SystemEvidence {
                 // Together: neither waits for the other's answer, and both
                 // were always awaited; the attest call's failure comes first.
                 let (attested, jwks) = tokio::join!(
-                    crate::nras_http::attest_gpu(&self.nras_url, &request, self.nras_key.as_ref()),
-                    crate::nras_http::fetch_jwks(&self.nras_jwks_url),
+                    crate::nras_http::attest_gpu(
+                        &self.nras_url,
+                        &request,
+                        self.nras_key.as_ref(),
+                        &self.egress,
+                    ),
+                    crate::nras_http::fetch_jwks(&self.nras_jwks_url, &self.egress),
                 );
                 match (attested, jwks) {
                     (Ok((overall_token, per_gpu)), Ok(jwks)) => Ok(GpuAttested {
@@ -428,8 +449,13 @@ impl TdEvidence for SystemEvidence {
             // Together: neither waits for the other's answer, and both
             // were always awaited; the attest call's failure comes first.
             let (attested, jwks) = tokio::join!(
-                crate::nras_http::attest_gpu(&self.nras_url, &request, self.nras_key.as_ref()),
-                crate::nras_http::fetch_jwks(&self.nras_jwks_url),
+                crate::nras_http::attest_gpu(
+                    &self.nras_url,
+                    &request,
+                    self.nras_key.as_ref(),
+                    &self.egress,
+                ),
+                crate::nras_http::fetch_jwks(&self.nras_jwks_url, &self.egress),
             );
             match (attested, jwks) {
                 (Ok((overall, per_gpu)), Ok(jwks)) => Ok(NrasVerdict {
@@ -455,6 +481,9 @@ pub struct TdAnchors {
     pub snp: crate::snp::SnpAnchors,
     /// Its TCB minimum and Milan stance: the defaults (`snp::SnpPolicy`).
     pub snp_policy: crate::snp::SnpPolicy,
+    /// How the calls to Intel PCS and to the root CRL leave: direct in
+    /// [`TdAnchors::production`], or through a Unix socket.
+    pub egress: crate::nras_http::Egress,
 }
 
 impl TdAnchors {
@@ -469,6 +498,7 @@ impl TdAnchors {
                 tcb_mode: crate::tcb::TcbPolicy::production().mode,
                 ..crate::snp::SnpPolicy::default()
             },
+            egress: crate::nras_http::Egress::Direct,
         }
     }
 }
@@ -485,6 +515,7 @@ impl Clone for TdAnchors {
             root_crl_url: self.root_crl_url.clone(),
             snp: self.snp.clone(),
             snp_policy: self.snp_policy.clone(),
+            egress: self.egress.clone(),
         }
     }
 }
@@ -579,6 +610,7 @@ pub async fn attest_td(
         quote,
         pcs_base_url,
         &anchors.root_crl_url,
+        &anchors.egress,
         &anchors.tdx,
         &anchors.tcb_policy,
         now(),
@@ -592,6 +624,10 @@ pub async fn attest_td(
         crate::tcb_standing::LiveFailure::Fetch(m) => fail(
             76,
             format!("live TCB collateral unreachable, not serving: {m}"),
+        ),
+        crate::tcb_standing::LiveFailure::EgressDown(m) => fail(
+            EXIT_EGRESS_DOWN,
+            format!("live TCB collateral not fetched, not serving: {m}"),
         ),
         e => fail(76, format!("live TCB verification failed: {e}")),
     })?;
@@ -2257,6 +2293,26 @@ pub(crate) mod fixtures {
         tcb_info: (String, String),
         qe_identity: (String, String),
     ) -> FakePcs {
+        let app = fake_pcs_router(intel, date_unix, crl, root_crl, tcb_info, qe_identity);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        FakePcs {
+            base_url: format!("http://{addr}"),
+            root_crl_url: format!("http://{addr}/rootcacrl.der"),
+        }
+    }
+
+    /// The routes of [`fake_pcs_complete`], to serve on any listener; the
+    /// root CA's CRL at `/rootcacrl.der`.
+    pub(crate) fn fake_pcs_router(
+        intel: &FakeIntel,
+        date_unix: Option<u64>,
+        crl: Option<Vec<u8>>,
+        root_crl: Option<Vec<u8>>,
+        tcb_info: (String, String),
+        qe_identity: (String, String),
+    ) -> axum::Router {
         use axum::http::HeaderValue;
         use axum::routing::get;
         let chain = percent_encode(&intel.collateral_chain_pem());
@@ -2365,13 +2421,34 @@ pub(crate) mod fixtures {
                 }),
             ),
         };
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
+        app
+    }
+
+    /// `app` served on a Unix socket, `<dir>/s`, while the directory lives.
+    pub(crate) fn serve_unix(app: axum::Router) -> (tempfile::TempDir, std::path::PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("s");
+        let listener = tokio::net::UnixListener::bind(&path).unwrap();
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        FakePcs {
-            base_url: format!("http://{addr}"),
-            root_crl_url: format!("http://{addr}/rootcacrl.der"),
-        }
+        (dir, path)
+    }
+
+    /// `http://127.0.0.1:<port>`, where a listener counts every TCP
+    /// connection it accepts and closes it unanswered.
+    pub(crate) fn counting_decoy() -> (String, Arc<std::sync::atomic::AtomicUsize>) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let listener = tokio::net::TcpListener::from_std(listener).unwrap();
+        let dialed = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = dialed.clone();
+        tokio::spawn(async move {
+            while let Ok((conn, _)) = listener.accept().await {
+                count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                drop(conn);
+            }
+        });
+        (format!("http://{addr}"), dialed)
     }
 
     /// A fake Google bucket: objects by name, 404 otherwise.
@@ -2793,6 +2870,7 @@ mod tests {
             root_crl_url: pcs.root_crl_url.clone(),
             snp: crate::snp::SnpAnchors::production(),
             snp_policy: crate::snp::SnpPolicy::default(),
+            egress: crate::nras_http::Egress::Direct,
         }
     }
 
@@ -3010,6 +3088,64 @@ mod tests {
             };
             assert!(format!("{:?}", a.proof.environment()).starts_with(want));
         }
+    }
+
+    /// SECURITY: with its anchors' egress on a Unix socket, the TD reads
+    /// Intel's collateral and CRLs there, for both products, and dials no
+    /// host of its URLs.
+    #[tokio::test]
+    async fn egress_socket_attest_td_reads_pcs_through_the_socket() {
+        let intel = Arc::new(FakeIntel::new());
+        let nvidia = Arc::new(FakeNvidia::new());
+        let issued = fresh(NOW).0;
+        let (_dir, path) = serve_unix(fake_pcs_router(
+            &intel,
+            Some(NOW),
+            Some(intel.pck_crl(&[], fresh(NOW))),
+            Some(intel.root_crl_wide()),
+            (
+                intel.tcb_info_with(issued, STANDARD_EVALUATION, "UpToDate"),
+                intel.tcb_info(issued),
+            ),
+            (
+                intel.qe_identity_with(issued, STANDARD_EVALUATION),
+                intel.qe_identity(issued),
+            ),
+        ));
+        let (decoy, dialed) = counting_decoy();
+        let mut anchors = td_anchors(
+            &intel,
+            &nvidia,
+            &FakePcs {
+                base_url: decoy.clone(),
+                root_crl_url: format!("{decoy}/rootcacrl.der"),
+            },
+        );
+        anchors.egress = crate::nras_http::Egress::socket(&path);
+        let td = FakeTd::honest(intel.clone(), nvidia.clone(), NOW);
+        let (_, b) = binding();
+        for gpu in [true, false] {
+            let a = attest_td(&td, &b, gpu, &decoy, &anchors, &|| NOW)
+                .await
+                .unwrap_or_else(|e| panic!("gpu={gpu}: {e}"));
+            assert_eq!(a.gpu.is_some(), gpu);
+        }
+        assert_eq!(
+            dialed.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "connections to the URL host"
+        );
+    }
+
+    /// The production anchors go direct; a clone keeps its egress.
+    #[test]
+    fn td_anchors_production_go_direct() {
+        use crate::nras_http::Egress;
+        assert_eq!(TdAnchors::production().egress, Egress::Direct);
+        let mut anchors = TdAnchors::production();
+        anchors.egress = Egress::socket("/run/test.sock");
+        assert_eq!(anchors.clone().egress, Egress::socket("/run/test.sock"));
+        assert!(anchors.clone().egress.is_socket());
     }
 
     /// SECURITY: the TD's own gate refuses a quote that does not answer its
@@ -3430,6 +3566,7 @@ mod tests {
                 nras_jwks_url: format!("{base}/.well-known/jwks.json"),
                 nras_key: keyed.then(|| key.clone()),
                 gpu_arch: "HOPPER".into(),
+                egress: crate::nras_http::Egress::Direct,
             };
             let e = match source.nras(&[7; 32], &evidence).await {
                 Ok(_) => panic!("{status:?}: served"),
@@ -3441,6 +3578,102 @@ mod tests {
             }
             assert!(!e.message.contains("CANARY"), "{}", e.message);
         }
+    }
+
+    /// An egress socket that accepts no connection, nothing listening on its
+    /// path or nothing there, has its own exit, 107, for the NRAS calls and
+    /// for the live TCB check, for both products. An answer of the process
+    /// on the socket (a 502) keeps 75 and 76, and so does a refused
+    /// connection on the direct path.
+    #[tokio::test]
+    async fn egress_socket_accepting_no_connection_exits_107() {
+        use crate::nras_http::{Egress, EGRESS_NRAS_ATTEST_URL, EGRESS_NRAS_JWKS_URL};
+        assert_eq!(EXIT_EGRESS_DOWN, 107);
+        let dir = tempfile::tempdir().unwrap();
+        let closed = dir.path().join("closed");
+        drop(std::os::unix::net::UnixListener::bind(&closed).unwrap());
+        let absent = dir.path().join("absent");
+        let (_answering_dir, answering) = serve_unix(axum::Router::new().fallback(|| async {
+            (
+                axum::http::StatusCode::BAD_GATEWAY,
+                "the upstream did not answer",
+            )
+        }));
+        let evidence = vec![crate::nras_client::GpuEvidence {
+            evidence: "ZXY=".into(),
+            certificate: "Y2M=".into(),
+        }];
+        let refused_tcp = {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            format!("http://{}", l.local_addr().unwrap())
+        };
+        let nras_cases = [
+            (
+                Egress::socket(&closed),
+                EGRESS_NRAS_ATTEST_URL.to_string(),
+                107,
+            ),
+            (
+                Egress::socket(&absent),
+                EGRESS_NRAS_ATTEST_URL.to_string(),
+                107,
+            ),
+            (
+                Egress::socket(&answering),
+                EGRESS_NRAS_ATTEST_URL.to_string(),
+                75,
+            ),
+            (Egress::Direct, format!("{refused_tcp}/v4/attest/gpu"), 75),
+        ];
+        for (egress, nras_url, code) in nras_cases {
+            let source = SystemEvidence {
+                nras_jwks_url: if egress.is_socket() {
+                    EGRESS_NRAS_JWKS_URL.into()
+                } else {
+                    format!("{refused_tcp}/.well-known/jwks.json")
+                },
+                nras_url,
+                nras_key: None,
+                gpu_arch: "HOPPER".into(),
+                egress: egress.clone(),
+            };
+            let Err(e) = source.nras(&[7; 32], &evidence).await else {
+                panic!("{egress:?}: served");
+            };
+            assert_eq!(e.code, code, "{egress:?}: {}", e.message);
+        }
+
+        let intel = Arc::new(FakeIntel::new());
+        let nvidia = Arc::new(FakeNvidia::new());
+        let (decoy, dialed) = counting_decoy();
+        let mut anchors = td_anchors(
+            &intel,
+            &nvidia,
+            &FakePcs {
+                base_url: decoy.clone(),
+                root_crl_url: format!("{decoy}/rootcacrl.der"),
+            },
+        );
+        let td = FakeTd::honest(intel.clone(), nvidia.clone(), NOW);
+        let (_, b) = binding();
+        for (egress, code) in [
+            (Egress::socket(&closed), 107),
+            (Egress::socket(&absent), 107),
+            (Egress::socket(&answering), 76),
+        ] {
+            anchors.egress = egress.clone();
+            for gpu in [true, false] {
+                let e = attest_td(&td, &b, gpu, &decoy, &anchors, &|| NOW)
+                    .await
+                    .unwrap_err();
+                assert_eq!(e.code, code, "{egress:?}, gpu={gpu}: {e}");
+            }
+        }
+        assert_eq!(
+            dialed.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "connections to the URL host"
+        );
     }
 
     /// The attest call and the JWKS wait for nothing from each other: NRAS
@@ -3503,6 +3736,7 @@ mod tests {
             nras_jwks_url: format!("{base}/.well-known/jwks.json"),
             nras_key: None,
             gpu_arch: "HOPPER".into(),
+            egress: crate::nras_http::Egress::Direct,
         };
         let evidence = vec![crate::nras_client::GpuEvidence {
             evidence: "ZXY=".into(),
@@ -3564,6 +3798,50 @@ mod tests {
             e.message.contains("JWKS endpoint answered 503"),
             "{}",
             e.message
+        );
+    }
+
+    /// SECURITY: with its egress on a Unix socket, the production source
+    /// asks NRAS and its JWKS there and dials no host of its URLs.
+    #[tokio::test]
+    async fn egress_socket_system_evidence_nras_touches_only_the_socket() {
+        use axum::routing::{get, post};
+        let app = axum::Router::new()
+            .route(
+                "/v4/attest/gpu",
+                post(|| async {
+                    axum::Json(serde_json::json!([["JWT", "o.o.o"], {"GPU-0": "g.g.g"}]))
+                }),
+            )
+            .route(
+                "/.well-known/jwks.json",
+                get(|| async { axum::Json(serde_json::json!({"keys": [{"kty": "EC"}]})) }),
+            );
+        let (_dir, path) = serve_unix(app);
+        let (decoy, dialed) = counting_decoy();
+        let source = SystemEvidence {
+            nras_url: format!("{decoy}/v4/attest/gpu"),
+            nras_jwks_url: format!("{decoy}/.well-known/jwks.json"),
+            nras_key: None,
+            gpu_arch: "HOPPER".into(),
+            egress: crate::nras_http::Egress::socket(&path),
+        };
+        let evidence = vec![crate::nras_client::GpuEvidence {
+            evidence: "ZXY=".into(),
+            certificate: "Y2M=".into(),
+        }];
+        let verdict = source
+            .nras(&[7; 32], &evidence)
+            .await
+            .unwrap_or_else(|e| panic!("{}", e.message));
+        assert_eq!(
+            verdict.answer,
+            nras_answer("o.o.o", &[("GPU-0".into(), "g.g.g".into())])
+        );
+        assert_eq!(
+            dialed.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "connections to the URL host"
         );
     }
 }

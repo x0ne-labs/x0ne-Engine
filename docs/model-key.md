@@ -165,9 +165,12 @@ machine before it releases the key, and never compares the TD's clock with
 its own. A host that holds the TD's clock D seconds behind therefore gets D
 more seconds of service past `not_after_unix`, up to 24 hours of the TD's
 running time after the release, which the lease also counts on the monotonic
-clock (a paused guest pauses that clock too). A test keeps this behaviour as
-built (`model_key.rs`, `a_td_clock_held_back_serves_past_the_grant_end_by_as_much`).
-No trusted time source is built.
+clock (a paused guest pauses that clock too; as of 2026-12-04 the TD's
+kernel takes that clock's calibration from the hypervisor, so the host can
+also make it run slow: deduced from the kernel's source, not measured on a
+TD). A test keeps this behaviour as built (`model_key.rs`,
+`a_td_clock_held_back_serves_past_the_grant_end_by_as_much`). No trusted
+time source is built.
 
 **The TD's key pair** is drawn from the kernel at boot, kept in
 `harden::SecretBytes` (out of the direct map where `memfd_secret` exists,

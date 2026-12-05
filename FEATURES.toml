@@ -269,7 +269,7 @@ hardware_since = "2026-10-30"
 version = "0.2.0-beta.7"
 title_en = "No serving unless the GPU is in confidential mode"
 sentence_en = "The VM refuses to serve (74) unless the GPU reports production confidential computing mode with developer tools off."
-proof = "CHANGELOG 0.2.0-beta.7 (NVML judges GPUs, devtools, 2026-10-27); x0ne-OS (not public yet) CHANGELOG (CVM 0.2.7); runs 2026-10-30 and 10-31"
+proof = "CHANGELOG 0.2.0-beta.7 (NVML judges GPUs, devtools, 2026-10-27); docs/hardware-runs.md 2026-10-30 and 10-31"
 limit = "The GPU's confidential ready state is set by the OS image's x0ne-gpu-ready oneshot."
 
 [[feature]]
@@ -330,11 +330,11 @@ order = 27
 since = "2026-10-23"
 hardware_since = "2026-10-31"
 version = "0.2.0-beta.7"
-title_en = "Answers are padded in size and time"
-sentence_en = "Whole answers leave at a rounded size, 16 KiB at least, on 100 ms ticks; streams send frames of one size."
-figure = "answers of 1 B to 8 KiB leave as one 16,581 B record at 1.00 s; the rounding adds at most 11.6 %"
+title_en = "Answers are padded in size, streams in time too"
+sentence_en = "Whole answers leave at a rounded size, 16 KiB at least; streams send frames of one size on 100 ms ticks, their count rounded."
+figure = "answers of 1 B to 8 KiB leave as one 16,581 B record; a stream's rounding adds at most 11.6 %"
 proof = "CHANGELOG 0.2.0-beta.7 (length padding, Padme, 2026-10-24; loopback traces 2026-10-23 and 10-24); docs/api.md (padding); docs/hardware-runs.md 2026-10-31 (clear stream of 23 frames, first token 0.211 s)"
-limit = "The network still reads the length to within a size class, the cadence, when a stream starts and ends, and the request's size; the host can read the length from the computation, which stops when the generation ends (deduced, THREAT_MODEL.md)."
+limit = "Since 2026-12-04 the time of a whole answer is not padded: it follows the prompt's length and the answer's (docs/limitations.md, a known weakness left open). The network still reads the length to within a size class, the cadence, when a stream starts and ends, and the request's size; the host can read the length from the computation, which stops when the generation ends (deduced, THREAT_MODEL.md)."
 
 [[feature]]
 id = "streaming-sse"
@@ -369,9 +369,9 @@ since = "2026-10-22"
 hardware_since = "2026-10-22"
 version = "0.2.0-beta.7"
 title_en = "Clients retry only when told to"
-sentence_en = "A full queue answers 503 with a wait time; other relay errors say do not retry, so a standard OpenAI client generates once."
-proof = "CHANGELOG 0.2.0-beta.7 (Relay: 503 with Retry-After; openai-python 3.36.0 and 1.109.1, 2026-10-22); docs/hardware-runs.md 2026-10-22 (49 requests)"
-limit = "A failed session proof (503 session quote unavailable) still loses the session."
+sentence_en = "A busy model answers 503 with a wait time; other relay errors say do not retry, so a standard OpenAI client generates once."
+proof = "CHANGELOG 0.2.0-beta.7 (Relay: 503 with Retry-After; openai-python 3.36.0 and 1.109.1, 2026-10-22); docs/hardware-runs.md 2026-10-22 (49 requests); CHANGELOG Unreleased (the cloud TD keeps no queue, code busy, 2026-11-23)"
+limit = "A failed session proof (503 session quote unavailable) still loses the session. Since 2026-11-23 the cloud VM keeps no queue: a request sent while another runs gets this 503 (code busy) and is sent again by its caller; tested in the lab, not yet on hardware."
 
 [[feature]]
 id = "sampling-and-stop"
@@ -555,7 +555,7 @@ hardware_since = "2026-10-17"
 version = "pre-beta"
 title_en = "Outside a confidential VM, the engine refuses to serve"
 sentence_en = "Off a TDX VM the engine stops (64) before any port opens; a release with nothing to pin stops too (87)."
-proof = "CHANGELOG 2026-09-19 (exits 64 outside an enclave), 0.2.0-beta.3 (evidence before pull), 2026-10-13 (exit 87); ci/release-refusal.sh (22 refusals on each release binary, make ci, 2026-11-04); README; x0ne-OS (not public yet) README (exit 64 on the Google VM of 2026-10-17 without the boot log)"
+proof = "CHANGELOG 2026-09-19 (exits 64 outside an enclave), 0.2.0-beta.3 (evidence before pull), 2026-10-13 (exit 87); ci/release-refusal.sh (22 refusals on each release binary, make ci, 2026-11-04); README; docs/hardware-runs.md 2026-11-04 (exit 64 on a VM with confidential computing off, port 443 never opened)"
 limit = "The OS image's engine exited 64 on 2026-10-17 without the boot log: a refusal, as designed."
 
 [[feature]]
@@ -582,7 +582,7 @@ title_en = "Up to three requests at once, rehearsed on hardware"
 sentence_en = "A confidential VM served 49 requests from one client through the relay, up to three at once, 256 tokens in 3.70 to 3.75 s."
 figure = "49 requests, 0.66 USD"
 proof = "docs/hardware-runs.md 2026-10-22 (rehearsal, qwen3:8b)"
-limit = "No hardware run recorded with more than 3 concurrent requests or more than one client per session; the VM generates one answer at a time, the others wait. Run with the engine before x0ne Core."
+limit = "No hardware run recorded with more than 3 concurrent requests or more than one client per session; the VM generates one answer at a time, the others waited. Since 2026-11-23 the cloud VM keeps no queue and answers the others a 503 with a wait time; not yet run on hardware. Run with the engine before x0ne Core."
 
 # ---------------------------------------------------------------- local
 
@@ -618,7 +618,7 @@ title_en = "Proofs and connections are bounded"
 sentence_en = "One hardware proof at a time, a bounded queue, 429 or 503 with a wait time beyond; 256 handshakes at most, 10 s each."
 figure = "600 silent sockets against a 512-descriptor VM: the relay was served, the sockets closed within 15 s"
 proof = "CHANGELOG 2026-10-13 (bounded quotes), 2026-10-16 (bounded TLS handshakes; Host checked); cloud_e2e_tests"
-limit = "Eight simultaneous local requests against --max-queue 2 lost the session on 2026-10-22, before the relay's 503 fix."
+limit = "Eight simultaneous local requests against --max-queue 2 lost the session on 2026-10-22, before the relay's 503 fix. Since 2026-11-23 the proof limits are fixed (8 waiting, a burst of 10) and no longer follow --max-queue, which the cloud VM refuses above 0."
 
 [[feature]]
 id = "process-hardening-secret-memory"
@@ -801,7 +801,7 @@ since = "2026-10-22"
 version = "0.2.0-beta.7"
 title_en = "The image reference must be in a public log"
 sentence_en = "The relay requires a transparency-log proof for the image reference; a forked, stale or unreachable log is refused."
-proof = "CHANGELOG 0.2.0-beta.7 (tlog-proof, 2026-10-22; tests/tlog_http.rs); docs/pinning.md (no public log); x0ne-OS (not public yet) README (make verify-dist)"
+proof = "CHANGELOG 0.2.0-beta.7 (tlog-proof, 2026-10-22; tests/tlog_http.rs); docs/pinning.md (no public log)"
 limit = "TEST log only, no public log; the relay compares with its state directory and reads the log's tiles; the SDK's memory is the caller's (sdk-log-memory)."
 
 [[feature]]
@@ -814,7 +814,7 @@ title_en = "Small release binaries"
 sentence_en = "Release binaries are stripped: x0ne-infer goes from 89.6 MB to 9.9 MB."
 figure = "89.6 MB to 9.9 MB"
 proof = "CHANGELOG 0.2.0-beta.7 (stripped binaries, 2026-10-25); README (the Quick start's build, without cuda, in the CI image, Debian 12, 2026-11-04)"
-limit = "Sizes of the build without cuda. Built with cuda and nvml in the CUDA 13.3.1 build image of x0ne OS (not public yet), x0ne-infer goes from 100.1 MB to 15.9 MB (2026-11-04)."
+limit = "Sizes of the build without cuda. Built with cuda and nvml in a CUDA 13.3.1 build image, x0ne-infer goes from 100.1 MB to 15.9 MB (2026-11-04)."
 
 [[feature]]
 id = "test-suite-and-coverage"
@@ -963,7 +963,7 @@ level = "planned"
 order = 5
 title_en = "Confidential serving on your own servers"
 sentence_en = "Planned: the same verified serving on your own Intel TDX host with an H100, not only on Google Cloud."
-proof = "x0ne-OS (not public yet) README (no x0ne-gpu-nvidia package, the CUDA engine in the confidential VM image only); docs/limitations.md (transport not attested outside cloud mode)"
+proof = "README (Google Cloud is the only setup supported today; other clouds and your own TDX hosts are planned); docs/limitations.md (transport not attested outside cloud mode)"
 limit = "The lifecycle is Google Cloud only today."
 
 [[feature]]
@@ -1051,7 +1051,7 @@ since = "2026-10-12"
 version = "0.2.0-beta.2"
 title_en = "The first image reference format"
 sentence_en = "The first reference accepted any well-hashed partition table and the boot image twice; refused by name since beta.5."
-proof = "CHANGELOG 0.2.0-beta.5 (v1 refused: proxy 89, image import and up 2); x0ne-OS (not public yet) README (reference-v1.json not published)"
+proof = "CHANGELOG 0.2.0-beta.5 (v1 refused: proxy 89, image import and up 2)"
 replaced_by = "ccel-closed-list-reference"
 
 [[feature]]

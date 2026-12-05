@@ -3105,7 +3105,10 @@ pub fn rustfmt_clean(file: &Path) -> Result<(), String> {
 /// compares its check's commit with the tree's HEAD, so its tests need git:
 /// without it they fail. No GIT_* variable is inherited: run from a git
 /// hook, which sets GIT_DIR, a test would else commit into the repository
-/// of the hook.
+/// of the hook. No maintenance runs after a commit: from git 2.55 the one
+/// it starts in the background still holds a lock in `.git/objects` when
+/// the commit returns, and a test that walks the tree then finds the lock
+/// gone.
 pub fn git(dir: &Path, args: &[&str]) -> String {
     let mut cmd = Command::new("git");
     for (name, _) in std::env::vars_os() {
@@ -3122,6 +3125,10 @@ pub fn git(dir: &Path, args: &[&str]) -> String {
             "commit.gpgsign=false",
             "-c",
             "core.hooksPath=/dev/null",
+            "-c",
+            "maintenance.auto=false",
+            "-c",
+            "gc.auto=0",
         ])
         .args(args)
         .output()

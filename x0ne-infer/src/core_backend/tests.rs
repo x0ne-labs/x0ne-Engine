@@ -68,6 +68,66 @@ fn the_config_is_read_by_engine_then_normalized_for_core() {
     assert!(core_config(b"{").is_err());
 }
 
+/// A session config without `batch` is served as it was: Core's model of
+/// one request at a time, one lane without tick edges, the cloud TD's
+/// admission. One with a batch asks for the batched engine and its lanes,
+/// which this build refuses by name (exit 80 in `run_cloud`), and a model
+/// is served only under the engine it is: lanes over a model of one
+/// request at a time would overlap its answers. A failure is the default
+/// path changed by the flag's existence, or a batch served by the wrong
+/// model.
+#[test]
+fn batch_flag_off_uses_core_model() {
+    use crate::backend::Isolation;
+    let batched = Isolation {
+        requests_batched_across_clients: true,
+        ..Isolation::NONE_OF_IT
+    };
+    let off = CoreEngine::of(None);
+    assert_eq!(off, CoreEngine::One);
+    assert_eq!(off.lanes(), None);
+    assert_eq!(off.linked(), Ok(()));
+    assert_eq!(off.serves(Isolation::NONE_OF_IT), Ok(()));
+    assert!(off.serves(batched).is_err(), "a batched model, no batch");
+    let admission = crate::server::Admission::cloud_lanes(off.lanes());
+    assert_eq!(admission.capacity(), 1);
+
+    let batch = crate::cloud_config::Batch {
+        slots: 4,
+        class: 4096,
+        chunk: 512,
+        cadence: 4,
+        host_rows: 4,
+        host_window_ms: 3,
+    };
+    let on = CoreEngine::of(Some(&batch));
+    assert_eq!(
+        on,
+        CoreEngine::Batch {
+            shape: crate::core_batch::BatchShape {
+                slots: 4,
+                class: 4096,
+                chunk: 512,
+                cadence: 4,
+                host_rows: 4,
+            },
+            window: std::time::Duration::from_millis(3),
+        }
+    );
+    assert_eq!(on.lanes(), Some(4));
+    let refused = on.linked().unwrap_err();
+    assert!(refused.contains("batch"), "{refused}");
+    assert!(
+        on.serves(Isolation::NONE_OF_IT).is_err(),
+        "a batch, one at a time"
+    );
+    assert_eq!(on.serves(batched), Ok(()));
+    assert_eq!(
+        crate::server::Admission::cloud_lanes(on.lanes()).capacity(),
+        4
+    );
+}
+
 /// Core runs on GPU 0 only.
 #[test]
 fn the_device_is_gpu_zero() {
@@ -103,7 +163,7 @@ fn the_copy_of_core_is_the_one_provenance_fingerprints() {
     use sha2::{Digest, Sha256};
     let hex = |b: &[u8]| -> String { b.iter().map(|x| format!("{x:02x}")).collect() };
     let files = listed();
-    assert_eq!(files.len(), 30, "{files:?}");
+    assert_eq!(files.len(), 31, "{files:?}");
     let mut lines = String::new();
     for f in &files {
         let bytes = std::fs::read(core_dir().join(f)).unwrap_or_else(|e| panic!("{f}: {e}"));

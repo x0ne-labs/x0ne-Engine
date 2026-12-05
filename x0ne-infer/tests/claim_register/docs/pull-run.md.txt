@@ -51,7 +51,7 @@ On the host side of a TD (a3-highgpu-1g, 234 GiB), the CVM image mounts the mode
 In this order: 2. the server may not send more than the catalog's size (the download is cut and deleted); a declared size other than the catalog's, or a body that ends short, is refused with exit 65 and the partial deleted (a cut connection stays exit 69 and resumes);
 
 -- none key key+log: x0ne-infer/src/registry/transfer.rs checks in staging/ and refuses before the rename; no pin changes it: the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
-In this order: 3. the whole file is hashed from disk, resumed prefix included; a mismatch deletes the partial and fails the pull with exit 65 (a TD in cloud mode hashes the weight files after step 4 instead, in staging/, on the mappings it will serve, and refuses the same way before step 6's rename);
+In this order: 3. the whole file is hashed from disk, resumed prefix included; a mismatch deletes the partial and fails the pull with exit 65 (a TD in cloud mode hashes the weight files after step 4 instead, in staging/, on the mappings it will serve, and refuses the same way before step 6's rename; x0ne-infer fetch hashes them during step 1 instead, in order from byte 0 as their ranges are written, never writes again a byte it has hashed, and refuses the same way before step 4);
 
 -- none key key+log: the code it describes (config.json); the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
 In this order: 5. config.json is refused if it carries auto_map (code shipped with the model, what trust_remote_code would run) or names another architecture than the catalog;

@@ -29,10 +29,10 @@
 #
 # CORE_GPU_RUNNER: where the GPU is not the host's to give to a container (a card held by
 # vfio-pci for a microVM), the steps marked (GPU) go through a launcher that runs ONE program on
-# the card and hands back its stdout, stderr and exit code: x0ne OS's
-# scripts/microvm-gpu-run.sh, or a script with its options (-f HOST:GUEST read-only input,
-# -w DIR, -e NAME=VALUE, -m MIB, -T SECONDS, -o RESULTS, -g program of the guest's image) and its
-# codes (the program's; 125 the run failed; 199 the card no longer answers). Then:
+# the card and hands back its stdout, stderr and exit code (none ships in this repository): a
+# script with these options (-f HOST:GUEST read-only input, -w DIR, -e NAME=VALUE, -m MIB,
+# -T SECONDS, -o RESULTS, -g program of the guest's image) and these codes (the program's; 125
+# the run failed; 199 the card no longer answers). Then:
 #   - build and cpu run in containers as above, without the device flag;
 #   - the GPU is the one the guest's /usr/bin/nvidia-smi names (-g). A runner that refuses or
 #     sees no card: the GPU steps are skipped, reason "no GPU: runner exit N: its last line".

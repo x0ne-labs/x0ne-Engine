@@ -34,7 +34,9 @@ pub struct Counts {
     pub opened: AtomicU64,
     /// Not a sealed request to this key, or not a chat request once opened.
     pub refused_open: AtomicU64,
-    /// Opened, then refused by the replay guard (answered already, or out of window).
+    /// Refused by the replay memory: held already, so not opened; a full
+    /// table, not opened either; opened, then out of the window; or opened,
+    /// then refused as it settles because another copy was reserved since.
     pub refused_replay: AtomicU64,
     /// Answers sealed and sent.
     pub sealed: AtomicU64,
@@ -254,17 +256,22 @@ impl E2e {
         }
     }
 
-    /// Opens `sealed` and admits it once, at the gateway's `now`.
+    /// Opens `sealed` and admits it once, at the gateway's `now`. The replay
+    /// memory is asked for the request's encapsulated key first: a request
+    /// that authenticated, answered or refused, is refused unopened while
+    /// the memory holds it, two windows of both its clocks. Past them its
+    /// bytes are decrypted again, at most once per two windows; a request
+    /// that was admitted is then refused by its date before its body is read
+    /// (`x0ne_sdk::e2e::Gateway::open_once`).
     ///
     /// # Errors
     /// [`Refusal::Open`] or [`Refusal::Replay`], counted.
     pub fn admit(&self, sealed: &[u8], now: u64) -> Result<(Opened, Responder), Refusal> {
-        let opened = self.gateway.open(sealed);
-        self.admitted(opened, Responder::replay_id, now)
+        self.admitted(self.gateway.open_once(sealed, now, &self.replay))
     }
 
     /// [`Self::admit`] for a chunked request. One replay memory for both: an
-    /// encapsulated key is answered once, whole or streamed.
+    /// encapsulated key is opened once, whole or streamed.
     ///
     /// # Errors
     /// [`Refusal::Open`] or [`Refusal::Replay`], counted.
@@ -273,50 +280,56 @@ impl E2e {
         sealed: &[u8],
         now: u64,
     ) -> Result<(Opened, StreamResponder), Refusal> {
-        let opened = self.gateway.open_stream(sealed);
-        self.admitted(opened, StreamResponder::replay_id, now)
+        self.admitted(self.gateway.open_stream_once(sealed, now, &self.replay))
     }
 
     fn admitted<R>(
         &self,
         opened: Result<(Opened, R), e2e::E2eError>,
-        replay_id: fn(&R) -> [u8; 32],
-        now: u64,
     ) -> Result<(Opened, R), Refusal> {
-        let Ok((opened, responder)) = opened else {
-            self.counts.refused_open.fetch_add(1, Ordering::SeqCst);
-            return Err(Refusal::Open);
-        };
-        let admitted = self
-            .replay
+        match opened {
+            Ok(opened) => {
+                self.counts.opened.fetch_add(1, Ordering::SeqCst);
+                Ok(opened)
+            }
+            Err(e2e::E2eError::Replay(_)) => {
+                self.counts.refused_replay.fetch_add(1, Ordering::SeqCst);
+                Err(Refusal::Replay)
+            }
+            Err(_) => {
+                self.counts.refused_open.fetch_add(1, Ordering::SeqCst);
+                Err(Refusal::Open)
+            }
+        }
+    }
+
+    /// Requests the replay memory let through to decryption so far.
+    #[cfg(test)]
+    pub(crate) fn decrypted(&self) -> u64 {
+        self.replay
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .admit(replay_id(&responder), opened.sent_at, now);
-        if admitted.is_err() {
-            self.counts.refused_replay.fetch_add(1, Ordering::SeqCst);
-            return Err(Refusal::Replay);
-        }
-        self.counts.opened.fetch_add(1, Ordering::SeqCst);
-        Ok((opened, responder))
+            .let_through()
     }
 }
 
-/// A sealed request refused before its answer: 400, [`REFUSED`], the floor of
-/// `tick` (one second) after `asked`, as a whole answer refused before its
-/// turn (`server::chat_as`).
-pub async fn refused(asked: tokio::time::Instant, tick: crate::padding::Tick) -> Response {
-    at_floor(asked, tick).await;
+/// A sealed stream request refused before its answer: [`refusal`] at
+/// `leaves`, the floor of a stream's refusal, one second after its request,
+/// counted with lanes from the edge its turn would have started on
+/// ([`crate::serving_lease::ServingLease::refusal_at`]).
+pub async fn refused(leaves: crate::padding::Leaves) -> Response {
+    tokio::time::sleep_until(leaves.at()).await;
+    refusal()
+}
+
+/// A sealed request refused before its answer: 400, [`REFUSED`]. One not
+/// known to be a stream leaves so at once, as a whole answer's error does.
+pub fn refusal() -> Response {
     (
         StatusCode::BAD_REQUEST,
         axum::Json(serde_json::json!({ "error": REFUSED })),
     )
         .into_response()
-}
-
-/// Sleeps to the floor of every refusal: [`crate::padding::Tick::floor`],
-/// one second, after `asked`.
-async fn at_floor(asked: tokio::time::Instant, tick: crate::padding::Tick) {
-    tokio::time::sleep_until(asked + tick.floor()).await;
 }
 
 /// The padded JSON error sealed in place of an answer that cannot be.
@@ -405,12 +418,12 @@ fn seal(
 }
 
 /// `POST /v2/e2e/chat` once the TD serves: `sealed` opened and admitted,
-/// answered by `server::chat_contained_as` under `served` with the queue
+/// answered by `server::chat_contained_from` under `served` with the queue
 /// place `slot`, the answer sealed under `nonce`. Refused before the answer:
-/// [`refused`]. A panic is never answered in clear: the chat handler turns
-/// the backend's into a padded error at its cadence, and one anywhere else
-/// in the answer is sealed as [`UNSEALED`]'s padded 500, a size of ticks
-/// after `asked`.
+/// [`refusal`], at once. A panic is never answered in clear: the chat
+/// handler turns the backend's into a padded error, and one anywhere else
+/// in the answer is sealed as [`UNSEALED`]'s padded 500. Every outcome of
+/// a whole answer leaves when it is decided, an error as an answer.
 ///
 /// `reference`, the carrier's (`x0ne-usage-reference`): the receipt signs it
 /// as `reference_hex` and the sealed answer leaves with a usage record that
@@ -428,19 +441,24 @@ pub async fn answer(
     asked: tokio::time::Instant,
     reference: Option<[u8; 32]>,
 ) -> Response {
+    // With lanes, nothing sealed is opened or read before the edge the
+    // answer's turn begins on (`server::chat_contained_from`).
+    if server.lease.on_edges() {
+        tokio::time::sleep_until(server.lease.next_edge(asked)).await;
+    }
     let Ok((opened, responder)) = e2e.admit(sealed, now) else {
-        return refused(asked, server.lease.tick()).await;
+        return refusal();
     };
     // `Gateway::open` parsed it as one JSON object of text already.
     let Ok(mut body) = serde_json::from_slice::<serde_json::Value>(&opened.body) else {
         e2e.counts.refused_open.fetch_add(1, Ordering::SeqCst);
-        return refused(asked, server.lease.tick()).await;
+        return refusal();
     };
     drop(opened);
     if let Some(reference) = &reference {
         if !referenced(&mut body, reference) {
             e2e.counts.refused_open.fetch_add(1, Ordering::SeqCst);
-            return refused(asked, server.lease.tick()).await;
+            return refusal();
         }
     }
     let usage = reference.map(|reference| Usage {
@@ -449,9 +467,8 @@ pub async fn answer(
     });
     let usage = usage.as_ref();
     let served = served.to_string();
-    let tick = server.lease.tick();
     let answered = tokio::spawn(async move {
-        let response = crate::server::chat_contained_as(server, slot, body, &served).await;
+        let response = crate::server::chat_contained_from(server, slot, body, &served, asked).await;
         let status = response.status().as_u16();
         let body = axum::body::to_bytes(response.into_body(), e2e::MAX_PADDED).await;
         (status, body)
@@ -459,7 +476,9 @@ pub async fn answer(
     .await;
     match answered {
         Ok((status, Ok(answer))) => seal(&e2e.counts, &responder, status, &answer, &nonce, usage),
-        Ok((_, Err(_))) => seal(
+        // An answer the SDK cannot pad, or a panic: its payload is dropped
+        // unread, it may quote the question.
+        Ok((_, Err(_))) | Err(_) => seal(
             &e2e.counts,
             &responder,
             500,
@@ -467,19 +486,6 @@ pub async fn answer(
             &nonce,
             usage,
         ),
-        // The payload is dropped unread: it may quote the question.
-        Err(_) => {
-            let after = crate::padding::release_after(asked.elapsed(), tick.period());
-            tokio::time::sleep_until(asked + after).await;
-            seal(
-                &e2e.counts,
-                &responder,
-                500,
-                &unsealed_error(),
-                &nonce,
-                usage,
-            )
-        }
     }
 }
 
@@ -523,11 +529,14 @@ pub struct StreamTerms {
 /// `POST /v2/e2e/chat` for a chunked request: `sealed` opened and admitted,
 /// started by `server::sealed_stream_start` under `served`, answered as a
 /// chunked response under `nonce` at `terms.cadence`, its first chunk and
-/// the head with it one tick after `asked`. Refused before it opens:
-/// [`refused`], as a whole request. Every outcome after that is a stream of
-/// the cadence's shape: a stream that could end past `terms.ends` less the
-/// relay's guard is refused [`SESSION_ENDS`] inside one, the model not run;
-/// a panic of the start is a sealed 500.
+/// the head with it one tick after `asked`. With every open stream place
+/// taken: the busy 503 at once ([`crate::server::StreamsFull`]), before
+/// `sealed` is opened. Refused before it opens: [`refused`], the one 400 of
+/// a whole request, held to a stream's floor where a whole request's leaves
+/// at once. Every outcome after that is a stream of the cadence's shape: a
+/// stream that could end past `terms.ends` less the relay's guard is refused
+/// [`SESSION_ENDS`] inside one, the model not run; a panic of the start is a
+/// sealed 500.
 #[allow(clippy::too_many_arguments)]
 pub async fn answer_stream(
     e2e: &E2e,
@@ -542,71 +551,67 @@ pub async fn answer_stream(
 ) -> Response {
     use crate::e2e_stream::{cap, SealedStream, Start};
     use crate::openai::error::ApiError;
+    // The open stream place first, before the request is opened: a refusal
+    // decided by the count of open streams alone, on a request the wire
+    // already names chunked, says nothing of what was sealed, so it leaves as
+    // the plain busy 503 a full model gets, at once, and holds no place. Its
+    // request was neither opened nor counted against replay: the caller may
+    // send the same bytes again.
+    let slot = slot.map(|axum::Extension(s)| s).unwrap_or_default();
+    let place = match slot.open_stream() {
+        Ok(place) => place,
+        Err(full) => return full.into_response(),
+    };
     let Ok((opened, responder)) = e2e.admit_stream(sealed, now) else {
-        return refused(asked, server.lease.tick()).await;
+        drop(place);
+        return refused(server.lease.refusal_at(asked)).await;
     };
     let Ok(body) = serde_json::from_slice::<serde_json::Value>(&opened.body) else {
+        drop(place);
         e2e.counts.refused_open.fetch_add(1, Ordering::SeqCst);
-        return refused(asked, server.lease.tick()).await;
+        return refused(server.lease.refusal_at(asked)).await;
     };
     drop(opened);
     let Ok(writer) = responder.writer(&nonce) else {
+        drop(place);
         e2e.counts.unsealed.fetch_add(1, Ordering::SeqCst);
-        at_floor(asked, server.lease.tick()).await;
+        tokio::time::sleep_until(server.lease.refusal_at(asked).at()).await;
         return (
             StatusCode::INTERNAL_SERVER_ERROR,
             axum::Json(serde_json::json!({ "error": UNSEALED })),
         )
             .into_response();
     };
-    let slot = slot.map(|axum::Extension(s)| s).unwrap_or_default();
     let shortest = x0ne_sdk::sealed_stream::MIN_CHUNKS;
     let tick = std::time::Duration::from_millis(u64::from(terms.cadence.tick_ms));
-    let (start, chunks, place) = match (slot.open_stream(), cap(&terms.cadence, now, terms.ends)) {
-        (Err(full), _) => (Start::Refused(full.into()), shortest, None),
-        (Ok(place), None) => (
-            Start::Refused(ApiError::new(StatusCode::SERVICE_UNAVAILABLE, SESSION_ENDS)),
-            shortest,
-            place,
-        ),
-        (Ok(place), Some(chunks)) => {
-            let start = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                let ends = crate::e2e_stream::StreamTurn {
-                    asked,
-                    tick,
-                    cap: chunks,
-                };
-                crate::server::sealed_stream_start(server, slot.clone(), body, served, ends)
-            }))
-            .unwrap_or_else(|_| {
-                Start::Refused(ApiError::new(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    crate::stream::INTERNAL,
-                ))
-            });
-            (start, chunks, place)
-        }
+    let capped = cap(&terms.cadence, now, terms.ends);
+    let chunks = capped.unwrap_or(shortest);
+    // The stream's turn, ended on the stream's clock (`e2e_stream::TurnEnd`).
+    let turn_end = crate::e2e_stream::TurnEnd::new(asked + tick, tick, chunks);
+    let start = match capped {
+        None => Start::Refused(ApiError::new(StatusCode::SERVICE_UNAVAILABLE, SESSION_ENDS)),
+        Some(_) => std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            crate::server::sealed_stream_start(server, slot.clone(), body, served, turn_end.clone())
+        }))
+        .unwrap_or_else(|_| {
+            Start::Refused(ApiError::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                crate::stream::INTERNAL,
+            ))
+        }),
     };
-    // A refusal holds the queue place to its 16th tick, as an answer's
-    // shortest turn (`StreamTurn::end`), and its open stream place to the
-    // body's end, as an answer: a host that probes either tells no refusal
-    // from an answer.
+    // A refusal holds the queue place as a 16-chunk answer holds its turn,
+    // on the stream's clock, and its open stream place to the body's end,
+    // as an answer: a host that probes either tells no refusal from an
+    // answer of 16 chunks.
     if matches!(start, Start::Refused(_)) {
-        let held = slot.take();
-        let ends = crate::e2e_stream::StreamTurn {
-            asked,
-            tick,
-            cap: shortest,
-        }
-        .end(asked);
-        tokio::spawn(async move {
-            tokio::time::sleep_until(ends).await;
-            drop(held);
-        });
+        turn_end.keep(crate::padding::Turn::of_place(slot.take()));
     }
     e2e.counts.streams.fetch_add(1, Ordering::SeqCst);
     let clock = crate::stream::Clock::every(asked + tick, tick);
-    let body = SealedStream::new(start, terms.cadence, chunks, writer, clock).holding(place);
+    let body = SealedStream::new(start, terms.cadence, chunks, writer, clock)
+        .holding(place)
+        .ending(turn_end);
     // The head leaves with the first chunk, not before: its time says nothing.
     tokio::time::sleep_until(asked + tick).await;
     (

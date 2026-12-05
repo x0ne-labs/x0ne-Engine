@@ -10,6 +10,19 @@
 > relay from before the reference signature check (2026-10-14, 2026-10-17)
 > or one that pinned the TEST archive key (2026-10-18).
 
+## How it works
+
+<p align="center"><img src="assets/how-it-works.svg" alt="Your application calls the relay on your machine; the relay checks the VM's proof, then talks to it over TLS 1.3 bound to that proof; the VM runs on Intel TDX with an NVIDIA H100 in confidential computing mode." width="100%"></p>
+
+1. `x0ne-engine cloud up` creates a confidential VM in your project, from a
+   signed image reference.
+2. The relay fetches the VM's proof and checks it on your machine. No question
+   and no session key are sent before the verdict is VERIFIED.
+3. It releases the session key over TLS 1.3 bound to that proof; the VM loads
+   the model and checks its digest.
+4. Your application calls the API on `127.0.0.1:8478`. Each answer carries a
+   receipt signed in the VM.
+
 ## How a session is proved
 
 `x0ne-engine cloud` ([`docs/cloud.md`](cloud.md)) rents a
@@ -243,15 +256,18 @@ Nothing a process does stands against root or the kernel inside the guest.
 
 One connection is one full TLS handshake: session resumption and 0-RTT are
 off at both ends (a resumption would skip the certificate checks), so every
-connection is quoted. The TD takes one quote at a time; behind it,
-`--max-queue` session requests wait at most 10 s and the next get 503;
-each connection gets one session quote (then 429), and a global bucket
-allows `--max-queue + 2` quotes at once, refilled at one per second (429
-with `Retry-After`). A failed quote answers a fixed message, the cause
-stays in the TD's log. The relay opens one connection per local request in
-flight when none is free, so a burst of local requests can meet these
-limits: the request the TD turned away is a 503 with `Retry-After: 1`, and
-the session goes on. A failed quote still loses the session.
+connection is quoted. The TD takes one quote at a time; behind it, 8
+session requests wait at most 10 s and the next get 503; each connection
+gets one session quote (then 429), and a global bucket allows 10 quotes at
+once, refilled at one per second (429 with `Retry-After`). These limits
+guard the quoting hardware, not the model: they are fixed
+(`QuoteLimits::default()`) and no longer follow `--max-queue`, which the
+cloud TD refuses (since 2026-11-23). A failed quote answers a fixed
+message, the cause stays in the TD's log. The relay opens one connection
+per local request in flight when none is free, so a burst of local requests
+can meet these limits: the request the TD turned away is a 503 with
+`Retry-After: 1`, and the session goes on. A failed quote still loses the
+session.
 
 Before mutual TLS has identified anyone, the TD bounds the handshakes: each
 has 10 s to finish, and at most `--max-handshakes` (256) are in flight. One

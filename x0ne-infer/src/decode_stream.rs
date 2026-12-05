@@ -35,8 +35,9 @@ impl<'t> StreamDecoder<'t> {
 
     pub(crate) fn push(&mut self, id: u32) -> anyhow::Result<Held> {
         match self.stream.step(id).map_err(decode_error)? {
-            Some(piece) => Ok(self.holdback.push(&piece)),
-            None => Ok(Held::Emit(String::new())),
+            // The piece the tokenizer returns is ours: zeroed once read.
+            Some(piece) => Ok(self.holdback.push(&crate::wiped::Text::new(piece))),
+            None => Ok(Held::Emit(crate::wiped::Text::default())),
         }
     }
 }

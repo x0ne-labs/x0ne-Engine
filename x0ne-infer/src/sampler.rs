@@ -31,6 +31,7 @@ use rand::rngs::StdRng;
 use rand::SeedableRng;
 
 use crate::backend::Sampling;
+use crate::wiped::{self, Buf};
 
 /// How a row becomes a token.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -44,10 +45,11 @@ enum Draw {
 pub struct Sampler {
     rng: StdRng,
     draw: Draw,
-    /// The probabilities of the last row, reused across tokens.
-    prs: Vec<f32>,
+    /// The probabilities of the last row, reused across tokens. Zeroed when
+    /// dropped and when it grows ([`crate::wiped`]), as `order`.
+    prs: Buf<f32>,
     /// Vocabulary indices, reused by the nucleus selection.
-    order: Vec<u32>,
+    order: Buf<u32>,
     /// The softmax's sum: [`seq_sum`]. Only the tests put candle's in.
     sum: fn(&[f32]) -> f32,
 }
@@ -72,8 +74,8 @@ impl Sampler {
         Self {
             rng: StdRng::seed_from_u64(s.seed),
             draw,
-            prs: Vec::new(),
-            order: Vec::new(),
+            prs: Buf::default(),
+            order: Buf::default(),
             sum: seq_sum,
         }
     }
@@ -94,8 +96,8 @@ impl Sampler {
                 .ok_or_else(|| anyhow::anyhow!("the logits hold a NaN: no token")),
             Draw::All { temperature } => {
                 softmax_into(row, temperature, self.sum, &mut self.prs);
-                let d =
-                    WeightedIndex::new(&self.prs).map_err(|e| anyhow::anyhow!("sampling: {e}"))?;
+                let d = WeightedIndex::new(self.prs.as_slice())
+                    .map_err(|e| anyhow::anyhow!("sampling: {e}"))?;
                 to_token(d.sample(&mut self.rng))
             }
             Draw::TopP { p, temperature } => {
@@ -117,10 +119,12 @@ fn to_token(i: usize) -> anyhow::Result<u32> {
 
 /// candle 0.11: `(&logits / t)` is `affine(1 / t, 0)`, then `softmax_last_dim`,
 /// with `sum` for its sum ([`seq_sum`] in every draw served).
-fn softmax_into(row: &[f32], temperature: f64, sum: fn(&[f32]) -> f32, prs: &mut Vec<f32>) {
+fn softmax_into(row: &[f32], temperature: f64, sum: fn(&[f32]) -> f32, prs: &mut Buf<f32>) {
     let mul = (1.0 / temperature) as f32;
     let add = 0.0f32;
     prs.clear();
+    // Room for the row first: the extend below never moves the buffer.
+    wiped::reserve(prs, row.len());
     prs.extend(row.iter().map(|&v| v * mul + add));
     let mut max = prs[0];
     for &v in &prs[1..] {
@@ -163,9 +167,13 @@ const BUCKETS: usize = 1 << (31 - BUCKET_SHIFT);
 /// which bucket down the nucleus closes; only those candidates are sorted,
 /// and the exact f32 sum decides. A nucleus the sum leaves open takes the
 /// next bucket.
-fn nucleus<'o>(prs: &[f32], top_p: f32, order: &'o mut Vec<u32>) -> &'o mut [u32] {
+fn nucleus<'o>(prs: &[f32], top_p: f32, order: &'o mut Buf<u32>) -> &'o mut [u32] {
     let bucket = |p: f32| (p.to_bits() >> BUCKET_SHIFT) as usize;
-    let mut mass = vec![0f64; BUCKETS];
+    // The row's probability mass by bucket: zeroed when dropped.
+    let mut mass = Buf::new(vec![0f64; BUCKETS]);
+    // Room for every index first: the extends below never move the order.
+    order.clear();
+    wiped::reserve(order, prs.len());
     for &p in prs {
         // A negative value's bits are past the table; its draw fails, as candle's.
         if let Some(m) = mass.get_mut(bucket(p)) {
@@ -379,7 +387,7 @@ mod tests {
             (64, 1.0, 0.5),
             (65, 1.0, 0.5),
         ] {
-            let mut prs = Vec::new();
+            let mut prs = Buf::default();
             softmax_into(&row(n, 7, scale, 0), 1.0, seq_sum, &mut prs);
             // candle's sample_topp, minus the draw.
             let mut idx: Vec<usize> = (0..n).collect();
@@ -393,7 +401,7 @@ mod tests {
                 cumsum += prs[i];
                 want.push(i as u32);
             }
-            let mut order = Vec::new();
+            let mut order = Buf::default();
             let got = nucleus(&prs, top_p, &mut order).to_vec();
             assert_eq!(got, want, "n {n} scale {scale} top_p {top_p}");
         }
@@ -449,7 +457,7 @@ mod tests {
             (1_000, 3.0, 1.3, 0xf161_45a4_414a_690b),
             (5, 0.0, 1.0, 0xe5ce_5c30_8045_0922),
         ] {
-            let mut prs = Vec::new();
+            let mut prs = Buf::default();
             softmax_into(&row(n, 3, scale, 0), t, seq_sum, &mut prs);
             let got = fnv(prs.iter().map(|p| p.to_bits()));
             if got != want {
@@ -465,7 +473,7 @@ mod tests {
     #[test]
     fn the_pins_see_the_avx2_sum() {
         let r = row(151_936, 3, 20.0, 0);
-        let (mut seq, mut avx2) = (Vec::new(), Vec::new());
+        let (mut seq, mut avx2) = (Buf::default(), Buf::default());
         softmax_into(&r, 0.7, seq_sum, &mut seq);
         softmax_into(&r, 0.7, avx2_sum, &mut avx2);
         assert_ne!(
@@ -485,7 +493,7 @@ mod tests {
             (5, 0.0, 1.0),
         ] {
             let r = row(n, 3, scale, 0);
-            let mut ours = Vec::new();
+            let mut ours = Buf::default();
             softmax_into(&r, t, candles_sum(), &mut ours);
             let logits = (Tensor::from_slice(&r, n, &Device::Cpu).unwrap() / t).unwrap();
             let theirs: Vec<f32> = candle_nn::ops::softmax_last_dim(&logits)

@@ -377,6 +377,7 @@ dependencies = [
  "sha2",
  "x0ne-core-kernels",
  "x0ne-core-oracle",
+ "x0ne-core-runtime",
 ]
 
 [[package]]

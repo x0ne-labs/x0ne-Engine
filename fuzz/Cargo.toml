@@ -1,0 +1,124 @@
+[package]
+name = "x0ne-engine-fuzz"
+description = "Coverage-guided fuzz targets (cargo-fuzz, libFuzzer) for the parsers of x0ne Engine that read bytes from the network. Never built by the workspace, never shipped."
+version = "0.0.0"
+edition = "2021"
+license = "AGPL-3.0-only"
+authors = ["x0ne"]
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+# A workspace of its own, which the root neither lists nor excludes: its lock file
+# (libfuzzer-sys, arbitrary, jobserver besides the root's crates) and its builds stay
+# apart from the workspace's (fuzz/README.md). Its crate table: fuzz/LICENSING.md.
+[workspace]
+resolver = "2"
+
+[dependencies]
+libfuzzer-sys = "0.4.13"
+x0ne-confidential = { path = "../x0ne-confidential" }
+x0ne-infer = { path = "../x0ne-infer" }
+# The relay's event lines (`proxy_link::parse_event`) of target `relay_event`.
+x0ne-engine-cloud = { path = "../x0ne-engine-cloud" }
+# Pinned key configurations, `application/ohttp-keys`, node sets and inner messages
+# of targets `ohttp_key_config` and `bhttp`.
+x0ne-ohttp = { path = "../x0ne-ohttp" }
+# `test-anchor`: the TEST archive key and log of `attest::admit_reference_under_test_keys`,
+# which the whole verdict of target `attestation` admits its reference under, as
+# x0ne-sdk/tests/hostile_bytes.rs does.
+x0ne-sdk = { path = "../x0ne-sdk", features = ["test-anchor"] }
+# The versions the root's lock file holds.
+base64 = "0.22"
+serde_json = "1"
+sha2 = "0.11"
+tokenizers = "0.23.1"
+
+# Debug info for the stack of a finding; cargo fuzz builds with --release and debug assertions.
+[profile.release]
+debug = 1
+
+[[bin]]
+name = "chat_request"
+path = "fuzz_targets/chat_request.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "sealed_request"
+path = "fuzz_targets/sealed_request.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "prompt_tokens"
+path = "fuzz_targets/prompt_tokens.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "attestation"
+path = "fuzz_targets/attestation.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "answer_stream"
+path = "fuzz_targets/answer_stream.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "openpgp"
+path = "fuzz_targets/openpgp.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "tlog"
+path = "fuzz_targets/tlog.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "ohttp_key_config"
+path = "fuzz_targets/ohttp_key_config.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "bhttp"
+path = "fuzz_targets/bhttp.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "sse"
+path = "fuzz_targets/sse.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "relay_event"
+path = "fuzz_targets/relay_event.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "documents"
+path = "fuzz_targets/documents.rs"
+test = false
+doc = false
+bench = false

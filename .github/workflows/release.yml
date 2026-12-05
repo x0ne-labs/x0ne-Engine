@@ -7,13 +7,13 @@ name: Release
 # CycloneDX SBOMs to a DRAFT release with SLSA provenance. A maintainer
 # reviews the draft, signs SHA256SUMS with the release key and uploads
 # SHA256SUMS.sig (docs/BRANCHING.md), then publishes it by hand: install.sh
-# and the README refuse a release without it. Nothing goes to crates.io.
+# and docs/install.md refuse a release without it. Nothing goes to crates.io.
 #
-# Assets (names are stable; install.sh and the README depend on them):
+# Assets (names are stable; install.sh and docs/install.md depend on them):
 #   x0ne-engine-x86_64-unknown-linux-gnu.tar.gz        x0ne-engine-x86_64-unknown-linux-gnu-debug.tar.gz
 #   x0ne-engine_amd64.deb   install.sh   SHA256SUMS   *.cdx.json
 #   SHA256SUMS.sig (uploaded by the maintainer)
-# The archive holds one directory, x0ne-engine-<target>/: x0ne-engine,
+# The archive holds one directory, x0ne-engine-<target>/: x0ne, x0ne-engine,
 # x0ne-engine-cloud, x0ne-engine-proxy, LICENSE, LICENSING.md, NOTICE and
 # THIRD_PARTY_LICENSES.html. The .deb name carries no version: GitHub rewrites
 # the "~" of a Debian version (0.2.0~beta.7) in asset names.
@@ -97,8 +97,9 @@ jobs:
         with:
           persist-credentials: false
       # scripts/sbom.sh: one CycloneDX SBOM per crate; the client side of the
-      # attested path, the binaries of the .deb (`x0ne-engine`, `x0ne-engine-cloud`,
-      # `x0ne-engine-proxy`), built with cargo-auditable (dependency list embedded).
+      # attested path, the binaries of the .deb (`x0ne`, `x0ne-engine`,
+      # `x0ne-engine-cloud`, `x0ne-engine-proxy`), built with cargo-auditable
+      # (dependency list embedded).
       # No x0ne-infer: the TD's server needs x0ne Core (cuda, nvcc) and ships in
       # the CVM image only (2026-11-04).
       # SOURCE_DATE_EPOCH = commit time: a build script reading the clock would
@@ -119,7 +120,7 @@ jobs:
           epoch=$(git log -1 --format=%ct)
           name="x0ne-engine-${TARGET}"
           mkdir -p "dist/${name}"
-          cp out/x0ne-engine out/x0ne-engine-cloud out/x0ne-engine-proxy \
+          cp out/x0ne out/x0ne-engine out/x0ne-engine-cloud out/x0ne-engine-proxy \
             LICENSE LICENSING.md NOTICE THIRD_PARTY_LICENSES.html "dist/${name}/"
           # Deterministic archive: sorted, fixed owner and mtime, no gzip timestamp.
           tar --sort=name --owner=0 --group=0 --numeric-owner --mtime="@${epoch}" \
@@ -130,18 +131,18 @@ jobs:
           tar --sort=name --owner=0 --group=0 --numeric-owner --mtime="@${epoch}" \
             -C out -cf - debug | gzip -n > "dist/${name}-debug.tar.gz"
           cp out/*.cdx.json dist/
-          (cd out && sha256sum x0ne-engine x0ne-engine-cloud x0ne-engine-proxy) > dist/binaries.sha256
-          # The .deb ships the same three binaries: ci/deb-pack.sh, the fields and the
+          (cd out && sha256sum x0ne x0ne-engine x0ne-engine-cloud x0ne-engine-proxy) > dist/binaries.sha256
+          # The .deb ships the same four binaries: ci/deb-pack.sh, the fields and the
           # Files: of ci/deb/x0ne-engine.ctl, in the pinned image, as the runner's user.
           mkdir -p pkg/bin
-          cp out/x0ne-engine out/x0ne-engine-cloud out/x0ne-engine-proxy pkg/bin/
+          cp out/x0ne out/x0ne-engine out/x0ne-engine-cloud out/x0ne-engine-proxy pkg/bin/
           printf 'x0ne-Engine %s, commit %s\n' "${TAG#v}" "$GITHUB_SHA" > pkg/bin/x0ne-engine.version
           docker run --rm --user "$(id -u):$(id -g)" -v "$GITHUB_WORKSPACE:/build" -w /build \
             -e SOURCE_DATE_EPOCH="$epoch" "$BUILD_IMAGE" bash ci/deb-pack.sh pkg/bin dist/x0ne-engine_amd64.deb
           # Exactly those binaries, by name and sha256, nothing else (ci/deb-verify.sh, as make deb).
           mkdir -p pkg/verify/debs pkg/verify/bin
           cp dist/x0ne-engine_amd64.deb pkg/verify/debs/
-          (cd pkg/bin && sha256sum x0ne-engine x0ne-engine-cloud x0ne-engine-proxy) > pkg/verify/bin/SHA256SUMS.engine
+          (cd pkg/bin && sha256sum x0ne x0ne-engine x0ne-engine-cloud x0ne-engine-proxy) > pkg/verify/bin/SHA256SUMS.engine
           bash ci/deb-verify.sh pkg/verify
           ls -l dist
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1

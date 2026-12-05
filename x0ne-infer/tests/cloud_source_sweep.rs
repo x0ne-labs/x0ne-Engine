@@ -230,13 +230,19 @@ fn self_literals(block: &str) -> usize {
     block.matches("Self {").count() - block.matches("-> Self {").count()
 }
 
-/// Struct literals of `ty`: `ty {` that is neither a definition nor an impl.
+/// Struct literals of `ty`: `ty {` that is neither a definition, an impl nor
+/// a return type (`-> path::ty {`: a type always follows `->`, never a value).
 fn literals(body: &str, ty: &str) -> usize {
     let needle = format!("{ty} {{");
     body.match_indices(&needle)
         .filter(|(i, _)| {
             let before = &body[..*i];
-            !(before.ends_with("struct ") || before.ends_with("impl ") || before.ends_with("for "))
+            let path =
+                before.trim_end_matches(|c: char| c.is_ascii_alphanumeric() || "_:".contains(c));
+            !(before.ends_with("struct ")
+                || before.ends_with("impl ")
+                || before.ends_with("for ")
+                || path.ends_with("-> "))
         })
         .count()
 }
@@ -607,15 +613,67 @@ fn the_relay_binary_offers_no_way_to_repoint_or_skip_the_verdict() {
     }
 }
 
-/// The TD side: the cloud branch of `main.rs` uses the production anchors,
-/// refuses the environment key and the operator pins, and serves only
-/// through `cloud_serve::serve_tls` behind mutual TLS.
+/// The TD side: the cloud branch of `main.rs` uses the production anchors
+/// (`td_anchors`, the one function that returns them: `production()`, the
+/// root CRL's URL and the egress of the command line; `run_cloud` writes to
+/// none of their fields), refuses the environment key and the operator pins,
+/// and serves only through `cloud_serve::serve_tls` behind mutual TLS.
 #[test]
 fn the_td_side_has_no_development_fallback() {
     let main = shipped("main.rs");
     let cloud = &main[main.find("async fn run_cloud(").expect("run_cloud")..];
     let cloud = &cloud[..cloud.find("\n}\n").unwrap() + 3];
-    assert!(cloud.contains("TdAnchors::production()"));
+    assert!(cloud.contains("let anchors = td_anchors(args);"));
+    let anchors = &main[main.find("\nfn td_anchors(").expect("fn td_anchors")..];
+    let anchors = &anchors[..anchors.find("\n}\n").unwrap() + 3];
+    assert!(anchors.contains("let mut anchors = x0ne_infer::attest_v2::TdAnchors::production();"));
+    let set: Vec<&str> = anchors
+        .lines()
+        .map(str::trim)
+        .filter(|l| l.starts_with("anchors."))
+        .collect();
+    assert_eq!(
+        set,
+        [
+            "anchors.root_crl_url.clone_from(&args.root_crl_url);",
+            "anchors.egress = egress(args);"
+        ],
+        "td_anchors changes nothing of production() but where the calls go"
+    );
+    // One function returns the TD's anchors, and run_cloud changes nothing of
+    // what it returned.
+    assert_eq!(
+        main.matches("-> x0ne_infer::attest_v2::TdAnchors").count(),
+        1,
+        "main.rs: one function returns TdAnchors"
+    );
+    assert!(anchors.contains("-> x0ne_infer::attest_v2::TdAnchors {"));
+    let writes: Vec<&str> = cloud
+        .lines()
+        .map(str::trim)
+        .filter(|l| {
+            let Some(rest) = l.strip_prefix("anchors.") else {
+                return false;
+            };
+            // `anchors.<path> = ..` or `anchors.<path>.clone_from(..)`.
+            let path: String = rest
+                .chars()
+                .take_while(|c| c.is_ascii_alphanumeric() || "_.".contains(*c))
+                .collect();
+            let after = rest[path.len()..].trim_start();
+            path == "clone_from"
+                || path.ends_with(".clone_from")
+                || (after.starts_with('=') && !after.starts_with("=="))
+        })
+        .collect();
+    assert!(
+        writes.is_empty(),
+        "run_cloud writes to its anchors: {writes:?}"
+    );
+    assert!(
+        !cloud.contains("let mut anchors"),
+        "run_cloud takes td_anchors as returned"
+    );
     assert!(
         cloud.contains("broker.0.is_some()"),
         "the environment key is refused in cloud mode"
@@ -643,7 +701,40 @@ fn the_td_side_has_no_development_fallback() {
     assert!(serve.contains(".route(\"/v2/attestation\", get(attestation))"));
     assert!(serve.contains(".route(\"/v2/key\", post(key))"));
     assert!(serve.contains(".route(\"/v2/ready\", get(ready))"));
-    assert!(serve.contains(".route(\"/v1/chat/completions\", post(chat).layer(admitted))"));
+    // SECURITY: the chat is behind `admit` either way. With a batch, its
+    // lanes: `chat_on_edges` takes the request's arrival before its body is
+    // read, and the body is read and parsed from the tick edge after it, in
+    // its turn (`server::chat_in_turn`). Without: `chat`, its body parsed by
+    // axum's extractor before it, as ever.
+    assert!(serve.contains(".route(\"/v1/chat/completions\", v1.layer(admitted))"));
+    let flat = |s: &str| s.split_whitespace().collect::<String>();
+    assert!(flat(&serve).contains(
+        "letv1=ifstate.config.config.batch.is_some(){post(chat_on_edges)}else{post(chat)};"
+    ));
+    let on_edges = &serve[serve
+        .find("async fn chat_on_edges(")
+        .expect("chat_on_edges")..];
+    let on_edges = flat(&on_edges[..on_edges.find("\n}\n").unwrap()]);
+    assert!(
+        on_edges.contains("Ok(server)ifserver.lease.on_edges()=>{")
+            && on_edges.contains("crate::server::chat_in_turn(server,slot,request,&st.model.name,"),
+        "{on_edges}"
+    );
+    let server_rs = shipped("server.rs");
+    let in_turn = &server_rs[server_rs
+        .find("pub(crate) async fn chat_in_turn(")
+        .expect("chat_in_turn")..];
+    let in_turn = &in_turn[..in_turn.find("\n}\n").unwrap()];
+    let at = |s: &str| {
+        in_turn
+            .find(s)
+            .unwrap_or_else(|| panic!("chat_in_turn: {s}"))
+    };
+    let edge = "tokio::time::sleep_until(state.lease.next_edge(arrived)).await;";
+    assert!(at("let arrived = tokio::time::Instant::now();") < at(edge));
+    assert!(at(edge) < at("from_request(request, &())"));
+    assert!(at("from_request(request, &())") < at("chat_answer("));
+    assert!(at("Route::Chat,") < at("Some(arrived),"));
     assert!(serve.contains(".route(\"/v2/attestation/session\", get(session_attestation))"));
     assert!(serve.contains(".route(\"/v2/model-key/recipient\", get(model_key_recipient))"));
     assert!(serve.contains(".route(\"/v2/model-key\", post(model_key))"));
@@ -656,13 +747,16 @@ fn the_td_side_has_no_development_fallback() {
         .split_whitespace()
         .collect();
     assert!(chat_route.starts_with("\"/v2/e2e/chat\",post(e2e_chat)"));
+    let admitted = chat_route
+        .find(".layer::<_,std::convert::Infallible>(admitted.clone())")
+        .expect("a queue place");
+    let limit = chat_route
+        .find("DefaultBodyLimit::max(x0ne_sdk::e2e::MAX_SEALED_STREAM_REQUEST")
+        .unwrap_or_else(|| panic!("the SDK's largest sealed request, explicitly: {chat_route}"));
+    // Outside the queue place, which reads a busy request's body up to it.
     assert!(
-        chat_route.contains(".layer(admitted.clone())"),
-        "a queue place"
-    );
-    assert!(
-        chat_route.contains("DefaultBodyLimit::max(x0ne_sdk::e2e::MAX_SEALED_STREAM_REQUEST"),
-        "the SDK's largest sealed request, explicitly: {chat_route}"
+        limit > admitted,
+        "the body limit is layered outside the queue place: {chat_route}"
     );
     let e2e_chat = &serve[serve.find("async fn e2e_chat(").expect("e2e_chat")..];
     let e2e_chat: String = e2e_chat[..e2e_chat.find("\n}\n").unwrap()]
@@ -761,11 +855,26 @@ fn the_td_side_has_no_development_fallback() {
     assert_eq!(main.matches("E2e::from_seed(").count(), 1);
     let answer = &gateway[gateway.find("pub async fn answer(").expect("answer")..];
     let answer = &answer[..answer.find("\n}\n").unwrap()];
+    // With its arrival, which lanes start its turn from: the contained
+    // chat handler still, under the sealed route and the contained panic.
     assert_eq!(
-        answer.matches("crate::server::chat_contained_as(").count(),
+        answer
+            .matches("crate::server::chat_contained_from(")
+            .count(),
         1
     );
     assert!(!answer.contains("chat_as("), "a panic would leave in clear");
+    let server = shipped("server.rs");
+    let from = &server[server
+        .find("pub(crate) async fn chat_contained_from(")
+        .expect("chat_contained_from")..];
+    let from = &from[..from.find("\n}\n").unwrap()];
+    assert!(
+        from.contains("chat_answer(")
+            && from.contains("crate::stream::INTERNAL,")
+            && from.contains("Route::Sealed,"),
+        "{from}"
+    );
     assert!(answer.contains("tokio::spawn("), "the answer's own task");
     // SECURITY: the recipient quote's report_data is the boot binding, the
     // boot's X25519 key and the relay's nonce under the model-key domain:
@@ -991,17 +1100,23 @@ const SSH_CLIENT_BIN: &str = "x0ne-infer-ssh-chat";
 /// questions): what the client package (`ci/deb/x0ne-engine.ctl`), the .deb
 /// build and the release archive ship. The TD's server has no use on a client
 /// machine (2026-10-30); `x0ne-infer` ships in the CVM image only, built with
-/// `cuda nvml` (x0ne-OS `scripts/pkg-infer-cuda.sh`, 2026-11-04).
+/// `cuda nvml` (x0ne-OS `scripts/pkg-infer-cuda.sh`, 2026-11-04). The front `x0ne`
+/// ships with them: it replaces itself with the `x0ne-engine` next to it.
 const CLIENT_CTL: &str = "ci/deb/x0ne-engine.ctl";
 const DEB_BUILD: &str = "ci/inside-deb.sh";
-const CLIENT_BINS: [&str; 3] = ["x0ne-engine", "x0ne-engine-cloud", "x0ne-engine-proxy"];
+const CLIENT_BINS: [&str; 4] = [
+    "x0ne",
+    "x0ne-engine",
+    "x0ne-engine-cloud",
+    "x0ne-engine-proxy",
+];
 const SERVER_BIN: &str = "x0ne-infer";
 
 /// `[[bin]]` name → (`path`, `required-features`) across the workspace crates
 /// that define binaries.
 fn workspace_bins(root: &Path) -> std::collections::BTreeMap<String, (String, Vec<String>)> {
     let mut bins = std::collections::BTreeMap::new();
-    for krate in ["x0ne-infer", "x0ne-engine-cloud"] {
+    for krate in ["x0ne-infer", "x0ne-engine-cloud", "x0ne-cli"] {
         let manifest = root.join(krate).join("Cargo.toml");
         let text = std::fs::read_to_string(&manifest).unwrap();
         let table: toml::Table = text.parse().unwrap();
@@ -1162,6 +1277,50 @@ fn the_td_binary_hardens_itself_first() {
             "harden::process() must run before {later}"
         );
     }
+}
+
+/// The cloud TD sends a `/v1` stream's 200 a tick after the request
+/// (`server::StreamHead::AtFirstTick`); the TD served directly, at the
+/// generation's start. The simulated TDs of the tests are built as
+/// `main.rs` says; this holds `main.rs` to it.
+#[test]
+fn the_cloud_td_sends_a_streams_head_a_tick_after_the_request() {
+    let main = shipped("main.rs");
+    let body = |start: &str| {
+        let body = &main[main.find(start).unwrap_or_else(|| panic!("{start}"))..];
+        body[..body.find("\n}\n").unwrap()].to_string()
+    };
+    assert!(body("\nasync fn run_cloud(")
+        .contains("stream_head: x0ne_infer::server::StreamHead::AtFirstTick,"));
+    assert!(body("\nasync fn run(")
+        .contains("stream_head: x0ne_infer::server::StreamHead::AtFirstToken,"));
+}
+
+/// The cloud TD keeps no queue (`server::Admission::cloud_lanes`: one
+/// answer per lane, none waiting, `server::Admission::cloud()` without a
+/// batch), whatever `--max-queue` parses to: its lanes come from the cloud
+/// config's batch alone. A batch this build cannot step exits 80 before
+/// anything is collected (`core_backend::CoreEngine::linked`). Its quote
+/// limits are `cloud_serve::QuoteLimits::default()`, which no flag moves.
+/// The simulated TDs of the tests are built so; this holds `main.rs` to it.
+#[test]
+fn the_cloud_td_keeps_no_queue_and_the_default_quote_limits() {
+    let main = shipped("main.rs");
+    let start = "\nasync fn run_cloud(";
+    let body = &main[main.find(start).unwrap_or_else(|| panic!("{start}"))..];
+    let body = &body[..body.find("\n}\n").unwrap()];
+    for line in [
+        "let engine = x0ne_infer::core_backend::CoreEngine::of(loaded.config.batch.as_ref());",
+        "engine.linked().map_err(|e| (80, e))?;",
+        "admission: x0ne_infer::server::Admission::cloud_lanes(engine.lanes()),",
+        "quote_limits: cloud_serve::QuoteLimits::default(),",
+    ] {
+        assert!(body.contains(line), "run_cloud must say {line:?}");
+    }
+    assert!(
+        main.contains("\n80 CUDA not built in, or a batch this build cannot step,\n"),
+        "--help must name both reasons for 80"
+    );
 }
 
 /// The section `[name]` of a manifest, to the next header.
@@ -1577,9 +1736,11 @@ fn code_only(source: &str) -> String {
     String::from_utf8_lossy(&kept).into_owned()
 }
 
-/// SECURITY (time padding): every answer leaves on sizes of one tick,
-/// `stream::TICK`, one second at least (`padding::MIN_TICKS`); the host reads
-/// no shorter time. The unit tests of the crate that assert no time serve at
+/// SECURITY (time padding): a stream, and a refusal whose request says it is
+/// a stream, leave on sizes of one tick, `stream::TICK`, one second at least
+/// (`padding::MIN_TICKS`); of those the host reads no shorter time. A whole
+/// answer's time is not padded: it leaves when it is built, its error when
+/// it is decided. The unit tests of the crate that assert no time serve at
 /// a shorter tick (`padding::Tick::SHORT`) so that they do not wait a second
 /// a request. In shipped code `padding::Tick` has no field and one value,
 /// its period is the constant, and what waits reads it: no flag, variable or
@@ -1635,11 +1796,10 @@ fn the_padding_tick_is_the_constant_outside_cfg_test() {
         !block(&server, "pub struct Serving {").contains("tick:"),
         "server::Serving carries a tick outside cfg(test)"
     );
+    // Its accessor went with its last reader outside cfg(test).
     assert!(
-        flat(&server).contains(
-            "pub(crate) fn tick(&self) -> crate::padding::Tick { crate::padding::Tick::PRODUCTION }"
-        ),
-        "server::Serving::tick"
+        !inherent_impl(&server, "Serving").contains("fn tick"),
+        "server::Serving::tick is back: it hands out production's, or this fails"
     );
     assert!(
         flat(&block(&padding, "impl Default for Turns {")).contains("tick: Tick::PRODUCTION,"),
@@ -1653,17 +1813,29 @@ fn the_padding_tick_is_the_constant_outside_cfg_test() {
         "stream::Clock::ticking"
     );
 
-    // What waits reads the tick, and nothing else gives it a period.
+    // What waits reads the tick, and nothing else gives it a period: a
+    // stream's refusal before the model waits for a `Leaves`, which
+    // padding.rs alone builds, its one field private: the lease's floor
+    // after the edge the turn began on or would have, or the end of the
+    // turn the request was read in. No stream's refusal leaves before the
+    // floor; a whole answer's waits for none.
     for (file, f, wait) in [
         (
             "server.rs",
             "whole_refused",
-            "sleep_until(asked + tick.floor())",
+            "leaves: crate::padding::Leaves,",
         ),
+        ("server.rs", "whole_refused", "sleep_until(leaves.at())"),
         (
             "e2e_gateway.rs",
-            "at_floor",
-            "sleep_until(asked + tick.floor())",
+            "refused",
+            "(leaves: crate::padding::Leaves)",
+        ),
+        ("e2e_gateway.rs", "refused", "sleep_until(leaves.at())"),
+        (
+            "serving_lease.rs",
+            "refusal_at",
+            "Leaves::floor_after(self.turns.next_edge(asked), self.tick())",
         ),
     ] {
         let body = shipped(file);
@@ -1671,8 +1843,30 @@ fn the_padding_tick_is_the_constant_outside_cfg_test() {
             .find(&format!("fn {f}("))
             .unwrap_or_else(|| panic!("{file}: no fn {f}"));
         let end = start + body[start..].find("\n}\n").expect("closing brace");
-        assert!(body[start..end].contains(wait), "{file} {f}");
+        assert!(body[start..end].contains(wait), "{file} {f}: {wait}");
     }
+    assert!(
+        padding.contains("\npub struct Leaves(tokio::time::Instant);\n"),
+        "padding::Leaves: one private field"
+    );
+    let leaves = inherent_impl(&padding, "Leaves");
+    assert_eq!(leaves.matches("Self(").count(), 1, "{leaves}");
+    assert!(
+        flat(&leaves).contains(
+            "pub fn floor_after(edge: tokio::time::Instant, tick: Tick) -> Self { \
+             Self(edge + tick.floor()) }"
+        ),
+        "{leaves}"
+    );
+    assert_eq!(
+        padding.matches("Leaves(").count(),
+        2,
+        "padding::Leaves built outside floor_after and Turn::leaves"
+    );
+    assert!(
+        flat(&padding).contains("pub fn leaves(&mut self) -> Leaves { Leaves(self.ends()) }"),
+        "padding::Turn::leaves"
+    );
     let lib = shipped("lib.rs");
     let mut files = Vec::new();
     sources(
@@ -1729,10 +1923,7 @@ fn the_padding_tick_is_the_constant_outside_cfg_test() {
         }
     }
     assert!(swept > 60, "{swept} shipped sources swept");
-    assert_eq!(
-        releases, 3,
-        "release_after: a turn, a stream, a sealed panic"
-    );
+    assert_eq!(releases, 2, "release_after: a turn, a stream");
     // The sealed stream's, at its session's cadence.
     assert_eq!(clocks, ["e2e_gateway.rs"]);
     for file in ["padding.rs", "stream.rs", "serving_lease.rs"] {

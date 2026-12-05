@@ -52,9 +52,29 @@ is answered whole, streamed and sealed, every receipt checked by the SDK, and
 no process's stdout, stderr or file holds the session key, the bearer or a
 question; a TD killed in the middle of a stream loses the session, and its
 restart is given nothing; a relay that refuses exits with the code of its
-refusal. In one process: 56 clients on seven sessions, a full queue, bodies
-past their cap, the middle between the relay and the TD, the carrier of the
-sealed path, and the relay and the SDK on one corpus of lying platforms. The
-TDX quote, Intel PCS, Google's bucket and the model are simulated; the
-shipped binaries `x0ne-infer` and `x0ne-engine-proxy` take no test trust
-anchor and are not what these scenarios run.
+refusal. Requests that fail (a token id the model has no embedding for, an
+error in the middle of a generation, a panic, bodies that are no chat
+request), plain and sealed, leave no word and no token id of theirs, and no
+word of their answer, as text, hex or base64: not in the stdout or stderr
+of the TD or of the platform, in either direction of the bytes between the
+relay and the TD, in the status line and headers the relay re-emits around
+a sealed answer (with the usage record a sealed request asks for), in the
+sealed bytes, nor in the relay's journal and files. In one process: 56
+clients on seven sessions, a busy TD, bodies past their cap, the middle
+between the relay and the TD, the carrier of the sealed path, and the relay
+and the SDK on one corpus of lying platforms. The TDX quote, Intel PCS and
+Google's bucket are simulated, and the model is the tests' own: an echo, or,
+for the requests that fail, a small Qwen3 on the CPU (candle, which no TD
+serves) behind a backend that fails when asked. The shipped binaries
+`x0ne-infer` and `x0ne-engine-proxy` take no test trust anchor and are not
+what these scenarios run. `x0ne-infer/tests/served_writers.rs` lists each
+place where the code a TD runs (x0ne-infer and the crates it links, the
+Core backend included, which no CPU test drives) writes to its stdout or
+stderr or through a log macro, with its text: a new one, or one whose
+format changes, fails until it is read again.
+
+Parsers of bytes from the network are fuzzed in two layers (`fuzz/README.md`):
+seeded mutations of the real fixtures as ordinary tests (`hostile_bytes`,
+`hostile_text`), in `make ci`; twelve coverage-guided cargo-fuzz targets in
+`fuzz/`, a workspace of its own on a pinned nightly, the first five of which
+`.github/workflows/fuzz.yml` runs; `make ci` runs none.

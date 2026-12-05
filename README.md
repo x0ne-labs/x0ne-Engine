@@ -17,14 +17,88 @@
 
 x0ne Engine runs an open model inside a confidential virtual machine, in your own
 Google Cloud account: Intel TDX with one NVIDIA H100, the only setup supported
-today. Other clouds and your own TDX hosts are planned. This is a preview:
-the cloud path does not start from this source tree yet, and every recorded
-run used a test build ([Status](#status)). Your machine first asks
-the VM for a hardware proof of what runs there, and checks it: the processor,
-the firmware, the image, the GPU and the model. No question and no session key
-go to the VM before that check says VERIFIED. Your applications then call it
-like the OpenAI API, and every answer comes back with a receipt signed inside
-the machine.
+today. Your machine first asks the VM for a hardware proof of what runs there,
+and checks it: no question and no session key go to the VM before that check
+says VERIFIED.
+
+> [!IMPORTANT]
+> **Preview.** x0ne Engine is not end-to-end confidential yet, and the cloud
+> path does not start from this source tree: no image is published and no
+> transparency log is pinned. [What is left](#what-is-left) lists what is missing,
+> in order.
+
+## Models: catalog, pull, list, verify, rm
+
+`x0ne` is the one command to type: for each command below it replaces
+itself with `x0ne-engine`, the program installed next to it, with the same
+command line. They are Ollama's model commands, `pull`, `list` and `rm`,
+and two more, `catalog` and `verify`. Each name is bound to a Hugging Face
+revision and to the SHA-256 of every file: a file whose hash differs is
+deleted and the pull fails, so a model is installed only once every file
+matches.
+
+```console
+$ x0ne catalog
+NAME             SOURCE                                     SIZE  ARCH     LICENSE
+qwen3:0.6b       Qwen/Qwen3-0.6B                         1.4 GiB  qwen3    Apache-2.0
+qwen3:1.7b       Qwen/Qwen3-1.7B                         3.8 GiB  qwen3    Apache-2.0
+qwen3:8b         Qwen/Qwen3-8B                          15.3 GiB  qwen3    Apache-2.0
+qwen3:14b        Qwen/Qwen3-14B                         27.5 GiB  qwen3    Apache-2.0
+qwen3:32b        Qwen/Qwen3-32B                         61.0 GiB  qwen3    Apache-2.0
+$ x0ne pull qwen3:0.6b
+x0ne-engine: qwen3:0.6b = Qwen/Qwen3-0.6B@c1899de289a0 (qwen3, Apache-2.0, 1.4 GiB)
+  LICENSE                               11.1 KiB 100%
+  config.json                              726 B 100%
+  tokenizer.json                        10.9 MiB 100%
+  model.safetensors                      1.4 GiB 100%
+x0ne-engine: qwen3:0.6b verified (sha256 of 4 files) and installed, 1.4 GiB downloaded
+/home/user/.cache/x0ne-engine/models/qwen3/0.6b
+$ x0ne list
+NAME             REVISION             SIZE  ARCH     STATUS
+qwen3:0.6b       c1899de289a0      1.4 GiB  qwen3    ok (sizes; verify re-hashes)
+$ x0ne verify qwen3:0.6b
+x0ne-engine: qwen3:0.6b: 4 files match their sha256
+$ x0ne rm qwen3:0.6b
+x0ne-engine: removed qwen3:0.6b
+```
+
+<sub>Captured on 2026-12-03 from a release build of this tree (0.2.0-beta.7) in containers, as an ordinary user with an empty home, the binaries laid out as <code>install.sh</code> lays them out; <code>pull</code> had the network, the other commands none; each download line shows its final state.</sub>
+
+`x0ne path <name>` prints a model's directory, and `x0ne ls` is `x0ne list`.
+What `pull` guarantees, the cache and the exit codes:
+[docs/pull-run.md](docs/pull-run.md). `x0ne` came after v0.2.0-beta.7: with
+that release, type `x0ne-engine` where this page types `x0ne`.
+
+`x0ne run` and `x0ne code` start two other programs, `x0ne-run` and
+`x0ne-code`, which are not in this repository nor in its releases: without
+them `x0ne` says which one is not installed and exits 127.
+
+## A confidential session: `cloud run`
+
+`x0ne cloud run <model>` is the counterpart of `ollama run`: one model,
+one chat, on a confidential GPU VM. It quotes the price, asks "yes", creates
+the VM in your Google Cloud project, checks its proof on your machine, then
+chats in your terminal; the OpenAI API stays on the loopback for other
+clients. `/exit`, Ctrl-D or Ctrl-C ends the session and deletes the VM. The VM
+is created with a maximum run duration, `--max-run`, after which it is
+deleted, and `x0ne cloud down` deletes it sooner. `cloud run qwen3:8b`
+ran on Google Cloud on 2026-10-17, from 0.2.0-beta.5, a build that predates
+the reference signature check: VM created, proof VERIFIED, chat, VM deleted
+from the chat ([hardware runs](docs/hardware-runs.md)).
+
+Built from this source tree, `cloud run` goes no further than its relay: the
+relay pins no transparency log yet and refuses every image reference, so
+nothing is asked and nothing is created. Captured on 2026-12-05 from a release
+build of this tree, in a container with no network and an empty home:
+
+```console
+$ x0ne cloud run qwen3:0.6b --project my-project
+x0ne-engine cloud: the relay refused (100): image reference: not in the transparency log this build pins: this build pins no transparency log: no public log of x0ne image references exists yet, so it accepts no image reference; a build made once the log runs pins it, and no flag replaces it; no token was asked, nothing was created
+$ echo $?
+95
+```
+
+<p align="center"><img src="docs/assets/how-it-works.svg" alt="Your application calls the relay on your machine; the relay checks the VM's proof, then talks to it over TLS 1.3 bound to that proof; the VM runs on Intel TDX with an NVIDIA H100 in confidential computing mode." width="100%"></p>
 
 A recorded session, not a command to copy: its relay was a test build and its
 reference was signed by the TEST key. With a relay built from this tree, `up`
@@ -50,9 +124,9 @@ $ x0ne-engine cloud up --project <project> --zone us-central1-a --model qwen3:32
 [5/5] OpenAI API on http://127.0.0.1:8478/v1
 ```
 
-<sub>Abridged output of the 2026-10-18 run on Google Cloud (<code>a3-highgpu-1g</code>, one H100), as the client printed it: the project id is withheld, the line naming the VM's address, the key's path and the lines after the API's address are left out, and the lines over 100 characters are cut at "…" ([the run](docs/hardware-runs.md)). The two lines under `[3/5]` are given as this version prints them; that run printed "Nothing has been sent yet", which was wrong: the VM's metadata already held the session config (and, with `--nras-key-file`, the NRAS key). That run used a test build: the cloud path does not start from this tree yet (<a href="#status">Status</a>). It served the model on the engine before x0ne Core (<a href="CHANGELOG.md">CHANGELOG</a>).</sub>
+<sub>Abridged output of the 2026-10-18 run on Google Cloud (<code>a3-highgpu-1g</code>, one H100), as the client printed it, from a test build that served the model on the engine before x0ne Core. What was cut, and a line that run printed wrongly: <a href="docs/hardware-runs.md#the-session-the-readme-shows">hardware runs</a>.</sub>
 
-## Highlights
+## What a session gives
 
 - **Verified before any question is sent.** The relay on your machine checks the
   VM's proof: the TDX quote against Intel's collateral fetched live, the image's
@@ -61,22 +135,10 @@ $ x0ne-engine cloud up --project <project> --zone us-central1-a --model qwen3:32
   session key. Verdict VERIFIED on 2026-10-18, 2026-10-25 and 2026-10-28 on
   the engine before x0ne Core, and on 2026-11-04 on x0ne Core, a TEST run
   ([hardware runs](docs/hardware-runs.md)).
-- **Your cloud account, one VM per session.** `x0ne-engine cloud up` creates the
-  confidential VM in your Google Cloud project: from a test build in every
-  recorded run, not from this tree yet ([Status](#status)). The VM is created
-  with a maximum run duration, `--max-run`, after which Google Cloud deletes
-  it, and `x0ne-engine cloud down` deletes it sooner.
 - **OpenAI-compatible, for text chats.** A client that sends plain text
   messages points at `http://127.0.0.1:8478/v1` with a local key. Tool calls
   get a 400 and a message whose `content` is an array of parts a 422;
   [docs/api.md](docs/api.md) lists what the API refuses.
-- **Its own inference engine.** The model runs on x0ne Core, written for this
-  project in Rust and CUDA: Qwen3 in BF16, on one GPU
-  ([`x0ne-core`](x0ne-core/PROVENANCE.md)). On an H100, x0ne Core's own
-  bench decoded `qwen3:8b` at 138.62 tokens a second after a 20-token prompt
-  in CC mode (2026-11-03); through this
-  Engine and its relay, 136.87 after a 58-token prompt, on the client's
-  clock, in a TEST run on 2026-11-04 ([benchmarks](docs/benchmarks.md)).
 - **A signed receipt for every answer.** Signed inside the VM, it names the TDX
   environment, the device that computed the answer (`cuda:0`: x0ne Core runs
   on GPU 0 only) and the model's digest.
@@ -87,88 +149,17 @@ $ x0ne-engine cloud up --project <project> --zone us-central1-a --model qwen3:32
   admits no image reference yet: it pins the release key but no log
   ([what is left](docs/sdk-e2e.md#what-is-left-in-order)).
   Ran on H100 on 2026-10-28, 2026-10-30, 2026-10-31, 2026-11-01 (the answer
-  streamed sealed through the relay) and, on x0ne Core, 2026-11-04; the
-  records are kept outside this repository
-  ([hardware runs](docs/hardware-runs.md)).
-- **Open source.** The server under AGPL-3.0, the SDK under Apache-2.0, built
-  in Rust.
-
-## How it works
-
-<p align="center"><img src="docs/assets/how-it-works.svg" alt="Your application calls the relay on your machine; the relay checks the VM's proof, then talks to it over TLS 1.3 bound to that proof; the VM runs on Intel TDX with an NVIDIA H100 in confidential computing mode." width="100%"></p>
-
-1. `x0ne-engine cloud up` creates a confidential VM in your project, from a
-   signed image reference.
-2. The relay fetches the VM's proof and checks it on your machine. No question
-   and no session key are sent before the verdict is VERIFIED.
-3. It releases the session key over TLS 1.3 bound to that proof; the VM loads
-   the model and checks its digest.
-4. Your application calls the API on `127.0.0.1:8478`. Each answer carries a
-   receipt signed in the VM.
+  streamed sealed through the relay) and, on x0ne Core, 2026-11-04:
+  [hardware runs](docs/hardware-runs.md) gives the account of each run and
+  says what of it is in this repository.
+- **Its own inference engine.** The model runs on x0ne Core, written for this
+  project in Rust and CUDA: Qwen3 in BF16, on one GPU
+  ([`x0ne-core`](x0ne-core/PROVENANCE.md), [benchmarks](docs/benchmarks.md)).
 
 ## Status
 
-> [!IMPORTANT]
-> **Preview.** x0ne Engine is not end-to-end confidential yet, and the cloud
-> path does not start from this source tree: no image is published and no
-> transparency log is pinned. [What is left](#what-is-left) lists what is missing,
-> in order.
-
-### What is protected, and measured
-
-- **The attested relay path.** On your machine, the relay
-  (`x0ne-engine-proxy`) checks the TD's proof before it releases a key or
-  sends a question: the TDX quote against Intel's collateral fetched live,
-  the event log replayed to the image reference, NVIDIA's token for the GPU,
-  the model digest. Questions then go over mutual TLS 1.3 bound to that
-  quote, and each answer carries a receipt signed in the TD. Verdict VERIFIED
-  on Google Cloud `a3-highgpu-1g` VMs, Intel TDX with one H100 in CC mode: on
-  2026-10-18 the TD served `qwen3:32b` on the H100, on 2026-10-25
-  `qwen3:0.6b`, its host's TCB judged on Intel's collateral of evaluation 22
-  or later, and on 2026-10-28 `ministral3:14b` under the transparent TCB
-  policy, which accepted a host that Intel's latest collateral rates
-  OutOfDate and named the advisories Intel lists for it. Every run, the
-  refused ones too, is in
-  [docs/hardware-runs.md](docs/hardware-runs.md); the relay of these runs was
-  a test build ([What is left](#what-is-left)). Those runs served their model
-  on the engine before x0ne Core. This Engine on x0ne Core, from a pre-release
-  commit (CHANGELOG, 0.2.0-beta.7): on 2026-11-04
-  `up` refused the run's relay, a test build, before the token (exit 95, no
-  VM created). Later that day, with the `up` of an earlier build (sources of
-  2026-10-31), the image booted in a TD on an H100 in CC mode: verdict
-  VERIFIED under the transparent TCB policy, RTMR1 and RTMR2 as predicted;
-  the SDK sealed one question and verified the answer's receipt (its record
-  is kept outside this repository); 36 answers
-  streamed through the relay, every receipt verified by it
-  ([results](bench/results/2026-11-04-h100-tdx-cc-core-e2e/)). A TEST
-  measurement, the relay pinning a TEST key for the image reference and a
-  TEST transparency log, not a release measurement: no relay that pins the
-  release archive key has run on real hardware
-  ([hardware runs](docs/hardware-runs.md), [What is left](#what-is-left)).
-- **The client-sealed path.** With `x0ne-sdk`, the caller checks the TD's
-  quote itself, in the relay's order, and seals its request to a key that
-  quote binds (HPKE, framed as Oblivious HTTP); the TD serves the routes for
-  it, `/v2/e2e/key` and `/v2/e2e/chat`, and the relay passes them on sealed.
-  Run on such a VM on 2026-10-28, on 2026-10-30 with a key document of
-  schema v2, on 2026-10-31 with RTMR0 pinned by the image reference, and on
-  2026-11-01 with the answer also streamed sealed through the relay:
-  the SDK, built for wasm32 and run in Node, verified the TD's key document
-  itself (its TDX quote, and NVIDIA's verdict on the GPU, which the
-  document carries), sealed one question, opened the answer and verified
-  its receipt; a sealed request with one bit changed got 400, and under the
-  strict TCB policy the SDK refused that host (76), as the relay does. On
-  each of those days, a word written only in the question was in none of
-  the bytes the SDK exchanged with the relay, nor in the relay's logs or
-  state. Each run took its image reference under a test key and a test log,
-  through a relay built for tests ([What is left](#what-is-left)). Before
-  them, tested from the SDK through the TD's own server code, on synthetic
-  TDX evidence, with a carrier that records every byte it moves: neither the
-  question nor the answer is in any of them, where the same recorder finds
-  both on the plain route, and a changed quote, key, image or event log is
-  refused at its step. The SDK's quote check also accepts the real quote of
-  the 2026-10-18 run, replayed offline with that run's event log and
-  reference, and refuses each part of it altered
-  ([docs/sdk-e2e.md](docs/sdk-e2e.md)).
+What ran on real hardware, run by run, the refused runs too, and what each
+path protected: [docs/hardware-runs.md](docs/hardware-runs.md).
 
 ### What is left
 
@@ -182,40 +173,29 @@ but no transparency log (exit 100), and no image is published.
   relay on your machine: the attested channel starts at the relay, not at
   the application ([docs/cloud.md](docs/cloud.md) says where the text is in
   clear, segment by segment).
-- The client-sealed path ran on TDX hardware on 2026-10-28, 2026-10-30,
-  2026-10-31, 2026-11-01 and 2026-11-04, the last on x0ne Core. On
-  2026-10-30 the SDK verified a real TD's key document of schema v2, which carries the GPU's evidence and NVIDIA's
-  verdict on it, and opened one sealed answer; on 2026-10-31 it pinned
-  RTMR0 as well; on 2026-11-01 it opened the same answer as a sealed stream
-  through the relay, the relay opening none of its frames; on 2026-11-04 it sealed one question and verified the answer's
-  receipt. Five runs of one question each, under a TEST archive key and a
-  TEST transparency log, through a relay built with debug assertions
-  ([docs/hardware-runs.md](docs/hardware-runs.md)); the SDK ran in Node,
+- The client-sealed path ran on TDX hardware in five runs of one question
+  each, under a TEST archive key and a TEST transparency log; the SDK ran in Node,
   not in a browser tab, and a release build of the SDK without
   `test-anchor` admits no image reference yet. Since 2026-10-31 the SDK keeps the log's
-  last verified checkpoint, as the caller's memory, and refuses a log that
-  forks, goes back, or grows without a consistency proof (tested on the
-  TEST log, not on hardware; [docs/sdk-e2e.md](docs/sdk-e2e.md), "The
-  log's memory").
-- The padding hides an answer's length from the network, not from the VM's
-  host: the computation stops when the generation ends, so the VM's CPU time
-  and the GPU's work follow the length, and a host that reads them would
-  count the tokens. Deduced, not measured in CC mode (the
-  [threat model](x0ne-infer/THREAT_MODEL.md), row "Host reading an answer's
-  length from the computation").
-- The VERIFIED runs from 2026-10-18 on used a relay built with debug
-  assertions, pinning a TEST archive key (and, since 2026-10-25, a TEST
-  transparency log); the relays of 2026-10-14 and 2026-10-17 predate the
-  reference signature check and took their reference unsigned.
-- RTMR0 (the host's TD HOB, Secure Boot variables, ACPI tables and boot
-  variables, with the configuration volume of Google's firmware) is pinned
-  by the image reference since 2026-10-31 (`rtmr0.policy` `gce-endorsed`,
-  the only policy the relay and the SDK admit; a `report` reference is
-  refused, 104), to the events of one boot, not audited; no published
-  reference pins it yet, so none published is admitted until one does; the
-  revocation of NVIDIA's signing chain is judged from the OCSP responses the
-  TD staples, and no TD staples them yet, so every verdict says so; a
-  revocation of the archive key reaches you only with a new release.
+  last verified checkpoint and refuses a log that forks, goes back, or grows
+  without a consistency proof, tested on the TEST log, not on hardware.
+- Every recorded run used a relay that pinned a TEST archive key or that
+  predates the reference signature check: no relay that pins the release
+  archive key has run on real hardware.
+- The padding hides an answer's exact length from the network, not its size
+  class, which the network still reads (measured on loopback). It does not
+  hide the length from the VM's host: deduced, not measured in CC mode.
+  Since 2026-12-04 the time of a whole answer is not padded: it follows the
+  prompt's length and the answer's, a known weakness left open
+  ([docs/limitations.md](docs/limitations.md#a-whole-answers-time-is-not-padded)).
+  A stream keeps its padding in time.
+- RTMR0 is pinned by the image reference to the events of one boot, not
+  audited, and no published reference pins it yet.
+- No TD staples the OCSP responses of NVIDIA's signing chain yet, so every
+  verdict says so.
+- A revocation of the archive key reaches you only with a new release.
+
+Each item in full: [docs/limitations.md](docs/limitations.md#what-is-left-in-full).
 
 What we intend, in this order and without a date
 ([docs/sdk-e2e.md](docs/sdk-e2e.md#what-is-left-in-order) details each step):
@@ -229,179 +209,37 @@ published image; signed distribution and an external audit.
 
 ### What no TEE protects
 
-As with any trusted execution environment:
-
-- physical attacks on memory (TEE.fail, DDR5 interposers) and side channels
-  (TDXRay reads the tokenizer's accesses);
-- a compromise of Intel's, NVIDIA's or Google's roots;
-- availability, and what the traffic shows: Google can stop the VM, and sees
-  times, sizes, IP addresses and the bill;
-- on Hopper, CPU and GPU evidence are tied by the TD's software, not by the
-  hardware;
-- the code of the image a verdict names, and the model's behaviour: a verdict
-  says which image runs, not that it is free of flaws.
-
-[docs/limitations.md](docs/limitations.md) and the
+As with any trusted execution environment: physical attacks on memory and
+side channels, a compromise of Intel's, NVIDIA's or Google's roots,
+availability and what the traffic shows, the tie between CPU and GPU
+evidence on Hopper (made by the TD's software, not by the hardware), the
+code of the image a verdict names, and the model's behaviour.
+[docs/limitations.md](docs/limitations.md#what-no-tee-protects) and the
 [threat model](x0ne-infer/THREAT_MODEL.md) give the whole list.
 
 ## Install
 
 Each GitHub release, from v0.2.0-beta.7, carries the client binaries
-prebuilt: `x0ne-engine`, `x0ne-engine-cloud` and `x0ne-engine-proxy`, for
-Linux on x86_64 with glibc. The server, `x0ne-infer`, runs in the
+prebuilt, for Linux on x86_64 with glibc: `x0ne-engine`,
+`x0ne-engine-cloud` and `x0ne-engine-proxy`, and `x0ne` in a release built
+from this tree (v0.2.0-beta.7 and the releases before it have no `x0ne`).
+The server, `x0ne-infer`, runs in the
 confidential VM and ships in no release asset. Installing the client
 changes nothing in [Status](#status): x0ne Engine is not end-to-end
 confidential yet.
-
-It needs curl, and `ssh-keygen` from OpenSSH 8.1 or later (Debian, Ubuntu:
-`apt-get install curl openssh-client`; Fedora: `dnf install openssh`). The
-slim Debian 13 and Ubuntu 24.04 images have neither, Fedora 43's has no
-`ssh-keygen` (measured on 2026-11-19).
 
 ```sh
 curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/x0ne-labs/x0ne-Engine/main/install.sh | sh
 ```
 
-`make install-check` runs `install.sh` against fake releases served on
-127.0.0.1, as an ordinary user without network, in Debian 13, Ubuntu 24.04,
-Fedora 43 and Alpine 3 containers. What the script does, and nothing else:
-
-- installs the release named on its `VERSION` line (0.2.0-beta.7);
-  `--version <v>` or `X0NE_ENGINE_VERSION` picks another
-  (`curl ... | sh -s -- --version <v>`);
-- stops before any download on an OS other than Linux, a CPU other than
-  x86_64, or a system without the glibc loader (Alpine, musl);
-- downloads `SHA256SUMS` and `SHA256SUMS.sig` from the release, then
-  `x0ne-engine-x86_64-unknown-linux-gnu.tar.gz`, with curl, over https
-  only: an http mirror or a redirect to http is refused. It makes no other
-  request;
-- verifies `SHA256SUMS.sig` with `ssh-keygen -Y verify` (OpenSSH 8.1 or
-  later) against the release key written in the script: the maintainer's
-  SSH key, `SHA256:+8onkVcMPL3D/8vOL/xn5TrHLGWNYOKWbWIMwM+BPtE`, which
-  signs the release tags too. It refuses if the signature is missing or
-  does not verify, if `ssh-keygen` is missing or older than 8.1, or if the
-  first line of `SHA256SUMS` names another release than the one asked for.
-  No variable or option changes the key or skips the check; nothing is
-  downloaded, extracted or run before it;
-- refuses to install if the archive is not listed in `SHA256SUMS`, or if
-  its SHA-256 differs;
-- if the GitHub CLI 2.56 or later is installed and logged in, also runs
-  `gh attestation verify --signer-workflow` and refuses on failure;
-  otherwise says the build provenance is not checked, and why;
-- runs the new `x0ne-engine --version` in the install directory before it
-  replaces anything: a binary that does not run there leaves the previous
-  install in place;
-- copies the three binaries to `~/.local/bin` (`X0NE_ENGINE_INSTALL_DIR` to
-  change it). No `sudo`; no shell file is edited.
-
-To uninstall, the same pipe with `--uninstall` removes the three binaries
-and keeps the model cache (`sh install.sh --uninstall` if you downloaded the
-script):
-
-```sh
-curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/x0ne-labs/x0ne-Engine/main/install.sh | sh -s -- --uninstall
-```
-
-A pipe into `sh` runs whatever the server sends: to read the script
-first, download it with `curl -fsSLO`, read it, then run `sh install.sh`.
-
-### Debian and Ubuntu package
-
-The release also carries `x0ne-engine_amd64.deb`: the same three binaries
-in `/usr/bin`, byte for byte (the release workflow checks it). It installs
-with `dpkg -i`, runs and removes in Debian 13 and Ubuntu 24.04 containers
-(`ENGINE_DEB=<file> make install-check`). It needs `libc6`, `libstdc++6`,
-`libgcc-s1` and `ca-certificates`.
-
-The block below stops at the first command that fails: in a new
-directory, it downloads `SHA256SUMS` and its signature, verifies the
-signature as `install.sh` does, checks that the list is the one of this
-release and names the `.deb`, and only then downloads the `.deb`, checks
-its SHA-256, and runs `dpkg` as root. It needs curl and `ssh-keygen`
-(`openssh-client`); `ci/tests/installer.sh` replays it.
-
-```sh
-(
-  set -eu
-  tag=v0.2.0-beta.7
-  url=https://github.com/x0ne-labs/x0ne-Engine/releases/download/$tag
-  dir=$(mktemp -d)
-  cd "$dir"
-  for f in SHA256SUMS SHA256SUMS.sig; do
-    curl --proto '=https' --proto-redir '=https' --tlsv1.2 -fsSL -o "$f" "$url/$f"
-  done
-  echo 'dev@x0ne.co namespaces="x0ne-engine-release" ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAICYdHwVN3y1azWxmVmm7sMQOI/BJGN2YI7qpGiQ0+4/Y' > allowed_signers
-  ssh-keygen -Y verify -f allowed_signers -I dev@x0ne.co -n x0ne-engine-release -s SHA256SUMS.sig < SHA256SUMS
-  first=$(head -n 1 SHA256SUMS)
-  test "$first" = "# x0ne-Engine $tag" || { echo "SHA256SUMS is not the list of $tag" >&2; exit 1; }
-  line=$(awk '$2 == "x0ne-engine_amd64.deb"' SHA256SUMS)
-  test -n "$line" || { echo "x0ne-engine_amd64.deb is not in SHA256SUMS" >&2; exit 1; }
-  printf '%s\n' "$line" > asset.sha256
-  curl --proto '=https' --proto-redir '=https' --tlsv1.2 -fsSL -o x0ne-engine_amd64.deb "$url/x0ne-engine_amd64.deb"
-  sha256sum -c asset.sha256
-  sudo dpkg -i "$dir/x0ne-engine_amd64.deb"
-)
-```
-
-### Verify a release by hand
-
-The same steps, without installing: set `asset` to
-`x0ne-engine_amd64.deb` or `install.sh` for the other files `SHA256SUMS`
-lists. The asset is downloaded only once the signature and the list
-verify.
-
-```sh
-(
-  set -eu
-  tag=v0.2.0-beta.7
-  asset=x0ne-engine-x86_64-unknown-linux-gnu.tar.gz
-  url=https://github.com/x0ne-labs/x0ne-Engine/releases/download/$tag
-  dir=$(mktemp -d)
-  cd "$dir"
-  for f in SHA256SUMS SHA256SUMS.sig; do
-    curl --proto '=https' --proto-redir '=https' --tlsv1.2 -fsSL -o "$f" "$url/$f"
-  done
-  echo 'dev@x0ne.co namespaces="x0ne-engine-release" ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAICYdHwVN3y1azWxmVmm7sMQOI/BJGN2YI7qpGiQ0+4/Y' > allowed_signers
-  ssh-keygen -Y verify -f allowed_signers -I dev@x0ne.co -n x0ne-engine-release -s SHA256SUMS.sig < SHA256SUMS
-  first=$(head -n 1 SHA256SUMS)
-  test "$first" = "# x0ne-Engine $tag" || { echo "SHA256SUMS is not the list of $tag" >&2; exit 1; }
-  line=$(awk -v f="$asset" '$2 == f' SHA256SUMS)
-  test -n "$line" || { echo "$asset is not in SHA256SUMS" >&2; exit 1; }
-  printf '%s\n' "$line" > asset.sha256
-  curl --proto '=https' --proto-redir '=https' --tlsv1.2 -fsSL -o "$asset" "$url/$asset"
-  sha256sum -c asset.sha256
-  echo "verified: $dir/$asset"
-)
-```
-
-With gh 2.56 or later, logged in (`gh auth login`), the build provenance
-too, in that directory: the release workflow attests every file
-`SHA256SUMS` lists.
-
-```sh
-gh attestation verify x0ne-engine-x86_64-unknown-linux-gnu.tar.gz --repo x0ne-labs/x0ne-Engine \
-  --signer-workflow x0ne-labs/x0ne-Engine/.github/workflows/release.yml
-```
-
-Without a GitHub account, gh stops there (exit 4, "gh auth login"). Fetch
-the attestation from GitHub's public API first, which needs no token, then
-hand it to gh with `--bundle`. It needs curl and jq; the API answers 60
-requests an hour to an address without a token.
-
-```sh
-d=$(sha256sum x0ne-engine-x86_64-unknown-linux-gnu.tar.gz | cut -d' ' -f1)
-curl --proto '=https' --tlsv1.2 -fsSL "https://api.github.com/repos/x0ne-labs/x0ne-Engine/attestations/sha256:$d" \
-  | jq -c '.attestations[].bundle' > bundle.jsonl
-gh attestation verify x0ne-engine-x86_64-unknown-linux-gnu.tar.gz --bundle bundle.jsonl \
-  --repo x0ne-labs/x0ne-Engine --signer-workflow x0ne-labs/x0ne-Engine/.github/workflows/release.yml
-```
-
-For v0.2.0-beta.7, with gh 2.104.0 and no GitHub login (2026-11-20), it
-exits 0. On a terminal it prints `Verification succeeded!` and the build
-workflow, `.github/workflows/release.yml@refs/tags/v0.2.0-beta.7`; piped,
-it prints nothing, and the exit code is the verdict.
-
-Other platforms build from source, below.
+It needs curl and `ssh-keygen` from OpenSSH 8.1 or later, verifies the
+signature of the release's checksum list before it downloads the archive,
+puts the binaries in `~/.local/lib/x0ne/bin` and links the commands in
+`~/.local/bin`: `x0ne-engine` and `x0ne-engine-proxy`, and `x0ne` from a
+release that has it.
+[docs/install.md](docs/install.md) says what the script checks, how to
+uninstall, the Debian package, and how to verify a release by hand. Other
+platforms build from source, below.
 
 ## Quick start
 
@@ -418,10 +256,6 @@ rustup toolchain install
 cargo fetch --locked
 ```
 
-`rustup toolchain install` installs the compiler `rust-toolchain.toml` pins
-(1.98.1, with clippy and rustfmt); `cargo fetch` is the last step that needs
-the network.
-
 ```sh
 cargo test --locked -p x0ne-infer
 cargo build --locked --release -p x0ne-infer --bin x0ne-infer --bin x0ne-engine --bin x0ne-engine-proxy
@@ -430,53 +264,18 @@ target/release/x0ne-infer --model-dir /tmp/none; echo "exit $?"
 target/release/x0ne-engine catalog
 ```
 
-What to expect:
-
-- `cargo test` passes 1525 tests and ignores 36 (they need model files, a
-  CUDA device or a wasm build, or print timings), measured on 2026-11-20 on
-  the commit that wrote these two numbers, offline in the CI image (Debian
-  12) on Linux 6.12.115; `make ci` counted the same for `x0ne-infer` that
-  day. No TEE, GPU, CUDA toolkit or network is needed: x0ne Core builds with
-  the `cuda` feature only.
-  `perl` with its `Digest::SHA` and `git` are needed
-  (`scripts/pin-archive-key.sh` and `scripts/pin-transparency-log.sh` run in
-  the tests, in git trees the tests make). The two blocks fill
-  about 19 GiB of `target/` with Cargo's defaults (2026-11-07, in the
-  `debian:trixie-slim` container above), 15.6 GiB in the CI image
-  (2026-11-04, Debian 12, which sets `CARGO_INCREMENTAL=0`).
-- `x0ne-infer` refuses to start outside a verified TEE and exits 87: this
-  version's measurements file has TEST provenance, which a release build
-  refuses first ([docs/running.md](docs/running.md)).
-- `x0ne-engine catalog` lists the five models the catalog pins, all
-  Qwen3: `qwen3:0.6b`, `qwen3:1.7b`, `qwen3:8b`, `qwen3:14b` and
-  `qwen3:32b`. On hardware, this Engine on x0ne Core has served `qwen3:8b`
-  only, in one TEST run on 2026-11-04
-  ([hardware runs](docs/hardware-runs.md)).
-- `x0ne-engine cloud …` needs a fourth binary next to `x0ne-engine`,
-  `x0ne-engine-cloud`, which the release archive and the `.deb` carry. From
-  source: `cargo build --locked --release -p x0ne-engine-cloud --bin
-  x0ne-engine-cloud`. Without it, the command exits 91 and says where it
-  looked. The `cloud` commands also need `$XDG_RUNTIME_DIR`, a 0700
-  per-user tmpfs that a login session sets: in a container, under ssh
-  without logind or from cron, they exit 91 without it
-  ([docs/cloud.md](docs/cloud.md#files)).
-- The binaries keep their symbols and line tables: `x0ne-infer` is about
-  90 MB (89.6 MB in the CI image, Debian 12; 88.6 MB in
-  `debian:trixie-slim` on 2026-11-19).
-  `ci/strip-release.sh <debug dir> <binary>...` moves them to debug files
-  (`x0ne-infer` about 10 MB: 9.9 MB and 9.7 MB), as the packages do; or keep the size
-  ([docs/ci-local.md](docs/ci-local.md#built-from-source)).
-
-On a TDX guest, [docs/running.md](docs/running.md) gives the server's
-requirements and flags.
+What each line prints, the disk the two blocks fill and the binaries' sizes:
+[docs/running.md](docs/running.md#built-from-source). On a TDX guest,
+[docs/running.md](docs/running.md) gives the server's requirements and flags.
 
 ## The crates
 
 | Crate | What it does |
 |---|---|
-| [`x0ne-infer`](x0ne-infer) | The inference server, which serves a model only inside a verified TEE: no Intel TDX proof (and, by default, no NVIDIA GPU proof), no key read, no socket bound. Also the `x0ne-engine` command and its relay, `x0ne-engine-proxy`. |
+| [`x0ne-infer`](x0ne-infer) | The inference server, which serves a model only inside a verified TEE: no Intel TDX proof (and, by default, no NVIDIA GPU proof), no key released, no socket bound. Also the `x0ne-engine` command and its relay, `x0ne-engine-proxy`. |
 | [`x0ne-confidential`](x0ne-confidential) | The attestation vocabulary the other crates share. |
 | [`x0ne-engine-cloud`](x0ne-engine-cloud) | The cloud lifecycle behind `x0ne-engine cloud`: quote, create, watch and delete one confidential GPU VM per session. It holds the cloud token; the relay holds the questions. |
+| [`x0ne-cli`](x0ne-cli) | The `x0ne` command: it replaces itself with `x0ne-engine`, `x0ne-run` or `x0ne-code`, taken from the directory it is installed in, and runs nothing else. |
 | [`x0ne-sdk`](x0ne-sdk) | The caller's side, a prototype: checks the proof and seals requests to the VM. |
 | [`x0ne-ohttp`](x0ne-ohttp) | A prototype that no x0ne binary uses. |
 | [`x0ne-core`](x0ne-core) | x0ne Core, the engine `x0ne-infer` runs the model on, in a workspace of its own (its kernels need `nvcc`): `x0ne-core-kernels`, CUDA kernels compiled ahead of time, and `x0ne-core-runtime`, both copied unchanged from x0ne Core ([`PROVENANCE.md`](x0ne-core/PROVENANCE.md)). Linked by `x0ne-infer` with the `cuda` feature only. |
@@ -493,6 +292,8 @@ requirements and flags.
 | [docs/attested-channel.md](docs/attested-channel.md) | the cloud path's checks, made on your machine; does not start from this tree yet |
 | [docs/cloud.md](docs/cloud.md) | `x0ne-engine cloud`: one confidential GPU VM per session; does not start from this tree yet |
 | [docs/api.md](docs/api.md) | the OpenAI-compatible API, what it refuses, the token ceiling |
+| [docs/install.md](docs/install.md) | installing a release: what the script checks, uninstalling, the Debian package, verifying by hand |
+| [docs/pull-run.md](docs/pull-run.md) | `pull`, `list`, `verify`, `rm`: the catalog, what `pull` guarantees, the cache |
 | [docs/running.md](docs/running.md) | building and running the server |
 | [docs/related-work.md](docs/related-work.md) | related work, and why not vLLM |
 | [docs/testing.md](docs/testing.md) | the tests and their fixtures |

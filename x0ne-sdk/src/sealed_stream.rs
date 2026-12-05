@@ -512,6 +512,7 @@ impl PendingStream {
 /// the queue only as whole events (or a whole JSON body), so a line feed
 /// never lands inside one: a chunk with less than its room queued takes it
 /// all and pads; one with more takes exactly its room and no padding.
+#[derive(Clone)]
 pub struct Framer {
     chunk_bytes: usize,
     head: Option<Vec<u8>>,
