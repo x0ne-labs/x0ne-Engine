@@ -302,10 +302,14 @@ fn the_memory_round_trips_as_its_signed_note_and_a_tampered_note_refuses() {
 /// `admit_reference`, under the production anchors. A debug build pins the
 /// TEST key and the TEST log there (`Anchor::production`): the reference is
 /// admitted and held to the memory as under the TEST anchors. A release
-/// build made before the signing ceremony pins nothing: every reference is
-/// refused with 99 before the log is read, and the memory stays empty.
+/// build pins what this tree pins (`RELEASE` of archive_key.rs and of
+/// transparency.rs, read from their sources): the reference, signed by the
+/// TEST key, is refused with 99 while the archive key is not pinned, with
+/// 100 (NO_LOG) while the key is pinned and the log is not, both before its
+/// signature is checked, and with 99 at its signature once both are; the
+/// log is not read and the memory stays empty.
 #[test]
-fn the_production_anchors_hold_the_memory_in_debug_and_pin_nothing_before_the_ceremony() {
+fn the_production_anchors_hold_the_memory_in_debug_and_refuse_by_the_pins_in_release() {
     let log = log_with(&[b"entry 0"]);
     let (signature, _) = attest::sign_reference_under_test_keys(REFERENCE, NOW);
     let proof = log.proof(1, NOW);
@@ -333,11 +337,19 @@ fn the_production_anchors_hold_the_memory_in_debug_and_pin_nothing_before_the_ce
             "log-fork",
         );
     } else {
+        const NONE: &str = "pub const RELEASE: Option<Pin> = None;";
+        let key = include_str!("../../x0ne-infer/src/archive_key.rs").contains(NONE);
+        let log = include_str!("../../x0ne-infer/src/transparency.rs").contains(NONE);
+        let (code, why) = match (key, log) {
+            (true, _) => (99, "pins no x0ne archive key"),
+            (false, true) => (100, "pins no transparency log"),
+            (false, false) => (99, "not signed by the x0ne archive key"),
+        };
         let e = r
             .err()
-            .unwrap_or_else(|| panic!("admitted: a release build pins no key"));
-        assert_eq!((e.step, e.code), ("reference", 99), "{e}");
-        assert!(e.reason.contains("pins no x0ne archive key"), "{e}");
+            .unwrap_or_else(|| panic!("admitted: a release build takes no TEST signature"));
+        assert_eq!((e.step, e.code), ("reference", code), "{e}");
+        assert!(e.reason.contains(why), "{e}");
         assert_eq!(memory, LogMemory::new());
     }
 }

@@ -23,8 +23,8 @@ says VERIFIED.
 
 > [!IMPORTANT]
 > **Preview.** x0ne Engine is not end-to-end confidential yet, and the cloud
-> path does not start from this source tree: no image is published and no
-> transparency log is pinned. [What is left](#what-is-left) lists what is missing,
+> path does not start from this source tree: no image is published.
+> [What is left](#what-is-left) lists what is missing,
 > in order.
 
 ## Models: catalog, pull, list, verify, rm
@@ -86,23 +86,12 @@ ran on Google Cloud on 2026-10-17, from 0.2.0-beta.5, a build that predates
 the reference signature check: VM created, proof VERIFIED, chat, VM deleted
 from the chat ([hardware runs](docs/hardware-runs.md)).
 
-Built from this source tree, `cloud run` goes no further than its relay: the
-relay pins no transparency log yet and refuses every image reference, so
-nothing is asked and nothing is created. Captured on 2026-12-05 from a release
-build of this tree, in a container with no network and an empty home:
-
-```console
-$ x0ne cloud run qwen3:0.6b --project my-project
-x0ne-engine cloud: the relay refused (100): image reference: not in the transparency log this build pins: this build pins no transparency log: no public log of x0ne image references exists yet, so it accepts no image reference; a build made once the log runs pins it, and no flag replaces it; no token was asked, nothing was created
-$ echo $?
-95
-```
-
 <p align="center"><img src="docs/assets/how-it-works.svg" alt="Your application calls the relay on your machine; the relay checks the VM's proof, then talks to it over TLS 1.3 bound to that proof; the VM runs on Intel TDX with an NVIDIA H100 in confidential computing mode." width="100%"></p>
 
 A recorded session, not a command to copy: its relay was a test build and its
-reference was signed by the TEST key. With a relay built from this tree, `up`
-stops before it asks for the cloud token and creates nothing (exit 95).
+reference was signed by the TEST key. A relay built from this tree takes
+only a reference signed by the key and shown in the log that it pins, and no
+image is published.
 
 ```console
 $ x0ne-engine cloud up --project <project> --zone us-central1-a --model qwen3:32b \
@@ -146,7 +135,8 @@ $ x0ne-engine cloud up --project <project> --zone us-central1-a --model qwen3:32
   in Node; not yet in a browser tab), your application checks the proof itself
   and seals its request to a key the proof binds; the relay passes it on
   without reading it. A release build of the SDK without `test-anchor`
-  admits no image reference yet: it pins the release key but no log
+  admits an image reference only signed by the key and shown in the log it
+  pins, and no image is published yet
   ([what is left](docs/sdk-e2e.md#what-is-left-in-order)).
   Ran on H100 on 2026-10-28, 2026-10-30, 2026-10-31, 2026-11-01 (the answer
   streamed sealed through the relay) and, on x0ne Core, 2026-11-04:
@@ -166,8 +156,8 @@ path protected: [docs/hardware-runs.md](docs/hardware-runs.md).
 Today, this is **not end-to-end
 confidential**, and the cloud path does not start from this source tree: its
 relay, built without debug assertions and without `test-archive-key`,
-pins the x0ne archive key with primary `4ABAB3DA15976EB6054D030B2467A45BD3127429` since 2026-12-02,
-but no transparency log (exit 100), and no image is published.
+pins the x0ne archive key with primary `4ABAB3DA15976EB6054D030B2467A45BD3127429` since 2026-12-02
+and the transparency log `x0ne.co/tlog/engine` since 2026-12-06, but no image is published.
 
 - On the relay path, the application you type into speaks plain HTTP to the
   relay on your machine: the attested channel starts at the relay, not at
@@ -175,8 +165,8 @@ but no transparency log (exit 100), and no image is published.
   clear, segment by segment).
 - The client-sealed path ran on TDX hardware in five runs of one question
   each, under a TEST archive key and a TEST transparency log; the SDK ran in Node,
-  not in a browser tab, and a release build of the SDK without
-  `test-anchor` admits no image reference yet. Since 2026-10-31 the SDK keeps the log's
+  not in a browser tab, and no image is published for a release build of
+  the SDK to admit. Since 2026-10-31 the SDK keeps the log's
   last verified checkpoint and refuses a log that forks, goes back, or grows
   without a consistency proof, tested on the TEST log, not on hardware.
 - Every recorded run used a relay that pinned a TEST archive key or that
@@ -193,6 +183,10 @@ but no transparency log (exit 100), and no image is published.
   audited, and no published reference pins it yet.
 - No TD staples the OCSP responses of NVIDIA's signing chain yet, so every
   verdict says so.
+- The transparency log's two witnesses are run by x0ne, until independent
+  witnesses cosign it and a later release pins them. They do not protect
+  against x0ne itself: x0ne holds the log's key and theirs, and can cosign
+  a view of the log shown to one user alone.
 - A revocation of the archive key reaches you only with a new release.
 
 Each item in full: [docs/limitations.md](docs/limitations.md#what-is-left-in-full).
@@ -204,8 +198,7 @@ since 2026-10-31 and ran on hardware from Node on 2026-11-01, not from a
 tab); the TD fetching the OCSP responses of
 NVIDIA's signing chain (the verifier judges them since 2026-10-31, on
 synthetic responders); a third-party relay; for the cloud
-path, a public transparency log and a
-published image; signed distribution and an external audit.
+path, a published image; signed distribution and an external audit.
 
 ### What no TEE protects
 

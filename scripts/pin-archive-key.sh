@@ -551,9 +551,9 @@ NEW
 # Those that name the log too say it is not pinned yet:
 # scripts/pin-transparency-log.sh finds them as written here.
 # The refusal README shows, captured from a build that pins no key: with the
-# key pinned the relay stops at the log, as captured on 2026-12-03, before
-# the key was pinned here, from a release build of these sources with an
-# archive key pinned as this script pins it.
+# key pinned the relay stops at the log, as captured on 2026-12-03 from a
+# release build of a copy of these sources in which this script had pinned
+# an archive key.
 swap('README.md', <<'OLD', <<'NEW');
 Built from this source tree, `cloud run` goes no further than its relay: the
 relay has no archive key pinned yet and refuses every image reference, so
@@ -569,10 +569,9 @@ $ echo $?
 OLD
 Built from this source tree, `cloud run` goes no further than its relay: the
 relay pins no transparency log yet and refuses every image reference, so
-nothing is asked and nothing is created. Captured on 2026-12-03, before the key
-was pinned here, from a release build of these sources with an archive key
-pinned as `scripts/pin-archive-key.sh` pins it, in a container with no network
-and an empty home:
+nothing is asked and nothing is created. Captured on 2026-12-03 from a release
+build of a copy of these sources in which `scripts/pin-archive-key.sh` had
+pinned an archive key, in a container with no network and an empty home:
 
 ```console
 $ x0ne cloud run qwen3:0.6b --project my-project

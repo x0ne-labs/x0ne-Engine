@@ -559,8 +559,7 @@ question per run (asked whole, then streamed, on 2026-11-01) or under keys
 other than the TEST ones, a sealed stream opened in a browser tab (the SDK
 ran in Node), and the relay's
 transparency-log
-check against a log other than the TEST one (no public log or witness is
-pinned).
+check against a log other than the TEST one.
 Where a [limitation](limitations.md) says "not yet", it means not yet,
 not "probably fine".
 

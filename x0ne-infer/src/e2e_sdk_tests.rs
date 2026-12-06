@@ -3483,8 +3483,21 @@ async fn wasm_in_node_refuses_a_carrier_key_and_a_measurement_drift() {
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs the wasm32 builds and Node: scripts/sdk-wasm.sh"]
 async fn wasm_built_without_test_anchor_takes_no_root_but_intels() {
-    // A build made before the signing ceremony pins no archive key: past the
-    // bench's pins, it refuses the reference itself, with the relay's 99.
+    // Past the bench's pins, the reference itself is refused, as the relay
+    // refuses it, by what this tree pins (`RELEASE` of archive_key.rs and of
+    // transparency.rs): 99 without the archive key, 100 (NO_LOG) with the key
+    // and without the log, 99 at the TEST signature with both.
+    let reference_refused = match (
+        crate::archive_key::RELEASE.is_some(),
+        crate::transparency::RELEASE.is_some(),
+    ) {
+        (false, _) => "refused at reference: this build pins no x0ne archive key",
+        (true, false) => {
+            "refused at reference: not in the transparency log this build pins: \
+             this build pins no transparency log"
+        }
+        (true, true) => "refused at reference: not signed by the x0ne archive key",
+    };
     for (drop_root, nvidia, test_keys, expected) in [
         (
             false,
@@ -3510,12 +3523,7 @@ async fn wasm_built_without_test_anchor_takes_no_root_but_intels() {
             true,
             "reference_keys: this build pins x0ne's archive key and log and takes no other",
         ),
-        (
-            true,
-            false,
-            false,
-            "refused at reference: this build pins no x0ne archive key",
-        ),
+        (true, false, false, reference_refused),
     ] {
         let r = bench(Lie::None, &[]).await;
         let mut pol = wasm_policy(&r);

@@ -165,7 +165,7 @@ before that commit, `x0ne-infer` outside cloud mode pins 0.2.4 only with `--meas
 x0ne-cvm-0.2.4.measurements-predicted.json`, a file of this version with no
 `provenance`; `x0ne-engine cloud` pins the image by its reference instead.
 
-**Transparency log of image references (built, no log runs yet).** Since
+**Transparency log of image references (pinned since 2026-12-06).** Since
 2026-10-22 the relay takes an image reference only with a C2SP
 `tlog-proof@v1` next to it, showing the reference's own bytes in the
 transparency log its build pins, in a checkpoint signed by that log and
@@ -174,10 +174,18 @@ checkpoint that machine verified; otherwise it exits 100 (`docs/cloud.md`,
 "The transparency log"). x0ne-sdk, which reads no file, holds the proof's
 checkpoint to the caller's memory of the log instead, the last checkpoint
 it verified, kept by the caller (`docs/sdk-e2e.md`, "The log's memory"). The
-log makes a reference signed for one user
-alone visible to everyone; it does not make it good. This tree pins no log:
-x0ne runs no public log and no witness yet, and a release relay refuses
-every reference until one is pinned. It was tested against a local TEST log
+log holds each reference's SHA-256, not the reference: a reference signed
+for one user alone leaves its hash, not its content, in the history the log
+signed and its witnesses cosigned. Others see that hash only if the log
+serves its entries to them, which no check here makes sure of, and only
+while fewer than a quorum of its witnesses would cosign a second history;
+both witnesses this tree pins are run by x0ne, which runs the log, so this
+does not hold against x0ne itself
+(`docs/cloud.md`, "The transparency log"). The log does not make a
+reference good. This tree pins the
+log `x0ne.co/tlog/engine` since 2026-12-06 (2 witnesses, quorum 2); a release
+relay of this tree that checks the reference's signature, built before that,
+refuses every reference. It was tested against a local TEST log
 and a local instance serving it over HTTP, plus a log written by Tessera
 (Rekor v2's log library). On the GCE run of 2026-10-25, a relay built
 `--release` with debug assertions and `test-archive-key` checked the 0.2.4

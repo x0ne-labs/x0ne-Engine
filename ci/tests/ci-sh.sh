@@ -643,5 +643,44 @@ for t in strip-release deb-verify deb-pack release-guards release-notes; do
   else fail "$t" "$(grep FAIL "$T/$t.log" | tr '\n' ' ')"; fi
 done
 
+# ---- scripts: every script of the tree is executable. A script make, a hook or a document runs by
+# its path needs it: until 2026-12-06, make sdk-wasm, make e2e-local and make bench stopped on
+# "Permission denied". Nothing is parsed, so the rule holds wherever a script is named. A script is
+# a file whose first two bytes are #! and whose third is not the [ of a Rust #![ attribute,
+# or a file named *.sh or *.bash, with or without that line: only a shell runs a file that has none,
+# and a sourced one loses nothing by its mode. Not covered: a shell script with neither (none in the
+# tree). Build outputs and vendored crates are not the tree's files.
+unexec_scripts() {
+  (cd "$1" && find . -type d \( -name target -o -path ./out -o -path ./vendor -o -path ./.git \) -prune \
+    -o -type f ! -perm -u+x -print0 | while IFS= read -r -d '' f; do
+      case "$f" in
+        *.sh | *.bash) printf '%q\n' "${f#./}" ;;
+        # The first three bytes, exact: od shows a NUL as 00, and head stops after three bytes. A name
+        # is printed quoted (%q), so none, even a newline, is lost or split in what the caller reads.
+        *) case "$(head -c 3 -- "$f" | od -An -tx1 | tr -d ' \n')" in
+             23215b) ;;
+             2321 | 2321??) printf '%q\n' "${f#./}" ;;
+           esac ;;
+      esac
+    done | LC_ALL=C sort)
+}
+X="$T/script-cases"; mkdir -p "$X/ci" "$X/src" "$X/target/release"
+printf '#!/bin/sh\n' > "$X/ci/plain.sh"; printf '#! /usr/bin/env python3\n' > "$X/ci/spaced.py"
+printf '#!\t/usr/bin/python3\n' > "$X/ci/tab.py"; printf '#!  /usr/bin/perl\n' > "$X/ci/two.pl"
+printf '# sourced, no interpreter line\n' > "$X/ci/sourced.sh"; printf 'f() { :; }\n' > "$X/ci/lib.bash"
+printf '#!/bin/sh\n' > "$X/ci/ok.sh"; chmod +x "$X/ci/ok.sh"
+printf '#![allow(dead_code)]\n' > "$X/src/lib.rs"; printf 'import os\n' > "$X/ci/module.py"
+printf 'a note\n' > "$X/ci/notes"; printf '#!/bin/sh\n' > "$X/target/release/built.sh"
+printf '#!/bin/sh\n' > "$X/ci/target"; printf 'abc\0#!x\n' > "$X/ci/nul.bin"
+{ printf '#!x\0'; head -c 1048576 /dev/zero | tr '\0' a; printf '\n'; } > "$X/ci/long"
+printf '#!x\n' > "$X/"$'\n'
+GOT=$(unexec_scripts "$X" | tr '\n' ' ')
+if [ "$GOT" = "\$'\\n' ci/lib.bash ci/long ci/plain.sh ci/sourced.sh ci/spaced.py ci/tab.py ci/target ci/two.pl " ]; then
+  pass "scripts: an interpreter line, however spaced or long, or a .sh .bash name without x is found, a file named target or newline too; #![, a NUL before #!, a module, a build output are not"
+else fail "scripts: the cases" "found '$GOT'"; fi
+NX=$(unexec_scripts "$SRC")
+if [ -z "$NX" ]; then pass "scripts: every script of the tree is executable"
+else fail "scripts: not executable" "$(tr '\n' ' ' <<< "$NX")(git update-index --chmod=+x <file>)"; fi
+
 [ "$FAILS" = 0 ] || { echo "ci-sh: $FAILS failed"; exit 1; }
 echo "ci-sh: all passed"

@@ -1340,9 +1340,9 @@ and its own target directory, builds the wasm32 SDK with `test-anchor`, runs
    on the TEST log; it still fetches no checkpoint and no tile, so a grown
    log needs the consistency body from the integrator, and a fork is seen
    only by a caller who met both heads.
-   Until x0ne's log is pinned as its archive key is and an
-   image reference is published under them, a release build of the SDK
-   without `test-anchor` admits no reference: the path runs only under the TEST keys.
+   Until an image reference is published under x0ne's archive key and log,
+   both pinned, a release build of the SDK without `test-anchor` has none to
+   admit: the path runs only under the TEST keys.
 8. A third-party relay and anonymous tokens; a log of TD keys.
 9. A hybrid post-quantum KEM, not implemented: the SDK seals with
    DHKEM(X25519, HKDF-SHA256) alone until HPKE's identifiers for one are stable.

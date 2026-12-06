@@ -18,9 +18,11 @@
 //!   a prefix of each other are a fork, refused, and both are kept as evidence.
 //!
 //! Everything refused here exits 100. A build pins its log the way it pins
-//! the archive key (`archive_key.rs`): `RELEASE` is None until x0ne runs a
-//! log and witnesses agree to cosign it, and until then a release relay
-//! refuses every reference; a debug build with `test-archive-key` pins the TEST log
+//! the archive key (`archive_key.rs`): `RELEASE` names the log pinned on
+//! 2026-12-06 (`scripts/pin-transparency-log.sh`); a release relay of this tree
+//! that checks the reference's signature, built before that without debug
+//! assertions and without `test-archive-key`, pins none and refuses every
+//! reference; a debug build with `test-archive-key` pins the TEST log
 //! (`test_log`), whose keys anyone can derive. No flag and no variable adds
 //! a log or a witness or skips a check.
 //!
@@ -32,10 +34,15 @@
 //! newer one admitted only with a consistency proof it supplies
 //! (tlog-witness `add-checkpoint` body), as a witness admits one.
 //!
-//! What a log proves: the reference was published where anyone can see it,
-//! so an image made for one client is in the same list as every other. It
-//! does not prove the image is good, and with fewer honest witnesses than
-//! the quorum a log can still show a client its own view.
+//! What a log proves: the reference's SHA-256 (the log holds the hash, not
+//! the reference) is in a history the log signed and a quorum of its
+//! witnesses cosigned, so an image made for one client is in the same list
+//! as every other, by its hash. That the log serves this entry to anyone
+//! else is not checked: the witnesses cosign the history's head, not the
+//! availability of its entries. It
+//! does not prove the image is good, and when a quorum of its witnesses
+//! would cosign a second history, a log can still show a client its own
+//! view.
 
 use crate::tlog::{self, Checkpoint, KeyKind, NoteKey, TileSource};
 use std::path::{Path, PathBuf};
@@ -78,8 +85,19 @@ pub struct Pin {
     pub tiles: &'static str,
 }
 
-/// The release pin: None until x0ne runs a public log with witnesses.
-pub const RELEASE: Option<Pin> = None;
+/// The release pin of the transparency log, written on 2026-12-06 by
+/// scripts/pin-transparency-log.sh. A tree made before it had None.
+pub const RELEASE: Option<Pin> = Some(Pin {
+    origin: "x0ne.co/tlog/engine",
+    log_key: "x0ne.co/tlog/engine+02f110bb+AS/mUBDWuXnZru9d/LoxoQUQ7cmgIo4SCihAZHCMmz2I",
+    witnesses: &[
+        "x0ne.co/witness/a+137bef53+BBxtrQpaAMHTl1rXsyp1uHWC6Ll7xzdUT+lYTNyEKyAY",
+        "x0ne.co/witness/b+f8ccbed5+BDGkJp+nkS2WkeX00nvG0dfis75uCRu65BJ2EiHiv7Zi",
+    ],
+    quorum: 2,
+    max_age_s: 604800,
+    tiles: "https://inference.x0ne.co/tlog/engine/",
+});
 
 #[cfg_attr(all(feature = "test-archive-key", debug_assertions), allow(dead_code))]
 const NO_LOG: &str = "this build pins no transparency log: no public log of x0ne image \
@@ -1713,14 +1731,21 @@ mod tests {
         assert_ne!(l.cosigned_by[0].0, l.cosigned_by[1].0, "{l:?}");
     }
 
-    /// The release pin: none yet, and a release relay refuses every reference saying why.
-    /// A pin without a witness, with a log key of another name, or with
-    /// a plain HTTP location is refused.
+    /// The pin of 2026-12-06 passes `pinned` and is not the TEST log; a
+    /// release relay without one refuses every reference saying why. A pin without
+    /// a witness, with a log key of another name, or with a plain HTTP
+    /// location is refused.
     #[test]
-    fn no_release_log_refuses_everything_and_pins_are_checked() {
+    fn the_release_pin_is_the_ceremony_log() {
+        let Some(pin) = &RELEASE else {
+            panic!("RELEASE is None")
+        };
+        assert_eq!(pin.origin, "x0ne.co/tlog/engine");
+        let release = pinned(pin).expect("the pin is the log written down");
+        assert_ne!(release.log, log_key(), "the TEST log key");
         assert!(
-            RELEASE.is_none(),
-            "a pin landed: replace this test by one on it"
+            !release.witnesses.contains(&witness_key()),
+            "the TEST witness key"
         );
         let (dir, refs) = setup(1);
         let bytes = std::fs::read(&refs[0]).unwrap();

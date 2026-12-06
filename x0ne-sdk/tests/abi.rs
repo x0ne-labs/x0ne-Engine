@@ -339,9 +339,12 @@ fn a_log_that_forks_or_outgrows_the_callers_checkpoint_is_refused_with_100_and_n
 
 /// Without `reference_keys`, the production anchors decide. A debug build
 /// pins the TEST key and log there (`Anchor::production`): the reference
-/// passes and the next refusal is the key document's. A release build made
-/// before the signing ceremony pins nothing: refused at `reference` with 99,
-/// before the log is read.
+/// passes and the next refusal is the key document's. A release build pins
+/// what this tree pins (`RELEASE` of archive_key.rs and of transparency.rs,
+/// read from their sources): the reference, signed by the TEST key, is
+/// refused at `reference` with 99 while the archive key is not pinned, with
+/// 100 (NO_LOG) while the key is pinned and the log is not, both before the
+/// signature is checked, and with 99 at its signature once both are.
 #[test]
 fn without_reference_keys_the_production_anchors_decide() {
     let mut p = policy();
@@ -354,10 +357,19 @@ fn without_reference_keys_the_production_anchors_decide() {
             "{out}"
         );
     } else {
+        const NONE: &str = "pub const RELEASE: Option<Pin> = None;";
+        let key = include_str!("../../x0ne-infer/src/archive_key.rs").contains(NONE);
+        let log = include_str!("../../x0ne-infer/src/transparency.rs").contains(NONE);
+        let (code, why) = match (key, log) {
+            (true, _) => (99, "pins no x0ne archive key"),
+            (false, true) => (100, "pins no transparency log"),
+            (false, false) => (99, "not signed by the x0ne archive key"),
+        };
         assert!(error(&out).starts_with("refused at reference: "), "{out}");
+        assert!(error(&out).contains(why), "{out}");
         assert_eq!(
             (out["code"].as_i64(), out["step"].as_str()),
-            (Some(99), Some("reference")),
+            (Some(code), Some("reference")),
             "{out}"
         );
     }

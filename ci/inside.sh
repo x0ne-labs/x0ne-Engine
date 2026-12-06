@@ -105,10 +105,11 @@ run_step() {
     chaos)      step chaos env X0NE_ENGINE_CLOUD_CHAOS=full cargo test --locked --offline -p x0ne-engine-cloud --test chaos -- --nocapture ;;
     test-doc)   step test-doc cargo test --locked --offline --workspace --doc ;;
     test-all)   step test-all env "$TEST_RUNNER" cargo test --locked --offline -p x0ne-infer --all-targets --features "$ALL_FEATURES" ;;
-    # Tests gated on not(debug_assertions), and the cloud_probe of e2e-cloud.sh, in the profile
-    # that ships (release: Cargo.toml, line tables kept for ci/strip-release.sh), in their own
-    # target directory: the builds of lane c have other features of x0ne-sdk.
-    test-release) step test-release env CARGO_TARGET_DIR="$TEST_RELEASE_TARGET" "$TEST_RUNNER" cargo test --locked --offline --release -p x0ne-infer --all-targets --features probe ;;
+    # Tests gated on not(debug_assertions), of x0ne-infer and of x0ne-sdk, and the cloud_probe of
+    # e2e-cloud.sh, in the profile that ships (release: Cargo.toml, line tables kept for
+    # ci/strip-release.sh), in their own target directory: the builds of lane c have other
+    # features of x0ne-sdk.
+    test-release) step test-release env CARGO_TARGET_DIR="$TEST_RELEASE_TARGET" "$TEST_RUNNER" cargo test --locked --offline --release -p x0ne-infer -p x0ne-sdk --all-targets --features probe ;;
     # The client build of docs/cloud.md, in /target/release, which no other step writes:
     # x0ne-engine-proxy without the TEST key, as a user builds it.
     build-cloud) step build-cloud bash -c 'cargo build --locked --release -p x0ne-infer --bin x0ne-engine --bin x0ne-engine-proxy -p x0ne-engine-cloud --bin x0ne-engine-cloud -p x0ne-cli --bin x0ne --offline && "$CARGO_TARGET_DIR"/release/x0ne-engine cloud --help >/dev/null' ;;

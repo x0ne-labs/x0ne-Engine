@@ -170,7 +170,7 @@ version = "0.2.0-beta.5"
 title_en = "The image reference is signed, checked before reading"
 sentence_en = "The relay checks the reference's detached signature by the pinned archive key before parsing it; otherwise it stops (99)."
 proof = "CHANGELOG 0.2.0-beta.5; docs/hardware-runs.md 2026-10-18 (reference signed by the TEST key, VERIFIED); measurements/0.2.0-beta.7.json, provenance test-archive-key"
-limit = "This source tree pins the x0ne archive key since 2026-12-02 (docs/cloud.md, The image reference). It pins no transparency log, so its release relay still refuses every reference (100). Debug builds with test-archive-key and SDK builds with test-anchor pin the TEST key."
+limit = "This source tree pins the x0ne archive key since 2026-12-02 (docs/cloud.md, The image reference). It pins the transparency log since 2026-12-06 (docs/cloud.md, The transparency log); no image is published. Debug builds with test-archive-key and SDK builds with test-anchor pin the TEST key."
 
 [[feature]]
 id = "ccel-closed-list-reference"
@@ -800,9 +800,9 @@ order = 19
 since = "2026-10-22"
 version = "0.2.0-beta.7"
 title_en = "The image reference must be in a public log"
-sentence_en = "The relay requires a transparency-log proof for the image reference; a forked, stale or unreachable log is refused."
-proof = "CHANGELOG 0.2.0-beta.7 (tlog-proof, 2026-10-22; tests/tlog_http.rs); docs/pinning.md (no public log)"
-limit = "TEST log only, no public log; the relay compares with its state directory and reads the log's tiles; the SDK's memory is the caller's (sdk-log-memory)."
+sentence_en = "The relay requires a transparency-log proof of the image reference, consistent with the last checkpoint it verified, and fresh or refreshed from the log."
+proof = "CHANGELOG 0.2.0-beta.7 (tlog-proof, 2026-10-22; tests/tlog_http.rs); docs/pinning.md (no public log has been read)"
+limit = "Tested on a TEST log only, no public log has been read; the relay compares with its state directory and reads the log's tiles; the SDK's memory is the caller's (sdk-log-memory)."
 
 [[feature]]
 id = "stripped-binaries"
@@ -943,10 +943,10 @@ limit = "Until then every reference, image and measurements file is TEST."
 id = "public-transparency-log"
 level = "planned"
 order = 3
-title_en = "A public log of every image reference"
-sentence_en = "Planned: a public transparency log with witnesses, and a relay run by a third party."
-proof = "README (What is left); docs/pinning.md (no public log)"
-limit = "Only a TEST log exists today; the SDK already holds each checkpoint to the one it remembers (sdk-log-memory)."
+title_en = "A relay run by a third party"
+sentence_en = "Planned: a relay run by a third party. The transparency log of image references is pinned since 2026-12-06."
+proof = "README (What is left); docs/pinning.md (no public log has been read)"
+limit = "Tested on a TEST log only, no public log has been read; the SDK already holds each checkpoint to the one it remembers (sdk-log-memory)."
 
 [[feature]]
 id = "external-audit"

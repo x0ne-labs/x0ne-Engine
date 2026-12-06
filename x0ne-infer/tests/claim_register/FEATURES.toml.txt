@@ -249,7 +249,7 @@ Your machine can verify an AMD SEV-SNP report up to AMD's pinned roots (Milan, G
 Not wired to any host or guest image; the guest side is built, never executed on an SNP machine; Milan refused unless allowed.
 
 -- none key key+log: the feature's record in FEATURES.toml; the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
-The relay requires a transparency-log proof for the image reference; a forked, stale or unreachable log is refused.
+The relay requires a transparency-log proof of the image reference, consistent with the last checkpoint it verified, and fresh or refreshed from the log.
 
 -- none key: before the log pin transparency::RELEASE is None: the relay pins no public log and docs/pinning.md says x0ne runs none; scripts/pin-transparency-log.sh rewrites this proof to "no public log has been read" when it pins one
 CHANGELOG 0.2.0-beta.7 (tlog-proof, 2026-10-22; tests/tlog_http.rs); docs/pinning.md (no public log)
@@ -320,7 +320,7 @@ The relays of 2026-10-14 (the apt package) and 10-17 (built --release) predate t
 -- key key+log: docs/hardware-runs.md and bench/results: every recorded relay pinned the TEST key or predates the signature check; the runs of 2026-11-03 and 2026-11-04 in docs/hardware-runs.md and the bench/results directories the row names (136.87 tok/s; earlier on 2026-11-04 up refused the TEST relay with 95, proxy_link::check_pins; under strict the SDK refused the host, 76)
 One run through this Engine, a TEST measurement: TEST archive key and TEST log, up from an earlier build; no relay that pins the release archive key has run on real hardware. qwen3:8b only on that path; under strict the SDK refused this host (76). Qwen3 dense in BF16 only; one GPU, no MIG, no multi-GPU run.
 
--- key: transparency::RELEASE None in this state: bin/proxy.rs refuses with 100 once the key passes; archive_key::RELEASE written on 2026-10-24 by scripts/pin-archive-key.sh; Anchor::production pins the TEST key only with test-archive-key under debug assertions, Anchor::test only with test-anchor
+-- key: transparency::RELEASE None in this state: bin/proxy.rs refuses with 100 once the key passes; archive_key::RELEASE written on 2026-12-02 by scripts/pin-archive-key.sh; Anchor::production pins the TEST key only with test-archive-key under debug assertions, Anchor::test only with test-anchor
 This source tree pins the x0ne archive key since <pin date> (docs/cloud.md, The image reference). It pins no transparency log, so its release relay still refuses every reference (100). Debug builds with test-archive-key and SDK builds with test-anchor pin the TEST key.
 
 -- key key+log: measurements/*.json: every provenance says release false
@@ -335,7 +335,7 @@ Planned: signed binaries and a published VM image you can pin. The archive key i
 -- key key+log: the CHANGELOG entry and the docs the key pin writes
 README (What is left); CHANGELOG (the archive key pinned on <pin date>); docs/cloud.md, The image reference (the key, and scripts/pin-archive-key.sh, which pinned it); x0ne-infer/tests/pin_archive_key.rs (the pin, on keys the test makes)
 
--- key+log: transparency::RELEASE, written on that date by scripts/pin-transparency-log.sh; no image is published; archive_key::RELEASE written on 2026-10-24 by scripts/pin-archive-key.sh; Anchor::production pins the TEST key only with test-archive-key under debug assertions, Anchor::test only with test-anchor
+-- key+log: transparency::RELEASE, written on that date by scripts/pin-transparency-log.sh; no image is published; archive_key::RELEASE written on 2026-12-02 by scripts/pin-archive-key.sh; Anchor::production pins the TEST key only with test-archive-key under debug assertions, Anchor::test only with test-anchor
 This source tree pins the x0ne archive key since <pin date> (docs/cloud.md, The image reference). It pins the transparency log since <pin date> (docs/cloud.md, The transparency log); no image is published. Debug builds with test-archive-key and SDK builds with test-anchor pin the TEST key.
 
 -- key+log: written by the log pin: transparency::RELEASE then names a log, and no run or test reads it (the tests read the TEST log only, tests/tlog_http.rs; docs/hardware-runs.md records no read of a public log)

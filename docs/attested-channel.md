@@ -2,9 +2,9 @@
 
 > **Status: does not start from this source tree.** The relay built here,
 > without debug assertions and without `test-archive-key`,
-> pins the x0ne archive key, primary `4ABAB3DA15976EB6054D030B2467A45BD3127429`, since 2026-12-02;
-> it refuses every image reference with 100, as
-> it pins no transparency log. No `x0ne-cvm` image is published, and
+> pins the x0ne archive key, primary `4ABAB3DA15976EB6054D030B2467A45BD3127429`, since 2026-12-02,
+> and the transparency log `x0ne.co/tlog/engine` since 2026-12-06. No `x0ne-cvm` image is
+> published, and
 > [`x0ne-engine cloud`](cloud.md#building) needs one built with
 > [x0ne OS](https://x0ne.co/x0ne-os/). The runs on real hardware used a
 > relay from before the reference signature check (2026-10-14, 2026-10-17)

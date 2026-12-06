@@ -509,6 +509,14 @@ short; here they are whole.
   revocation of NVIDIA's signing chain is judged from the OCSP responses the
   TD staples, and no TD staples them yet, so every verdict says so; a
   revocation of the archive key reaches you only with a new release.
+- The two witnesses of the transparency log this tree pins are run by
+  x0ne, until independent witnesses cosign the log and a later release
+  pins them. A cosignature shows only that its own witness saw that
+  history of the log. So the witnesses do not protect against x0ne itself:
+  x0ne holds the log's key and both witnesses' keys, and can sign and
+  cosign a view of the log that it shows to one user alone; the state of
+  one machine catches that fork only once the machine has seen both heads
+  ([docs/cloud.md](cloud.md#the-transparency-log)).
 
 ## What no TEE protects
 

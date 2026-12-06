@@ -30,7 +30,7 @@ HEADNOTE = (
     "Not end-to-end confidential: the host still sees timing, sizes and the model name; none "
     "of the recorded runs pinned the release key: their relays predate the reference signature "
     "check (2026-10-14, 2026-10-17) or pinned a TEST archive key, and a TEST transparency log "
-    "from 2026-10-25; no VM image is published, no transparency log is pinned and no external audit has been "
+    "from 2026-10-25; no VM image is published and no external audit has been "
     "done. The README's "
     "[What is left](README.md#what-is-left) is the reference."
 )

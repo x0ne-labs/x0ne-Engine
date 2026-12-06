@@ -220,7 +220,8 @@ pub const TD_EXITS: &[TdExit] = &[
     TdExit {
         code: 80,
         on_exit: OnExit::Ends,
-        why: "CUDA asked of a build without it: the image",
+        why: "CUDA asked of a build without it, or a batch the cloud config names, which this \
+              build links no engine to step: the image, or the session's config",
     },
     TdExit {
         code: 81,

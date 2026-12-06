@@ -31,9 +31,8 @@ them, with this path's own gaps.
 > **Status: a session does not start from this source tree.** Its relay,
 > built without debug assertions and without `test-archive-key`,
 > pins the x0ne archive key, primary `4ABAB3DA15976EB6054D030B2467A45BD3127429`, since 2026-12-02,
-> but it pins no transparency log, so it refuses every image reference
-> with 100. `up` asks the relay first and stops there,
-> before the token. No `x0ne-cvm` image is published to import:
+> and the transparency log `x0ne.co/tlog/engine` since 2026-12-06. No `x0ne-cvm` image is
+> published to import:
 > [x0ne OS](https://x0ne.co/x0ne-os/) builds one. What follows describes
 > the code and its tests.
 
@@ -1030,10 +1029,16 @@ witness is named by its own key, and `x0ne-engine-tlog` refuses such a key
 at `cosign` and `add-cosignatures` too. A pin that names one witness key
 under two names, or
 the log's key as a witness, is refused as a missing pin is: a cosignature
-does not sign its cosigner's name. **This source tree pins no log**:
-`RELEASE` is `None`, and a release relay built from it refuses every
-reference, with 99 while the archive key is not pinned and with 100 once it
-is. x0ne runs no public log and no witness yet. A pinned log is read at its pinned `https://` location
+does not sign its cosigner's name. **This source tree pins the log** `x0ne.co/tlog/engine`
+since 2026-12-06 (`scripts/pin-transparency-log.sh <log.pin>`): log key
+`x0ne.co/tlog/engine+02f110bb+AS/mUBDWuXnZru9d/LoxoQUQ7cmgIo4SCihAZHCMmz2I`; witnesses
+`x0ne.co/witness/a+137bef53+BBxtrQpaAMHTl1rXsyp1uHWC6Ll7xzdUT+lYTNyEKyAY`,
+`x0ne.co/witness/b+f8ccbed5+BDGkJp+nkS2WkeX00nvG0dfis75uCRu65BJ2EiHiv7Zi`;
+quorum 2, maximum age 604800 s, tiles at `https://inference.x0ne.co/tlog/engine/`. A release relay of this
+tree that checks the reference's signature, built before that without debug
+assertions and without `test-archive-key`, pins no log and refuses every
+reference: with 99 if it was built before the archive key was pinned, with
+100 after. A pinned log is read at its pinned `https://` location
 (`transparency::HttpTiles`): one GET per file, no redirect followed, 20 s
 for the whole request, the checkpoint capped at 64 KiB and a tile at 8 KiB;
 any other status, a longer body or a transport failure refuses. Plain
@@ -1042,6 +1047,13 @@ in tests (`tests/tlog_http.rs` serves the TEST log and the log Tessera
 wrote, and the relay's check refreshes a stale proof from it; a log that is
 unreachable, redirects, hangs, serves another log's checkpoint, no tile or
 a tile past the cap, or a forked head, is refused).
+
+Both witnesses this tree pins are run by x0ne, until independent witnesses
+cosign the log and a later release pins them. They do not protect against
+x0ne itself: x0ne holds the log's key and both witnesses' keys, so it can
+sign and cosign a view of the log that it shows to one user alone. Their
+cosignatures show that x0ne's own witnesses saw this history of the log,
+not that anyone outside x0ne did.
 
 When the log cannot be read, nothing falls back to accepting: a reference
 whose proof file alone does not meet every rule above is refused with 100,
@@ -1053,8 +1065,11 @@ proofs until they are back: the choice is to fail closed, and the maximum
 age sets how long an outage is absorbed.
 
 What it does not do: it does not say the image is good, only that its
-reference was published in the same list as every other one. With fewer
-honest witnesses than the quorum, a log can show one user a view of its own;
+reference's SHA-256 is in the history the log signed and its witnesses
+cosigned, the same list as every other one's; the log holds no reference
+itself, and that it serves the entry to anyone else is not checked. When a
+quorum of its witnesses would cosign a second history, a log can show one
+user a view of its own;
 the state of one machine catches a fork only once that machine has seen both
 heads. Debug test builds pin a TEST log whose keys are derived from public
 strings (`transparency::test_log`, with the TEST archive key); its files are
@@ -1324,9 +1339,9 @@ It is a prototype: tested on synthetic evidence, through the real relay
 (`cloud_e2e_tests::the_relay_carries_*`), and run on TDX hardware with an
 H100 on 2026-10-28, 2026-10-30, 2026-10-31, 2026-11-01 (with the answer
 also streamed sealed through the relay) and 2026-11-04 (on x0ne Core), under the TEST archive key and log
-([hardware-runs.md](hardware-runs.md)); until the
-log is pinned as the archive key is (the status at the top of this page), a
-release build without `test-anchor` admits no image reference, here as in the relay;
+([hardware-runs.md](hardware-runs.md)); the
+archive key and the log are pinned (the status at the top of this page) and
+no image is published for a release build to admit, here as in the relay;
 `x0ne-engine cloud chat` and the plain `/v1` routes do not use it.
 The claim above stands until [what is left](sdk-e2e.md#what-is-left-in-order)
 is done.
