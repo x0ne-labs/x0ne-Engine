@@ -19,6 +19,13 @@ the first non-beta tag will freeze the receipt protocol below.
   and refuses every reference with 99.
 ### Security
 
+- `serde_json` 1.0.157 in the root's, x0ne Core's and the fuzz targets'
+  locks, for RUSTSEC-2026-0650 and RUSTSEC-2026-0649 (`SECURITY.md`, Known
+  advisories). With 1.0.151, which this tree had, a request body of 85,361
+  bytes made as RUSTSEC-2026-0650 shows aborted a minimal axum server that
+  takes `Json<serde_json::Value>` on tokio's default runtime, as
+  `x0ne-infer` does (measured on 2026-12-08); with 1.0.157 it got a 422.
+  `THIRD_PARTY_LICENSES.html` names the new version.
 - `cargo audit` and `cargo deny` were run again on 2026-12-05, against the
   RustSec database at its commit 7720381 of that day (`SECURITY.md`, Known
   advisories). `cargo audit` (0.22.2, 1617 advisories, no network during
@@ -293,6 +300,22 @@ the first non-beta tag will freeze the receipt protocol below.
   documentation and tests, and a development dependency; it has no build
   script. No other crate of the lock moves. `THIRD_PARTY_LICENSES.html` is
   regenerated: it names 0.2.19.
+- `serde`, `serde_core` and `serde_derive` move from 1.0.229 to 1.0.230 in
+  the root's, fuzz targets' and `x0ne-core`'s locks
+  (2026-12-09), hours after their release, an exemption from the 7-day
+  rule like `pin-project-lite` 0.2.19's: 1.0.230 came out on 2026-12-08 at
+  22:29 UTC, and 1.0.229 was yanked by its author the same day, cause not
+  stated; `cargo deny` refuses a yanked crate (`deny.toml`:
+  `yanked = "deny"`). No advisory names 1.0.229. The packages of 1.0.230,
+  read against those of 1.0.229, raise the Rust version `serde` and
+  `serde_core` declare to 1.71, the one `serde_derive` already declared;
+  take out of their build scripts the settings for compilers older than
+  that, and add nothing to them; and drop `#[automatically_derived]` from
+  the inherent impls the derive writes for a remote type, which no crate
+  of this repository derives. Their dependencies are the same, so each
+  entry of the locks changes only in version and checksum, and no other
+  crate moves. `THIRD_PARTY_LICENSES.html` is regenerated: it names
+  1.0.230.
 - A witness named as the log is refused (2026-11-26): a cosignature/v1 key
   that carries the log's origin as its name, with a key of its own, was
   taken as a witness by `transparency::pinned_shape` (a build's pin,

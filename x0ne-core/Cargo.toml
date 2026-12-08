@@ -20,7 +20,7 @@ publish = false
 half = { version = "=2.7.1", default-features = false, features = ["std"] }
 memmap2 = "=0.9.11"
 safetensors = "=0.8.0"
-serde_json = "=1.0.151"
+serde_json = "=1.0.157"
 sha2 = "=0.10.9"
 
 # The tests run the CPU reference over whole sequences: optimized, with the checks of a debug

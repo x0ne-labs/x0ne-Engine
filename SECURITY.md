@@ -95,6 +95,30 @@ Yanked crates are refused (`deny.toml`, `yanked = "deny"`): `yoke-derive`
 2026-10-05, when the lock moved to 0.8.4; `crypto-bigint` 0.7.6, found
 yanked on 2026-11-03, left it that day for 0.7.10.
 
+**RUSTSEC-2026-0650 and RUSTSEC-2026-0649 — `serde_json`: fixed, not
+ignored.** On 2026-12-07 the `Security` workflow's `cargo deny check`
+refused `serde_json` 1.0.151 for both advisories. The root's, x0ne Core's
+and the fuzz targets' locks moved to 1.0.157 on 2026-12-08, a day after its
+release, an exemption from the 7-day rule like `curve25519-dalek` 5.1.0's;
+x0ne Core's manifest pins it. `serde_json` is built here with its
+`raw_value` feature, which `axum`'s `json` feature turns on, and the server
+reads a client's request body as a `serde_json::Value`
+(`x0ne-infer/src/server.rs`): RUSTSEC-2026-0650 reaches this tree.
+Measured on 2026-12-08 with the advisory's own payload, posted as JSON to a
+minimal `axum` 0.8.9 server whose handler takes `Json<serde_json::Value>`,
+as `server.rs` does, on `tokio::runtime::Runtime::new()`, as
+`x0ne-infer/src/main.rs` builds it, with axum's default 2 MiB body limit:
+with `serde_json` 1.0.151 a body of 67,691 bytes (70 layers) was answered,
+one of 85,361 bytes (80 layers) aborted the server process with a stack
+overflow, and so did every larger body tried, up to 1,706,801 bytes; with
+1.0.157 each of them got a 422 and the server stayed up. `x0ne-infer`
+itself was not run this way, since it refuses to serve outside a verified
+TEE. Read with its code, a build of this repository made before this change
+can be stopped by one request: rebuild it from this lock.
+RUSTSEC-2026-0649 needs code that deserializes a `RawValue` from a
+`serde_json::Map`; no code of this repository names `RawValue` (grep of the
+workspace, 2026-12-08).
+
 **RUSTSEC-2026-0620 — `curve25519-dalek`, wrong results on its AVX-512
 backend: fixed, not ignored.** On 2026-12-02 `cargo deny check`, as
 `make ci` runs it (cargo-deny 0.20.2, offline against the vendored crates,
