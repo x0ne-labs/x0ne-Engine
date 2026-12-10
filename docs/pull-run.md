@@ -30,6 +30,51 @@ Build it with:
 cargo build --release -p x0ne-infer --bin x0ne-engine
 ```
 
+## A session, through `x0ne`
+
+`x0ne`, in a release built from this tree, replaces itself with `x0ne-engine`,
+installed next to it, and passes it the same command line (`x0ne-cli`).
+The releases up to the tag v0.2.0-beta.7 (2026-11-07) have no `x0ne`: with
+them, type `x0ne-engine` where this section types `x0ne`. A build of this
+tree has it, though its crates still carry the version 0.2.0-beta.7.
+
+```console
+$ x0ne catalog
+NAME             SOURCE                                     SIZE  ARCH     LICENSE
+qwen3:0.6b       Qwen/Qwen3-0.6B                         1.4 GiB  qwen3    Apache-2.0
+qwen3:1.7b       Qwen/Qwen3-1.7B                         3.8 GiB  qwen3    Apache-2.0
+qwen3:8b         Qwen/Qwen3-8B                          15.3 GiB  qwen3    Apache-2.0
+qwen3:14b        Qwen/Qwen3-14B                         27.5 GiB  qwen3    Apache-2.0
+qwen3:32b        Qwen/Qwen3-32B                         61.0 GiB  qwen3    Apache-2.0
+$ x0ne pull qwen3:0.6b
+x0ne-engine: qwen3:0.6b = Qwen/Qwen3-0.6B@c1899de289a0 (qwen3, Apache-2.0, 1.4 GiB)
+  LICENSE                               11.1 KiB 100%
+  config.json                              726 B 100%
+  tokenizer.json                        10.9 MiB 100%
+  model.safetensors                      1.4 GiB 100%
+x0ne-engine: qwen3:0.6b verified (sha256 of 4 files) and installed, 1.4 GiB downloaded
+/home/user/.cache/x0ne-engine/models/qwen3/0.6b
+$ x0ne list
+NAME             REVISION             SIZE  ARCH     STATUS
+qwen3:0.6b       c1899de289a0      1.4 GiB  qwen3    ok (sizes; verify re-hashes)
+$ x0ne verify qwen3:0.6b
+x0ne-engine: qwen3:0.6b: 4 files match their sha256
+$ x0ne rm qwen3:0.6b
+x0ne-engine: removed qwen3:0.6b
+```
+
+Captured on 2026-12-03 from a release build of this tree, after the tag
+v0.2.0-beta.7 (its crates still carry the version 0.2.0-beta.7), in
+containers, as an ordinary user with an empty home, the binaries laid out as
+`install.sh` lays them out; `pull` had the network, the other commands none;
+each download line shows its final state. The `catalog` lines are the same
+from a build of 2026-12-09.
+
+`x0ne ls` is `x0ne list`. `x0ne run` and `x0ne code` start two other
+programs, `x0ne-run` and `x0ne-code`, which are not in this repository nor in
+its releases: without them `x0ne` says which one is not installed and exits
+127 (`x0ne --help` lists its commands and exit codes).
+
 ## The catalog
 
 `x0ne-infer/catalog/models.toml`, embedded in the binary. `--catalog <file>` or

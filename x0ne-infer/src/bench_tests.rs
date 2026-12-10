@@ -61,6 +61,58 @@ struct Settings {
     llama_lib: Option<PathBuf>,
     gguf: Option<PathBuf>,
     lengths: Vec<String>,
+    /// `X0NE_BENCH_BATCH`, `slots,class,chunk,cadence,window_ms` or
+    /// `slots,class,chunk,cadence,decode_ms,prefill_ms`: the server's model
+    /// is x0ne Core's blind batch of that shape, each step its kind's window
+    /// after the one before (one window: the same for both kinds); none, one
+    /// answer at a time.
+    batch: Option<(crate::core_batch::BatchShape, crate::core_batch::Windows)>,
+    /// `X0NE_BENCH_STEP_TIMES` set: the batch's steps are timed on the host
+    /// (`core_backend::step_gauge`), and `gpu::load` prints them on stderr
+    /// after each level.
+    step_times: bool,
+}
+
+/// `X0NE_BENCH_BATCH`: five or six whole numbers, the shape held to its
+/// bounds ([`crate::core_batch::BatchShape::check`]), then one window of at
+/// least 1 ms for both kinds of step, or a decode window of at least 1 ms
+/// and a prefill window of a whole number of them
+/// ([`crate::core_batch::Windows::by_kind`]).
+fn batch_of(
+    v: &str,
+) -> Result<(crate::core_batch::BatchShape, crate::core_batch::Windows), String> {
+    const FORMS: &str =
+        "slots,class,chunk,cadence,window_ms or slots,class,chunk,cadence,decode_ms,prefill_ms";
+    let bad = |why: &str| format!("X0NE_BENCH_BATCH={v:?}: {why}");
+    let n: Vec<usize> = v
+        .split(',')
+        .map(|x| x.trim().parse::<usize>())
+        .collect::<Result<_, _>>()
+        .map_err(|_| bad(&format!("whole numbers: {FORMS}")))?;
+    let (slots, class, chunk, cadence, decode_ms, prefill_ms) = match n[..] {
+        [slots, class, chunk, cadence, window_ms] => {
+            (slots, class, chunk, cadence, window_ms, window_ms)
+        }
+        [slots, class, chunk, cadence, decode_ms, prefill_ms] => {
+            (slots, class, chunk, cadence, decode_ms, prefill_ms)
+        }
+        _ => return Err(bad(&format!("five or six numbers: {FORMS}"))),
+    };
+    let shape = crate::core_batch::BatchShape {
+        slots,
+        class,
+        chunk,
+        cadence,
+        host_rows: slots,
+    };
+    shape.check().map_err(|e| bad(&format!("{e:#}")))?;
+    if decode_ms == 0 {
+        return Err(bad("a window of no time"));
+    }
+    let ms = |n: usize| Duration::from_millis(n as u64);
+    let windows = crate::core_batch::Windows::by_kind(ms(decode_ms), ms(prefill_ms))
+        .map_err(|e| bad(&format!("{e:#}")))?;
+    Ok((shape, windows))
 }
 
 /// The settings `get` gives, defaults where it gives none.
@@ -120,6 +172,8 @@ fn settings(get: &dyn Fn(&str) -> Option<String>) -> Result<Settings, String> {
         llama_lib: path("X0NE_BENCH_LLAMA_LIB"),
         gguf: path("X0NE_BENCH_GGUF"),
         lengths: list("X0NE_BENCH_LENGTHS", "short,1k,4k,8k,16k,max")?,
+        batch: get("X0NE_BENCH_BATCH").map(|v| batch_of(&v)).transpose()?,
+        step_times: get("X0NE_BENCH_STEP_TIMES").is_some(),
     };
     if s.soak_window_secs > s.soak_secs {
         return Err(format!(
@@ -127,7 +181,27 @@ fn settings(get: &dyn Fn(&str) -> Option<String>) -> Result<Settings, String> {
             s.soak_window_secs, s.soak_secs
         ));
     }
+    if s.step_times && s.batch.is_none() {
+        return Err(
+            "X0NE_BENCH_STEP_TIMES times the steps of a batch, and X0NE_BENCH_BATCH is not set"
+                .to_owned(),
+        );
+    }
     Ok(s)
+}
+
+/// The turns at once of the settings' engine: a batch's slots.
+fn lanes(s: &Settings) -> Option<usize> {
+    s.batch.map(|(shape, _)| shape.slots)
+}
+
+/// The batch of the settings, as a result names it.
+fn batch_json(s: &Settings) -> Value {
+    s.batch.map_or(Value::Null, |(b, w)| {
+        json!({"slots": b.slots, "class": b.class, "chunk": b.chunk, "cadence": b.cadence,
+               "window_ms": w.decode().as_millis() as u64,
+               "prefill_window_ms": w.prefill().as_millis() as u64})
+    })
 }
 
 fn from_env() -> Settings {
@@ -314,7 +388,12 @@ impl LoadedModel for Shared {
 }
 
 /// The unit tests' server on `model`: a test proof, the ceiling of a served one.
-async fn spawn(model: Arc<dyn LoadedModel>, tick: Tick, admission: Admission) -> SocketAddr {
+async fn spawn(
+    model: Arc<dyn LoadedModel>,
+    tick: Tick,
+    admission: Admission,
+    lanes: Option<usize>,
+) -> SocketAddr {
     let p = proof();
     let listener = crate::gate::bind(&p, "127.0.0.1:0")
         .await
@@ -329,7 +408,10 @@ async fn spawn(model: Arc<dyn LoadedModel>, tick: Tick, admission: Admission) ->
                 identity: SessionIdentity::generate([7u8; 32], [9u8; 32]),
                 model: Box::new(Shared(model)),
                 max_completion_tokens: CEILING,
-                lease: live_lease().ticking(tick),
+                lease: match lanes {
+                    Some(n) => live_lease().ticking(tick).with_lanes(n),
+                    None => live_lease().ticking(tick),
+                },
                 salt_source: Box::new(|| [3u8; 32]),
                 challenge_source: challenge_fixture(),
             },
@@ -770,6 +852,16 @@ mod gpu {
         load_s: f64,
         context: Option<usize>,
         name: Option<String>,
+        /// `X0NE_BENCH_STEP_TIMES`: the batch's steps, timed.
+        steps: Option<Steps>,
+    }
+
+    /// The batch of `X0NE_BENCH_STEP_TIMES`: the model as itself, whose step thread counts
+    /// its overruns, the gauge its steps are timed into, and its windows.
+    struct Steps {
+        model: Arc<crate::core_batch::CoreBatchModel>,
+        gauge: Arc<crate::core_backend::step_gauge::Gauge>,
+        windows: crate::core_batch::Windows,
     }
 
     /// The model of the settings; or, the card refusing it (out of memory), `None` and the
@@ -786,27 +878,45 @@ mod gpu {
             .get("core")
             .expect("no core backend in this build: --features cuda");
         let t = Instant::now();
-        let backend = entry
-            .open(
-                crate::model_spec::ModelArtifacts {
-                    config_json: read("config.json"),
-                    tokenizer_json: read("tokenizer.json"),
-                },
-                "cuda",
-            )
-            .unwrap_or_else(|e| panic!("core: {e:#}"));
+        let artifacts = crate::model_spec::ModelArtifacts {
+            config_json: read("config.json"),
+            tokenizer_json: read("tokenizer.json"),
+        };
         let weights =
             crate::shards::map_dir(&dir).unwrap_or_else(|e| panic!("{}: {e:#}", dir.display()));
         let key = crate::keys::test_released_key(vec![7u8; 32]);
-        match backend.load_files(&weights.as_files(), &key) {
-            Ok(m) => {
-                let model: Arc<dyn LoadedModel> = Arc::from(m);
+        let loading = match (s.batch, s.step_times) {
+            // The same batch, its steps timed, and the model kept as itself for its overruns.
+            (Some((shape, windows)), true) => {
+                let gauge = Arc::new(crate::core_backend::step_gauge::Gauge::default());
+                timed_batch(&artifacts, &weights.as_files(), shape, windows, &gauge).map(|m| {
+                    let m = Arc::new(m);
+                    let model: Arc<dyn LoadedModel> = m.clone();
+                    let steps = Steps {
+                        model: m,
+                        gauge,
+                        windows,
+                    };
+                    (model, Some(steps))
+                })
+            }
+            (batch, _) => match batch {
+                None => entry.open(artifacts, "cuda"),
+                Some((shape, windows)) => batch_backend(artifacts, shape, windows),
+            }
+            .unwrap_or_else(|e| panic!("core: {e:#}"))
+            .load_files(&weights.as_files(), &key)
+            .map(|m| (Arc::from(m), None)),
+        };
+        match loading {
+            Ok((model, steps)) => {
                 let context = model.serving_limits().map(|(c, _)| c);
                 Some(Loaded {
                     model,
                     load_s: t.elapsed().as_secs_f64(),
                     context,
                     name,
+                    steps,
                 })
             }
             Err(e) if format!("{e:#}").contains("OUT_OF_MEMORY") => {
@@ -817,6 +927,58 @@ mod gpu {
             }
             Err(e) => panic!("core: loading {}: {e:#}", dir.display()),
         }
+    }
+
+    /// x0ne Core's blind batch of `shape`, as a cloud config that names it.
+    #[cfg(feature = "cuda")]
+    fn batch_backend(
+        artifacts: crate::model_spec::ModelArtifacts,
+        shape: crate::core_batch::BatchShape,
+        windows: crate::core_batch::Windows,
+    ) -> anyhow::Result<Box<dyn crate::backend::InferenceBackend + Send + Sync>> {
+        crate::core_backend::open_engine(
+            artifacts,
+            "cuda",
+            crate::core_backend::CoreEngine::Batch { shape, windows },
+        )
+    }
+
+    #[cfg(not(feature = "cuda"))]
+    fn batch_backend(
+        _: crate::model_spec::ModelArtifacts,
+        _: crate::core_batch::BatchShape,
+        _: crate::core_batch::Windows,
+    ) -> anyhow::Result<Box<dyn crate::backend::InferenceBackend + Send + Sync>> {
+        anyhow::bail!("X0NE_BENCH_BATCH: this build links no batch engine (--features cuda)")
+    }
+
+    /// That batch, its engine's steps timed into `gauge` (`X0NE_BENCH_STEP_TIMES`).
+    #[cfg(feature = "cuda")]
+    fn timed_batch(
+        artifacts: &crate::model_spec::ModelArtifacts,
+        weights: &crate::backend::WeightFiles<'_>,
+        shape: crate::core_batch::BatchShape,
+        windows: crate::core_batch::Windows,
+        gauge: &Arc<crate::core_backend::step_gauge::Gauge>,
+    ) -> anyhow::Result<crate::core_batch::CoreBatchModel> {
+        crate::core_backend::step_gauge::batch(
+            artifacts,
+            weights,
+            shape,
+            windows,
+            Arc::clone(gauge),
+        )
+    }
+
+    #[cfg(not(feature = "cuda"))]
+    fn timed_batch(
+        _: &crate::model_spec::ModelArtifacts,
+        _: &crate::backend::WeightFiles<'_>,
+        _: crate::core_batch::BatchShape,
+        _: crate::core_batch::Windows,
+        _: &Arc<crate::core_backend::step_gauge::Gauge>,
+    ) -> anyhow::Result<crate::core_batch::CoreBatchModel> {
+        anyhow::bail!("X0NE_BENCH_STEP_TIMES: this build links no batch engine (--features cuda)")
     }
 
     fn prompts(s: &Settings) -> PathBuf {
@@ -864,6 +1026,7 @@ mod gpu {
             load_s,
             context,
             name,
+            steps: _,
         }) = loaded(&s, "engine")
         else {
             return;
@@ -871,7 +1034,13 @@ mod gpu {
         let kit = prompts(&s);
         let mut cases = Vec::new();
         for tick in &s.ticks {
-            let addr = spawn(model.clone(), tick_of(tick), Admission::new(s.max_queue)).await;
+            let addr = spawn(
+                model.clone(),
+                tick_of(tick),
+                Admission::new(s.max_queue),
+                lanes(&s),
+            )
+            .await;
             for p in &s.engine_prompts {
                 eprintln!("bench: engine: {p} at the {tick} tick");
                 cases.push(engine_case(addr, &kit, p, tick, &s, context).await);
@@ -987,6 +1156,7 @@ mod gpu {
             load_s,
             context,
             name,
+            steps,
         }) = loaded(&s, "load")
         else {
             return;
@@ -994,21 +1164,40 @@ mod gpu {
         let kit = prompts(&s);
         let messages = chat_messages(&kit, &s.load_prompt)
             .unwrap_or_else(|| panic!("no {}.chat.json in {}", s.load_prompt, kit.display()));
-        let addr = spawn(model, Tick::PRODUCTION, Admission::new(s.max_queue)).await;
+        let addr = spawn(
+            model,
+            Tick::PRODUCTION,
+            Admission::new(s.max_queue),
+            lanes(&s),
+        )
+        .await;
         let (u, b) = (url(addr), body(&messages, s.load_tokens, true));
         warm(&u, &b).await;
         let mut levels = Vec::new();
         for &c in &s.clients {
+            // X0NE_BENCH_STEP_TIMES: the steps of this level alone, and the overruns before it.
+            let before = steps.as_ref().map(|st| {
+                drop(st.gauge.take());
+                st.model.overruns()
+            });
             eprintln!("bench: load: {c} clients for {} s", s.level_secs);
             let run_for = Duration::from_secs(s.level_secs as u64);
             let (seen, seconds) = run_clients(&u, &b, c, Instant::now(), run_for).await;
             levels.push(level_summary(&seen, c, seconds));
+            if let (Some(st), Some(before)) = (&steps, before) {
+                let overruns = st.model.overruns().saturating_sub(before);
+                let taken = st.gauge.take();
+                for line in crate::core_backend::step_gauge::report(c, &taken, st.windows, overruns)
+                {
+                    eprintln!("{line}");
+                }
+            }
         }
         print_result(&json!({
             "schema": 1, "kind": "load", "model": name, "tick": "production",
             "tick_ms": tick_ms(Tick::PRODUCTION), "max_queue": s.max_queue, "ceiling": CEILING,
             "prompt": s.load_prompt, "max_tokens": s.load_tokens, "level_s": s.level_secs,
-            "context_tokens": context, "load_s": load_s, "levels": levels,
+            "context_tokens": context, "load_s": load_s, "levels": levels, "batch": batch_json(&s),
         }));
     }
 
@@ -1021,6 +1210,7 @@ mod gpu {
             load_s,
             context,
             name,
+            steps: _,
         }) = loaded(&s, "soak")
         else {
             return;
@@ -1028,7 +1218,13 @@ mod gpu {
         let kit = prompts(&s);
         let messages = chat_messages(&kit, &s.load_prompt)
             .unwrap_or_else(|| panic!("no {}.chat.json in {}", s.load_prompt, kit.display()));
-        let addr = spawn(model, Tick::PRODUCTION, Admission::new(s.max_queue)).await;
+        let addr = spawn(
+            model,
+            Tick::PRODUCTION,
+            Admission::new(s.max_queue),
+            lanes(&s),
+        )
+        .await;
         let (u, b) = (url(addr), body(&messages, s.load_tokens, true));
         warm(&u, &b).await;
         eprintln!(
@@ -1254,6 +1450,32 @@ fn the_settings_scripts_bench_sh_passes() {
         (d.model, d.prompts, d.load_prompt),
         (None, None, "short".into())
     );
+    assert_eq!(
+        d.batch, None,
+        "one answer at a time unless a batch is named"
+    );
+    assert!(!d.step_times, "steps untimed unless asked");
+    let timed = settings(&env_of(&[
+        ("X0NE_BENCH_BATCH", "16,1024,128,4,18"),
+        ("X0NE_BENCH_STEP_TIMES", "1"),
+    ]))
+    .unwrap();
+    assert!(timed.step_times);
+    let batch = |v: &str| settings(&env_of(&[("X0NE_BENCH_BATCH", v)])).unwrap().batch;
+    let shape = crate::core_batch::BatchShape {
+        slots: 16,
+        class: 1024,
+        chunk: 128,
+        cadence: 4,
+        host_rows: 16,
+    };
+    let ms = Duration::from_millis;
+    // One window: the same for both kinds of step.
+    let one = crate::core_batch::Windows::same(ms(12));
+    assert_eq!(batch("16,1024,128,4,12"), Some((shape, one)));
+    assert_eq!(batch("16,1024,128,4,12,12"), Some((shape, one)));
+    let two = batch("16,1024,128,4,16,32").map(|(_, w)| (w.decode(), w.prefill()));
+    assert_eq!(two, Some((ms(16), ms(32))));
     let set = settings(&env_of(&[
         ("X0NE_BENCH_MODEL", "/data/model"),
         ("X0NE_BENCH_CLIENTS", "1,3"),
@@ -1277,6 +1499,18 @@ fn the_settings_scripts_bench_sh_passes() {
         ("X0NE_BENCH_TICKS", "fast"),
         ("X0NE_BENCH_SOAK_WINDOW_SECS", "900"),
         ("X0NE_BENCH_LENGTHS", "short,"),
+        ("X0NE_BENCH_BATCH", "16,1024,128,4"),
+        ("X0NE_BENCH_BATCH", "16,1024,128,4,0"),
+        ("X0NE_BENCH_BATCH", "16,1024,128,4,0,32"),
+        ("X0NE_BENCH_BATCH", "16,1024,128,4,16,0"),
+        ("X0NE_BENCH_BATCH", "16,1024,128,4,16,8"),
+        ("X0NE_BENCH_BATCH", "16,1024,128,4,16,24"),
+        ("X0NE_BENCH_BATCH", "16,1024,128,4,16,32,48"),
+        ("X0NE_BENCH_BATCH", "0,1024,128,4,16,32"),
+        ("X0NE_BENCH_BATCH", "0,1024,128,4,12"),
+        ("X0NE_BENCH_BATCH", "16,100,128,4,12"),
+        ("X0NE_BENCH_BATCH", "16,1024,x,4,12"),
+        ("X0NE_BENCH_STEP_TIMES", "1"),
     ] {
         let pairs = [bad];
         assert!(settings(&env_of(&pairs)).is_err(), "{bad:?}");
@@ -1338,7 +1572,7 @@ async fn an_engine_case_measures_a_stream_and_a_whole_answer() {
         decode: 6,
         ..settings(&env_of(&[])).unwrap()
     };
-    let addr = spawn(paced(2), Tick::SHORT, Admission::new(8)).await;
+    let addr = spawn(paced(2), Tick::SHORT, Admission::new(8), None).await;
     let c = engine_case(addr, &kit.0, "short", "short", &st, Some(4096)).await;
     assert_eq!(
         (
@@ -1392,7 +1626,7 @@ async fn an_engine_case_measures_a_stream_and_a_whole_answer() {
 async fn a_full_queue_is_counted_as_refusals_with_their_retry_after() {
     let mut admission = Admission::new(0);
     admission.retry_after_seconds = 1;
-    let addr = spawn(paced(5), Tick::SHORT, admission).await;
+    let addr = spawn(paced(5), Tick::SHORT, admission, None).await;
     let b = body(&json!([{"role": "user", "content": "hi"}]), 4, true);
     let (seen, seconds) = run_clients(
         &url(addr),
@@ -1417,7 +1651,7 @@ async fn a_full_queue_is_counted_as_refusals_with_their_retry_after() {
 /// A soak of three windows: four samples of memory, one before and one at each window's end.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_soak_samples_memory_at_each_window() {
-    let addr = spawn(paced(2), Tick::SHORT, Admission::new(8)).await;
+    let addr = spawn(paced(2), Tick::SHORT, Admission::new(8), None).await;
     let b = body(&json!([{"role": "user", "content": "hi"}]), 4, true);
     let vram: Arc<dyn Fn() -> Option<u64> + Send + Sync> = Arc::new(|| Some(42));
     let (seen, samples, _) = soak(

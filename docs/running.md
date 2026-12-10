@@ -100,8 +100,27 @@ what only a real VM does.
 
 ## Built from source
 
-What the two blocks of the README's [Quick start](../README.md#quick-start)
-install, print and fill.
+On a platform `install.sh` does not cover, or to build the server. Replayed
+on Debian 13 (trixie) in a fresh `debian:trixie-slim` container, as an
+ordinary user: the first block with the network, the second without. The
+image has no `sudo`: as root, drop `sudo` from the first line.
+
+```sh
+sudo apt-get update && sudo apt-get install -y build-essential pkg-config git curl ca-certificates perl
+curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain none
+. "$HOME/.cargo/env"
+# in the source tree:
+rustup toolchain install
+cargo fetch --locked
+```
+
+```sh
+cargo test --locked -p x0ne-infer
+cargo build --locked --release -p x0ne-infer --bin x0ne-infer --bin x0ne-engine --bin x0ne-engine-proxy
+target/release/x0ne-infer --version
+target/release/x0ne-infer --model-dir /tmp/none; echo "exit $?"
+target/release/x0ne-engine catalog
+```
 
 `rustup toolchain install` installs the compiler `rust-toolchain.toml` pins
 (1.98.1, with clippy and rustfmt); `cargo fetch` is the last step that needs
@@ -119,7 +138,7 @@ What to expect:
   (`scripts/pin-archive-key.sh` and `scripts/pin-transparency-log.sh` run in
   the tests, in git trees the tests make). The two blocks fill
   about 19 GiB of `target/` with Cargo's defaults (2026-11-07, in the
-  `debian:trixie-slim` container of the Quick start), 15.6 GiB in the CI image
+  `debian:trixie-slim` container above), 15.6 GiB in the CI image
   (2026-11-04, Debian 12, which sets `CARGO_INCREMENTAL=0`).
 - `x0ne-infer` refuses to start outside a verified TEE and exits 87: this
   version's measurements file has TEST provenance, which a release build

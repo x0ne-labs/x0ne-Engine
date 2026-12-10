@@ -76,16 +76,16 @@ fixed: their ignores were removed. `cargo deny check`, offline against the
 vendored crates and the database fetched that day, then passed: advisories,
 bans, licenses and sources ok. On 2026-11-22 the database at its commit
 8b75c83 reported RUSTSEC-2026-0592 (`url` 2.5.8, a stack overflow in
-`Url::origin()` on nested `blob:` URLs). On 2026-11-23 the root's lock,
-the one that holds `url`, moved to `url` 2.5.9, which fixes it, and to
-`form_urlencoded` 1.2.3, which 2.5.9 requires; both were two days old, the
-only exemptions from the 7-day rule of `.github/dependabot.yml`. Otherwise
-the root's and x0ne Core's locks moved to the latest versions their
-manifests allow that are at least 7 days old and move no dependency edge
-across a semver-incompatible version. `cargo deny check` (cargo-deny
-0.20.2, the database fetched again that day, still at 8b75c83, online:
-crates.io index read) then passed on the root's workspace: advisories,
-bans, licenses and sources ok.
+`Url::origin()` on nested `blob:` URLs). On 2026-11-23 the root's and
+local mode's locks, the two that hold `url`, moved to `url` 2.5.9, which
+fixes it, and to `form_urlencoded` 1.2.3, which 2.5.9 requires; both were
+two days old, the only exemptions from the 7-day rule of
+`.github/dependabot.yml`. Otherwise the three locks moved to the latest
+versions their manifests allow that are at least 7 days old and move no
+dependency edge across a semver-incompatible version. `cargo deny check`
+(cargo-deny 0.20.2, the database fetched again that day, still at 8b75c83,
+online: crates.io index read) then passed on the root's and local mode's
+workspaces: advisories, bans, licenses and sources ok.
 `cargo deny` runs in CI (the `Security` workflow, on
 pushes and pull requests to `main` and weekly, and the local `make ci`); no
 CI job runs `cargo audit`. Run them yourself rather than trust this date.
@@ -94,6 +94,21 @@ Yanked crates are refused (`deny.toml`, `yanked = "deny"`): `yoke-derive`
 0.8.3, yanked on crates.io on 2026-09-15, sat in `Cargo.lock` until
 2026-10-05, when the lock moved to 0.8.4; `crypto-bigint` 0.7.6, found
 yanked on 2026-11-03, left it that day for 0.7.10.
+
+**RUSTSEC-2026-0662 — `p521`, private key recovery through prehash
+signing: fixed, not ignored.** On 2026-12-10 `make ci` refused `p521`
+0.14.0 in its step deny once the RustSec database listed the advisory
+(`cargo deny check`, database at its commit b6bd079 of that day). The root's
+and the fuzz targets' locks moved to `p521` 0.14.1 and `ecdsa` 0.17.1 on
+2026-12-10, within a day of their release, an exemption from the 7-day rule like
+`serde_json` 1.0.157's; local mode's lock, which has `ecdsa` but no `p521`,
+moved to `ecdsa` 0.17.1 too. `p521` reaches this tree only through `hpke`,
+under `ohttp` and `x0ne-ohttp`, which builds it with its features
+`arithmetic` and `ecdh` only, for key agreement. Its `ecdsa` module needs the
+optional `ecdsa-core` dependency, which nothing here turns on, and `ecdsa`
+is a dependency of `p256` and `p384` only (`cargo tree -i p521 -e features`
+and `cargo tree -i ecdsa` on the root's and the fuzz targets' locks,
+2026-12-10): a build from these locks holds no P-521 ECDSA signer.
 
 **RUSTSEC-2026-0650 and RUSTSEC-2026-0649 — `serde_json`: fixed, not
 ignored.** On 2026-12-07 the `Security` workflow's `cargo deny check`
@@ -116,24 +131,26 @@ itself was not run this way, since it refuses to serve outside a verified
 TEE. Read with its code, a build of this repository made before this change
 can be stopped by one request: rebuild it from this lock.
 RUSTSEC-2026-0649 needs code that deserializes a `RawValue` from a
-`serde_json::Map`; no code of this repository names `RawValue` (grep of the
-workspace, 2026-12-08).
+`serde_json::Map`; no code of this repository named `RawValue` on
+2026-12-08 (grep of the workspace). Since 2026-12-09 one field does, the
+`tlog_consistency` of a verify call of x0ne-sdk's ABI
+(`x0ne-sdk/src/abi.rs`), borrowed from the bytes of the call
+(`serde_json::from_slice`), never from a `serde_json::Map`.
 
 **RUSTSEC-2026-0620 — `curve25519-dalek`, wrong results on its AVX-512
-backend: fixed, not ignored.** On 2026-12-02 `cargo deny check`, as
-`make ci` runs it (cargo-deny 0.20.2, offline against the vendored crates,
-RustSec database at its commit 8b46c1a of 2026-12-01), refused
-`curve25519-dalek` 5.0.0. The root's lock moved to 5.1.0 that day, three
-days after its release, an exemption from the 7-day rule like `url`
-2.5.9's, and the same check then passed: advisories, bans, licenses and
-sources ok. The manifests of `x0ne-infer` and `x0ne-sdk` now ask for 5.1.0
-at least. In 5.0.0 the AVX-512 backend is compiled only with
-`--cfg curve25519_dalek_backend="avx512"` or with the `avx512ifma` and
-`avx512vl` target features, which nothing in this repository sets: the
-builds `make ci` made of 5.0.0 took the `simd` backend, which the advisory
-says is not affected (measured on 2026-12-02, CHANGELOG.md). A build of
-5.0.0 made with `-C target-cpu=native` on a CPU that has those features had
-the AVX-512 backend: rebuild it from this lock.
+backend: fixed, not ignored.** `make ci` refused `curve25519-dalek` 5.0.0 in
+its steps deny and local once the RustSec database listed it (`cargo deny
+check`, offline against the vendored crates). The root's and local mode's
+locks moved to 5.1.0 on 2026-12-01, two days after its release, an exemption
+from the 7-day rule like `url` 2.5.9's, and the same check passes with it.
+Since 2026-12-02 the manifests of `x0ne-infer` and `x0ne-sdk` ask for 5.1.0
+at least. In 5.0.0 the AVX-512 backend is compiled only with `--cfg
+curve25519_dalek_backend="avx512"` or with the `avx512ifma` and `avx512vl`
+target features, which nothing in this repository sets: the builds `make ci`
+made of 5.0.0 for the root's workspace took the `simd` backend, which the
+advisory says is not affected (measured on 2026-12-02, CHANGELOG.md). A
+build of 5.0.0 made with `-C target-cpu=native` on a CPU that has those
+features had the AVX-512 backend: rebuild it from this lock.
 
 **RUSTSEC-2023-0071 — `rsa`, Marvin timing sidechannel: fixed, no longer
 ignored.** RustSec gives it as patched in `rsa` 0.10.0 and later. The locks

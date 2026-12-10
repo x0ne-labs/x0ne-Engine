@@ -16,7 +16,7 @@
   OutOfDate and named the advisories Intel lists for it. Every run, the
   refused ones too, is in
   [the list below](#proven-on-hardware-versus-merely-implemented); the relay of these runs was
-  a test build ([What is left](../README.md#what-is-left)). Those runs served their model
+  a test build ([What is left](limitations.md#what-is-left-in-full)). Those runs served their model
   on the engine before x0ne Core. This Engine on x0ne Core, from a pre-release
   commit (CHANGELOG, 0.2.0-beta.7): on 2026-11-04
   `up` refused the run's relay, a test build, before the token (exit 95, no
@@ -29,7 +29,7 @@
   ([results](../bench/results/2026-11-04-h100-tdx-cc-core-e2e/)). A TEST
   measurement, the relay pinning a TEST key for the image reference and a
   TEST transparency log, not a release measurement
-  ([the list below](#proven-on-hardware-versus-merely-implemented), [What is left](../README.md#what-is-left)).
+  ([the list below](#proven-on-hardware-versus-merely-implemented), [What is left](limitations.md#what-is-left-in-full)).
 - **The client-sealed path.** With `x0ne-sdk`, the caller checks the TD's
   quote itself, in the relay's order, and seals its request to a key that
   quote binds (HPKE, framed as Oblivious HTTP); the TD serves the routes for
@@ -45,7 +45,7 @@
   each of those days, a word written only in the question was in none of
   the bytes the SDK exchanged with the relay, nor in the relay's logs or
   state. Each run took its image reference under a test key and a test log,
-  through a relay built for tests ([What is left](../README.md#what-is-left)). Before
+  through a relay built for tests ([What is left](limitations.md#what-is-left-in-full)). Before
   them, tested from the SDK through the TD's own server code, on synthetic
   TDX evidence, with a carrier that records every byte it moves: neither the
   question nor the answer is in any of them, where the same recorder finds
@@ -563,16 +563,40 @@ check against a log other than the TEST one.
 Where a [limitation](limitations.md) says "not yet", it means not yet,
 not "probably fine".
 
-## The session the README shows
+## A recorded session
 
-The README shows the abridged output of the 2026-10-18 run on Google Cloud
-(`a3-highgpu-1g`, one H100), as the client printed it: the project id is
-withheld, the line naming the VM's address, the key's path and the lines
-after the API's address are left out, and the lines over 100 characters are
-cut at "…" ([the run](#proven-on-hardware-versus-merely-implemented)). The
+The abridged output of the 2026-10-18 run on Google Cloud (`a3-highgpu-1g`,
+one H100), as the client printed it: a record, not a command to copy. Its
+relay was a test build and its reference was signed by the TEST key. A relay
+built from this tree takes only a reference signed by the key and shown in
+the log that it pins, and no image is published.
+
+```console
+$ x0ne-engine cloud up --project <project> --zone us-central1-a --model qwen3:32b \
+    --reference /ref/x0ne-cvm-0.2.3.json --max-run 45m --max-cost 5.30 --auth stdin --yes
+[1/5] Creating x0ne-engine-<id> in us-central1-a ... done (42 s)
+[2/5] Waiting for boot and GPU setup ... done (0 s)
+[3/5] Checking the hardware proof on THIS machine. No question and no session key have been sent yet.
+      attestation document received; checking it on this machine, no question and no session key sent yet
+      CPU   Intel TDX quote genuine, TCB UpToDate / QE UpToDate, TDX module identity matched …
+      Firm  Google-endorsed firmware (MRTD c1ee9c16..., svn 2, signed C=USA, ST=WA, L=Kirkland, …
+      Image x0ne-cvm 0.2.3 (reference signed 2026-10-18 by archive subkey with key ID …
+      GPU   1 GPU(s), confidential computing on (NRAS token, nonce bound to this session)
+      Link  TLS key and your session config are bound to this quote
+      Model qwen3:32b, digest 745f026c... matches the catalog
+      VERIFIED. Limits: x0ne-engine cloud status --limits
+[4/5] Releasing the session key to the verified VM ...
+      verdict VERIFIED; sending the session key over the attested channel
+      key accepted; waiting for the TD to load the model
+[5/5] OpenAI API on http://127.0.0.1:8478/v1
+```
+
+The project id is withheld, the line naming the VM's address, the key's path
+and the lines after the API's address are left out, and the lines over 100
+characters are cut at "…" ([the run](#proven-on-hardware-versus-merely-implemented)). The
 two lines under `[3/5]` are given as this version prints them; that run
 printed "Nothing has been sent yet", which was wrong: the VM's metadata
 already held the session config (and, with `--nras-key-file`, the NRAS key).
 That run used a test build: the cloud path does not start from this tree yet
-([Status](../README.md#status)). It served the model on the engine before
+([What is left](limitations.md#what-is-left-in-full)). It served the model on the engine before
 x0ne Core ([CHANGELOG](../CHANGELOG.md)).

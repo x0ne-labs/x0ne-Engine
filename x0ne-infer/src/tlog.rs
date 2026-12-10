@@ -26,10 +26,20 @@ pub const MAX_SIGNATURES: usize = 32;
 pub const MAX_NOTE_BYTES: usize = 64 * 1024;
 /// A proof longer than the height of a 2^63-leaf tree is malformed.
 pub const MAX_PROOF_HASHES: usize = 63;
+/// The longest tlog-witness `add-checkpoint` body a log writes: the `old`
+/// line of the largest size, 63 proof lines of 44 base64 characters, the
+/// blank line, and a note of `MAX_NOTE_BYTES`. A longer one is turned down
+/// before a line of it is read (`parse_add_checkpoint`).
+pub const MAX_ADD_CHECKPOINT_BYTES: usize =
+    "old 18446744073709551615\n".len() + MAX_PROOF_HASHES * 45 + 1 + MAX_NOTE_BYTES;
 pub const PROOF_HEADER: &str = "c2sp.org/tlog-proof@v1";
 /// Hashes in a full tile (tlog-tiles).
 pub const TILE_WIDTH: u64 = 256;
 const TILE_HEIGHT: u32 = 8;
+/// The most tiles a `TileHashes` keeps read, 8 KiB each at most: past it
+/// the cache is emptied, so that a walk over a log of any size holds
+/// 512 KiB of tiles at most.
+const MAX_CACHED_TILES: usize = 64;
 
 /// RFC 6962 leaf hash: SHA-256(0x00 || entry).
 pub fn leaf_hash(entry: &[u8]) -> Hash {
@@ -304,6 +314,30 @@ pub fn consistency_proof(
     Ok(out)
 }
 
+/// The number of hashes in PROOF(size1, D\[0:size2\]), what
+/// `consistency_proof` builds, from the two sizes alone: no tile is read.
+pub fn consistency_proof_len(size1: u64, size2: u64) -> Result<usize, String> {
+    if size1 > size2 {
+        return Err(format!("consistency from {size1} to the smaller {size2}"));
+    }
+    if size1 == 0 || size1 == size2 {
+        return Ok(0);
+    }
+    // `subproof`, one hash per split, and one more at the end unless the
+    // old tree is a complete subtree on the left edge.
+    let (mut m, mut n, mut left, mut len) = (size1, size2, true, 0);
+    while m != n {
+        let k = largest_power_of_two_below(n);
+        if m <= k {
+            n = k;
+        } else {
+            (m, n, left) = (m - k, n - k, false);
+        }
+        len += 1;
+    }
+    Ok(len + usize::from(!left))
+}
+
 fn subproof(
     t: &mut dyn Subtrees,
     m: u64,
@@ -417,6 +451,9 @@ impl<'a> TileHashes<'a> {
                 Err(e) => return Err(e),
             };
             let hashes = bytes.as_chunks::<32>().0.to_vec();
+            if self.cache.len() >= MAX_CACHED_TILES {
+                self.cache.clear();
+            }
             self.cache.insert((level, index), hashes);
         }
         Ok(&self.cache[&(level, index)])
@@ -436,17 +473,54 @@ impl<'a> TileHashes<'a> {
                 offset + count
             ));
         }
-        let mut row: Vec<Hash> = hashes[offset..offset + count].to_vec();
-        while row.len() > 1 {
-            row = row
-                .as_chunks::<2>()
-                .0
-                .iter()
-                .map(|p| node_hash(&p[0], &p[1]))
-                .collect();
-        }
-        Ok(row[0])
+        Ok(subtree_of(&hashes[offset..offset + count]))
     }
+
+    /// Every full tile of the tree read, one at a time, and held to the
+    /// level above it: its 256 hashes must hash to its entry in the tile
+    /// above. With the root these tiles give (`mth(0, size)`) equal to a
+    /// signed root, every hash they hold is then the tree's: the partial
+    /// tile of each level is what that root is computed from.
+    pub fn check_tiles(&mut self) -> Result<(), String> {
+        let mut level = 0u32;
+        loop {
+            // The full tiles of `level`: the entries of the level above.
+            let full = self
+                .size
+                .checked_shr(TILE_HEIGHT * (level + 1))
+                .unwrap_or(0);
+            if full == 0 {
+                return Ok(());
+            }
+            for i in 0..full {
+                let below = subtree_of(self.tile(level, i)?);
+                if below != self.complete(TILE_HEIGHT * (level + 1), i)? {
+                    return Err(format!(
+                        "{} does not hash to its entry at level {}: damaged tiles, or the \
+                         tiles of another history",
+                        tile_path(level, i, TILE_WIDTH),
+                        level + 1
+                    ));
+                }
+            }
+            level += 1;
+        }
+    }
+}
+
+/// The root of a complete subtree from its row of hashes, a power of two
+/// of them.
+fn subtree_of(row: &[Hash]) -> Hash {
+    let mut row = row.to_vec();
+    while row.len() > 1 {
+        row = row
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|p| node_hash(&p[0], &p[1]))
+            .collect();
+    }
+    row[0]
 }
 
 impl Subtrees for TileHashes<'_> {
@@ -800,8 +874,17 @@ pub struct AddCheckpoint {
     pub checkpoint: String,
 }
 
-/// tlog-witness: a client sends at most 63 consistency proof lines.
+/// tlog-witness: a client sends at most 63 consistency proof lines. The
+/// body's length is checked before a line of it is read
+/// (`MAX_ADD_CHECKPOINT_BYTES`), and its proof lines are counted as they are
+/// decoded: the 64th ends the reading, whatever follows it.
 pub fn parse_add_checkpoint(body: &str) -> Result<AddCheckpoint, String> {
+    if body.len() > MAX_ADD_CHECKPOINT_BYTES {
+        return Err(format!(
+            "add-checkpoint request of {} bytes, cap {MAX_ADD_CHECKPOINT_BYTES}",
+            body.len()
+        ));
+    }
     let (head, checkpoint) = body
         .split_once("\n\n")
         .ok_or("add-checkpoint request without the blank line before its checkpoint")?;
@@ -811,14 +894,14 @@ pub fn parse_add_checkpoint(body: &str) -> Result<AddCheckpoint, String> {
         .and_then(|l| l.strip_prefix("old "))
         .ok_or("add-checkpoint request: the first line is not old <size>")?;
     let old = decimal(old).map_err(|e| format!("add-checkpoint request: old size {e}"))?;
-    let hashes = lines
-        .map(|l| hash_of(l).map_err(|e| format!("proof line {l:?}: {e}")))
-        .collect::<Result<Vec<Hash>, String>>()?;
-    if hashes.len() > MAX_PROOF_HASHES {
-        return Err(format!(
-            "add-checkpoint request of {} proof lines, at most {MAX_PROOF_HASHES}",
-            hashes.len()
-        ));
+    let mut hashes = Vec::new();
+    for l in lines {
+        if hashes.len() == MAX_PROOF_HASHES {
+            return Err(format!(
+                "add-checkpoint request of more than {MAX_PROOF_HASHES} proof lines"
+            ));
+        }
+        hashes.push(hash_of(l).map_err(|e| format!("proof line {l:?}: {e}"))?);
     }
     Ok(AddCheckpoint {
         old,
@@ -1201,5 +1284,93 @@ mod tests {
             parse_tlog_proof(&with_extra).unwrap().extra,
             Some(vec![1, 2, 3])
         );
+    }
+
+    /// SECURITY: a client reads the add-checkpoint body a server hands it
+    /// (x0ne-sdk's `tlog_consistency`). One longer than any a log writes is
+    /// turned down before a line of it is decoded (10 MiB of valid lines
+    /// here), and the 64th proof line ends the reading, whatever follows.
+    #[test]
+    fn an_add_checkpoint_body_is_capped_before_it_is_decoded() {
+        let note = "o\n3\nr\n\n\u{2014} k AAAA\n";
+        let line = format!("{}\n", b64(&[7u8; 32]));
+        let huge = format!(
+            "old 1\n{}\n{note}",
+            line.repeat((10 << 20) / line.len() + 1)
+        );
+        assert!(huge.len() > 10 << 20);
+        let e = parse_add_checkpoint(&huge).unwrap_err();
+        assert!(e.contains("bytes, cap"), "{e}");
+        let at_64 = format!("old 1\n{}not base64\n\n{note}", line.repeat(64));
+        let e = parse_add_checkpoint(&at_64).unwrap_err();
+        assert!(e.contains("more than 63 proof lines"), "{e}");
+        let at_63 = format!("old 1\n{}\n{note}", line.repeat(63));
+        let b = parse_add_checkpoint(&at_63).unwrap();
+        assert_eq!(
+            (b.old, b.hashes.len(), b.checkpoint.as_str()),
+            (1, 63, note)
+        );
+    }
+
+    /// A walk over a log of many tiles keeps few of them read: the cache is
+    /// emptied past its bound, and what is computed after is the same.
+    #[test]
+    fn a_walk_over_many_tiles_keeps_few_of_them() {
+        let l = leaves(70_000);
+        let tiles = tiles_of(&l);
+        assert!(tiles.0.len() > 4 * MAX_CACHED_TILES);
+        let mut t = TileHashes::new(&tiles, 70_000);
+        for k in (1..70_000).step_by(251) {
+            consistency_proof(&mut t, k, 70_000).unwrap();
+            assert!(
+                t.cache.len() <= MAX_CACHED_TILES,
+                "{} kept at {k}",
+                t.cache.len()
+            );
+        }
+        let want = consistency_proof(&mut Leaves(&l), 65_537, 70_000).unwrap();
+        assert_eq!(consistency_proof(&mut t, 65_537, 70_000).unwrap(), want);
+        assert_eq!(t.mth(0, 70_000).unwrap(), mth_of(&l));
+    }
+
+    /// The tiles of a tree pass `check_tiles` at every size; a hash changed
+    /// in a full tile below the tiles the root reads does not, though the
+    /// root they give is unchanged.
+    #[test]
+    fn check_tiles_holds_every_full_tile_to_the_level_above() {
+        let tiles = tiles_of(&leaves(70_000));
+        for size in [0u64, 1, 255, 256, 257, 600, 65_536, 65_537, 70_000] {
+            TileHashes::new(&tiles, size).check_tiles().unwrap();
+        }
+        let mut damaged = tiles_of(&leaves(600));
+        damaged.0.get_mut("tile/0/001").unwrap()[44 * 32] ^= 1;
+        let mut t = TileHashes::new(&damaged, 600);
+        assert_eq!(t.mth(0, 600).unwrap(), mth_of(&leaves(600)));
+        let e = t.check_tiles().unwrap_err();
+        assert!(e.contains("tile/0/001 does not hash"), "{e}");
+    }
+
+    /// The length of a consistency proof from the two sizes alone is the
+    /// length of the proof built (every pair of sizes up to 130). Past 2^62
+    /// entries some proofs carry 64 hashes, one more than a tlog-witness
+    /// add-checkpoint body holds: from 3 to 2^62, 63; from 3 to 2^62 + 1,
+    /// 64; from 1, 2 and 3 to 2^63, 63, 62 and 64.
+    #[test]
+    fn the_length_of_a_consistency_proof_follows_from_its_sizes() {
+        let l = leaves(130);
+        for n in 0..=130u64 {
+            for m in 0..=n {
+                let built = consistency_proof(&mut Leaves(&l[..n as usize]), m, n).unwrap();
+                assert_eq!(consistency_proof_len(m, n), Ok(built.len()), "{m} to {n}");
+            }
+        }
+        assert!(consistency_proof_len(2, 1).is_err());
+        let n = 1u64 << 63;
+        assert_eq!(consistency_proof_len(1, n), Ok(63));
+        assert_eq!(consistency_proof_len(2, n), Ok(62));
+        assert_eq!(consistency_proof_len(3, n), Ok(64));
+        assert_eq!(consistency_proof_len(3, 1 << 62), Ok(63));
+        assert_eq!(consistency_proof_len(3, (1 << 62) + 1), Ok(64));
+        assert_eq!(consistency_proof_len(u64::MAX - 1, u64::MAX), Ok(64));
     }
 }

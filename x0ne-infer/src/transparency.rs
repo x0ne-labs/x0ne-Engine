@@ -16,9 +16,20 @@
 //! - the checkpoint is consistent with the last one this machine verified
 //!   (kept under the relay's state directory): two signed heads that are not
 //!   a prefix of each other are a fork, refused, and both are kept as evidence.
+//!   The state directory and its `tlog/` are this user's alone, or refused;
+//!   the state is read, compared and written under a lock waited for 30 s at
+//!   most, and the log is never read under it.
 //!
-//! Everything refused here exits 100. A build pins its log the way it pins
-//! the archive key (`archive_key.rs`): `RELEASE` names the log pinned on
+//! Everything refused here exits 100, the state of the log aside: 108 when
+//! another check held it for 30 s, or it moved under the check at each of its
+//! reads of the log ("tlog state busy"); 109 when its directory, or a file of
+//! it, is a link, another user's, or writable by others, or a directory on
+//! the way to it, a link's included, is writable by others (root's and
+//! sticky aside) or neither root's nor the user's, or a link on the way is
+//! neither root's nor the user's, and when the state cannot be read or
+//! written there, or is not a checkpoint the pinned log signed. A build pins its
+//! log the way it pins the archive key (`archive_key.rs`): `RELEASE` names
+//! the log pinned on
 //! 2026-12-06 (`scripts/pin-transparency-log.sh`); a release relay of this tree
 //! that checks the reference's signature, built before that without debug
 //! assertions and without `test-archive-key`, pins none and refuses every
@@ -45,6 +56,8 @@
 //! view.
 
 use crate::tlog::{self, Checkpoint, KeyKind, NoteKey, TileSource};
+#[cfg(not(x0ne_sdk))]
+use std::os::fd::AsRawFd as _;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -377,6 +390,13 @@ pub struct Logged {
     pub cosigned_by: Vec<(String, u64)>,
     /// The proof's checkpoint was too old: the log's current one was used.
     pub refreshed: bool,
+    /// The last second at which the checkpoint admitted is accepted without
+    /// a read of the log: its `quorum`-th newest cosignature plus
+    /// `max_age_s` (`Policy::expires_at`), at least `now`. The proof's own
+    /// checkpoint, or the log's current one when `refreshed`: then the
+    /// proof file alone was already past its date, and from this date on
+    /// the log's checkpoint must be read again, or the proof renewed.
+    pub expires_at: u64,
 }
 
 /// The log's files in a directory. Paths are the log's own, nothing else.
@@ -620,6 +640,25 @@ impl Policy {
             .cloned()
             .collect()
     }
+
+    /// The last second at which `cosigned` still holds a quorum by the
+    /// rule of `Policy::fresh`: the `quorum`-th newest cosignature not dated
+    /// ahead of `now` by more than `FUTURE_SKEW_S`, plus `max_age_s`. A
+    /// cosignature dated further ahead is left out, as `fresh` leaves it out
+    /// now: it can only make the quorum last longer, so the date is never
+    /// later than the last second the check accepts. None when fewer than
+    /// `quorum` witnesses cosigned within that skew; never None, and never
+    /// before `now`, for cosignatures that hold a fresh quorum at `now`.
+    pub fn expires_at(&self, cosigned: &[(String, u64)], now: u64) -> Option<u64> {
+        let mut times: Vec<u64> = cosigned
+            .iter()
+            .map(|(_, t)| *t)
+            .filter(|t| *t <= now.saturating_add(FUTURE_SKEW_S))
+            .collect();
+        times.sort_unstable_by(|a, b| b.cmp(a));
+        let oldest_of_quorum = times.get(self.quorum.checked_sub(1)?)?;
+        Some(oldest_of_quorum.saturating_add(self.max_age_s))
+    }
 }
 
 fn root_line(cp: &Checkpoint) -> String {
@@ -691,6 +730,9 @@ pub fn check_offline(
             stale(policy, &cosigned, fresh.len())
         ));
     }
+    let expires_at = policy
+        .expires_at(&cosigned, now)
+        .ok_or_else(|| stale(policy, &cosigned, fresh.len()))?;
     Ok(Logged {
         origin: cp.origin.clone(),
         index: proof.index,
@@ -698,6 +740,7 @@ pub fn check_offline(
         root_hex: tlog::hex(&cp.root),
         cosigned_by: fresh,
         refreshed: false,
+        expires_at,
     })
 }
 
@@ -877,8 +920,87 @@ pub fn remember(
     Ok(kept(Some(seen.size)))
 }
 
+/// The relay's exit when another check of the log on this machine held its
+/// state past [`STATE_WAIT`], or the state moved under the check at each of
+/// its reads of the log ("tlog state busy").
+#[cfg(not(x0ne_sdk))]
+pub const EXIT_STATE_BUSY: i32 = 108;
+/// The relay's exit when the state directory, its `tlog/`, or the state or
+/// its lock there, is a link, not this user's own, or writable by others
+/// (the lock: open to them at all), or a directory on the way to the state
+/// directory (as given, or once its links are followed) is neither root's
+/// nor this user's, or writable by others without being root's and sticky,
+/// or a link on the way is neither root's nor this user's; nothing is
+/// written. The relay also exits so when it
+/// has no state directory of its own (no `XDG_STATE_HOME`, no `HOME`), and
+/// when the state cannot be used there: an error of the file system on the
+/// way to it or in it (a directory or a file it cannot open, read or write),
+/// or a state that is not a checkpoint the pinned log signed. These are
+/// faults of this machine, not of the log ([`EXIT_NOT_LOGGED`]).
+#[cfg(not(x0ne_sdk))]
+pub const EXIT_STATE_UNSAFE: i32 = 109;
+/// How long a check waits for another holding the state of the log, at
+/// most: then it refuses, [`EXIT_STATE_BUSY`].
+#[cfg(not(x0ne_sdk))]
+pub const STATE_WAIT: Duration = Duration::from_secs(30);
+/// How many times a check compares again because the state moved while it
+/// read the log, at most: then it refuses, [`EXIT_STATE_BUSY`].
+#[cfg(not(x0ne_sdk))]
+const STATE_RETRIES: usize = 3;
+/// How often a check tries the lock of a state another check holds.
+#[cfg(not(x0ne_sdk))]
+const LOCK_POLL: Duration = Duration::from_millis(50);
+
+/// Why the log check of a reference refused, with the relay's exit code:
+/// the reference and its log, or the state of the log on this machine.
+/// Every error of the log itself is [`Refused::NotLogged`] (`From<String>`);
+/// every error of the state on this machine, [`Refused::Unsafe`].
+#[cfg(not(x0ne_sdk))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Refused {
+    /// Not shown in the log this build pins, or the log forked
+    /// ([`EXIT_NOT_LOGGED`]).
+    NotLogged(String),
+    /// "tlog state busy" ([`EXIT_STATE_BUSY`]).
+    Busy(String),
+    /// The state directory or a file of it is not this user's alone, or the
+    /// state cannot be used on this machine ([`EXIT_STATE_UNSAFE`]).
+    Unsafe(String),
+}
+
+#[cfg(not(x0ne_sdk))]
+impl Refused {
+    pub fn exit_code(&self) -> i32 {
+        match self {
+            Refused::NotLogged(_) => EXIT_NOT_LOGGED,
+            Refused::Busy(_) => EXIT_STATE_BUSY,
+            Refused::Unsafe(_) => EXIT_STATE_UNSAFE,
+        }
+    }
+}
+
+#[cfg(not(x0ne_sdk))]
+impl std::fmt::Display for Refused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Refused::NotLogged(e) => f.write_str(e),
+            Refused::Busy(e) => write!(f, "tlog state busy: {e}"),
+            Refused::Unsafe(e) => write!(f, "tlog state refused: {e}"),
+        }
+    }
+}
+
+#[cfg(not(x0ne_sdk))]
+impl From<String> for Refused {
+    fn from(e: String) -> Self {
+        Refused::NotLogged(e)
+    }
+}
+
 /// The log check of one reference's bytes, its proof, the log's files and
-/// this machine's last verified checkpoint under `state_dir`.
+/// this machine's last verified checkpoint under `state_dir`, the state
+/// waited for [`STATE_WAIT`] at most. Its refusals as text; [`check_file`]
+/// keeps their kinds ([`Refused`]).
 #[cfg(not(x0ne_sdk))]
 pub fn check(
     reference: &[u8],
@@ -888,15 +1010,61 @@ pub fn check(
     state_dir: &Path,
     now: u64,
 ) -> Result<Logged, String> {
+    let began = Began {
+        unix: now,
+        at: std::time::Instant::now(),
+    };
+    check_waiting(
+        reference, proof_text, policy, log, state_dir, began, STATE_WAIT,
+    )
+    .map_err(|e| e.to_string())
+}
+
+/// When an admission began: the unix time its proof is checked at, and the
+/// monotonic instant that time was read at.
+#[cfg(not(x0ne_sdk))]
+#[derive(Debug, Clone, Copy)]
+struct Began {
+    unix: u64,
+    at: std::time::Instant,
+}
+
+#[cfg(not(x0ne_sdk))]
+impl Began {
+    /// The unix time now, as this admission counts it: `unix` plus the
+    /// seconds since `at` on the monotonic clock.
+    fn now(self) -> u64 {
+        self.unix.saturating_add(self.at.elapsed().as_secs())
+    }
+}
+
+/// [`check`], the state of the log waited for `wait` at most. The
+/// checkpoint admitted holds a fresh quorum at `began`, and again last, once
+/// the state is compared, written and synced: at the time the admission has
+/// taken since it began, on the monotonic clock, the reads of the reference,
+/// of its proof and of the log, the wait for the state and its syncs
+/// included. A proof that expired meanwhile is refused, as an admission
+/// begun then refuses it; the state written stays, a consistent checkpoint.
+#[cfg(not(x0ne_sdk))]
+fn check_waiting(
+    reference: &[u8],
+    proof_text: &str,
+    policy: &Policy,
+    log: &dyn TileSource,
+    state_dir: &Path,
+    began: Began,
+    wait: Duration,
+) -> Result<Logged, Refused> {
+    let now = began.unix;
     let Proven {
         proof,
         mut cp,
-        cosigned,
+        mut cosigned,
         leaf,
     } = proven(reference, proof_text, policy)?;
-    let mut fresh = policy.fresh(&cosigned, now);
     let mut note = proof.checkpoint.clone();
     let mut refreshed = false;
+    let fresh = policy.fresh(&cosigned, now);
     if fresh.len() < policy.quorum {
         let why = stale(policy, &cosigned, fresh.len());
         let current = log
@@ -905,19 +1073,19 @@ pub fn check(
         let (newer, newer_cosigned) = policy
             .open(&current)
             .map_err(|e| format!("{why}; the log's current checkpoint: {e}"))?;
-        fresh = policy.fresh(&newer_cosigned, now);
+        let fresh = policy.fresh(&newer_cosigned, now);
         if fresh.len() < policy.quorum {
-            return Err(format!(
+            return Err(Refused::NotLogged(format!(
                 "{why}; the log's current checkpoint has {} fresh cosignatures",
                 fresh.len()
-            ));
+            )));
         }
         if newer.size < cp.size {
-            return Err(format!(
+            return Err(Refused::NotLogged(format!(
                 "the log's current checkpoint ({}) is smaller than the proof's ({})",
                 root_line(&newer),
                 root_line(&cp)
-            ));
+            )));
         }
         let mut t = tlog::TileHashes::new(log, newer.size);
         let consistency = tlog::consistency_proof(&mut t, cp.size, newer.size)?;
@@ -927,114 +1095,971 @@ pub fn check(
             .map_err(|e| format!("this reference is not shown in the log: {e}"))?;
         cp = newer;
         note = current;
+        cosigned = newer_cosigned;
         refreshed = true;
     }
-    consistent_with_last_seen(policy, &cp, &note, log, state_dir, now)?;
+    admitted(policy, &cosigned, now)?;
+    let state = StateDir::open(state_dir, wait)?;
+    consistent_with_last_seen(policy, &cp, &note, log, &state, now)?;
+    let at = began.now();
+    let (cosigned_by, expires_at) = admitted(policy, &cosigned, at).map_err(|e| {
+        format!(
+            "{e}, {} s after the admission began, once the state of the log was kept",
+            at - now
+        )
+    })?;
     Ok(Logged {
         origin: cp.origin.clone(),
         index: proof.index,
         size: cp.size,
         root_hex: tlog::hex(&cp.root),
-        cosigned_by: fresh,
+        cosigned_by,
         refreshed,
+        expires_at,
     })
+}
+
+/// The cosignatures of the checkpoint admitted that count at `at`, and the
+/// last second it is accepted (`Policy::expires_at`): a fresh quorum, or why
+/// it is stale.
+#[cfg(not(x0ne_sdk))]
+fn admitted(
+    policy: &Policy,
+    cosigned: &[(String, u64)],
+    at: u64,
+) -> Result<(Vec<(String, u64)>, u64), String> {
+    let fresh = policy.fresh(cosigned, at);
+    if fresh.len() < policy.quorum {
+        return Err(stale(policy, cosigned, fresh.len()));
+    }
+    let expires_at = policy
+        .expires_at(cosigned, at)
+        .ok_or_else(|| stale(policy, cosigned, fresh.len()))?;
+    Ok((fresh, expires_at))
 }
 
 /// The file of the last checkpoint this machine verified for a log.
 #[cfg(not(x0ne_sdk))]
 pub fn state_file(state_dir: &Path, origin: &str) -> PathBuf {
+    state_dir.join("tlog").join(state_names(origin).0)
+}
+
+/// The names of a log's state and of its lock in `tlog/`.
+#[cfg(not(x0ne_sdk))]
+fn state_names(origin: &str) -> (String, String) {
     let id = crate::cloud_config::hex(&crate::cloud_config::sha256(origin.as_bytes()));
-    state_dir
-        .join("tlog")
-        .join(format!("{}.checkpoint", &id[..16]))
+    let id = &id[..16];
+    (format!("{id}.checkpoint"), format!("{id}.lock"))
+}
+
+/// `<state_dir>/tlog`, where the last checkpoint verified of each log is
+/// kept, held by a descriptor. The state directory is reached from `/` one
+/// directory at a time, each opened through no link relative to the one
+/// before ([`walk`]). Each directory the path given goes through is checked
+/// before anything in it is read or made, as OpenSSH's StrictModes checks
+/// the path to a key: root's or this user's, writable by no one else unless
+/// root's and sticky ([`safe_dir`]). A link on the way is so followed only
+/// from a directory that root or this user alone can change, and only if
+/// it is root's or this user's itself, and a missing
+/// directory is made there (0700, synced in it). Each directory above the
+/// state directory, reached from it by `..` to `/` (its path with no link),
+/// is then checked the same way ([`above`]). The state directory and `tlog/`
+/// (made 0700 if missing) are checked on their descriptors: a directory of
+/// this user, writable by no one else ([`own_dir`]). Otherwise refused
+/// ([`Refused::Unsafe`]), naming the directory, before anything is written
+/// in it. Each file of the state is then opened, renamed, linked and
+/// removed relative to the descriptor of `tlog/` (openat(2) and its kin): a
+/// path swapped after the check names nothing read or written here, and no
+/// one else can rename a directory, or change a link, on the way to it
+/// between two admissions. A witness keeps its state the same way, in the
+/// directory that holds it ([`StateDir::open_dir`], `tlog_ops::cosign`).
+#[cfg(not(x0ne_sdk))]
+pub(crate) struct StateDir {
+    dir: std::fs::File,
+    /// The state directory, then each directory above it to `/`: synced
+    /// with `dir` before each decision ([`StateDir::sync_tree`]).
+    up: Vec<std::fs::File>,
+    path: PathBuf,
+    /// How long [`StateDir::lock`] waits for another holder.
+    wait: Duration,
 }
 
 #[cfg(not(x0ne_sdk))]
-fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
-    let dir = path.parent().ok_or("state file without a directory")?;
-    std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-    let tmp = path.with_extension("tmp");
-    std::fs::write(&tmp, bytes).map_err(|e| format!("{}: {e}", tmp.display()))?;
-    std::fs::rename(&tmp, path).map_err(|e| format!("{}: {e}", path.display()))
+impl StateDir {
+    fn open(state_dir: &Path, wait: Duration) -> Result<Self, Refused> {
+        let (top, mut up) = Self::reach(state_dir)?;
+        let path = state_dir.join("tlog");
+        let tlog = std::ffi::OsStr::new("tlog");
+        let made = c_name(tlog).and_then(|name| {
+            // SAFETY: `top` is an open directory and `name` a NUL-terminated
+            // string, both alive for the call.
+            os(unsafe { libc::mkdirat(top.as_raw_fd(), name.as_ptr(), 0o700) })
+        });
+        match made {
+            Ok(()) => top.sync_all().map_err(|e| state_fault(state_dir, e))?,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(state_fault(&path, e)),
+        }
+        let dir = open_at(
+            &top,
+            tlog,
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW,
+            0,
+        )
+        .map_err(|e| not_a_dir_at(&top, tlog, &path, &e))?;
+        own_dir(&dir, &path)?;
+        up.insert(0, top);
+        Ok(StateDir {
+            dir,
+            up,
+            path,
+            wait,
+        })
+    }
+
+    /// `dir`, the directory that holds a state itself, with no `tlog/`:
+    /// reached and checked as a relay's state directory is, [`StateDir::lock`]
+    /// waiting `wait` at most.
+    pub(crate) fn open_dir(dir: &Path, wait: Duration) -> Result<Self, Refused> {
+        let (top, up) = Self::reach(dir)?;
+        Ok(StateDir {
+            dir: top,
+            up,
+            path: dir.to_path_buf(),
+            wait,
+        })
+    }
+
+    /// `state_dir` walked to from `/` ([`walk`]), a directory of this user
+    /// writable by no one else ([`own_dir`]), and each directory above it to
+    /// `/` ([`above`]), all checked.
+    fn reach(state_dir: &Path) -> Result<(std::fs::File, Vec<std::fs::File>), Refused> {
+        let given = std::path::absolute(state_dir).map_err(|e| state_fault(state_dir, e))?;
+        let (top, real) = walk(&given, state_dir)?;
+        if real.parent().is_none() {
+            return Err(Refused::Unsafe(format!(
+                "{}: the state directory is one below the root",
+                state_dir.display()
+            )));
+        }
+        own_dir(&top, state_dir)?;
+        let up = above(&top, &real, state_dir)?;
+        Ok((top, up))
+    }
+
+    /// The path of `name` here, for messages.
+    pub(crate) fn file(&self, name: &str) -> PathBuf {
+        self.path.join(name)
+    }
+
+    fn open_file(
+        &self,
+        name: &str,
+        flags: libc::c_int,
+        mode: libc::c_uint,
+    ) -> std::io::Result<std::fs::File> {
+        open_at(&self.dir, std::ffi::OsStr::new(name), flags, mode)
+    }
+
+    /// An error opening `name`: a link there, or any other error, refused as
+    /// the state's ([`state_fault`]).
+    fn refused(&self, name: &str, e: &std::io::Error) -> Refused {
+        let path = self.file(name);
+        if e.raw_os_error() == Some(libc::ELOOP) {
+            return Refused::Unsafe(format!(
+                "{} is a symbolic link; the state of the log is never read or written \
+                 through one",
+                path.display()
+            ));
+        }
+        state_fault(&path, e)
+    }
+
+    /// `f`, opened as `name`, is a regular file of this user with none of
+    /// the bits `closed` of its mode set; otherwise refused, saying `fix`.
+    /// It is never made so here: a chmod does not take back a descriptor
+    /// another user opened while it was open to them. Its length.
+    fn own(&self, f: &std::fs::File, name: &str, closed: u32, fix: &str) -> Result<u64, Refused> {
+        use std::os::unix::fs::MetadataExt as _;
+        let path = self.file(name);
+        let m = f.metadata().map_err(|e| state_fault(&path, e))?;
+        if !m.is_file() {
+            return Err(Refused::Unsafe(format!(
+                "{}: not a regular file",
+                path.display()
+            )));
+        }
+        let uid = euid();
+        if m.uid() != uid {
+            return Err(Refused::Unsafe(format!(
+                "{}: owned by uid {}, not by this user ({uid})",
+                path.display(),
+                m.uid()
+            )));
+        }
+        if m.mode() & closed != 0 {
+            return Err(Refused::Unsafe(format!(
+                "{}: mode {:o}: {fix}",
+                path.display(),
+                m.mode() & 0o7777
+            )));
+        }
+        Ok(m.len())
+    }
+
+    /// The state `name`, None if there is none: a regular file of this user
+    /// that neither its group nor others can write (readable is accepted: it
+    /// holds nothing secret), at most a signed note's size. `synced`: the
+    /// file and the directories of the state are synced first
+    /// ([`StateDir::sync_tree`]), so that what is decided on is on disk,
+    /// whoever left it there and however that process ended.
+    pub(crate) fn read(&self, name: &str, synced: bool) -> Result<Option<String>, Refused> {
+        let path = self.file(name);
+        let flags = libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK;
+        let f = match self.open_file(name, flags, 0) {
+            Ok(f) => f,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                if synced {
+                    self.sync_tree()?;
+                }
+                return Ok(None);
+            }
+            Err(e) => return Err(self.refused(name, &e)),
+        };
+        let len = self.own(
+            &f,
+            name,
+            0o022,
+            "writable by its group or by others, and a descriptor opened then stays \
+             writable after a chmod. Keep it: it holds the last checkpoint verified, \
+             what a fork is caught against. It was checked first that every directory on \
+             the way to it is yours or root's and no one else can write it, but a sticky \
+             directory of root's above it, such as /tmp, where no one can rename another's \
+             entry; so nothing beside it can be swapped while you copy it. Replace it with \
+             a copy made \
+             0600 and new, \
+             which no one else can have opened: never a copy chmod-ed after it was made, \
+             nor one a shell redirection made, which a default ACL of the directory \
+             widens. In a shell, with <state> its path: \
+             new=$(mktemp -- <state>.XXXXXX) && cp -- <state> \"$new\"; then check the \
+             copy, \"$new\", not the state, which others can still write; then \
+             mv -- \"$new\" <state>, and run again. To set it aside, move it, never \
+             delete it: \
+             deleted, the state begins anew and a fork against what was verified before \
+             goes unseen; moved back, it is compared again",
+        )?;
+        if synced {
+            f.sync_all().map_err(|e| state_fault(&path, e))?;
+            self.sync_tree()?;
+        }
+        let bytes = crate::fsread::read_opened(f, len, tlog::MAX_NOTE_BYTES as u64, &path)
+            .map_err(|e| state_fault(&path, e))?;
+        String::from_utf8(bytes)
+            .map(Some)
+            .map_err(|_| state_fault(&path, "not UTF-8"))
+    }
+
+    /// The lock `name`, made (0600, never through a link) or reused if it is
+    /// a regular file of this user that no one else can open (mode 0600 or
+    /// less, as this code makes it: another user who opened it could hold
+    /// it), held with flock(2) until the file is dropped.
+    /// Tried every [`LOCK_POLL`] while another check holds it, for `wait` at
+    /// most, then refused as busy. Each check opens it anew, so two checks of
+    /// one process exclude each other as two processes do.
+    pub(crate) fn lock(&self, name: &str) -> Result<std::fs::File, Refused> {
+        let flags = libc::O_RDWR | libc::O_CREAT | libc::O_NOFOLLOW | libc::O_NONBLOCK;
+        let f = self
+            .open_file(name, flags, 0o600)
+            .map_err(|e| self.refused(name, &e))?;
+        self.own(
+            &f,
+            name,
+            0o077,
+            "open to its group or to others, where this code makes it 0600, and a \
+             descriptor another user opened then could hold it: remove it, then run again",
+        )?;
+        let until = std::time::Instant::now() + self.wait;
+        loop {
+            match f.try_lock() {
+                Ok(()) => return Ok(f),
+                Err(std::fs::TryLockError::WouldBlock) => {}
+                Err(std::fs::TryLockError::Error(e)) => {
+                    return Err(state_fault(&self.file(name), e));
+                }
+            }
+            let left = until.saturating_duration_since(std::time::Instant::now());
+            if left.is_zero() {
+                return Err(Refused::Busy(format!(
+                    "{}: held by another check of the log for {} s",
+                    self.file(name).display(),
+                    self.wait.as_secs()
+                )));
+            }
+            std::thread::sleep(left.min(LOCK_POLL));
+        }
+    }
+
+    /// `bytes` as `name`, whole or not at all: a temporary file of this
+    /// write's own ([`StateDir::temporary`]), renamed over `name`, this
+    /// directory synced. Two writers, of this process or another, never share
+    /// a temporary; one that fails is removed.
+    pub(crate) fn write_atomic(&self, name: &str, bytes: &[u8]) -> Result<(), Refused> {
+        let tmp = self.temporary(name, bytes)?;
+        if let Err(e) = self.rename(&tmp, name) {
+            let _ = self.unlink(&tmp);
+            return Err(state_fault(&self.file(name), e));
+        }
+        self.sync()
+    }
+
+    /// `bytes` as `name`, or as `<stem>-<n>.<ext>` for the first `n` free,
+    /// never over a file there: evidence is kept, not replaced. Through a
+    /// temporary as [`StateDir::write_atomic`], published by a hard link,
+    /// which fails where a file is. Returns the file written.
+    fn write_new(&self, name: &str, bytes: &[u8]) -> Result<PathBuf, Refused> {
+        let tmp = self.temporary(name, bytes)?;
+        let (stem, ext) = name.rsplit_once('.').unwrap_or((name, ""));
+        let mut kept = Err(format!(
+            "{}: every name is taken",
+            self.file(name).display()
+        ));
+        for n in 0..1000u32 {
+            let to = if n == 0 {
+                name.to_string()
+            } else {
+                format!("{stem}-{n}.{ext}")
+            };
+            match self.link(&tmp, &to) {
+                Ok(()) => {
+                    kept = Ok(self.file(&to));
+                    break;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(e) => {
+                    kept = Err(format!("{}: {e}", self.file(&to).display()));
+                    break;
+                }
+            }
+        }
+        let _ = self.unlink(&tmp);
+        let kept = kept.map_err(Refused::Unsafe)?;
+        self.sync()?;
+        Ok(kept)
+    }
+
+    /// A new temporary file here, `.<name>.<pid>.<n>.tmp`, holding `bytes`
+    /// synced to disk: created by this call alone (`O_CREAT|O_EXCL`, never
+    /// through a link, mode 0600), removed if a step fails. The name of a dead
+    /// process's leftover is passed over. Its name.
+    fn temporary(&self, name: &str, bytes: &[u8]) -> Result<String, Refused> {
+        use std::io::Write as _;
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let flags = libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW;
+        for _ in 0..64 {
+            let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let tmp = format!(".{name}.{}.{n}.tmp", std::process::id());
+            let mut f = match self.open_file(&tmp, flags, 0o600) {
+                Ok(f) => f,
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(state_fault(&self.file(&tmp), e)),
+            };
+            return match f.write_all(bytes).and_then(|()| f.sync_all()) {
+                Ok(()) => Ok(tmp),
+                Err(e) => {
+                    let _ = self.unlink(&tmp);
+                    Err(state_fault(&self.file(&tmp), e))
+                }
+            };
+        }
+        Err(state_fault(&self.file(name), "no free temporary name"))
+    }
+
+    fn rename(&self, from: &str, to: &str) -> std::io::Result<()> {
+        let (from, to) = (std::ffi::OsStr::new(from), std::ffi::OsStr::new(to));
+        let (from, to, d) = (c_name(from)?, c_name(to)?, self.dir.as_raw_fd());
+        // SAFETY: `d` is an open directory, both names NUL-terminated strings
+        // alive for the call.
+        os(unsafe { libc::renameat(d, from.as_ptr(), d, to.as_ptr()) })
+    }
+
+    fn link(&self, from: &str, to: &str) -> std::io::Result<()> {
+        let (from, to) = (std::ffi::OsStr::new(from), std::ffi::OsStr::new(to));
+        let (from, to, d) = (c_name(from)?, c_name(to)?, self.dir.as_raw_fd());
+        // SAFETY: as in `rename`; no flag, a link is not followed.
+        os(unsafe { libc::linkat(d, from.as_ptr(), d, to.as_ptr(), 0) })
+    }
+
+    fn unlink(&self, name: &str) -> std::io::Result<()> {
+        let name = c_name(std::ffi::OsStr::new(name))?;
+        // SAFETY: as in `rename`.
+        os(unsafe { libc::unlinkat(self.dir.as_raw_fd(), name.as_ptr(), 0) })
+    }
+
+    /// This directory's entries on disk: a rename, a link or a removal in it.
+    fn sync(&self) -> Result<(), Refused> {
+        self.dir.sync_all().map_err(|e| state_fault(&self.path, e))
+    }
+
+    /// `tlog/`, then the state directory and each directory above it to
+    /// `/`, synced: at each admission, not only when one is made, since a
+    /// process that made one, or a directory above it, may have died before
+    /// it synced it, whoever it ran as.
+    fn sync_tree(&self) -> Result<(), Refused> {
+        self.sync()?;
+        for d in &self.up {
+            d.sync_all().map_err(|e| {
+                Refused::Unsafe(format!(
+                    "{} (the state's directories): {e}",
+                    self.path.display()
+                ))
+            })?;
+        }
+        Ok(())
+    }
 }
 
-/// The checkpoint against the last verified one: same size, same root;
-/// otherwise a consistency proof from the log's tiles. A fork keeps both
-/// signed notes as evidence and refuses; the larger checkpoint is kept.
+/// The most links [`walk`] follows, as Linux's own path walk (MAXSYMLINKS).
+#[cfg(not(x0ne_sdk))]
+const MAX_LINKS: usize = 40;
+
+/// The directory `path` (absolute) names, reached from `/` one component
+/// at a time, each opened relative to the one before through no link
+/// (openat, O_NOFOLLOW), and its path with no link. Each directory gone
+/// through is checked ([`safe_dir`]) before anything in it is read or made,
+/// the last aside (its caller checks it, [`own_dir`]): a link is so
+/// followed only from a directory that root or this user alone can change,
+/// and only if it is root's or this user's (as Linux's protected_symlinks:
+/// its owner can point it elsewhere, in a sticky directory too),
+/// [`MAX_LINKS`] at most, and a missing directory is made there (mkdirat,
+/// 0700) and synced in it, so that a state synced in it later is not lost
+/// with its entry. The last component is a directory, never a link.
+/// `state_dir` names the state directory in messages.
+#[cfg(not(x0ne_sdk))]
+fn walk(path: &Path, state_dir: &Path) -> Result<(std::fs::File, PathBuf), Refused> {
+    use std::os::unix::fs::OpenOptionsExt as _;
+    use std::path::Component;
+    let parts = |p: &Path| -> Vec<std::ffi::OsString> {
+        p.components()
+            .filter_map(|c| match c {
+                Component::Normal(n) => Some(n.to_os_string()),
+                Component::ParentDir => Some("..".into()),
+                Component::RootDir | Component::CurDir | Component::Prefix(_) => None,
+            })
+            .collect()
+    };
+    let root = || -> Result<std::fs::File, Refused> {
+        let d = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_CLOEXEC)
+            .open("/")
+            .map_err(|e| state_fault(Path::new("/"), e))?;
+        safe_dir(&d, Path::new("/"), state_dir)?;
+        Ok(d)
+    };
+    let failed = |p: &Path, e: std::io::Error| state_fault(p, e);
+    let mut cur = root()?;
+    let mut real = PathBuf::from("/");
+    let mut todo: std::collections::VecDeque<std::ffi::OsString> = parts(path).into();
+    let mut links = 0;
+    while let Some(name) = todo.pop_front() {
+        let last = todo.is_empty();
+        let next_path = if name.as_os_str() == ".." {
+            real.parent().unwrap_or(Path::new("/")).to_path_buf()
+        } else {
+            real.join(&name)
+        };
+        if name.as_os_str() != ".." {
+            match lstat_at(&cur, &name) {
+                Ok((kind, _)) if kind == libc::S_IFDIR => {}
+                Ok((kind, uid)) if kind == libc::S_IFLNK && !last => {
+                    if uid != 0 && uid != euid() {
+                        return Err(Refused::Unsafe(format!(
+                            "{}: a symbolic link of uid {uid}, neither root's nor this \
+                             user's ({}); a link on the way to the state directory {} is \
+                             followed only if one of them owns it, since its owner can \
+                             point it elsewhere, in a sticky directory too \
+                             (protected_symlinks)",
+                            next_path.display(),
+                            euid(),
+                            state_dir.display()
+                        )));
+                    }
+                    links += 1;
+                    if links > MAX_LINKS {
+                        return Err(Refused::Unsafe(format!(
+                            "{}: more than {MAX_LINKS} symbolic links on the way to the state \
+                             directory {}",
+                            next_path.display(),
+                            state_dir.display()
+                        )));
+                    }
+                    let target = read_link_at(&cur, &name).map_err(|e| failed(&next_path, e))?;
+                    for p in parts(&target).into_iter().rev() {
+                        todo.push_front(p);
+                    }
+                    if target.has_root() {
+                        cur = root()?;
+                        real = PathBuf::from("/");
+                    }
+                    continue;
+                }
+                Ok((kind, _)) if kind == libc::S_IFLNK => {
+                    return Err(Refused::Unsafe(format!(
+                        "{} is a symbolic link; the state of the log is kept in a directory \
+                         named itself",
+                        next_path.display()
+                    )));
+                }
+                Ok(_) => {
+                    return Err(Refused::Unsafe(format!(
+                        "{}: not a directory",
+                        next_path.display()
+                    )));
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    let made = c_name(&name).and_then(|n| {
+                        // SAFETY: `cur` is an open directory and `n` a
+                        // NUL-terminated string, both alive for the call.
+                        os(unsafe { libc::mkdirat(cur.as_raw_fd(), n.as_ptr(), 0o700) })
+                    });
+                    match made {
+                        Ok(()) => cur.sync_all().map_err(|e| failed(&real, e))?,
+                        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+                        Err(e) => return Err(failed(&next_path, e)),
+                    }
+                }
+                Err(e) => return Err(failed(&next_path, e)),
+            }
+        }
+        let next = open_at(
+            &cur,
+            &name,
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW,
+            0,
+        )
+        .map_err(|e| not_a_dir_at(&cur, &name, &next_path, &e))?;
+        if !last {
+            safe_dir(&next, &next_path, state_dir)?;
+        }
+        cur = next;
+        real = next_path;
+    }
+    Ok((cur, real))
+}
+
+/// Each directory above `top`, the state directory, whose path with no link
+/// is `real`, to `/`: each opened by `..` from the one below it, so the
+/// directories it is in whatever path reached it, and checked
+/// ([`safe_dir`]), all synced with the state.
+#[cfg(not(x0ne_sdk))]
+fn above(
+    top: &std::fs::File,
+    real: &Path,
+    state_dir: &Path,
+) -> Result<Vec<std::fs::File>, Refused> {
+    use std::os::unix::fs::MetadataExt as _;
+    let mut names = real.ancestors().skip(1);
+    let mut all: Vec<std::fs::File> = Vec::new();
+    loop {
+        let from = all.last().unwrap_or(top);
+        let p = names.next().unwrap_or(Path::new("/"));
+        let failed = |e: std::io::Error| state_fault(p, e);
+        let up = open_at(
+            from,
+            std::ffi::OsStr::new(".."),
+            libc::O_RDONLY | libc::O_DIRECTORY,
+            0,
+        )
+        .map_err(failed)?;
+        let (m, below) = (
+            up.metadata().map_err(failed)?,
+            from.metadata().map_err(failed)?,
+        );
+        if (m.dev(), m.ino()) == (below.dev(), below.ino()) {
+            break;
+        }
+        safe_dir(&up, p, state_dir)?;
+        all.push(up);
+    }
+    Ok(all)
+}
+
+/// `d`, opened as `path` on the way to the state directory `state_dir`, as
+/// OpenSSH's StrictModes checks the path to a key (`safe_path`): owned by
+/// root or by this user, and writable by neither its group nor others,
+/// unless it is root's and sticky (as /tmp), where no one else can rename
+/// or replace what another user made. Otherwise another user could rename
+/// the state directory away, or point a link on the way to it elsewhere,
+/// between two admissions, and the next one would begin a new state:
+/// refused ([`Refused::Unsafe`]), named.
+#[cfg(not(x0ne_sdk))]
+fn safe_dir(d: &std::fs::File, path: &Path, state_dir: &Path) -> Result<(), Refused> {
+    use std::os::unix::fs::MetadataExt as _;
+    let m = d.metadata().map_err(|e| state_fault(path, e))?;
+    let uid = euid();
+    if m.uid() != 0 && m.uid() != uid {
+        return Err(Refused::Unsafe(format!(
+            "{}: owned by uid {}, neither root nor this user ({uid}); every directory on \
+             the way to the state directory {} is root's or this user's",
+            path.display(),
+            m.uid(),
+            state_dir.display()
+        )));
+    }
+    let sticky_root = m.uid() == 0 && m.mode() & 0o1000 != 0;
+    if m.mode() & 0o022 != 0 && !sticky_root {
+        return Err(Refused::Unsafe(format!(
+            "{}: writable by its group or by others (mode {:o}), and not a sticky \
+             directory of root's: another user could rename the state directory {} \
+             away, or a link on the way to it (chmod go-w it, or set XDG_STATE_HOME to a \
+             directory of this user's)",
+            path.display(),
+            m.mode() & 0o7777,
+            state_dir.display()
+        )));
+    }
+    Ok(())
+}
+
+/// An error opening `name` in `dir`, at `path`, as a directory through no
+/// link: a link or another file there, or any other error, refused as the
+/// state's ([`state_fault`]).
+#[cfg(not(x0ne_sdk))]
+fn not_a_dir_at(
+    dir: &std::fs::File,
+    name: &std::ffi::OsStr,
+    path: &Path,
+    e: &std::io::Error,
+) -> Refused {
+    match lstat_at(dir, name) {
+        Ok((kind, _)) if kind == libc::S_IFLNK => Refused::Unsafe(format!(
+            "{} is a symbolic link; the state of the log is kept in a directory named \
+             itself",
+            path.display()
+        )),
+        Ok((kind, _)) if kind != libc::S_IFDIR => {
+            Refused::Unsafe(format!("{}: not a directory", path.display()))
+        }
+        _ => state_fault(path, e),
+    }
+}
+
+/// The type of `name` in `dir` (`S_IFMT` of its mode) and its owner, a
+/// link not followed (fstatat, AT_SYMLINK_NOFOLLOW).
+#[cfg(not(x0ne_sdk))]
+fn lstat_at(
+    dir: &std::fs::File,
+    name: &std::ffi::OsStr,
+) -> std::io::Result<(libc::mode_t, libc::uid_t)> {
+    let name = c_name(name)?;
+    let mut st = std::mem::MaybeUninit::<libc::stat>::uninit();
+    // SAFETY: `dir` is an open directory, `name` a NUL-terminated string and
+    // `st` a buffer of the size fstatat writes, all alive for the call.
+    os(unsafe {
+        libc::fstatat(
+            dir.as_raw_fd(),
+            name.as_ptr(),
+            st.as_mut_ptr(),
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
+    })?;
+    // SAFETY: fstatat succeeded, so it filled `st`.
+    let st = unsafe { st.assume_init() };
+    Ok((st.st_mode & libc::S_IFMT, st.st_uid))
+}
+
+/// The target of the link `name` in `dir` (readlinkat), at most
+/// `LINK_MAX_BYTES - 1` bytes.
+#[cfg(not(x0ne_sdk))]
+fn read_link_at(dir: &std::fs::File, name: &std::ffi::OsStr) -> std::io::Result<PathBuf> {
+    use std::os::unix::ffi::OsStringExt as _;
+    const LINK_MAX_BYTES: usize = 4096;
+    let name = c_name(name)?;
+    let mut buf = vec![0_u8; LINK_MAX_BYTES];
+    // SAFETY: `dir` is an open directory, `name` a NUL-terminated string and
+    // `buf` writable for its length, all alive for the call.
+    let n = unsafe {
+        libc::readlinkat(
+            dir.as_raw_fd(),
+            name.as_ptr(),
+            buf.as_mut_ptr().cast(),
+            buf.len(),
+        )
+    };
+    let n = usize::try_from(n).map_err(|_| std::io::Error::last_os_error())?;
+    if n >= buf.len() {
+        return Err(std::io::Error::from_raw_os_error(libc::ENAMETOOLONG));
+    }
+    buf.truncate(n);
+    Ok(PathBuf::from(std::ffi::OsString::from_vec(buf)))
+}
+
+/// `dir`, opened as `path`, is a directory of this user that neither its
+/// group nor others can write in.
+#[cfg(not(x0ne_sdk))]
+fn own_dir(dir: &std::fs::File, path: &Path) -> Result<(), Refused> {
+    use std::os::unix::fs::MetadataExt as _;
+    let m = dir.metadata().map_err(|e| state_fault(path, e))?;
+    let uid = euid();
+    if !m.is_dir() {
+        return Err(Refused::Unsafe(format!(
+            "{}: not a directory",
+            path.display()
+        )));
+    }
+    if m.uid() != uid {
+        return Err(Refused::Unsafe(format!(
+            "{}: owned by uid {}, not by this user ({uid}); the state of the log is kept \
+             in a directory of this user alone",
+            path.display(),
+            m.uid()
+        )));
+    }
+    if m.mode() & 0o022 != 0 {
+        return Err(Refused::Unsafe(format!(
+            "{}: writable by its group or by others (mode {:o}); the state of the log is \
+             kept in a directory of this user alone (chmod go-w)",
+            path.display(),
+            m.mode() & 0o7777
+        )));
+    }
+    Ok(())
+}
+
+/// An error of the state of the log on this machine at `path`: of its
+/// directories, of its files, of their reads and writes, or a state that is
+/// not a checkpoint the pinned log signed. Refused as the state's
+/// ([`Refused::Unsafe`], 109), never as the log's (100): the reference and
+/// its log are not what failed.
+#[cfg(not(x0ne_sdk))]
+fn state_fault(path: &Path, e: impl std::fmt::Display) -> Refused {
+    Refused::Unsafe(format!("{}: {e}", path.display()))
+}
+
+#[cfg(not(x0ne_sdk))]
+fn euid() -> u32 {
+    // SAFETY: geteuid has no preconditions.
+    unsafe { libc::geteuid() }
+}
+
+/// `name`, one component, as C takes it.
+#[cfg(not(x0ne_sdk))]
+fn c_name(name: &std::ffi::OsStr) -> std::io::Result<std::ffi::CString> {
+    use std::os::unix::ffi::OsStrExt as _;
+    std::ffi::CString::new(name.as_bytes())
+        .map_err(|_| std::io::Error::from(std::io::ErrorKind::InvalidInput))
+}
+
+/// A libc call's -1 as the error it set.
+#[cfg(not(x0ne_sdk))]
+fn os(r: libc::c_int) -> std::io::Result<()> {
+    if r < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// openat(2) of `name` in `dir`, close-on-exec.
+#[cfg(not(x0ne_sdk))]
+fn open_at(
+    dir: &std::fs::File,
+    name: &std::ffi::OsStr,
+    flags: libc::c_int,
+    mode: libc::c_uint,
+) -> std::io::Result<std::fs::File> {
+    use std::os::fd::FromRawFd as _;
+    let name = c_name(name)?;
+    // SAFETY: `dir` is an open directory and `name` a NUL-terminated string,
+    // both alive for the call; a descriptor returned is owned by nothing else.
+    let fd = unsafe {
+        libc::openat(
+            dir.as_raw_fd(),
+            name.as_ptr(),
+            flags | libc::O_CLOEXEC,
+            mode,
+        )
+    };
+    if fd < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: `fd` was just opened and is owned by nothing else.
+    Ok(unsafe { std::fs::File::from_raw_fd(fd) })
+}
+
+/// The checkpoint against the last one verified on this machine, kept in
+/// `state`: the same size, the same root; another size, a consistency proof
+/// from the log's tiles. A fork keeps both signed notes as evidence and
+/// refuses; the larger checkpoint is kept, and the state never goes back.
+///
+/// The log is read with the state unlocked. Then, under the state's lock
+/// ([`StateDir::lock`], waited for the state's `wait` at most): the state
+/// read again, it and its directories synced; compared; written and synced;
+/// nothing else. A state
+/// that moved meanwhile, whose comparison needs other tiles, is compared
+/// again from the start, at most [`STATE_RETRIES`] times, then refused as
+/// busy. Every check of this log on this machine, a relay per session and a
+/// probe beside them, decides on the state as the one before it left it,
+/// and none waits on another's reads of the log.
 #[cfg(not(x0ne_sdk))]
 fn consistent_with_last_seen(
     policy: &Policy,
     cp: &Checkpoint,
     note: &str,
     log: &dyn TileSource,
-    state_dir: &Path,
+    state: &StateDir,
     now: u64,
-) -> Result<(), String> {
-    let file = state_file(state_dir, &policy.origin);
-    let last = match crate::fsread::read_capped(&file, tlog::MAX_NOTE_BYTES as u64) {
-        Ok(b) => Some(String::from_utf8(b).map_err(|_| format!("{}: not UTF-8", file.display()))?),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-        Err(e) => return Err(format!("{}: {e}", file.display())),
+) -> Result<(), Refused> {
+    let (name, lock) = state_names(&policy.origin);
+    let file = state.file(&name);
+    let opened = |last: &str| {
+        let kept = "keep it: move it aside, then run again, and the state begins anew \
+                    from the next checkpoint verified";
+        policy
+            .open(last)
+            .map(|(seen, _)| seen)
+            .map_err(|e| state_fault(&file, format!("{e}; {kept}")))
     };
-    let Some(last_note) = last else {
-        return write_atomic(&file, note.as_bytes());
-    };
-    let (seen, _) = policy
-        .open(&last_note)
-        .map_err(|e| format!("{}: {e}", file.display()))?;
     // Two signed heads of one size and two roots prove a fork; a consistency
     // proof from the log's tiles that fails shows a fork or tiles that do not
     // match the log's own signed heads. Refused either way, both heads kept.
-    let fork = |lead: &str, why: String| -> String {
-        let evidence = file.with_file_name(format!("fork-{now}.txt"));
-        let body = format!("{lead}: {why}\n\n# last verified\n{last_note}\n# presented\n{note}");
-        let kept = write_atomic(&evidence, body.as_bytes())
-            .map(|_| format!("; both signed checkpoints kept in {}", evidence.display()))
+    let fork = |lead: &str, why: String, last: &str| -> Refused {
+        let body = format!("{lead}: {why}\n\n# last verified\n{last}\n# presented\n{note}");
+        let kept = state
+            .write_new(&format!("fork-{now}.txt"), body.as_bytes())
+            .map(|kept| format!("; both signed checkpoints kept in {}", kept.display()))
             .unwrap_or_default();
-        format!("{lead}: {why}{kept}")
+        Refused::NotLogged(format!("{lead}: {why}{kept}"))
     };
-    if seen.size == cp.size {
-        if seen.root != cp.root {
-            return Err(fork(
-                "the log forked",
-                format!(
-                    "two signed checkpoints of size {}: root {} seen before, root {} now",
-                    cp.size,
-                    tlog::hex(&seen.root),
-                    tlog::hex(&cp.root)
-                ),
-            ));
+    let two_roots = |seen: &Checkpoint, last: &str| {
+        fork(
+            "the log forked",
+            format!(
+                "two signed checkpoints of size {}: root {} seen before, root {} now",
+                cp.size,
+                tlog::hex(&seen.root),
+                tlog::hex(&cp.root)
+            ),
+            last,
+        )
+    };
+    let mut last = state.read(&name, false)?;
+    for _ in 0..=STATE_RETRIES {
+        // Unlocked: what this checkpoint needs against the state read, the
+        // log's tiles read and verified here; none for the same size.
+        let mut proved = None;
+        if let Some(last) = &last {
+            let seen = opened(last)?;
+            if seen.size == cp.size {
+                if seen.root != cp.root {
+                    return Err(two_roots(&seen, last.as_str()));
+                }
+            } else {
+                let (small, large) = if seen.size < cp.size {
+                    (&seen, cp)
+                } else {
+                    (cp, &seen)
+                };
+                let mut t = tlog::TileHashes::new(log, large.size);
+                let proof =
+                    tlog::consistency_proof(&mut t, small.size, large.size).map_err(|e| {
+                        format!(
+                            "this checkpoint ({}) cannot be compared with the last one \
+                             verified here ({}): {e}",
+                            root_line(cp),
+                            root_line(&seen)
+                        )
+                    })?;
+                tlog::verify_consistency(small.size, large.size, &proof, &small.root, &large.root)
+                    .map_err(|e| {
+                        fork(
+                            "the log forked, or its tiles do not match its signed checkpoints",
+                            format!("{} then {}: {e}", root_line(&seen), root_line(cp)),
+                            last.as_str(),
+                        )
+                    })?;
+                proved = Some(seen);
+            }
+        }
+        // Locked: read, compare, write, sync.
+        let locked = state.lock(&lock)?;
+        let now_last = state.read(&name, true)?;
+        let write = match &now_last {
+            None => true,
+            Some(l) => {
+                let seen = opened(l)?;
+                if seen.size == cp.size {
+                    if seen.root != cp.root {
+                        drop(locked);
+                        return Err(two_roots(&seen, l.as_str()));
+                    }
+                    false
+                } else if proved
+                    .as_ref()
+                    .is_some_and(|p| p.size == seen.size && p.root == seen.root)
+                {
+                    cp.size > seen.size
+                } else {
+                    drop(locked);
+                    last = now_last;
+                    continue;
+                }
+            }
+        };
+        if write {
+            state.write_atomic(&name, note.as_bytes())?;
         }
         return Ok(());
     }
-    let (small, large) = if seen.size < cp.size {
-        (&seen, cp)
-    } else {
-        (cp, &seen)
-    };
-    let mut t = tlog::TileHashes::new(log, large.size);
-    let proof = tlog::consistency_proof(&mut t, small.size, large.size).map_err(|e| {
-        format!(
-            "this checkpoint ({}) cannot be compared with the last one verified here ({}): {e}",
-            root_line(cp),
-            root_line(&seen)
-        )
-    })?;
-    tlog::verify_consistency(small.size, large.size, &proof, &small.root, &large.root).map_err(
-        |e| {
-            fork(
-                "the log forked, or its tiles do not match its signed checkpoints",
-                format!("{} then {}: {e}", root_line(&seen), root_line(cp)),
-            )
-        },
-    )?;
-    if cp.size > seen.size {
-        write_atomic(&file, note.as_bytes())?;
-    }
-    Ok(())
+    Err(Refused::Busy(format!(
+        "{}: moved by other checks of the log at each of {} reads of it",
+        file.display(),
+        STATE_RETRIES + 1
+    )))
 }
 
-/// The log check of a reference file: its `.tlog-proof`, read next to it.
+/// What the log check of a reference file reads besides the reference: its
+/// proof, and the log itself when the proof alone does not settle it. The
+/// default is the relay's own: `<reference>.tlog-proof` next to the file,
+/// and the log read when the proof's quorum is stale or its checkpoint
+/// must be compared with the last one verified here.
+#[cfg(not(x0ne_sdk))]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LogCheck {
+    /// `--tlog-proof <file>`: the proof is read there instead, as the one
+    /// next to the reference is (`fsread::read_capped`: a regular file,
+    /// never through a link as its last component, at most
+    /// `MAX_PROOF_BYTES`). It is checked against the same pins: where it
+    /// lies changes nothing of what it must prove.
+    pub proof: Option<PathBuf>,
+    /// Nothing of the log is read, over the network or from a directory: a
+    /// proof whose quorum is stale, or whose checkpoint has another size
+    /// than the last one verified here, is refused rather than refreshed or
+    /// compared from the log's tiles. For a check before a session
+    /// (`x0ne-engine-proxy check-reference --offline`), never for a session.
+    pub offline: bool,
+    /// When the admission began on the monotonic clock, read with the `now`
+    /// it is checked at, before the reference was read: the quorum is
+    /// checked again last, at `now` plus the time since. None: from the
+    /// beginning of [`check_file`].
+    pub since: Option<std::time::Instant>,
+}
+
+#[cfg(not(x0ne_sdk))]
+impl LogCheck {
+    /// The proof of the reference at `reference`: `proof`, else
+    /// `<reference>.tlog-proof`.
+    pub fn proof_path(&self, reference: &Path) -> PathBuf {
+        self.proof.clone().unwrap_or_else(|| proof_path(reference))
+    }
+}
+
+/// Why the log is not read under [`LogCheck::offline`].
+#[cfg(not(x0ne_sdk))]
+pub const OFFLINE: &str = "the log is not read (offline): the proof alone must settle it";
+
+/// The log check of a reference file: its proof, read where `how` says
+/// (next to it by default), every error of the log naming the file read;
+/// a refusal of the state names the state's file.
 #[cfg(not(x0ne_sdk))]
 pub fn check_file(
     reference_path: &Path,
@@ -1042,16 +2067,38 @@ pub fn check_file(
     anchor: &Anchor,
     state_dir: &Path,
     now: u64,
-) -> Result<Logged, String> {
+    how: &LogCheck,
+) -> Result<Logged, Refused> {
+    let began = Began {
+        unix: now,
+        at: how.since.unwrap_or_else(std::time::Instant::now),
+    };
     let policy = anchor.policy()?;
-    let proof_path = proof_path(reference_path);
+    let proof_path = how.proof_path(reference_path);
     let proof = crate::fsread::read_capped(&proof_path, MAX_PROOF_BYTES)
         .map_err(|e| format!("no proof of inclusion, {}: {e}", proof_path.display()))?;
+    #[cfg(all(test, not(x0ne_sdk)))]
+    std::thread::sleep(tests::PROOF_READ_TAKES.with(std::cell::Cell::get));
     let proof =
         String::from_utf8(proof).map_err(|_| format!("{}: not UTF-8", proof_path.display()))?;
-    let source = policy.source(reference_path);
-    check(reference, &proof, policy, source.as_ref(), state_dir, now)
-        .map_err(|e| format!("{}: {e}", proof_path.display()))
+    let source: Box<dyn TileSource> = if how.offline {
+        Box::new(Unreadable(OFFLINE.into()))
+    } else {
+        policy.source(reference_path)
+    };
+    check_waiting(
+        reference,
+        &proof,
+        policy,
+        source.as_ref(),
+        state_dir,
+        began,
+        STATE_WAIT,
+    )
+    .map_err(|e| match e {
+        Refused::NotLogged(e) => Refused::NotLogged(format!("{}: {e}", proof_path.display())),
+        other => other,
+    })
 }
 
 #[cfg(test)]
@@ -1204,6 +2251,28 @@ pub mod test_log_files {
     use super::*;
     use ed25519_dalek::SigningKey;
 
+    /// `bytes` at `path`, whole or not at all: a temporary of this write's
+    /// own beside it (created exclusively), renamed over it.
+    fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
+        use std::io::Write as _;
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let err = |p: &Path, e: std::io::Error| format!("{}: {e}", p.display());
+        let name = path.file_name().unwrap_or_default().to_string_lossy();
+        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let tmp = path.with_file_name(format!(".{name}.{}.{n}.tmp", std::process::id()));
+        let written = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)
+            .and_then(|mut f| f.write_all(bytes).and_then(|()| f.sync_all()))
+            .and_then(|()| std::fs::rename(&tmp, path));
+        if let Err(e) = written {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(err(path, e));
+        }
+        Ok(())
+    }
+
     /// A log in `dir`: `leaves` (32-byte leaf hashes, appended), `tile/`,
     /// `checkpoint`. Signed by `log_secret` under `origin`.
     pub struct LocalLog {
@@ -1351,11 +2420,44 @@ pub mod test_log_files {
 }
 
 #[cfg(all(test, not(x0ne_sdk)))]
-mod tests {
+pub(crate) mod tests {
     use super::test_log::*;
     use super::*;
 
     const NOW: u64 = 1_792_627_200; // 2026-10-22T00:00:00Z
+
+    /// The mode of `p` set to `mode`.
+    pub(crate) fn set_mode(p: &Path, mode: u32) {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(p, std::fs::Permissions::from_mode(mode)).unwrap();
+    }
+
+    /// The names in the directory `p`.
+    pub(crate) fn listed(p: &Path) -> Vec<String> {
+        std::fs::read_dir(p)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect()
+    }
+
+    /// `p`, itself if it is a link (lchown), given to uid 65534: whether it
+    /// could be, as root only.
+    pub(crate) fn given_away(p: &Path) -> bool {
+        euid() == 0 && std::os::unix::fs::lchown(p, Some(65534), Some(65534)).is_ok()
+    }
+
+    /// [`super::check_file`], its refusal as text, as these tests read it.
+    fn check_file(
+        reference_path: &Path,
+        reference: &[u8],
+        anchor: &Anchor,
+        state_dir: &Path,
+        now: u64,
+        how: &LogCheck,
+    ) -> Result<Logged, String> {
+        super::check_file(reference_path, reference, anchor, state_dir, now, how)
+            .map_err(|e| e.to_string())
+    }
     const DAY: u64 = 24 * 3600;
 
     /// The TEST log with a one-day freshness window.
@@ -1385,7 +2487,14 @@ mod tests {
 
     fn checked(p: &Path, dir: &tempfile::TempDir, now: u64) -> Result<Logged, String> {
         let bytes = std::fs::read(p).unwrap();
-        check_file(p, &bytes, &Anchor::of(day()), &state(dir), now)
+        check_file(
+            p,
+            &bytes,
+            &Anchor::of(day()),
+            &state(dir),
+            now,
+            &LogCheck::default(),
+        )
     }
 
     #[test]
@@ -1482,7 +2591,15 @@ mod tests {
             ..day()
         };
         std::fs::write(proof_path(&refs[0]), &good).unwrap();
-        let err = check_file(&refs[0], &bytes, &Anchor::of(other), &state(&dir), NOW).unwrap_err();
+        let err = check_file(
+            &refs[0],
+            &bytes,
+            &Anchor::of(other),
+            &state(&dir),
+            NOW,
+            &LogCheck::default(),
+        )
+        .unwrap_err();
         assert!(err.contains("pinned log"), "{err}");
     }
 
@@ -1706,7 +2823,14 @@ mod tests {
         );
         std::fs::write(proof_path(&refs[0]), &twice).unwrap();
         let checked_by_two = |dir: &tempfile::TempDir| {
-            check_file(&refs[0], &bytes, &Anchor::of(two.clone()), &state(dir), NOW)
+            check_file(
+                &refs[0],
+                &bytes,
+                &Anchor::of(two.clone()),
+                &state(dir),
+                NOW,
+                &LogCheck::default(),
+            )
         };
         let err = checked_by_two(&dir).unwrap_err();
         assert!(
@@ -1726,9 +2850,1118 @@ mod tests {
             tlog::sign_line(&text, &second, &secret("witness-2"), NOW - 30)
         );
         std::fs::write(proof_path(&refs[0]), &both).unwrap();
-        let l = check_file(&refs[0], &bytes, &Anchor::of(two), &state(&dir), NOW).unwrap();
+        let l = check_file(
+            &refs[0],
+            &bytes,
+            &Anchor::of(two),
+            &state(&dir),
+            NOW,
+            &LogCheck::default(),
+        )
+        .unwrap();
         assert_eq!(l.cosigned_by.len(), 2, "{l:?}");
         assert_ne!(l.cosigned_by[0].0, l.cosigned_by[1].0, "{l:?}");
+    }
+
+    /// [`check_file`] under the TEST log of one day, as `how` reads.
+    fn checked_as(
+        p: &Path,
+        dir: &tempfile::TempDir,
+        now: u64,
+        how: &LogCheck,
+    ) -> Result<Logged, String> {
+        let bytes = std::fs::read(p).unwrap();
+        check_file(p, &bytes, &Anchor::of(day()), &state(dir), now, how)
+    }
+
+    fn proof_at(file: &Path) -> LogCheck {
+        LogCheck {
+            proof: Some(file.to_path_buf()),
+            offline: false,
+            since: None,
+        }
+    }
+
+    /// `--tlog-proof`: the proof named is read, wherever it lies, and only
+    /// it: no fall back to the one next to the reference, either way. Every
+    /// error names the file read. Without it, the file next to the
+    /// reference, as before.
+    #[test]
+    fn a_proof_named_elsewhere_is_read_there_and_named_in_its_errors() {
+        let (dir, refs) = setup(2);
+        let beside = proof_path(&refs[1]);
+        let elsewhere = dir
+            .path()
+            .join("proofs")
+            .join("x0ne-cvm-0.1.0.json.tlog-proof");
+        std::fs::create_dir_all(elsewhere.parent().unwrap()).unwrap();
+        std::fs::rename(&beside, &elsewhere).unwrap();
+        // Not named: the file next to the reference, absent now.
+        let err = checked_as(&refs[1], &dir, NOW, &LogCheck::default()).unwrap_err();
+        assert!(
+            err.contains("no proof of inclusion") && err.contains(&beside.display().to_string()),
+            "{err}"
+        );
+        // Named: read there, and the reference passes on it.
+        let l = checked_as(&refs[1], &dir, NOW, &proof_at(&elsewhere)).unwrap();
+        assert_eq!((l.index, l.size, l.refreshed), (1, 2, false), "{l:?}");
+        // Named and absent: refused, naming it, not the file beside.
+        std::fs::copy(&elsewhere, &beside).unwrap();
+        let missing = dir.path().join("proofs").join("absent.tlog-proof");
+        let err = checked_as(&refs[1], &dir, NOW, &proof_at(&missing)).unwrap_err();
+        assert!(
+            err.contains("no proof of inclusion") && err.contains(&missing.display().to_string()),
+            "{err}"
+        );
+        assert!(!err.contains(&beside.display().to_string()), "{err}");
+        // Named, the proof of another reference, a valid one beside: the
+        // file named is judged, and refused.
+        let err = checked_as(&refs[1], &dir, NOW, &proof_at(&proof_path(&refs[0]))).unwrap_err();
+        assert!(
+            err.contains("not shown in the log")
+                && err.contains(&proof_path(&refs[0]).display().to_string()),
+            "{err}"
+        );
+        // The default reads the file next to the reference, as before.
+        let l = checked_as(&refs[1], &dir, NOW, &LogCheck::default()).unwrap();
+        assert_eq!((l.index, l.size), (1, 2), "{l:?}");
+    }
+
+    /// SECURITY: a symbolic link named as the proof is refused, as one next
+    /// to the reference is (`fsread::open_regular`, O_NOFOLLOW): the file
+    /// read is the file named, never where a link points.
+    #[cfg(unix)]
+    #[test]
+    fn a_link_named_as_the_proof_is_refused() {
+        let (dir, refs) = setup(1);
+        let real = dir.path().join("real.tlog-proof");
+        std::fs::rename(proof_path(&refs[0]), &real).unwrap();
+        let link = dir.path().join("link.tlog-proof");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let err = checked_as(&refs[0], &dir, NOW, &proof_at(&link)).unwrap_err();
+        assert!(
+            err.contains(&link.display().to_string()) && err.contains("not a regular file"),
+            "{err}"
+        );
+        // Next to the reference, a link is refused the same way.
+        std::os::unix::fs::symlink(&real, proof_path(&refs[0])).unwrap();
+        let err = checked_as(&refs[0], &dir, NOW, &LogCheck::default()).unwrap_err();
+        assert!(err.contains("not a regular file"), "{err}");
+        // The file it points to, named itself, passes.
+        checked_as(&refs[0], &dir, NOW, &proof_at(&real)).unwrap();
+    }
+
+    /// `offline`: nothing of the log is read. A stale proof the log's
+    /// current checkpoint would refresh, and a checkpoint of another size
+    /// than the last one verified, which the log's tiles would show
+    /// consistent, are refused, saying the log was not read; the relay's
+    /// own check admits both.
+    #[test]
+    fn offline_reads_nothing_of_the_log() {
+        let (dir, refs) = setup(2);
+        let offline = LogCheck {
+            proof: None,
+            offline: true,
+            since: None,
+        };
+        let later = NOW + 2 * DAY;
+        let tlog = dir.path().join("tlog");
+        let log = LocalLog::open(&tlog).unwrap();
+        let note = cosign(
+            &tlog,
+            &DirTiles(tlog.clone()),
+            &log.publish().unwrap(),
+            &log.log,
+            later,
+        )
+        .unwrap();
+        std::fs::write(tlog.join("checkpoint"), note).unwrap();
+        let err = checked_as(&refs[1], &dir, later, &offline).unwrap_err();
+        assert!(
+            err.contains("checkpoint stale") && err.contains(OFFLINE),
+            "{err}"
+        );
+        assert!(
+            !state(&dir).join("tlog").exists(),
+            "nothing verified, nothing kept"
+        );
+        let l = checked_as(&refs[1], &dir, later, &LogCheck::default()).unwrap();
+        assert!(l.refreshed, "{l:?}");
+        // Fresh, but of size 1 where size 2 was verified: compared from the
+        // tiles by the relay, refused offline.
+        let (dir, refs) = setup(2);
+        checked_as(&refs[1], &dir, NOW, &offline).unwrap();
+        let err = checked_as(&refs[0], &dir, NOW, &offline).unwrap_err();
+        assert!(
+            err.contains("cannot be compared with the last one verified here")
+                && err.contains(OFFLINE),
+            "{err}"
+        );
+        checked_as(&refs[0], &dir, NOW, &LogCheck::default()).unwrap();
+    }
+
+    /// The date a proof stops being accepted alone: the `quorum`-th newest
+    /// cosignature of its checkpoint plus the maximum age. Accepted through
+    /// that second, refused from the next one, the log not read.
+    #[test]
+    fn the_proof_expires_with_the_oldest_cosignature_of_its_quorum() {
+        let offline = LogCheck {
+            proof: None,
+            offline: true,
+            since: None,
+        };
+        // One witness, cosigned at NOW - 60, one day.
+        let (dir, refs) = setup(1);
+        let l = checked_as(&refs[0], &dir, NOW, &offline).unwrap();
+        let expires = NOW - 60 + DAY;
+        assert_eq!(l.expires_at, expires, "{l:?}");
+        let l = checked_as(&refs[0], &dir, expires, &offline).unwrap();
+        assert_eq!(l.expires_at, expires, "{l:?}");
+        let err = checked_as(&refs[0], &dir, expires + 1, &offline).unwrap_err();
+        assert!(err.contains("checkpoint stale"), "{err}");
+        // The same date from the check of the proof alone (x0ne-sdk).
+        let bytes = std::fs::read(&refs[0]).unwrap();
+        let proof = std::fs::read_to_string(proof_path(&refs[0])).unwrap();
+        let l = check_offline(&bytes, &proof, &day(), NOW).unwrap();
+        assert_eq!(l.expires_at, expires, "{l:?}");
+        // Two witnesses, at NOW - 60 and NOW - 30: a quorum of two lasts as
+        // long as the older, a quorum of one as long as the newer.
+        let second = NoteKey::new(
+            "test.invalid/x0ne-engine/witness-2",
+            KeyKind::CosignatureV1,
+            secret("witness-2").verifying_key().to_bytes(),
+        )
+        .unwrap();
+        let text = tlog::parse_note(&tlog::parse_tlog_proof(&proof).unwrap().checkpoint)
+            .unwrap()
+            .text;
+        let both = format!(
+            "{proof}{}",
+            tlog::sign_line(&text, &second, &secret("witness-2"), NOW - 30)
+        );
+        std::fs::write(proof_path(&refs[0]), &both).unwrap();
+        let of = |quorum| Policy {
+            witnesses: vec![witness_key(), second.clone()],
+            quorum,
+            ..day()
+        };
+        let state_of = tempfile::tempdir().unwrap();
+        let at = |quorum, now| {
+            check_file(
+                &refs[0],
+                &bytes,
+                &Anchor::of(of(quorum)),
+                state_of.path(),
+                now,
+                &offline,
+            )
+        };
+        assert_eq!(at(2, NOW).unwrap().expires_at, expires);
+        let newer = NOW - 30 + DAY;
+        assert_eq!(at(1, NOW).unwrap().expires_at, newer);
+        assert_eq!(at(1, newer).unwrap().expires_at, newer);
+        assert!(at(1, newer + 1).unwrap_err().contains("checkpoint stale"));
+        assert!(at(2, expires + 1).unwrap_err().contains("checkpoint stale"));
+        // A cosignature dated beyond the skew is not counted toward the date.
+        let ahead = [("w".to_string(), NOW + FUTURE_SKEW_S + 1)];
+        assert_eq!(day().expires_at(&ahead, NOW), None);
+        let near = [("w".to_string(), NOW + FUTURE_SKEW_S)];
+        assert_eq!(
+            day().expires_at(&near, NOW),
+            Some(NOW + FUTURE_SKEW_S + DAY)
+        );
+    }
+
+    /// A proof the log refreshed is dated by the checkpoint admitted, the
+    /// log's current one: the date of what was accepted, never of a
+    /// checkpoint that was not.
+    #[test]
+    fn a_refreshed_proof_is_dated_by_the_checkpoint_admitted() {
+        let (dir, refs) = setup(1);
+        let later = NOW + 2 * DAY;
+        let tlog = dir.path().join("tlog");
+        let log = LocalLog::open(&tlog).unwrap();
+        let note = cosign(
+            &tlog,
+            &DirTiles(tlog.clone()),
+            &log.publish().unwrap(),
+            &log.log,
+            later,
+        )
+        .unwrap();
+        std::fs::write(tlog.join("checkpoint"), note).unwrap();
+        let l = checked_as(&refs[0], &dir, later, &LogCheck::default()).unwrap();
+        assert!(l.refreshed, "{l:?}");
+        assert_eq!(l.expires_at, later + DAY, "{l:?}");
+    }
+
+    /// A quorum of two whose second
+    /// cosignature is dated past the skew (NOW + 301) is not fresh, the log's
+    /// current checkpoint admits the reference, and the date printed was 0.
+    /// It is the admitted checkpoint's.
+    #[test]
+    fn a_cosignature_past_the_skew_leaves_the_admitted_date() {
+        let (dir, refs) = setup(1);
+        let second = NoteKey::new(
+            "test.invalid/x0ne-engine/witness-2",
+            KeyKind::CosignatureV1,
+            secret("witness-2").verifying_key().to_bytes(),
+        )
+        .unwrap();
+        let two = Policy {
+            witnesses: vec![witness_key(), second.clone()],
+            quorum: 2,
+            ..day()
+        };
+        let proof = std::fs::read_to_string(proof_path(&refs[0])).unwrap();
+        let text = tlog::parse_note(&tlog::parse_tlog_proof(&proof).unwrap().checkpoint)
+            .unwrap()
+            .text;
+        let ahead = NOW + FUTURE_SKEW_S + 1;
+        std::fs::write(
+            proof_path(&refs[0]),
+            format!(
+                "{proof}{}",
+                tlog::sign_line(&text, &second, &secret("witness-2"), ahead)
+            ),
+        )
+        .unwrap();
+        // The log's current checkpoint, the same, cosigned by both within the age.
+        let tlog_dir = dir.path().join("tlog");
+        let log = LocalLog::open(&tlog_dir).unwrap();
+        let note = cosign(
+            &tlog_dir,
+            &DirTiles(tlog_dir.clone()),
+            &log.publish().unwrap(),
+            &log.log,
+            NOW - 30,
+        )
+        .unwrap();
+        let note = format!(
+            "{note}{}",
+            tlog::sign_line(&text, &second, &secret("witness-2"), NOW - 20)
+        );
+        std::fs::write(tlog_dir.join("checkpoint"), note).unwrap();
+        let bytes = std::fs::read(&refs[0]).unwrap();
+        let l = check_file(
+            &refs[0],
+            &bytes,
+            &Anchor::of(two),
+            &state(&dir),
+            NOW,
+            &LogCheck::default(),
+        )
+        .unwrap();
+        assert!(l.refreshed, "{l:?}");
+        assert_eq!(l.expires_at, NOW - 30 + DAY, "{l:?}");
+    }
+
+    /// A checkpoint of `root`'s TEST log of `size`, `<root>/note-<size>`,
+    /// against the state under `<root>/state`, as a session checks it.
+    fn record(root: &Path, size: u64, tiles: &dyn TileSource) -> Result<(), String> {
+        record_waiting(root, size, tiles, STATE_WAIT)
+    }
+
+    /// [`record`], the state waited for `wait` at most.
+    fn record_waiting(
+        root: &Path,
+        size: u64,
+        tiles: &dyn TileSource,
+        wait: Duration,
+    ) -> Result<(), String> {
+        let note = std::fs::read_to_string(root.join(format!("note-{size}"))).unwrap();
+        let (cp, _) = policy().open(&note).unwrap();
+        let state = StateDir::open(&root.join("state"), wait).map_err(|e| e.to_string())?;
+        consistent_with_last_seen(&policy(), &cp, &note, tiles, &state, NOW)
+            .map_err(|e| e.to_string())
+    }
+
+    /// `root`'s TEST log in `<root>/log`, and its checkpoint at each of
+    /// `sizes` cosigned at NOW - 60 in `<root>/note-<size>`. The log's path.
+    fn notes(root: &Path, sizes: &[u64]) -> PathBuf {
+        let log_dir = root.join("log");
+        let mut log = LocalLog::open(&log_dir).unwrap();
+        for &size in sizes {
+            while log.size() < size {
+                log.append(format!("entry {}", log.size()).as_bytes())
+                    .unwrap();
+            }
+            let note = log.publish().unwrap();
+            let note = cosign(
+                &log_dir,
+                &DirTiles(log_dir.clone()),
+                &note,
+                &log.log,
+                NOW - 60,
+            )
+            .unwrap();
+            std::fs::write(root.join(format!("note-{size}")), note).unwrap();
+        }
+        log_dir
+    }
+
+    /// The log's tiles, the first of them given only once `<dir>/newer-done`
+    /// exists or after two seconds: the state was read before it.
+    struct Pausing<'a>(DirTiles, &'a Path, std::cell::Cell<bool>);
+
+    impl TileSource for Pausing<'_> {
+        fn checkpoint(&self) -> Result<String, String> {
+            self.0.checkpoint()
+        }
+
+        fn read(&self, path: &str) -> Result<Vec<u8>, String> {
+            if !self.2.replace(true) {
+                std::fs::write(self.1.join("stale-reading"), "").unwrap();
+                let until = std::time::Instant::now() + std::time::Duration::from_secs(2);
+                while !self.1.join("newer-done").exists() && std::time::Instant::now() < until {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+            }
+            self.0.read(path)
+        }
+    }
+
+    /// SECURITY: the state never goes back.
+    /// A gateway runs a relay per session and its probe beside them, each a
+    /// process that updates the same state. Here the state is at 10; a first
+    /// child checks 20 and, having read the state, waits on its first tile;
+    /// a second checks 30 meanwhile. Read, check and write unlocked, the
+    /// second wrote 30 and the first then 20 over it, read at 10: the state
+    /// went back, and a fork after 20 would be compared with 20 alone. The
+    /// log is read unlocked, the state read
+    /// again under the lock: the first finds 30 there, compares 20 with it
+    /// from the tiles, and leaves 30.
+    #[test]
+    fn a_stale_read_never_takes_the_state_back() {
+        const STAGE: &str = "X0NE_TLOG_STATE_RACE";
+        const DIR: &str = "X0NE_TLOG_STATE_RACE_DIR";
+        if let Ok(stage) = std::env::var(STAGE) {
+            let dir = PathBuf::from(std::env::var(DIR).unwrap());
+            let tiles = DirTiles(dir.join("log"));
+            match stage.as_str() {
+                "stale" => {
+                    record(&dir, 20, &Pausing(tiles, &dir, std::cell::Cell::new(false))).unwrap();
+                    eprintln!("child: recorded 20");
+                }
+                "newer" => {
+                    record(&dir, 30, &tiles).unwrap();
+                    std::fs::write(dir.join("newer-done"), "").unwrap();
+                    eprintln!("child: recorded 30");
+                }
+                other => panic!("{other}"),
+            }
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let log_dir = notes(dir.path(), &[10, 20, 30]);
+        record(dir.path(), 10, &DirTiles(log_dir.clone())).unwrap();
+        let child = |stage: &str| {
+            std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "transparency::tests::a_stale_read_never_takes_the_state_back",
+                    "--nocapture",
+                    "--test-threads=1",
+                ])
+                .env(STAGE, stage)
+                .env(DIR, dir.path())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .spawn()
+                .unwrap()
+        };
+        let mut stale = child("stale");
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        while !dir.path().join("stale-reading").exists() {
+            if let Some(status) = stale.try_wait().unwrap() {
+                panic!("the first child ended ({status}) before it read a tile");
+            }
+            assert!(std::time::Instant::now() < until, "no tile read");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let newer = child("newer");
+        for (out, said) in [
+            (stale.wait_with_output().unwrap(), "child: recorded 20"),
+            (newer.wait_with_output().unwrap(), "child: recorded 30"),
+        ] {
+            let journal = format!(
+                "{}{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            assert!(out.status.success() && journal.contains(said), "{journal}");
+        }
+        let kept = std::fs::read_to_string(state_file(&dir.path().join("state"), ORIGIN)).unwrap();
+        assert_eq!(policy().open(&kept).unwrap().0.size, 30, "{kept}");
+    }
+
+    /// SECURITY: each write of the state goes
+    /// through a temporary file of its own, created anew (O_EXCL, never
+    /// through a link, 0600), synced, then renamed. A fixed `<state>.tmp`
+    /// was shared by every process: here a link planted there received the
+    /// note and became the state. A write that fails leaves no temporary.
+    #[cfg(unix)]
+    #[test]
+    fn the_state_is_written_through_a_temporary_file_of_its_own() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let (dir, refs) = setup(1);
+        let file = state_file(&state(&dir), ORIGIN);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        let victim = dir.path().join("victim");
+        std::fs::write(&victim, "untouched").unwrap();
+        std::os::unix::fs::symlink(&victim, file.with_extension("tmp")).unwrap();
+        checked(&refs[0], &dir, NOW).unwrap();
+        assert_eq!(std::fs::read_to_string(&victim).unwrap(), "untouched");
+        let m = std::fs::symlink_metadata(&file).unwrap();
+        assert!(m.file_type().is_file(), "{m:?}");
+        assert_eq!(m.permissions().mode() & 0o777, 0o600);
+        // A write that fails (a directory where the state goes) leaves none
+        // of its temporaries, `.<name>.<pid>.<n>.tmp`.
+        let st = StateDir::open(&state(&dir), STATE_WAIT).unwrap();
+        std::fs::create_dir_all(st.file("busy").join("inside")).unwrap();
+        assert!(st.write_atomic("busy", b"x").is_err());
+        let left: Vec<_> = std::fs::read_dir(&st.path)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|n| n.starts_with('.') && Path::new(n).extension().is_some_and(|e| e == "tmp"))
+            .collect();
+        assert!(left.is_empty(), "{left:?}");
+    }
+
+    const HOLD: &str = "X0NE_TLOG_STATE_HOLD";
+
+    /// In a child of this test binary started by [`holder`]: takes the lock
+    /// `X0NE_TLOG_STATE_HOLD` names (`<lock>|<marker>|<ms>`), writes the
+    /// marker once it holds it, and keeps it `ms` milliseconds. False in the
+    /// test itself.
+    fn holding() -> bool {
+        let Ok(what) = std::env::var(HOLD) else {
+            return false;
+        };
+        let parts: Vec<&str> = what.split('|').collect();
+        let f = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(parts[0])
+            .unwrap();
+        f.lock().unwrap();
+        std::fs::write(parts[1], "").unwrap();
+        std::thread::sleep(Duration::from_millis(parts[2].parse().unwrap()));
+        true
+    }
+
+    /// A child of this test binary, running `test` alone, that holds `lock`
+    /// for `ms` milliseconds; returned once it holds it.
+    fn holder(test: &str, lock: &Path, marker: &Path, ms: u64) -> std::process::Child {
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", test, "--nocapture", "--test-threads=1"])
+            .env(
+                HOLD,
+                format!("{}|{}|{ms}", lock.display(), marker.display()),
+            )
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let until = std::time::Instant::now() + Duration::from_secs(60);
+        while !marker.exists() {
+            if let Some(status) = child.try_wait().unwrap() {
+                panic!(
+                    "the holder ended ({status}) before it held {}",
+                    lock.display()
+                );
+            }
+            assert!(std::time::Instant::now() < until, "the lock was never held");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        child
+    }
+
+    /// SECURITY: a check waits for the state
+    /// of the log a bounded time. Another process holds its lock and never
+    /// lets it go: the check is refused, "tlog state busy", naming the lock,
+    /// once its wait is over, and the state is left as it was. The relay
+    /// waits [`STATE_WAIT`], 30 s; this test 1 s.
+    #[test]
+    fn a_check_waits_for_the_state_no_longer_than_its_deadline() {
+        if holding() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let log = notes(dir.path(), &[10, 20]);
+        record(dir.path(), 10, &DirTiles(log.clone())).unwrap();
+        let file = state_file(&dir.path().join("state"), ORIGIN);
+        let lock = file.with_extension("lock");
+        let mut held = holder(
+            "transparency::tests::a_check_waits_for_the_state_no_longer_than_its_deadline",
+            &lock,
+            &dir.path().join("held"),
+            20_000,
+        );
+        let start = std::time::Instant::now();
+        let r = record_waiting(dir.path(), 20, &DirTiles(log), Duration::from_secs(1));
+        let took = start.elapsed();
+        let _ = held.kill();
+        let _ = held.wait();
+        let err = r.unwrap_err();
+        assert!(
+            err.contains("tlog state busy") && err.contains(&lock.display().to_string()),
+            "{err}"
+        );
+        assert!(
+            took >= Duration::from_secs(1) && took < Duration::from_secs(10),
+            "{took:?}"
+        );
+        let kept = std::fs::read_to_string(&file).unwrap();
+        assert_eq!(policy().open(&kept).unwrap().0.size, 10, "{kept}");
+    }
+
+    /// SECURITY: the checkpoint admitted is
+    /// fresh again last, once the state is kept.
+    /// A proof accepted through `exp`, checked at `exp`, waits some three
+    /// seconds for the state another process holds: it has expired meanwhile,
+    /// and is refused as stale, as a check begun then refuses it.
+    #[test]
+    fn a_proof_that_expires_while_the_state_is_held_is_refused() {
+        if holding() {
+            return;
+        }
+        let (dir, refs) = setup(1);
+        let exp = NOW - 60 + DAY;
+        checked(&refs[0], &dir, exp).unwrap();
+        let lock = state_file(&state(&dir), ORIGIN).with_extension("lock");
+        let mut held = holder(
+            "transparency::tests::a_proof_that_expires_while_the_state_is_held_is_refused",
+            &lock,
+            &dir.path().join("held"),
+            3000,
+        );
+        let r = checked(&refs[0], &dir, exp);
+        let _ = held.wait();
+        let err = r.unwrap_err();
+        assert!(
+            err.contains("checkpoint stale") && err.contains("once the state of the log was kept"),
+            "{err}"
+        );
+    }
+
+    /// The log's tiles, every path read noted; at the first read, another
+    /// check moves the state to `<root>/note-30`, in a thread given 10 s:
+    /// the state is not held while the log is read.
+    struct Moving<'a>(DirTiles, &'a Path, std::cell::RefCell<Vec<String>>);
+
+    impl TileSource for Moving<'_> {
+        fn checkpoint(&self) -> Result<String, String> {
+            self.0.checkpoint()
+        }
+
+        fn read(&self, path: &str) -> Result<Vec<u8>, String> {
+            let first = self.2.borrow().is_empty();
+            self.2.borrow_mut().push(path.to_string());
+            if first {
+                let root = self.1.to_path_buf();
+                let (tx, rx) = std::sync::mpsc::channel();
+                std::thread::spawn(move || {
+                    let _ = tx.send(record(&root, 30, &DirTiles(root.join("log"))));
+                });
+                rx.recv_timeout(Duration::from_secs(10))
+                    .expect("the state was held while the log was read")
+                    .unwrap();
+            }
+            self.0.read(path)
+        }
+    }
+
+    /// SECURITY: the log is read with the
+    /// state unlocked, and the state read again under the lock. The state is
+    /// at 10; a check of 20 reads the tiles that compare 10 and 20, and
+    /// meanwhile another check moves the state to 30. Under the lock the
+    /// first finds 30, which its tiles do not compare: it reads the log again
+    /// (a tree of 30), compares 20 with 30, and passes. The state stays at 30.
+    #[test]
+    fn a_state_moved_while_the_log_is_read_is_compared_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = notes(dir.path(), &[10, 20, 30]);
+        record(dir.path(), 10, &DirTiles(log.clone())).unwrap();
+        let moving = Moving(DirTiles(log), dir.path(), std::cell::RefCell::default());
+        record(dir.path(), 20, &moving).unwrap();
+        let reads = moving.2.into_inner();
+        assert!(reads.iter().any(|p| p.ends_with("/30")), "{reads:?}");
+        let kept = std::fs::read_to_string(state_file(&dir.path().join("state"), ORIGIN)).unwrap();
+        assert_eq!(policy().open(&kept).unwrap().0.size, 30, "{kept}");
+    }
+
+    /// SECURITY: the state directory and its
+    /// `tlog/` are this user's alone. Writable by the group or by others, a
+    /// link, or another user's (as root only, where it can be made): refused,
+    /// "tlog state refused", naming the directory, and nothing written in it.
+    #[cfg(unix)]
+    #[test]
+    fn a_state_directory_not_this_users_alone_is_refused_untouched() {
+        let refused = |err: &str, what: &str| {
+            assert!(
+                err.contains("tlog state refused") && err.contains(what),
+                "{what}: {err}"
+            );
+        };
+        // The state directory, writable by its group.
+        let (dir, refs) = setup(1);
+        let st = state(&dir);
+        std::fs::create_dir(&st).unwrap();
+        set_mode(&st, 0o770);
+        let err = checked(&refs[0], &dir, NOW).unwrap_err();
+        refused(
+            &err,
+            &format!("{}: writable by its group or by others", st.display()),
+        );
+        assert!(listed(&st).is_empty(), "{:?}", listed(&st));
+        // Its tlog/, writable by others.
+        set_mode(&st, 0o700);
+        std::fs::create_dir(st.join("tlog")).unwrap();
+        set_mode(&st.join("tlog"), 0o703);
+        let err = checked(&refs[0], &dir, NOW).unwrap_err();
+        refused(
+            &err,
+            &format!(
+                "{}: writable by its group or by others",
+                st.join("tlog").display()
+            ),
+        );
+        assert!(listed(&st.join("tlog")).is_empty());
+        // A link to a directory of this user's own.
+        let (dir, refs) = setup(1);
+        let real = dir.path().join("real-state");
+        std::fs::create_dir(&real).unwrap();
+        set_mode(&real, 0o700);
+        std::os::unix::fs::symlink(&real, state(&dir)).unwrap();
+        let err = checked(&refs[0], &dir, NOW).unwrap_err();
+        refused(
+            &err,
+            &format!("{} is a symbolic link", state(&dir).display()),
+        );
+        assert!(listed(&real).is_empty(), "{:?}", listed(&real));
+        // Another user's.
+        let (dir, refs) = setup(1);
+        let st = state(&dir);
+        std::fs::create_dir(&st).unwrap();
+        set_mode(&st, 0o700);
+        if given_away(&st) {
+            let err = checked(&refs[0], &dir, NOW).unwrap_err();
+            refused(&err, &format!("{}: owned by uid 65534", st.display()));
+            assert!(listed(&st).is_empty(), "{:?}", listed(&st));
+        }
+    }
+
+    /// SECURITY: the state and its lock are
+    /// never made safe here, since a chmod does not take back a descriptor
+    /// another user opened before. A state readable by others passes (it
+    /// holds nothing secret) and is left so; one its group or others can
+    /// write, and a lock open to them at all, are refused (109), saying what
+    /// to do, and left as found. The state is said to be kept, replaced by a
+    /// copy no one else can write, and never to be removed: it holds the last
+    /// checkpoint verified, what a fork is caught against. A lock of another
+    /// user's (as root only, where it can be made) is refused.
+    #[cfg(unix)]
+    #[test]
+    fn a_state_or_lock_others_could_write_or_hold_is_refused() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        let (dir, refs) = setup(1);
+        checked(&refs[0], &dir, NOW).unwrap();
+        let file = state_file(&state(&dir), ORIGIN);
+        let lock = file.with_extension("lock");
+        set_mode(&file, 0o644);
+        checked(&refs[0], &dir, NOW).unwrap();
+        assert_eq!(mode(&file), 0o644);
+        let kept = std::fs::read(&file).unwrap();
+        for (path, m, says) in [
+            (&file, 0o664, COPY),
+            (&file, 0o646, "move it, never delete it"),
+            (&lock, 0o644, "remove it"),
+            (&lock, 0o640, "remove it"),
+        ] {
+            set_mode(path, m);
+            let err = checked(&refs[0], &dir, NOW).unwrap_err();
+            assert!(
+                err.contains("tlog state refused")
+                    && err.contains(&format!("{}: mode {m:o}", path.display()))
+                    && err.contains(says),
+                "{m:o}: {err}"
+            );
+            assert!(*path != file || !err.contains("remove"), "{m:o}: {err}");
+            assert_eq!(mode(path), m, "left as found");
+            assert_eq!(std::fs::read(&file).unwrap(), kept);
+            set_mode(path, if *path == file { 0o644 } else { 0o600 });
+        }
+        checked(&refs[0], &dir, NOW).unwrap();
+        if given_away(&lock) {
+            let err = checked(&refs[0], &dir, NOW).unwrap_err();
+            assert!(
+                err.contains("tlog state refused")
+                    && err.contains(&format!("{}: owned by uid 65534", lock.display())),
+                "{err}"
+            );
+        }
+    }
+
+    /// SECURITY: every directory above the
+    /// state directory, to the root, is root's or this user's and writable by
+    /// no one else, unless root's and sticky (as /tmp, which every tempdir
+    /// here is in): one another user can write in lets them rename the state
+    /// directory away between two admissions, and the next would begin a
+    /// new state. Refused (109), naming it, before anything is made under
+    /// it; a directory of this user's in 0755 passes. As root only, where it
+    /// can be made: one of another user's is refused.
+    #[cfg(unix)]
+    #[test]
+    fn a_directory_above_the_state_another_user_can_write_is_refused() {
+        let bytes = |p: &Path| std::fs::read(p).unwrap();
+        let (dir, refs) = setup(1);
+        let at = |state: &Path| {
+            check_file(
+                &refs[0],
+                &bytes(&refs[0]),
+                &Anchor::of(day()),
+                state,
+                NOW,
+                &LogCheck::default(),
+            )
+        };
+        let open = dir.path().join("open");
+        std::fs::create_dir(&open).unwrap();
+        set_mode(&open, 0o777);
+        let err = at(&open.join("deeper").join("state")).unwrap_err();
+        assert!(
+            err.contains("tlog state refused")
+                && err.contains(&format!(
+                    "{}: writable by its group or by others",
+                    open.display()
+                )),
+            "{err}"
+        );
+        assert_eq!(std::fs::read_dir(&open).unwrap().count(), 0, "nothing made");
+        // The state directory there already: refused the same way.
+        std::fs::create_dir(open.join("state")).unwrap();
+        set_mode(&open.join("state"), 0o700);
+        let err = at(&open.join("state")).unwrap_err();
+        assert!(
+            err.contains(&format!("{}: writable", open.display())),
+            "{err}"
+        );
+        assert_eq!(std::fs::read_dir(open.join("state")).unwrap().count(), 0);
+        // This user's, 0755: passes.
+        let ours = dir.path().join("ours");
+        std::fs::create_dir(&ours).unwrap();
+        set_mode(&ours, 0o755);
+        at(&ours.join("state")).unwrap();
+        // Sticky and this user's, not root's: refused (as root, it is root's).
+        if euid() != 0 {
+            set_mode(&open, 0o1777);
+            let err = at(&open.join("state")).unwrap_err();
+            assert!(
+                err.contains(&format!("{}: writable", open.display())),
+                "{err}"
+            );
+        }
+        // Another user's, 0755.
+        let theirs = dir.path().join("theirs");
+        std::fs::create_dir(&theirs).unwrap();
+        set_mode(&theirs, 0o755);
+        if given_away(&theirs) {
+            let err = at(&theirs.join("state")).unwrap_err();
+            assert!(
+                err.contains(&format!("{}: owned by uid 65534", theirs.display())),
+                "{err}"
+            );
+            assert_eq!(std::fs::read_dir(&theirs).unwrap().count(), 0);
+        }
+    }
+
+    /// SECURITY: a link on the way to the
+    /// state directory, as it is configured, is followed only from a
+    /// directory that root or this user alone can change. One in a directory
+    /// another user can write in could be pointed elsewhere between two
+    /// admissions, each of which would then keep a state of its own.
+    /// `XDG_STATE_HOME` through a link in a 0777 directory, not sticky:
+    /// refused (109), the directory named, nothing made at the link's target.
+    /// The same link, absolute or relative, in a directory of this user's in
+    /// 0755: followed, the state kept at the target.
+    #[cfg(unix)]
+    #[test]
+    fn a_link_on_the_way_to_the_state_another_user_could_change_is_refused() {
+        let (dir, refs) = setup(1);
+        let bytes = std::fs::read(&refs[0]).unwrap();
+        let at = |state: &Path| {
+            check_file(
+                &refs[0],
+                &bytes,
+                &Anchor::of(day()),
+                state,
+                NOW,
+                &LogCheck::default(),
+            )
+        };
+        let target = dir.path().join("target");
+        std::fs::create_dir(&target).unwrap();
+        set_mode(&target, 0o700);
+        for (shared, mode) in [("open", 0o777), ("ours", 0o755)] {
+            let d = dir.path().join(shared);
+            std::fs::create_dir(&d).unwrap();
+            std::os::unix::fs::symlink(&target, d.join("route")).unwrap();
+            std::os::unix::fs::symlink("../target", d.join("relative")).unwrap();
+            set_mode(&d, mode);
+        }
+        let open = dir.path().join("open");
+        for link in ["route", "relative"] {
+            let err = at(&open.join(link).join("x0ne-engine")).unwrap_err();
+            assert!(
+                err.contains("tlog state refused")
+                    && err.contains(&format!(
+                        "{}: writable by its group or by others",
+                        open.display()
+                    )),
+                "{link}: {err}"
+            );
+            assert_eq!(
+                std::fs::read_dir(&target).unwrap().count(),
+                0,
+                "nothing made"
+            );
+        }
+        let ours = dir.path().join("ours");
+        at(&ours.join("route").join("x0ne-engine")).unwrap();
+        let kept = state_file(&target.join("x0ne-engine"), ORIGIN);
+        assert!(kept.is_file(), "{}", kept.display());
+        std::fs::remove_dir_all(target.join("x0ne-engine")).unwrap();
+        at(&ours.join("relative").join("x0ne-engine")).unwrap();
+        assert!(kept.is_file(), "{}", kept.display());
+    }
+
+    /// SECURITY: a link on the way to the
+    /// state directory is followed only if it is root's or this user's, as
+    /// Linux's protected_symlinks has it: a sticky directory of root's keeps
+    /// others from replacing a link, not its owner from pointing it
+    /// elsewhere. As root only, where a link of another user's can be made
+    /// (lchown): `XDG_STATE_HOME` through a link of uid 65534 in a sticky
+    /// directory of root's is refused (109), the link named, nothing made
+    /// at its target; the same link of root's (this user's) is followed.
+    #[cfg(unix)]
+    #[test]
+    fn a_link_of_another_user_on_the_way_to_the_state_is_refused() {
+        if euid() != 0 {
+            return;
+        }
+        let (dir, refs) = setup(1);
+        let bytes = std::fs::read(&refs[0]).unwrap();
+        let at = |state: &Path| {
+            check_file(
+                &refs[0],
+                &bytes,
+                &Anchor::of(day()),
+                state,
+                NOW,
+                &LogCheck::default(),
+            )
+        };
+        let target = dir.path().join("target");
+        std::fs::create_dir(&target).unwrap();
+        let sticky = dir.path().join("sticky");
+        std::fs::create_dir(&sticky).unwrap();
+        set_mode(&sticky, 0o1777);
+        for link in ["theirs", "ours"] {
+            std::os::unix::fs::symlink(&target, sticky.join(link)).unwrap();
+        }
+        let theirs = sticky.join("theirs");
+        if !given_away(&theirs) {
+            return;
+        }
+        let err = at(&theirs.join("x0ne-engine")).unwrap_err();
+        assert!(
+            err.contains("tlog state refused")
+                && err.contains(&format!(
+                    "{}: a symbolic link of uid 65534",
+                    theirs.display()
+                )),
+            "{err}"
+        );
+        assert_eq!(
+            std::fs::read_dir(&target).unwrap().count(),
+            0,
+            "nothing made"
+        );
+        at(&sticky.join("ours").join("x0ne-engine")).unwrap();
+        assert!(state_file(&target.join("x0ne-engine"), ORIGIN).is_file());
+    }
+
+    /// The recovery the refusal of a state others can write gives, in a
+    /// shell: a copy made by mktemp beside the state and filled by cp; then,
+    /// the copy checked, moved onto the state.
+    const COPY: &str = "new=$(mktemp -- <state>.XXXXXX) && cp -- <state> \"$new\"";
+    const CHECK: &str = "check the copy, \"$new\", not the state";
+    const MOVE: &str = "mv -- \"$new\" <state>";
+    const WHERE: &str = "every directory on the way to it is yours or root's and no one else \
+                         can write it, but a sticky directory of root's above it";
+
+    /// The recovery is given only where no one else can write: every
+    /// directory on the way to the state is checked before the state's own
+    /// mode is read. With `tlog/` writable by others, the refusal names the
+    /// directory and gives no copy to make beside the state, where a name
+    /// could be swapped; the directory closed again, the state's mode is
+    /// refused with the recovery, which says that only this user can write
+    /// there.
+    #[cfg(unix)]
+    #[test]
+    fn the_recovery_is_given_only_where_no_one_else_can_write() {
+        let (dir, refs) = setup(1);
+        checked(&refs[0], &dir, NOW).unwrap();
+        let file = state_file(&state(&dir), ORIGIN);
+        let tlog_dir = file.parent().unwrap().to_path_buf();
+        set_mode(&file, 0o646);
+        set_mode(&tlog_dir, 0o777);
+        let err = checked(&refs[0], &dir, NOW).unwrap_err();
+        assert!(err.contains(&tlog_dir.display().to_string()), "{err}");
+        assert!(!err.contains("mktemp"), "{err}");
+        set_mode(&tlog_dir, 0o700);
+        let err = checked(&refs[0], &dir, NOW).unwrap_err();
+        assert!(err.contains(COPY), "{err}");
+        assert!(err.contains(WHERE), "{err}");
+    }
+
+    /// The recovery the refusal of a state others can write gives, run as it
+    /// says in `/bin/sh`, under `umask 000`. mktemp makes the copy under a
+    /// name no file had (O_EXCL) and 0600 whatever the umask, the mode a
+    /// default ACL of the directory cannot widen either (acl(5): the mode
+    /// given at creation bounds the mask); cp fills it and keeps that mode.
+    /// The copy, not the state others can still write, is what is checked
+    /// (here: it holds the state's bytes). Moved onto the state, it keeps the
+    /// checkpoint, 0600; no copy is left beside it, and the next check passes.
+    #[cfg(unix)]
+    #[test]
+    fn the_recovery_a_refusal_gives_keeps_the_state() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        let (dir, refs) = setup(1);
+        checked(&refs[0], &dir, NOW).unwrap();
+        let file = state_file(&state(&dir), ORIGIN);
+        let kept = std::fs::read(&file).unwrap();
+        set_mode(&file, 0o646);
+        let err = checked(&refs[0], &dir, NOW).unwrap_err();
+        for said in [COPY, CHECK, MOVE] {
+            assert!(err.contains(said), "{said}: {err}");
+        }
+        let script = format!("umask 000; {COPY} && cmp -s -- \"$new\" <state> && {MOVE}")
+            .replace("<state>", "\"$1\"");
+        let recovered = std::process::Command::new("/bin/sh")
+            .args(["-c", &script, "sh"])
+            .arg(&file)
+            .status()
+            .unwrap();
+        assert!(recovered.success());
+        assert_eq!((mode(&file), std::fs::read(&file).unwrap()), (0o600, kept));
+        let copies = format!("{}.", state_names(ORIGIN).0);
+        let tlog = listed(file.parent().unwrap());
+        assert!(!tlog.iter().any(|n| n.starts_with(&copies)), "{tlog:?}");
+        checked(&refs[0], &dir, NOW).unwrap();
+    }
+
+    /// A state of the log this machine cannot use is refused as the state's,
+    /// 109, never as the log's, 100, which says the reference is not shown
+    /// in the log: a state that is not a checkpoint the pinned log signed,
+    /// left as found and said to be moved aside, kept; and, as an ordinary user (root reads and writes
+    /// whatever the modes say), a state it cannot read, a lock it cannot
+    /// make in `tlog/`, and a state directory it cannot search. Each made
+    /// usable again, the check passes.
+    #[cfg(unix)]
+    #[test]
+    fn a_state_this_machine_cannot_use_is_refused_as_the_states() {
+        let (dir, refs) = setup(1);
+        let bytes = std::fs::read(&refs[0]).unwrap();
+        let at = || {
+            super::check_file(
+                &refs[0],
+                &bytes,
+                &Anchor::of(day()),
+                &state(&dir),
+                NOW,
+                &LogCheck::default(),
+            )
+        };
+        at().unwrap();
+        let file = state_file(&state(&dir), ORIGIN);
+        let tlog_dir = file.parent().unwrap().to_path_buf();
+        let lock = tlog_dir.join(state_names(ORIGIN).1);
+        let local = |what: &str| {
+            let refused = at().unwrap_err();
+            assert_eq!(refused.exit_code(), EXIT_STATE_UNSAFE, "{what}: {refused}");
+            let said = refused.to_string();
+            assert!(
+                said.starts_with("tlog state refused") && said.contains(what),
+                "{what}: {said}"
+            );
+        };
+        let kept = std::fs::read(&file).unwrap();
+        std::fs::write(&file, "not a checkpoint\n").unwrap();
+        local(&format!("{}: checkpoint", file.display()));
+        let said = at().unwrap_err().to_string();
+        assert!(
+            said.contains("keep it: move it aside") && !said.contains("remove"),
+            "{said}"
+        );
+        assert_eq!(std::fs::read(&file).unwrap(), b"not a checkpoint\n");
+        std::fs::write(&file, &kept).unwrap();
+        at().unwrap();
+        if euid() != 0 {
+            set_mode(&file, 0o200);
+            local(&format!("{}: Permission denied", file.display()));
+            set_mode(&file, 0o600);
+            std::fs::remove_file(&lock).unwrap();
+            set_mode(&tlog_dir, 0o500);
+            local(&format!("{}: Permission denied", lock.display()));
+            set_mode(&tlog_dir, 0o700);
+            set_mode(&state(&dir), 0o600);
+            local("Permission denied");
+            set_mode(&state(&dir), 0o700);
+            at().unwrap();
+        }
+    }
+
+    thread_local! {
+        /// How long `check_file`'s read of the proof takes, on top of the
+        /// read, in this thread: a slow disk or network file system.
+        pub(super) static PROOF_READ_TAKES: std::cell::Cell<Duration> =
+            const { std::cell::Cell::new(Duration::ZERO) };
+    }
+
+    /// SECURITY: the time the whole admission
+    /// takes counts, from before the reference and its proof are read to
+    /// after the state is written and synced. A proof accepted through
+    /// `exp`, checked at `exp - 1`, passes; its read made to take 2.5 s, it
+    /// is refused as stale. So is it when the admission began 3 s before the
+    /// log check (`LogCheck::since`, as the relay sets it before it reads
+    /// the reference).
+    #[test]
+    fn the_time_an_admission_takes_counts_toward_the_proofs_expiry() {
+        let (dir, refs) = setup(1);
+        let exp = NOW - 60 + DAY;
+        checked(&refs[0], &dir, exp - 1).unwrap();
+        PROOF_READ_TAKES.with(|t| t.set(Duration::from_millis(2500)));
+        let slow = checked(&refs[0], &dir, exp - 1);
+        PROOF_READ_TAKES.with(|t| t.set(Duration::ZERO));
+        let err = slow.unwrap_err();
+        assert!(
+            err.contains("checkpoint stale") && err.contains("after the admission began"),
+            "{err}"
+        );
+        let began = LogCheck {
+            since: std::time::Instant::now().checked_sub(Duration::from_secs(3)),
+            ..LogCheck::default()
+        };
+        assert!(began.since.is_some());
+        let err = checked_as(&refs[0], &dir, exp - 1, &began).unwrap_err();
+        assert!(err.contains("checkpoint stale"), "{err}");
+        checked(&refs[0], &dir, exp - 1).unwrap();
     }
 
     /// The pin of 2026-12-06 passes `pinned` and is not the TEST log; a
@@ -1749,7 +3982,15 @@ mod tests {
         );
         let (dir, refs) = setup(1);
         let bytes = std::fs::read(&refs[0]).unwrap();
-        let err = check_file(&refs[0], &bytes, &Anchor::none(), &state(&dir), NOW).unwrap_err();
+        let err = check_file(
+            &refs[0],
+            &bytes,
+            &Anchor::none(),
+            &state(&dir),
+            NOW,
+            &LogCheck::default(),
+        )
+        .unwrap_err();
         assert!(err.contains("pins no transparency log"), "{err}");
         let log = log_key().vkey();
         let w = witness_key().vkey();
@@ -2011,7 +4252,15 @@ mod tests {
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_secs();
-        let l = check_file(&p, &bytes, &Anchor::of(policy()), state.path(), now).unwrap();
+        let l = check_file(
+            &p,
+            &bytes,
+            &Anchor::of(policy()),
+            state.path(),
+            now,
+            &LogCheck::default(),
+        )
+        .unwrap();
         assert_eq!((l.index, l.size, l.refreshed), (0, 1, false), "{l:?}");
     }
 

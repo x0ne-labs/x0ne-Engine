@@ -18,6 +18,9 @@ typedef __nv_bfloat16 bf16;
 #define X0NE_MOE_MAX_EXPERTS 1024
 #define X0NE_MOE_NO_EXPERT 0xFFFFFFFFu
 
+// The blind batch: the slot of a dummy row of the per-row K/V write (it goes to the spare region).
+#define X0NE_BLIND_SPARE 0xFFFFFFFFu
+
 __device__ __forceinline__ float bf2f(bf16 x) { return __bfloat162float(x); }
 __device__ __forceinline__ bf16 f2bf(float x) { return __float2bfloat16_rn(x); }
 

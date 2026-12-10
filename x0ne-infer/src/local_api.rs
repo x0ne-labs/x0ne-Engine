@@ -141,6 +141,8 @@ impl Session {
 pub struct Limits {
     /// The TD's context bound; None from a TD before 0.2.0-beta.6.
     pub context_tokens: Option<u64>,
+    /// The TD's ceiling on one answer; None from a TD built before 2026-12-09.
+    pub max_completion_tokens: Option<u64>,
     /// /v2/ready says the TD streams; false, a stream is answered whole and emulated here.
     pub streaming: bool,
     /// The TD's prefill chunk at the full context, and by prompt length.
@@ -151,6 +153,7 @@ pub struct Limits {
 /// [`Session::limits`] before the TD said ready.
 static NO_LIMITS: Limits = Limits {
     context_tokens: None,
+    max_completion_tokens: None,
     streaming: false,
     prefill_chunk: None,
     prefill_chunks: None,
@@ -578,13 +581,20 @@ async fn guard(
     next.run(req).await
 }
 
-/// `GET /v1/models`: the session's model, `created` when the session began.
+/// `GET /v1/models`: the session's model, `created` when the session began,
+/// with the limits the TD's `/v2/ready` said (none before it said ready, or
+/// from a TD too old to say them).
 async fn models(State(st): State<Arc<LocalState>>) -> Json<Value> {
-    use crate::openai::models::{list, ModelCard};
+    use crate::openai::models::{list, Limits, ModelCard};
     let report = &st.session.report;
+    let limits = st.session.limits();
     Json(list(&[ModelCard {
         id: report.model_name.clone(),
         created: st.session.started_at_unix,
+        limits: Limits {
+            context_length: limits.context_tokens,
+            max_completion_tokens: limits.max_completion_tokens,
+        },
         x0ne: json!({ "digest_hex": report.model_digest_hex, "attested": true }),
     }]))
 }
@@ -3283,6 +3293,7 @@ mod tests {
                 started_at_unix: 0,
                 limits: std::sync::OnceLock::from(Limits {
                     context_tokens: None,
+                    max_completion_tokens: None,
                     streaming: true,
                     prefill_chunk: None,
                     prefill_chunks: None,

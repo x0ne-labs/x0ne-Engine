@@ -353,3 +353,30 @@ fn the_production_anchors_hold_the_memory_in_debug_and_refuse_by_the_pins_in_rel
         assert_eq!(memory, LogMemory::new());
     }
 }
+
+/// SECURITY: the consistency body comes from a server the caller does not
+/// trust. One longer than any a log writes (10 MiB of valid proof lines
+/// here) is refused at `log-consistency` before a line of it is decoded,
+/// and the memory does not move: a server cannot make the caller decode
+/// and hold millions of hashes.
+#[test]
+fn a_consistency_body_past_its_cap_is_refused_before_it_is_decoded() {
+    let mut log = log_with(&[b"entry 0"]);
+    let mut memory = LogMemory::new();
+    admit(&log, 1, &mut memory, None).expect("size 3");
+    let at_three = memory.note().unwrap().to_string();
+    log.append(b"entry 3");
+    let line = "BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc=\n";
+    let body = format!(
+        "old 3\n{}\n{}",
+        line.repeat((10 << 20) / line.len() + 1),
+        log.checkpoint_note(NOW)
+    );
+    assert!(body.len() > 10 << 20);
+    let e = refused(admit(&log, 1, &mut memory, Some(&body)), "log-consistency");
+    assert!(e.reason.contains("bytes, cap"), "{e}");
+    assert_eq!(memory.note(), Some(at_three.as_str()));
+    let body = log.consistency(3, NOW);
+    let a = admit(&log, 1, &mut memory, Some(&body)).expect("3 shown a prefix of 4");
+    assert_eq!(memory_of(&a), (Some(3), 4));
+}

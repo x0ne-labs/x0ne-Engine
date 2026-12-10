@@ -189,56 +189,64 @@ const HEADNOTE: &[&str] = &["ci/features.py", "FEATURES.md"];
 /// files that hold it, and when: scripts/pin-archive-key.sh and
 /// scripts/pin-transparency-log.sh rewrite them, and a sentence added to a
 /// text without its rewrite is caught by `sweep_public_texts`.
+/// README.md's status moved to docs/limitations.md ("What is left, in
+/// full") on 2026-12-09, after both pins, and its rows with it: the scripts,
+/// which refuse a tree that pins a key, still name README.md for the texts
+/// they would rewrite in a tree that pins nothing.
 pub const PIN_SENTENCES: &[(&[&str], Said, &str)] = &[
-    (&["README.md"], Said::NoKey, "it pins no release key and no log"),
-    (&["README.md"], Said::NoKey, "no image is published and no release key is pinned"),
+    (&["docs/limitations.md"], Said::NoKey, "it pins no release key and no log"),
+    (&["docs/limitations.md"], Said::NoKey, "no image is published and no release key is pinned"),
     (
-        &["README.md"],
+        &["docs/limitations.md"],
         Said::NoKey,
         "a relay that pins the release archive key waits for the signing ceremony",
     ),
     (
-        &["README.md"],
+        &["docs/limitations.md"],
         Said::NoKey,
         "the archive key's signing ceremony, a public transparency log and a published image",
     ),
-    (&["README.md"], Said::NoKey, "pins no archive key (exit 99)"),
-    (&["README.md"], Said::KeyNoLog, "it pins the release key but no log"),
+    (&["docs/limitations.md"], Said::NoKey, "pins no archive key (exit 99)"),
+    (&["docs/limitations.md"], Said::KeyNoLog, "it pins the release key but no log"),
     (
-        &["README.md"],
+        &["docs/limitations.md"],
         Said::KeyNoLog,
         "no image is published and no transparency log is pinned",
     ),
-    (&["README.md"], Said::KeyNoLog, "but no transparency log (exit 100)"),
+    (&["docs/limitations.md"], Said::KeyNoLog, "but no transparency log (exit 100)"),
     (
-        &["README.md"],
+        &["docs/limitations.md"],
         Said::NoLog,
         "stops before it asks for the cloud token and creates nothing (exit 95)",
     ),
     (
-        &["README.md"],
+        &["docs/limitations.md"],
         Said::NoLog,
         "a release build of the sdk without test-anchor admits no image reference yet",
     ),
-    (&["README.md"], Said::NoLog, "a public transparency log and a published image"),
-    (&["README.md"], Said::Key, "pins the x0ne archive key with primary"),
-    (&["README.md"], Said::Key, NO_RELEASE_PIN_RAN),
+    (&["docs/limitations.md"], Said::NoLog, "a public transparency log and a published image"),
+    (&["docs/limitations.md"], Said::Key, "pins the x0ne archive key with primary"),
+    (&["docs/limitations.md"], Said::Key, NO_RELEASE_PIN_RAN),
     (
-        &["README.md"],
+        &["docs/limitations.md"],
         Said::Both,
         "only signed by the key and shown in the log it pins, and no image is published yet",
     ),
     (
-        &["README.md"],
+        &["docs/limitations.md"],
         Said::Both,
         "takes only a reference signed by the key and shown in the log that it pins",
     ),
     (
-        &["README.md"],
+        &["docs/limitations.md"],
         Said::Both,
         "no image is published for a release build of the sdk to admit",
     ),
-    (&["README.md"], Said::Both, "path, a published image; signed distribution"),
+    (
+        &["docs/limitations.md"],
+        Said::Both,
+        "path, a published image; signed distribution of the sdk",
+    ),
     (
         &["docs/README.md"],
         Said::NoKey,
@@ -860,10 +868,20 @@ pub fn pins(read: &dyn Fn(&str) -> String) -> Result<(bool, bool), String> {
 
 /// Every sentence of `PIN_SENTENCES` is in its files exactly in the state
 /// it is true in: nothing pinned, the archive key alone, the key and the
-/// log. `read` reads a file of the tree by its relative path.
+/// log; and README.md, whose status moved to docs/limitations.md, holds
+/// none of that file's, in any state. `read` reads a file of the tree by its
+/// relative path.
 pub fn pin_sentences(read: &dyn Fn(&str) -> String) -> Result<(), String> {
     let (key, log) = pins(read)?;
     let mut wrong = Vec::new();
+    let readme = flat(&read("README.md"));
+    for (files, _, sentence) in PIN_SENTENCES {
+        if files.contains(&"docs/limitations.md") && readme.contains(sentence) {
+            wrong.push(format!(
+                "README.md: {sentence:?} is there: the status that says it is docs/limitations.md's"
+            ));
+        }
+    }
     for (files, said, sentence) in PIN_SENTENCES {
         let due = match said {
             Said::NoKey => !key,

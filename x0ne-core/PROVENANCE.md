@@ -23,7 +23,17 @@ the same bits as before; 2026-12-04: the cuBLAS handle forbids reducing the
 parts of a split product in a type below the compute type
 (`CUBLAS_MATH_DISALLOW_REDUCED_PRECISION_REDUCTION`), so that a product
 written in bf16 adds them in f32, and `Kernels::gemm_bf16_out` is a surface
-of the tests that nothing serving calls). The copy is named by its
+of the tests that nothing serving calls; 2026-12-08: x0ne Core's blind
+batch, `BatchEngine` (`runtime/src/batch.rs`) and its kernels
+(`kernels/cuda/batch.cu`), steps of one public shape over a fixed number of
+slots, and a cubin for sm_103a; 2026-12-09: every step of the blind batch
+ends the same way, idle slots included, its transients are zeroed before
+the slots' bookkeeping and no driver call follows that bookkeeping, and a
+step is prepared with no driver call (`BatchEngine::prepare`) before it is
+launched (`BatchEngine::launch`), and an entry point of the tests that
+returns two reads from the device hands them over only once both
+succeeded, so that a second read that fails zeroes the first on the host
+(`runtime/src/ops.rs`)). The copy is named by its
 content, not by a commit: the fingerprint below, whose first 12 digits
 `x0ne-infer` prints when it loads a model (`core: copy ...`). Nothing in them is changed here: a change is made in
 x0ne Core, then copied. x0ne Core's repository is not public: the fingerprint
@@ -32,13 +42,14 @@ that a reader cannot check.
 
 Copied (`crates/<path>` there, `<path>` here). Run from `crates/` there or
 from this directory here, `sha256sum <these files, in this order> | sha256sum`
-prints `44ccdf6ebfc73bdbd940813633ef5f249da9433667bd32005103f1f347941c7e`.
+prints `b9f62c524862a3bcf4473dfa019ef1e90b9988f7cc54bc41ffad60a3f9128183`.
 
 - `kernels/Cargo.toml`
 - `kernels/build.rs`
 - `kernels/cuda/advance.cu`
 - `kernels/cuda/argmax.cu`
 - `kernels/cuda/attention.cu`
+- `kernels/cuda/batch.cu`
 - `kernels/cuda/common.cuh`
 - `kernels/cuda/embedding.cu`
 - `kernels/cuda/moe.cu`
@@ -51,6 +62,7 @@ prints `44ccdf6ebfc73bdbd940813633ef5f249da9433667bd32005103f1f347941c7e`.
 - `kernels/src/lib.rs`
 - `runtime/Cargo.toml`
 - `runtime/src/arena.rs`
+- `runtime/src/batch.rs`
 - `runtime/src/bin/x0ne-core-roofline.rs`
 - `runtime/src/config.rs`
 - `runtime/src/cuda.rs`

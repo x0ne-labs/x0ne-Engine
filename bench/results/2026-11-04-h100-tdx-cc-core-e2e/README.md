@@ -8,7 +8,7 @@ on the client's clock, on the product path: `x0ne-engine cloud up`, its
 relay, and the TD's padded stream (one frame per 100 ms tick, a tick without
 text sent as an SSE comment that the relay drops, the last frame on a Padme
 frame count). None of it changes what the README says under
-[What is left](../../../README.md#what-is-left): x0ne Engine is not
+[What is left](../../../docs/limitations.md#what-is-left-in-full): x0ne Engine is not
 end-to-end confidential yet.
 
 GCP `a3-highgpu-1g` spot, us-east5-a, Intel TDX and one H100 in CC mode,

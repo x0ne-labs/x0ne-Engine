@@ -28,7 +28,19 @@
 //! (`transparency.rs`), the log forked, or this build pins no log; 102 the
 //! model owner's key policy refuses this TD or this session, or its files are
 //! unusable; 104 the image reference reports RTMR0 instead of pinning it
-//! (`rtmr0.policy` `report`: the relay takes `gce-endorsed` alone).
+//! (`rtmr0.policy` `report`: the relay takes `gce-endorsed` alone); 108 the
+//! state of the transparency log on this machine was held by another check
+//! for 30 s, or moved under this one at each of its reads of the log ("tlog
+//! state busy"); 109 the state directory (`$XDG_STATE_HOME/x0ne-engine`,
+//! else `$HOME/.local/state/x0ne-engine`), its `tlog/`, or the state or its
+//! lock there, is a link, another user's, or writable by others (the lock:
+//! open to them at all), a directory on the way to it (as given, or once its
+//! links are followed) is neither root's nor the user's, or writable by
+//! others without being root's and sticky, a link on the way is neither
+//! root's nor the user's, or neither
+//! variable names a directory: nothing is written; or the state cannot be
+//! read or written there, or is not a checkpoint the pinned log signed, a
+//! fault of this machine and not of the log.
 //!
 //! No flag and no variable sets a trust anchor or skips a check
 //! (`tests/cloud_source_sweep.rs`).
@@ -42,6 +54,29 @@
 //! TEST ones, and exits 0; without them it refuses as a session would, 99 or
 //! 100. `x0ne-engine cloud up` asks it before the token and refuses a relay
 //! that pins the TEST anchors. It reads no file and writes nothing.
+//!
+//! `--tlog-proof <file>` reads the reference's transparency-log proof from
+//! that file instead of `<reference>.tlog-proof`, by the same reader (a
+//! regular file, never through a link, capped) and against the same pins:
+//! a gateway hands its relay the proof a timer renews where it lies.
+//!
+//! `x0ne-engine-proxy check-reference [--reference FILE] [--tlog-proof FILE]
+//! [--offline]` runs, with no session, the checks a session runs on its image
+//! reference before it creates anything (`pinned_reference`, the same
+//! function): the pins, the signature, the log proof against the last
+//! checkpoint verified here, the image. It prints one line on standard
+//! output, `accepted expires_at=<unix> (<UTC>)` and 0, or `refused (<code>)`
+//! and the session's exit (89, 99, 100, 104, 108, 109); 2 on usage. Paths and reasons
+//! are printed escaped, so the line is one line. `expires_at` is the last
+//! second the checkpoint admitted is accepted without a read of the log: its
+//! `quorum`-th newest cosignature plus the pinned maximum age; the proof's
+//! own, or the log's current one when the proof alone was past its date. It
+//! reads the log only where a session would, a stale proof or a checkpoint
+//! of another size than the last one verified, over HTTPS at the pinned
+//! location; `--offline` reads nothing of it, no network and no tile, and
+//! refuses those (100). Online or not, it writes what a session writes of
+//! the log under XDG_STATE_HOME, and nothing else: the last checkpoint
+//! verified, its lock, and the evidence of a fork.
 
 use std::path::PathBuf;
 use std::time::Duration;
@@ -55,7 +90,8 @@ then serves the OpenAI API on the loopback. Driven by `x0ne-engine cloud`.
 USAGE:
   x0ne-engine-proxy --protocol 1 --provider <name> --machine-type <type> --model <name>
                     --expires-at-unix <N> [--listen 127.0.0.1:8478] [--reference FILE]
-                    [--attest cpu+gpu] [--td-port 443] [--max-completion-tokens N]
+                    [--tlog-proof FILE] [--attest cpu+gpu] [--td-port 443]
+                    [--max-completion-tokens N]
                     [--tcb-policy transparent|strict] [--min-tcb-evaluation N]
                     [--max-collateral-age secs]
                     [--model-key FILE --key-policy FILE]
@@ -71,6 +107,10 @@ USAGE:
                                (the verdict names the file and its SHA-256);
                                <file>.sig must be its detached signature by the
                                x0ne archive key, like the installed one's
+  --tlog-proof <file>          the reference's transparency-log proof, read from
+                               <file> instead of <reference>.tlog-proof next to
+                               it: a regular file, never through a link, checked
+                               as that one is; refused, it names <file> (100)
   --attest <cpu+gpu>           the product asked of the TD, the CPU's proof and the
                                GPU's [default and only value]. `cpu` is refused: the
                                TD serves only on its attested GPU
@@ -121,6 +161,31 @@ USAGE:
   line (\"test\": true when they are the TEST ones); without them, the
   refusal (99 or 100) every session would get
 
+  x0ne-engine-proxy check-reference [--reference FILE] [--tlog-proof FILE] [--offline]
+
+  the checks a session runs on its image reference before it creates
+  anything, with no session: the archive key and log pins, the signature,
+  the log proof (inclusion, the witnesses' quorum, the age of their
+  cosignatures, consistency with the last checkpoint verified here, kept
+  under XDG_STATE_HOME as a session keeps it), the image's version floor
+  and, for a TDX image, its RTMR0 policy.
+  --reference and --tlog-proof as above. One line on standard output, paths
+  and reasons escaped: \"accepted expires_at=<unix> (<UTC>)\" and 0,
+  expires_at the last second the checkpoint admitted is accepted without a
+  read of the log (its quorum's oldest cosignature plus the pinned maximum
+  age; the log's current checkpoint when the proof alone was past its
+  date); or \"refused (<code>)\" and the session's exit (89, 99, 100, 104,
+  108, 109).
+  It writes what a session writes under XDG_STATE_HOME: the last checkpoint
+  verified, its lock, the evidence of a fork
+  --offline                    read nothing of the log: no network, no tile.
+                               Without it the log is read where a session
+                               reads it, over HTTPS at the pinned location: a
+                               proof past its date, or a checkpoint of another
+                               size than the last one verified here. With it
+                               those are refused (100). The state is written
+                               all the same
+
   x0ne-engine-proxy chat --listen <addr> --key-file <file> [--max-tokens N]
 
   a chat in this terminal on a serving session's local API, started by
@@ -131,12 +196,21 @@ ENVIRONMENT:
   XDG_RUNTIME_DIR   where x0ne-engine/local.key is written (0600); without it,
                     /run/user/<uid>, else <temp dir>/x0ne-engine-<uid>; a
                     directory that is not yours, or a link, is refused (98)
-  XDG_STATE_HOME    where a refused attestation document is kept for review
+  XDG_STATE_HOME    where x0ne-engine/ keeps the transparency log's last
+                    checkpoint verified (tlog/) and a refused attestation
+                    document for review; without it, $HOME/.local/state;
+                    without either, refused (109). A directory that is not
+                    yours, a link, or one others can write in is refused (109),
+                    and so is one on the way to it, a link's included, that
+                    others can write in, unless it is root's and sticky, as
+                    /tmp is, or a link on the way of another user's
 ";
 
 struct Parsed {
     args: relay::Args,
     reference: Option<PathBuf>,
+    /// `--tlog-proof`: the reference's log proof, read there.
+    tlog_proof: Option<PathBuf>,
     quiet: bool,
     /// The production TCB policy, or a stricter one (`--min-tcb-evaluation`,
     /// `--max-collateral-age`).
@@ -155,6 +229,7 @@ fn parse(argv: Vec<String>) -> Result<Option<Parsed>, String> {
     let mut expires_at_unix = None;
     let mut listen = x0ne_infer::local_api::DEFAULT_LISTEN.to_string();
     let mut reference = None;
+    let mut tlog_proof = None;
     let mut attest = "cpu+gpu".to_string();
     let mut td_port = relay::DEFAULT_TD_PORT;
     let mut max_completion_tokens = x0ne_infer::server::DEFAULT_MAX_COMPLETION_TOKENS;
@@ -199,6 +274,7 @@ fn parse(argv: Vec<String>) -> Result<Option<Parsed>, String> {
             }
             "--listen" => listen = value("--listen")?,
             "--reference" => reference = Some(PathBuf::from(value("--reference")?)),
+            "--tlog-proof" => tlog_proof = Some(PathBuf::from(value("--tlog-proof")?)),
             "--attest" => {
                 attest = value("--attest")?;
                 attest_asked(&attest)?;
@@ -301,6 +377,7 @@ fn parse(argv: Vec<String>) -> Result<Option<Parsed>, String> {
             max_completion_tokens,
         },
         reference,
+        tlog_proof,
         quiet,
         tcb_policy,
         model_key,
@@ -374,13 +451,26 @@ fn runtime_dir() -> PathBuf {
     std::env::temp_dir().join("x0ne-engine")
 }
 
-fn state_dir() -> PathBuf {
-    if let Some(d) = std::env::var_os("XDG_STATE_HOME").filter(|d| !d.is_empty()) {
-        return PathBuf::from(d).join("x0ne-engine");
+/// `$XDG_STATE_HOME/x0ne-engine`, else `$HOME/.local/state/x0ne-engine`,
+/// each only if absolute. Neither: refused, never a directory of the temp
+/// dir. The state is this machine's memory of the transparency log, the
+/// last checkpoint verified, and the log is held to it: a temp dir is
+/// shared with every user, where a name can be taken first, and emptied at
+/// boot, where that memory would be lost unsaid. The relay runs with a
+/// HOME; `transparency.rs` checks the directory either way.
+fn state_dir() -> Result<PathBuf, String> {
+    let absolute = |d: Option<std::ffi::OsString>| d.map(PathBuf::from).filter(|d| d.is_absolute());
+    if let Some(d) = absolute(std::env::var_os("XDG_STATE_HOME")) {
+        return Ok(d.join("x0ne-engine"));
     }
-    match std::env::var_os("HOME").filter(|d| !d.is_empty()) {
-        Some(h) => PathBuf::from(h).join(".local/state/x0ne-engine"),
-        None => std::env::temp_dir().join("x0ne-engine-state"),
+    match absolute(std::env::var_os("HOME")) {
+        Some(h) => Ok(h.join(".local/state/x0ne-engine")),
+        None => Err(
+            "neither XDG_STATE_HOME nor HOME names a directory (an absolute path): the \
+             relay keeps the transparency log's last checkpoint verified under one of \
+             them, never in a directory shared with other users"
+                .into(),
+        ),
     }
 }
 
@@ -485,6 +575,112 @@ fn chat(args: &[String]) -> i32 {
     }
 }
 
+/// `2026-12-15T19:42:11Z`: a Unix time in UTC, to the second.
+fn utc(unix: u64) -> String {
+    let (y, m, d, hh, mm, ss) = x0ne_infer::remote_verify::civil_from_unix(unix);
+    format!("{y:04}-{m:02}-{d:02}T{hh:02}:{mm:02}:{ss:02}Z")
+}
+
+/// `check-reference`'s line for a reference that passed: first when the
+/// checkpoint admitted stops being accepted without a read of the log
+/// (`expires_at=<unix>`), then the files read and what the log showed. The
+/// paths come from the command line and are printed escaped (`{:?}`): the
+/// line stays one line, and `expires_at=` its first field, whatever a file
+/// name holds. The rest is this build's pins and hex digests.
+// The Debug form is the escaping: quotes, `\n` and `\xNN`, never a raw byte.
+#[allow(clippy::unnecessary_debug_formatting)]
+fn accepted(
+    pinned: &x0ne_infer::remote_verify::Pinned,
+    how: &x0ne_infer::transparency::LogCheck,
+) -> String {
+    use x0ne_infer::remote_verify::Pinned;
+    let (path, sha256, signer, logged) = match pinned {
+        Pinned::Tdx(r) => (&r.path, &r.sha256_hex, r.signed_by(), r.logged()),
+        Pinned::Snp(r) => (&r.path, &r.sha256_hex, r.signed_by(), r.logged()),
+    };
+    let expires = logged.expires_at;
+    let cosigned = logged
+        .cosigned_by
+        .iter()
+        .map(|(w, t)| format!("{w} at {t}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!(
+        "x0ne-engine-proxy check-reference: accepted expires_at={expires} ({}); reference {:?} \
+         (sha256 {sha256}, {}), signed by {}{}; proof {:?}: index {} of {} in {}, cosigned by \
+         {cosigned}{}",
+        utc(expires),
+        path,
+        pinned.tee(),
+        signer.primary_fingerprint,
+        if signer.test_key { " (a TEST key)" } else { "" },
+        how.proof_path(path),
+        logged.index,
+        logged.size,
+        logged.origin,
+        if logged.refreshed {
+            "; the proof alone was past its date: the log's current checkpoint admitted it, \
+             and expires_at is that checkpoint's"
+        } else {
+            ""
+        }
+    )
+}
+
+/// `check-reference [--reference FILE] [--tlog-proof FILE] [--offline]`: the
+/// checks of [`pinned_reference`], with no session. One line on standard
+/// output: `accepted expires_at=…` and 0, or `refused (<code>)` and the
+/// session's exit for that refusal; 2 on usage, the usage on stderr.
+fn check_reference(args: &[String]) -> i32 {
+    let mut reference = None;
+    let mut how = x0ne_infer::transparency::LogCheck::default();
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        let mut value = |flag: &str| {
+            it.next()
+                .map(PathBuf::from)
+                .ok_or_else(|| format!("{flag} needs a value"))
+        };
+        let read = match a.as_str() {
+            "--reference" => value("--reference").map(|p| reference = Some(p)),
+            "--tlog-proof" => value("--tlog-proof").map(|p| how.proof = Some(p)),
+            "--offline" => {
+                how.offline = true;
+                Ok(())
+            }
+            "-h" | "--help" => {
+                print!("{USAGE}");
+                return 0;
+            }
+            other => Err(format!(
+                "check-reference: unknown argument {}",
+                x0ne_infer::argv::shown(other)
+            )),
+        };
+        if let Err(e) = read {
+            eprintln!("x0ne-engine-proxy: {e}\n{USAGE}");
+            return relay::EXIT_PROTOCOL;
+        }
+    }
+    let archive_key = x0ne_infer::archive_key::Anchor::production();
+    let tlog = x0ne_infer::transparency::Anchor::production();
+    match pinned_reference(&archive_key, &tlog, reference.as_deref(), &how) {
+        Ok((pinned, _)) => {
+            println!("{}", accepted(&pinned, &how));
+            0
+        }
+        Err(e) => {
+            // Escaped as a whole: the reason names files of the command line.
+            let reason = format!("image reference: {e}");
+            println!(
+                "x0ne-engine-proxy check-reference: refused ({}): {reason:?}",
+                e.exit_code()
+            );
+            e.exit_code()
+        }
+    }
+}
+
 fn main() {
     // Peers of the same user cannot ptrace it or read its memory; no core file.
     // Its return was ignored until 2026-11-04: a failed prctl went on, dumpable.
@@ -501,6 +697,9 @@ fn main() {
     if argv.first().map(String::as_str) == Some("pins") {
         std::process::exit(pins(&argv[1..]));
     }
+    if argv.first().map(String::as_str) == Some("check-reference") {
+        std::process::exit(check_reference(&argv[1..]));
+    }
     let parsed = match parse(argv) {
         Ok(Some(p)) => p,
         Ok(None) => return,
@@ -511,33 +710,13 @@ fn main() {
     };
     let archive_key = x0ne_infer::archive_key::Anchor::production();
     let tlog = x0ne_infer::transparency::Anchor::production();
-    let tlog_state = state_dir();
-    let load = |path: &std::path::Path, explicit| {
-        x0ne_infer::remote_verify::Pinned::load(
-            path,
-            explicit,
-            &archive_key,
-            &tlog,
-            &tlog_state,
-            now_unix(),
-        )
+    let how = x0ne_infer::transparency::LogCheck {
+        proof: parsed.tlog_proof.clone(),
+        offline: false,
+        since: None,
     };
-    // No pin, no reference can pass: say it before looking for one.
-    let reference = archive_key
-        .key()
-        .map_err(x0ne_infer::reference::LoadError::NoKey)
-        .and_then(|_| {
-            tlog.policy()
-                .map(|_| ())
-                .map_err(x0ne_infer::reference::LoadError::NotLogged)
-        })
-        .and_then(|_| match &parsed.reference {
-            Some(path) => load(path, true),
-            None => x0ne_infer::reference::default_path()
-                .map_err(x0ne_infer::reference::LoadError::Unusable)
-                .and_then(|p| load(&p, false)),
-        });
-    let reference = match reference {
+    let reference = pinned_reference(&archive_key, &tlog, parsed.reference.as_deref(), &how);
+    let (reference, state_dir) = match reference {
         Ok(r) => r,
         Err(e) => std::process::exit(refuse_early(
             e.exit_code(),
@@ -582,7 +761,7 @@ fn main() {
         anchors,
         reference,
         runtime_dir: runtime_dir(),
-        state_dir: state_dir(),
+        state_dir,
         clock: std::sync::Arc::new(now_unix),
         random: std::sync::Arc::new(urandom32),
         poll_interval: Duration::from_secs(3),
@@ -601,4 +780,58 @@ fn main() {
         relay::run(parsed.args, env, stdin, &mut stdout).await
     });
     std::process::exit(code);
+}
+
+/// The image reference a session pins, by the checks it runs before it
+/// creates anything; `check-reference` runs this same function. This
+/// build's archive key and transparency log first: with no pin no
+/// reference can pass, and that is said before one is looked for. Then
+/// `--reference` or the installed one, its signature, its log proof
+/// (`how`: `--tlog-proof`, else next to it) against the last checkpoint
+/// verified under the state directory, then its image. With the state
+/// directory, which the session keeps its evidence in.
+fn pinned_reference(
+    archive_key: &x0ne_infer::archive_key::Anchor,
+    tlog: &x0ne_infer::transparency::Anchor,
+    reference: Option<&std::path::Path>,
+    how: &x0ne_infer::transparency::LogCheck,
+) -> Result<(x0ne_infer::remote_verify::Pinned, PathBuf), x0ne_infer::reference::LoadError> {
+    let tlog_state = state_dir();
+    let load = |path: &std::path::Path, explicit| {
+        // The admission begins here: the time its proof is checked at, and
+        // the monotonic instant the log check counts the time taken from.
+        let how = x0ne_infer::transparency::LogCheck {
+            since: Some(std::time::Instant::now()),
+            ..how.clone()
+        };
+        let now = now_unix();
+        let state = tlog_state
+            .clone()
+            .map_err(x0ne_infer::reference::LoadError::StateUnsafe)?;
+        x0ne_infer::remote_verify::Pinned::load(
+            path,
+            explicit,
+            archive_key,
+            tlog,
+            &state,
+            now,
+            &how,
+        )
+        .map(|pinned| (pinned, state))
+    };
+    // No pin, no reference can pass: say it before looking for one.
+    archive_key
+        .key()
+        .map_err(x0ne_infer::reference::LoadError::NoKey)
+        .and_then(|_| {
+            tlog.policy()
+                .map(|_| ())
+                .map_err(x0ne_infer::reference::LoadError::NotLogged)
+        })
+        .and_then(|_| match reference {
+            Some(path) => load(path, true),
+            None => x0ne_infer::reference::default_path()
+                .map_err(x0ne_infer::reference::LoadError::Unusable)
+                .and_then(|p| load(&p, false)),
+        })
 }

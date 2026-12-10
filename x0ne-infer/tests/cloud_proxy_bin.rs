@@ -559,6 +559,417 @@ fn a_reference_absent_from_the_log_is_refused_with_100() {
     assert!(!out.contains("\"config\""), "no config is announced: {out}");
 }
 
+/// [`reference_file`], its proof cosigned at `at` by the TEST witness, in a
+/// TEST log of its own next to it (`tlog/`, the log the TEST pin reads).
+#[cfg(debug_assertions)]
+fn reference_file_cosigned_at(dir: &std::path::Path, at: u64) -> std::path::PathBuf {
+    let path = reference_file(dir);
+    std::fs::remove_dir_all(dir.join("tlog")).unwrap();
+    x0ne_infer::transparency::test_log::log_reference(&path, at).unwrap();
+    path
+}
+
+/// The reference's proof moved to `<dir>/proofs/`, as a timer renews it
+/// away from the reference: its new path.
+#[cfg(debug_assertions)]
+fn proof_moved_away(reference: &std::path::Path, dir: &std::path::Path) -> std::path::PathBuf {
+    let away = dir.join("proofs").join("x0ne-cvm-0.1.0.json.tlog-proof");
+    std::fs::create_dir_all(away.parent().unwrap()).unwrap();
+    std::fs::rename(x0ne_infer::transparency::proof_path(reference), &away).unwrap();
+    away
+}
+
+/// The first line of `out` as the relay's `refused` event: its code and reason.
+#[cfg(debug_assertions)]
+fn refusal(out: &str) -> (i64, String) {
+    let event: serde_json::Value = serde_json::from_str(out.lines().next().unwrap()).unwrap();
+    assert_eq!(event["event"], "refused", "{event}");
+    (
+        event["code"].as_i64().unwrap(),
+        event["reason"].as_str().unwrap().to_string(),
+    )
+}
+
+/// `--tlog-proof <file>`: the relay reads the reference's proof there, not
+/// next to the reference, and goes on to its config; without the flag it
+/// reads the file next to the reference, as before, and refuses (100)
+/// naming it. A link named by the flag is refused (100), naming it.
+#[cfg(debug_assertions)]
+#[test]
+fn the_relay_reads_its_proof_where_tlog_proof_names_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let reference = reference_file(dir.path());
+    let beside = x0ne_infer::transparency::proof_path(&reference);
+    let away = proof_moved_away(&reference, dir.path());
+    let args = valid_args(reference.to_str().unwrap(), "127.0.0.1:0");
+    let with = |flag: &[&str]| {
+        let mut a: Vec<&str> = args.iter().map(String::as_str).collect();
+        a.extend_from_slice(flag);
+        run(&a, Stdio::null(), dir.path())
+    };
+    let (code, out, _) = with(&[]);
+    assert_eq!(code, 100, "{out}");
+    let (_, reason) = refusal(&out);
+    assert!(
+        reason.contains("no proof of inclusion") && reason.contains(beside.to_str().unwrap()),
+        "{reason}"
+    );
+    let (code, out, err) = with(&["--tlog-proof", away.to_str().unwrap()]);
+    assert_eq!(
+        code, 2,
+        "the control stream closed after the config: {out}{err}"
+    );
+    let config: serde_json::Value = serde_json::from_str(out.lines().next().unwrap()).unwrap();
+    assert_eq!(config["event"], "config", "{config}");
+    let link = dir.path().join("proofs").join("link.tlog-proof");
+    std::os::unix::fs::symlink(&away, &link).unwrap();
+    let (code, out, _) = with(&["--tlog-proof", link.to_str().unwrap()]);
+    assert_eq!(code, 100, "{out}");
+    let (_, reason) = refusal(&out);
+    assert!(
+        reason.contains(link.to_str().unwrap()) && reason.contains("not a regular file"),
+        "{reason}"
+    );
+    assert!(!out.contains("\"config\""), "no config is announced: {out}");
+}
+
+/// `check-reference`'s one line on standard output, and the value of its
+/// `expires_at=`.
+#[cfg(debug_assertions)]
+fn checked(out: &str) -> (String, Option<u64>) {
+    assert_eq!(out.lines().count(), 1, "one line: {out:?}");
+    let line = out.trim_end().to_string();
+    let expires = line.split_whitespace().find_map(|w| {
+        w.strip_prefix("expires_at=")
+            .map(|n| n.parse::<u64>().expect("expires_at=<unix>"))
+    });
+    (line, expires)
+}
+
+/// `check-reference`: a session's checks of its reference before anything
+/// is created (pins, signature, log, image), with no session. A valid
+/// reference: 0 and one line that says when its proof stops being accepted,
+/// `expires_at=<unix>` (the TEST witness's cosignature plus the TEST
+/// maximum age) and the same second in UTC; `--tlog-proof` reads the proof
+/// where it lies. Nothing is opened, no key file is written.
+#[cfg(debug_assertions)]
+#[test]
+fn check_reference_accepts_a_valid_reference_and_prints_its_expiry() {
+    let dir = tempfile::tempdir().unwrap();
+    let at = now() - 60;
+    let reference = reference_file_cosigned_at(dir.path(), at);
+    let r = reference.to_str().unwrap();
+    let expires = at + x0ne_infer::transparency::test_log::MAX_AGE_S;
+    let utc = format!(
+        "{}T{:02}:{:02}:{:02}Z",
+        x0ne_infer::openpgp::utc_date(expires),
+        expires % 86_400 / 3600,
+        expires % 3600 / 60,
+        expires % 60
+    );
+    for offline in [false, true] {
+        let mut args = vec!["check-reference", "--reference", r];
+        if offline {
+            args.push("--offline");
+        }
+        let (code, out, err) = run(&args, Stdio::null(), dir.path());
+        assert_eq!(code, 0, "{out}{err}");
+        assert!(err.is_empty(), "{err}");
+        let (line, at_unix) = checked(&out);
+        assert_eq!(at_unix, Some(expires), "{line}");
+        assert!(line.contains(&format!("({utc})")), "{utc}: {line}");
+        assert!(line.contains(r), "names the reference: {line}");
+        assert!(
+            line.contains(
+                x0ne_infer::transparency::proof_path(&reference)
+                    .to_str()
+                    .unwrap()
+            ),
+            "names the proof: {line}"
+        );
+    }
+    let away = proof_moved_away(&reference, dir.path());
+    let (code, out, _) = run(
+        &[
+            "check-reference",
+            "--reference",
+            r,
+            "--tlog-proof",
+            away.to_str().unwrap(),
+        ],
+        Stdio::null(),
+        dir.path(),
+    );
+    assert_eq!(code, 0, "{out}");
+    let (line, at_unix) = checked(&out);
+    assert_eq!(at_unix, Some(expires), "{line}");
+    assert!(line.contains(away.to_str().unwrap()), "{line}");
+    assert!(
+        !dir.path().join("run").exists(),
+        "no runtime directory, no key file"
+    );
+}
+
+/// The line is one line whatever the paths
+/// hold. A proof whose file name carries a newline and `expires_at=0` was
+/// printed raw: two lines, and a second date for a probe to read. The
+/// paths are printed escaped, the date first; a refusal naming such a file
+/// is one line too.
+#[cfg(debug_assertions)]
+#[test]
+fn check_reference_prints_one_line_whatever_the_paths_hold() {
+    let dir = tempfile::tempdir().unwrap();
+    let at = now() - 60;
+    let reference = reference_file_cosigned_at(dir.path(), at);
+    let r = reference.to_str().unwrap();
+    let odd = dir.path().join("proof\nexpires_at=0");
+    std::fs::rename(x0ne_infer::transparency::proof_path(&reference), &odd).unwrap();
+    let args = |proof: &std::path::Path| {
+        let mut a = vec![
+            "check-reference".to_string(),
+            "--reference".into(),
+            r.into(),
+        ];
+        a.extend(["--tlog-proof".into(), proof.to_str().unwrap().into()]);
+        a.push("--offline".into());
+        a
+    };
+    let a = args(&odd);
+    let (code, out, err) = run(
+        &a.iter().map(String::as_str).collect::<Vec<_>>(),
+        Stdio::null(),
+        dir.path(),
+    );
+    assert_eq!(code, 0, "{out}{err}");
+    let (line, at_unix) = checked(&out);
+    let expires = at + x0ne_infer::transparency::test_log::MAX_AGE_S;
+    assert_eq!(at_unix, Some(expires), "{line}");
+    assert!(
+        line.starts_with(&format!(
+            "x0ne-engine-proxy check-reference: accepted expires_at={expires} ("
+        )),
+        "{line}"
+    );
+    assert!(line.contains("proof\\nexpires_at=0"), "escaped: {line}");
+    let a = args(&dir.path().join("missing\nexpires_at=0"));
+    let (code, out, _) = run(
+        &a.iter().map(String::as_str).collect::<Vec<_>>(),
+        Stdio::null(),
+        dir.path(),
+    );
+    assert_eq!(code, 100, "{out}");
+    let (line, at_unix) = checked(&out);
+    assert_eq!(at_unix, None, "{line}");
+    assert!(
+        line.starts_with("x0ne-engine-proxy check-reference: refused (100): ")
+            && line.contains("missing\\nexpires_at=0"),
+        "{line}"
+    );
+}
+
+/// `check-reference` refuses as a session would, with its exit, on one
+/// line that names the refusal and carries no `expires_at=`: a proof past
+/// the TEST maximum age (100, the TEST log next to it holding no fresher
+/// checkpoint; offline too, saying the log was not read), a reference
+/// signature that does not verify (99), a checkpoint whose log signature
+/// does not verify (100), no proof (100, naming the file looked for), a
+/// link named as the proof (100). A usage error is 2.
+#[cfg(debug_assertions)]
+#[test]
+fn check_reference_refuses_as_a_session_would() {
+    let check = |dir: &std::path::Path, args: &[&str]| {
+        let mut a = vec!["check-reference"];
+        a.extend_from_slice(args);
+        let (code, out, err) = run(&a, Stdio::null(), dir);
+        assert!(err.is_empty(), "{err}");
+        let (line, expires) = checked(&out);
+        assert_eq!(expires, None, "{line}");
+        (code, line)
+    };
+    // Expired: cosigned an hour before the TEST maximum age.
+    let dir = tempfile::tempdir().unwrap();
+    let old = now() - x0ne_infer::transparency::test_log::MAX_AGE_S - 3600;
+    let reference = reference_file_cosigned_at(dir.path(), old);
+    let r = reference.to_str().unwrap();
+    let (code, line) = check(dir.path(), &["--reference", r]);
+    assert_eq!(code, 100, "{line}");
+    assert!(
+        line.contains("refused (100)") && line.contains("stale"),
+        "{line}"
+    );
+    let (code, line) = check(dir.path(), &["--reference", r, "--offline"]);
+    assert_eq!(code, 100, "{line}");
+    assert!(line.contains("offline"), "{line}");
+    // A false reference signature: the .sig of other bytes.
+    let dir = tempfile::tempdir().unwrap();
+    let reference = reference_file(dir.path());
+    let r = reference.to_str().unwrap();
+    let sig = x0ne_infer::archive_key::test_key::sign(b"other bytes", now() as u32 - 60);
+    std::fs::write(x0ne_infer::reference::signature_path(&reference), sig).unwrap();
+    let (code, line) = check(dir.path(), &["--reference", r]);
+    assert_eq!(code, 99, "{line}");
+    assert!(
+        line.contains("not signed by the x0ne archive key"),
+        "{line}"
+    );
+    // A false log signature on the proof's checkpoint.
+    let dir = tempfile::tempdir().unwrap();
+    let reference = reference_file(dir.path());
+    let r = reference.to_str().unwrap();
+    let proof_file = x0ne_infer::transparency::proof_path(&reference);
+    let proof = std::fs::read_to_string(&proof_file).unwrap();
+    let origin = x0ne_infer::transparency::test_log::ORIGIN;
+    let line_of_log = proof
+        .lines()
+        .find(|l| l.starts_with(&format!("\u{2014} {origin} ")))
+        .unwrap();
+    let (head, sig) = line_of_log.rsplit_once(' ').unwrap();
+    let mut raw = {
+        use base64::Engine as _;
+        base64::engine::general_purpose::STANDARD
+            .decode(sig)
+            .unwrap()
+    };
+    let last = raw.len() - 1;
+    raw[last] ^= 1;
+    let forged = {
+        use base64::Engine as _;
+        format!(
+            "{head} {}",
+            base64::engine::general_purpose::STANDARD.encode(&raw)
+        )
+    };
+    std::fs::write(&proof_file, proof.replacen(line_of_log, &forged, 1)).unwrap();
+    let (code, line) = check(dir.path(), &["--reference", r]);
+    assert_eq!(code, 100, "{line}");
+    assert!(line.contains(proof_file.to_str().unwrap()), "{line}");
+    // No proof: the file looked for is named, next to it or as given.
+    std::fs::remove_file(&proof_file).unwrap();
+    let (code, line) = check(dir.path(), &["--reference", r]);
+    assert_eq!(code, 100, "{line}");
+    assert!(
+        line.contains("no proof of inclusion") && line.contains(proof_file.to_str().unwrap()),
+        "{line}"
+    );
+    let missing = dir.path().join("absent.tlog-proof");
+    let (code, line) = check(
+        dir.path(),
+        &["--reference", r, "--tlog-proof", missing.to_str().unwrap()],
+    );
+    assert_eq!(code, 100, "{line}");
+    assert!(line.contains(missing.to_str().unwrap()), "{line}");
+    // A link named as the proof.
+    let dir = tempfile::tempdir().unwrap();
+    let reference = reference_file(dir.path());
+    let r = reference.to_str().unwrap();
+    let away = proof_moved_away(&reference, dir.path());
+    let link = dir.path().join("link.tlog-proof");
+    std::os::unix::fs::symlink(&away, &link).unwrap();
+    let (code, line) = check(
+        dir.path(),
+        &["--reference", r, "--tlog-proof", link.to_str().unwrap()],
+    );
+    assert_eq!(code, 100, "{line}");
+    assert!(
+        line.contains(link.to_str().unwrap()) && line.contains("not a regular file"),
+        "{line}"
+    );
+    // Usage.
+    for bad in [&["--bogus"][..], &["--tlog-proof"], &["--reference"]] {
+        let mut a = vec!["check-reference"];
+        a.extend_from_slice(bad);
+        let (code, out, err) = run(&a, Stdio::null(), dir.path());
+        assert_eq!(code, 2, "{bad:?}: {out}{err}");
+    }
+}
+
+/// A state directory that is not this user's alone is refused, 109, by
+/// `check-reference` and by a session, naming it and writing nothing in it:
+/// one others can write in, and none at all (neither XDG_STATE_HOME nor
+/// HOME, where a directory of the temp dir, shared with every user, was
+/// used).
+#[cfg(debug_assertions)]
+#[test]
+fn a_state_directory_not_its_own_is_refused_before_a_session() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let dir = tempfile::tempdir().unwrap();
+    let reference = reference_file(dir.path());
+    let r = reference.to_str().unwrap();
+    let st = dir.path().join("state").join("x0ne-engine");
+    std::fs::create_dir_all(&st).unwrap();
+    std::fs::set_permissions(&st, std::fs::Permissions::from_mode(0o777)).unwrap();
+    let (code, out, err) = run(
+        &["check-reference", "--reference", r],
+        Stdio::null(),
+        dir.path(),
+    );
+    assert!(err.is_empty(), "{err}");
+    let (line, expires) = checked(&out);
+    assert_eq!((code, expires), (109, None), "{line}");
+    assert!(
+        line.contains("refused (109)")
+            && line.contains("tlog state refused")
+            && line.contains(&format!("{}: writable", st.display())),
+        "{line}"
+    );
+    let args = valid_args(r, "127.0.0.1:0");
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    let (code, out, _) = run(&args, Stdio::null(), dir.path());
+    assert_eq!(code, 109, "{out}");
+    let (event, reason) = refusal(&out);
+    assert_eq!(event, 109, "{reason}");
+    assert!(reason.contains(&st.display().to_string()), "{reason}");
+    assert_eq!(
+        std::fs::read_dir(&st).unwrap().count(),
+        0,
+        "nothing written"
+    );
+    // No state directory at all.
+    let o = Command::new(BIN)
+        .args(["check-reference", "--reference", r])
+        .env_clear()
+        .env("XDG_RUNTIME_DIR", dir.path().join("run"))
+        .output()
+        .unwrap();
+    let out = String::from_utf8(o.stdout).unwrap();
+    assert_eq!(o.status.code(), Some(109), "{out}");
+    assert!(
+        out.contains("refused (109)") && out.contains("neither XDG_STATE_HOME nor HOME"),
+        "{out}"
+    );
+}
+
+/// A state of the log this machine cannot use, here one that is not a
+/// checkpoint, is refused by `check-reference` as the state's, 109, never
+/// as the log's, 100: the line names the state and says what to do, and
+/// the file is left as found.
+#[cfg(debug_assertions)]
+#[test]
+fn a_state_that_is_not_a_checkpoint_is_refused_as_the_states() {
+    let dir = tempfile::tempdir().unwrap();
+    let reference = reference_file(dir.path());
+    let r = reference.to_str().unwrap();
+    let args = ["check-reference", "--reference", r];
+    let (code, out, err) = run(&args, Stdio::null(), dir.path());
+    assert_eq!(code, 0, "{out}{err}");
+    let file = x0ne_infer::transparency::state_file(
+        &dir.path().join("state").join("x0ne-engine"),
+        x0ne_infer::transparency::test_log::ORIGIN,
+    );
+    std::fs::write(&file, "not a checkpoint\n").unwrap();
+    let (code, out, err) = run(&args, Stdio::null(), dir.path());
+    assert!(err.is_empty(), "{err}");
+    let (line, expires) = checked(&out);
+    assert_eq!((code, expires), (109, None), "{line}");
+    assert!(
+        line.contains("refused (109)")
+            && line.contains("tlog state refused")
+            && line.contains(file.to_str().unwrap()),
+        "{line}"
+    );
+    assert_eq!(std::fs::read(&file).unwrap(), b"not a checkpoint\n");
+}
+
 /// Alone, the relay prints its progress and its refusal on stderr; with
 /// `--quiet`, as `x0ne-engine cloud` starts it, stderr stays empty and
 /// stdout carries the same events. A boot deadline in the past: 88 before
@@ -800,6 +1211,42 @@ fn a_release_build_never_pins_the_test_key() {
     assert!(!reason.contains("TEST"), "{reason}");
     assert!(lines.next().is_none(), "no config is announced: {out}");
     assert!(!dir.path().join("run").exists(), "nothing written");
+}
+
+/// SECURITY: `check-reference` in a release build refuses the reference
+/// the TEST key signed as a session of that build does
+/// (`a_release_build_never_pins_the_test_key`): the same code, one line,
+/// no `expires_at=`.
+#[cfg(not(debug_assertions))]
+#[test]
+fn check_reference_in_a_release_build_never_admits_the_test_key() {
+    let dir = tempfile::tempdir().unwrap();
+    let reference = reference_file(dir.path());
+    let (code, out, _) = run(
+        &[
+            "check-reference",
+            "--reference",
+            reference.to_str().unwrap(),
+            "--offline",
+        ],
+        Stdio::null(),
+        dir.path(),
+    );
+    let (want_code, want) = match (
+        x0ne_infer::archive_key::RELEASE.is_some(),
+        x0ne_infer::transparency::RELEASE.is_some(),
+    ) {
+        (false, _) => (99, "built before the signing ceremony"),
+        (true, false) => (100, "this build pins no transparency log"),
+        (true, true) => (99, "not signed by the x0ne archive key"),
+    };
+    assert_eq!(code, want_code, "{out}");
+    assert_eq!(out.lines().count(), 1, "{out}");
+    assert!(
+        out.contains(&format!("refused ({want_code})")) && out.contains(want),
+        "{out}"
+    );
+    assert!(!out.contains("expires_at="), "{out}");
 }
 
 /// `pins`: the anchors this build pins, asked by the lifecycle before the

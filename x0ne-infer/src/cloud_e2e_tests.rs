@@ -323,6 +323,7 @@ impl Lab {
                 root_hex: "00".repeat(32),
                 cosigned_by: vec![],
                 refreshed: false,
+                expires_at: u64::MAX,
             },
         }
     }
@@ -345,6 +346,7 @@ impl Lab {
                 root_hex: "00".repeat(32),
                 cosigned_by: vec![],
                 refreshed: false,
+                expires_at: u64::MAX,
             },
         }
     }
@@ -11578,6 +11580,27 @@ async fn in_that_mode_serving_waits_for_the_model() {
         assert_eq!(serving[limit], ready[limit], "{limit}: {serving} {ready}");
         assert_eq!(local["model"][limit], ready[limit], "{limit}: {local}");
     }
+    // The relay's model list says the TD's context and its ceiling on one
+    // answer, as /v2/ready said them.
+    assert!(ready["max_completion_tokens"].is_u64(), "{ready}");
+    let (status, listed) = local_call(
+        &up,
+        reqwest::Method::GET,
+        "/v1/models",
+        Some(&bearer),
+        vec![],
+    )
+    .await;
+    assert_eq!(status, 200);
+    let listed: Value = serde_json::from_slice(&listed).unwrap();
+    assert_eq!(
+        listed["data"][0]["context_length"], ready["context_tokens"],
+        "{listed}"
+    );
+    assert_eq!(
+        listed["data"][0]["max_completion_tokens"], ready["max_completion_tokens"],
+        "{listed}"
+    );
     stop(up).await;
 }
 

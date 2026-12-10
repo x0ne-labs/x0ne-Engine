@@ -31,12 +31,13 @@ fn run(args: &[&str], stdin: &str) -> Out {
         .stderr(Stdio::piped())
         .spawn()
         .expect("the tool runs");
-    child
-        .stdin
-        .take()
-        .unwrap()
-        .write_all(stdin.as_bytes())
-        .unwrap();
+    // The tool refuses some commands before it reads its input, and may
+    // exit before this write: the pipe is then closed, and its exit, read
+    // below, is what the test judges.
+    match child.stdin.take().unwrap().write_all(stdin.as_bytes()) {
+        Err(e) if e.kind() != std::io::ErrorKind::BrokenPipe => panic!("stdin: {e}"),
+        _ => {}
+    }
     let out = child.wait_with_output().unwrap();
     Out {
         code: out.status.code().unwrap_or(-1),
@@ -67,6 +68,25 @@ fn refused(args: &[&str], stdin: &str, why: &str) {
 
 fn p(path: &Path) -> &str {
     path.to_str().unwrap()
+}
+
+/// A command refused before it reads its input (`cosign` and
+/// `add-cosignatures` on their keys alone) exits with the input unread, and
+/// is seen refused, not as a broken pipe. 1 MiB is more than a pipe holds:
+/// the write meets the closed pipe every time, as a short one does whenever
+/// the tool exits first, which a loaded machine allows.
+#[test]
+fn a_command_refused_before_its_input_is_read_is_seen_refused() {
+    let t = tempfile::tempdir().unwrap();
+    let missing = t.path().join("missing-REHEARSAL.key");
+    let state = t.path().join("state");
+    let o = run(
+        &["cosign", p(&missing), "x", p(&state)],
+        &"x".repeat(1 << 20),
+    );
+    assert_eq!(o.code, 1, "{}{}", o.stdout, o.stderr);
+    assert!(o.stderr.contains(p(&missing)), "{}", o.stderr);
+    assert!(!state.exists());
 }
 
 /// The value after `<label> ` on a line of the tool's output.
@@ -708,6 +728,52 @@ fn verify_refuses_a_reference_the_pinned_log_does_not_show() {
     refused(&["verify", p(&bad), p(&r1), p(&log)], "", "quorum");
 }
 
+/// `verify … --tlog-proof <file>`: the proof is read there, as the relay's
+/// flag reads it, and nowhere else; a link named there is refused, and an
+/// error names the file read. Without it, `<reference>.tlog-proof`.
+#[test]
+fn verify_reads_the_proof_named_by_tlog_proof() {
+    let t = tempfile::tempdir().unwrap();
+    let k = keys(t.path());
+    let log = t.path().join("log");
+    let r1 = write(t.path(), "r1.json", "{\"v\":1}\n");
+    ok(&["append", p(&log), p(&k.log_secret), p(&r1)], "");
+    cosign_round(&k, &log, &t.path().join("ws"), 0);
+    ok(&["prove", p(&log), p(&r1)], "");
+    let pin = write(t.path(), "log.pin", &pin_text(&k));
+    let beside = transparency::proof_path(&r1);
+    let elsewhere = t.path().join("proofs").join("r1.json.tlog-proof");
+    std::fs::create_dir_all(elsewhere.parent().unwrap()).unwrap();
+    std::fs::rename(&beside, &elsewhere).unwrap();
+    refused(&["verify", p(&pin), p(&r1), p(&log)], "", p(&beside));
+    let out = ok(
+        &[
+            "verify",
+            p(&pin),
+            p(&r1),
+            p(&log),
+            "--tlog-proof",
+            p(&elsewhere),
+        ],
+        "",
+    );
+    assert!(out.starts_with("logged: "), "{out}");
+    // The log's directory is optional before the flag too.
+    let missing = t.path().join("proofs").join("absent.tlog-proof");
+    refused(
+        &["verify", p(&pin), p(&r1), "--tlog-proof", p(&missing)],
+        "",
+        p(&missing),
+    );
+    let link = t.path().join("proofs").join("link.tlog-proof");
+    std::os::unix::fs::symlink(&elsewhere, &link).unwrap();
+    refused(
+        &["verify", p(&pin), p(&r1), p(&log), "--tlog-proof", p(&link)],
+        "",
+        "not a regular file",
+    );
+}
+
 /// The refresh a log runs before its cosignatures pass the pinned maximum
 /// age: the same checkpoint sent again (`old` = its size, no proof), and
 /// each witness's newer cosignature replaces its older one. No log key.
@@ -887,9 +953,10 @@ fn checkpoint_text(log: &x0ne_infer::tlog_ops::Log) -> String {
 
 /// SECURITY: a witness's state, and a log's checkpoint, are written through
 /// no link planted beside them: a symbolic link at `<state>.tmp` or
-/// `<log>/checkpoint.tmp`, naming another file, is removed, not followed,
-/// and that file is left as it was. A state in directories that do not
-/// exist yet is written once they are made.
+/// `<log>/checkpoint.tmp`, naming another file, is not followed (the log
+/// removes its own; the witness writes through a temporary of a name of its
+/// own), and that file is left as it was. A state in directories that do
+/// not exist yet is written once they are made.
 #[test]
 fn a_planted_temporary_is_not_followed() {
     use std::os::unix::fs::symlink;
@@ -1283,4 +1350,537 @@ fn check_log_pin_reads_the_host_as_the_client_does() {
         );
         assert_eq!(o.stdout, "", "{host}");
     }
+}
+
+// ---- consistency: the add-checkpoint bodies of a client that kept a smaller checkpoint.
+
+/// The reference of the 2026-10-18 run with RTMR0 pinned: one the SDK admits.
+const SDK_REFERENCE: &[u8] = include_bytes!("run_fixtures/x0ne-cvm-0.2.3-rtmr0-pinned.json");
+
+fn now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+}
+
+/// The secret file of a TEST key of `transparency::test_log`: its seed is
+/// derived from a public string, so anyone can sign with it. Never a real key.
+fn test_secret(dir: &Path, key: &NoteKey, label: &str) -> PathBuf {
+    let kind = match key.kind {
+        KeyKind::Ed25519 => x0ne_infer::tlog::SIG_ED25519,
+        KeyKind::CosignatureV1 => x0ne_infer::tlog::SIG_COSIGNATURE_V1,
+    };
+    let mut raw = vec![kind];
+    raw.extend_from_slice(transparency::test_log::secret(label).as_bytes());
+    let text = format!(
+        "PRIVATE+KEY+{}+{:08x}+{}\n",
+        key.name,
+        key.id,
+        base64_encode(&raw)
+    );
+    let path = write(dir, &format!("{label}-TEST.key"), &text);
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    path
+}
+
+/// The TEST log, the one x0ne-sdk pins with `test-anchor`, run by this tool
+/// in `<dir>/log`: appended, cosigned by the TEST witness through the
+/// witness protocol's request, and the first reference proven against each
+/// new checkpoint, as the operator runs the real one.
+struct TestLogRun {
+    keys: Keys,
+    log: PathBuf,
+    state: PathBuf,
+    pin: PathBuf,
+    /// The first reference logged: its `.tlog-proof` is against the
+    /// current checkpoint.
+    reference: PathBuf,
+    /// The cosigned checkpoint of each size: `notes[k - 1]` has size k.
+    notes: Vec<String>,
+}
+
+impl TestLogRun {
+    fn new(dir: &Path) -> Self {
+        use transparency::test_log;
+        std::fs::create_dir_all(dir).unwrap();
+        let (log_key, witness_key) = (test_log::log_key(), test_log::witness_key());
+        let keys = Keys {
+            log_secret: test_secret(dir, &log_key, "log"),
+            log_vkey: log_key.vkey(),
+            witness_secret: test_secret(dir, &witness_key, "witness"),
+            witness_vkey: witness_key.vkey(),
+        };
+        let pin = write(
+            dir,
+            "log.pin",
+            &format!(
+                "# the TEST log\norigin {}\nlog {}\nwitness {}\nquorum 1\nmax-age {}\n\
+                 tiles https://test.invalid/x0ne-engine/tlog/\n",
+                test_log::ORIGIN,
+                keys.log_vkey,
+                keys.witness_vkey,
+                test_log::MAX_AGE_S
+            ),
+        );
+        TestLogRun {
+            keys,
+            log: dir.join("log"),
+            state: dir.join("witness-state"),
+            pin,
+            reference: dir.join("reference-1.json"),
+            notes: Vec::new(),
+        }
+    }
+
+    fn size(&self) -> u64 {
+        self.notes.len() as u64
+    }
+
+    /// One more reference, cosigned; the first reference proven again.
+    fn grow(&mut self, bytes: &[u8]) {
+        let dir = self.log.parent().unwrap().to_path_buf();
+        let file = dir.join(format!("reference-{}.json", self.size() + 1));
+        std::fs::write(&file, bytes).unwrap();
+        ok(
+            &["append", p(&self.log), p(&self.keys.log_secret), p(&file)],
+            "",
+        );
+        cosign_round(&self.keys, &self.log, &self.state, self.size());
+        ok(&["prove", p(&self.log), p(&self.reference)], "");
+        self.notes
+            .push(std::fs::read_to_string(self.log.join("checkpoint")).unwrap());
+    }
+}
+
+/// The SDK's admission of a reference against the checkpoint a client kept
+/// (`attest::admit_reference_under_test_keys`: what OP_VERIFY_KEY runs for
+/// `"reference_keys": "test"`, `memory` its `tlog_checkpoint`, `consistency`
+/// its `tlog_consistency`). The sizes remembered before and kept after.
+fn sdk_admits(
+    reference: &Path,
+    memory: &str,
+    consistency: Option<&str>,
+) -> Result<(Option<u64>, u64), x0ne_sdk::attest::Refusal> {
+    use x0ne_sdk::attest::{self, LogMemory, SignedReference};
+    let json = std::fs::read(reference).unwrap();
+    let proof = std::fs::read_to_string(transparency::proof_path(reference)).unwrap();
+    let at = now();
+    let (signature, _) = attest::sign_reference_under_test_keys(&json, at);
+    let mut kept = LogMemory::from_note(memory);
+    let a = attest::admit_reference_under_test_keys(
+        &SignedReference {
+            json: &json,
+            signature: &signature,
+            tlog_proof: &proof,
+        },
+        &mut kept,
+        consistency,
+        at,
+    )?;
+    let m = &a.provenance()["log"]["memory"];
+    Ok((m["before"].as_u64(), m["kept"].as_u64().unwrap()))
+}
+
+/// The sizes `consistency/` holds a body for, in order.
+fn bodies_in(out: &Path) -> Vec<u64> {
+    let Ok(rd) = std::fs::read_dir(out.join("consistency")) else {
+        return Vec::new();
+    };
+    let mut sizes: Vec<u64> = rd
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .map(|n| {
+            n.parse()
+                .unwrap_or_else(|_| panic!("{n:?} in consistency/"))
+        })
+        .collect();
+    sizes.sort_unstable();
+    sizes
+}
+
+fn body(out: &Path, k: u64) -> String {
+    std::fs::read_to_string(out.join(format!("consistency/{k}"))).unwrap()
+}
+
+/// SECURITY: a client of the log keeps the last checkpoint it verified (the
+/// SDK's `LogMemory`: the gateway, the chat in the browser), and once the log
+/// has grown past it admits the newer one only on a consistency proof from
+/// the size it kept. `consistency` writes that proof for every size a client
+/// can hold: `consistency/<k>`, the tlog-witness add-checkpoint body from k
+/// to the current checkpoint N, for 1 <= k < N, and none for k = N. Run on
+/// the TEST log after each growth from 1 to 5 entries: each body is the RFC
+/// 6962 proof and the checkpoint as the log serves it, byte for byte; the
+/// SDK admits the reference on it and keeps N, and refuses the same growth
+/// without it (100, `log-consistency`).
+#[test]
+fn consistency_writes_for_each_smaller_size_the_body_the_sdk_admits() {
+    use x0ne_infer::tlog;
+    let t = tempfile::tempdir().unwrap();
+    let mut log = TestLogRun::new(&t.path().join("a"));
+    let out = t.path().join("served");
+    let mut leaves = Vec::new();
+    for n in 1..=5u64 {
+        let bytes = if n == 1 {
+            SDK_REFERENCE.to_vec()
+        } else {
+            format!("{{\"entry\":{n}}}\n").into_bytes()
+        };
+        log.grow(&bytes);
+        leaves.push(tlog::leaf_hash(&transparency::entry(&bytes)));
+        let said = ok(&["consistency", p(&log.pin), p(&log.log), p(&out)], "");
+        assert!(
+            said.starts_with(&format!(
+                "consistency: {} size {n} root ",
+                transparency::test_log::ORIGIN
+            )),
+            "{said}"
+        );
+        assert_eq!(bodies_in(&out), (1..n).collect::<Vec<_>>(), "{said}");
+        let checkpoint = &log.notes[n as usize - 1];
+        for k in 1..n {
+            let proof = tlog::consistency_proof(&mut tlog::Leaves(&leaves), k, n).unwrap();
+            let body = body(&out, k);
+            assert_eq!(
+                body,
+                tlog::format_add_checkpoint(k, &proof, checkpoint),
+                "the body from {k} to {n}"
+            );
+            let memory = &log.notes[k as usize - 1];
+            let e = sdk_admits(&log.reference, memory, None).unwrap_err();
+            assert_eq!((e.step, e.code), ("log-consistency", 100), "{e}");
+            assert!(
+                e.reason.contains(&format!("the log grew from {k} to {n}")),
+                "{e}"
+            );
+            assert_eq!(
+                sdk_admits(&log.reference, memory, Some(&body)),
+                Ok((Some(k), n)),
+                "from {k} to {n}"
+            );
+        }
+        // The client that kept the current checkpoint needs no body.
+        assert_eq!(
+            sdk_admits(&log.reference, checkpoint, None),
+            Ok((Some(n), n))
+        );
+    }
+}
+
+/// SECURITY: a fork gives no body, and nothing is written. The head the
+/// bodies already in `consistency/` were made for is the one clients took:
+/// a history that does not extend it is refused, at the same size (two
+/// roots) or at a larger one, as is a log that went back from it, and a
+/// history that does not extend a checkpoint named on the command line. The
+/// SDK would refuse a body of the other history, which this shows too.
+#[test]
+fn consistency_refuses_a_fork_and_writes_nothing() {
+    let t = tempfile::tempdir().unwrap();
+    let mut a = TestLogRun::new(&t.path().join("a"));
+    let mut b = TestLogRun::new(&t.path().join("b"));
+    for (log, other) in [(&mut a, "a"), (&mut b, "b")] {
+        log.grow(SDK_REFERENCE);
+        log.grow(format!("{{\"{other}\":2}}\n").as_bytes());
+        log.grow(format!("{{\"{other}\":3}}\n").as_bytes());
+    }
+    assert_ne!(a.notes[2], b.notes[2]);
+    let out = t.path().join("served");
+    ok(&["consistency", p(&a.pin), p(&a.log), p(&out)], "");
+    assert_eq!(bodies_in(&out), [1, 2]);
+    let before = snapshot(&out);
+    let fork = |log: &TestLogRun, out: &Path, seen: &[&Path]| {
+        let mut args = vec!["consistency", p(&log.pin), p(&log.log), p(out)];
+        args.extend(seen.iter().map(|s| p(s)));
+        let o = run(&args, "");
+        assert_eq!((o.code, o.stdout.as_str()), (1, ""), "{}", o.stderr);
+        assert!(o.stderr.contains("fork"), "{}", o.stderr);
+    };
+    // B at the size of A's head: two signed roots for size 3.
+    fork(&b, &out, &[]);
+    assert_eq!(snapshot(&out), before, "a refusal changed the bodies");
+    // B grown past it: A's head of size 3 is not a prefix of B's of 4.
+    b.grow(b"{\"b\":4}\n");
+    fork(&b, &out, &[]);
+    assert_eq!(snapshot(&out), before, "a refusal changed the bodies");
+    // A checkpoint of A named on the command line, into a new directory.
+    let fresh = t.path().join("fresh");
+    let seen_a = write(t.path(), "seen-a-2", &a.notes[1]);
+    fork(&b, &fresh, &[&seen_a]);
+    assert!(!fresh.exists(), "a refusal made the output directory");
+    // B's own head of size 3 is a prefix of its head of 4.
+    let seen_b = write(t.path(), "seen-b-3", &b.notes[2]);
+    ok(
+        &["consistency", p(&b.pin), p(&b.log), p(&fresh), p(&seen_b)],
+        "",
+    );
+    assert_eq!(bodies_in(&fresh), [1, 2, 3]);
+    // The SDK, holding A's checkpoint of size 3, refuses B's body from 3.
+    let e = sdk_admits(&b.reference, &a.notes[2], Some(&body(&fresh, 3))).unwrap_err();
+    assert_eq!((e.step, e.code), ("log-consistency", 100), "{e}");
+    // A log that went back from the head of the bodies: A again, at 3,
+    // against the bodies of A grown to 4.
+    let older = t.path().join("a-at-3");
+    copy_tree(&a.log, &older);
+    a.grow(b"{\"a\":4}\n");
+    ok(&["consistency", p(&a.pin), p(&a.log), p(&out)], "");
+    assert_eq!(bodies_in(&out), [1, 2, 3]);
+    let before = snapshot(&out);
+    refused(
+        &["consistency", p(&a.pin), p(&older), p(&out)],
+        "",
+        "went back",
+    );
+    assert_eq!(snapshot(&out), before, "a refusal changed the bodies");
+}
+
+/// SECURITY: tiles that do not lead to the checkpoint's root give no body,
+/// and nothing is written: a hash changed, a tile cut short, a tile missing,
+/// the tiles of another history under this checkpoint. Nor does a checkpoint
+/// that the pinned log did not sign, or that lacks the pinned quorum of
+/// cosignatures.
+#[test]
+fn consistency_refuses_tiles_that_do_not_lead_to_the_checkpoint() {
+    let t = tempfile::tempdir().unwrap();
+    let mut a = TestLogRun::new(&t.path().join("a"));
+    let mut b = TestLogRun::new(&t.path().join("b"));
+    for (log, other) in [(&mut a, "a"), (&mut b, "b")] {
+        log.grow(SDK_REFERENCE);
+        for i in 2..=5 {
+            log.grow(format!("{{\"{other}\":{i}}}\n").as_bytes());
+        }
+    }
+    let out = t.path().join("served");
+    let tile = "tile/0/000.p/5";
+    let damaged = |name: &str, damage: &dyn Fn(&Path)| {
+        let dir = t.path().join(name);
+        copy_tree(&a.log, &dir);
+        damage(&dir.join(tile));
+        let o = run(&["consistency", p(&a.pin), p(&dir), p(&out)], "");
+        assert_eq!((o.code, o.stdout.as_str()), (1, ""), "{name}: {}", o.stderr);
+        assert!(
+            !out.exists(),
+            "{name}: a refusal wrote {:?}",
+            snapshot(&out)
+        );
+        o.stderr
+    };
+    let e = damaged("flipped", &|f| {
+        let mut bytes = std::fs::read(f).unwrap();
+        bytes[40] ^= 1;
+        std::fs::write(f, bytes).unwrap();
+    });
+    assert!(e.contains("root"), "{e}");
+    let e = damaged("short", &|f| {
+        let bytes = std::fs::read(f).unwrap();
+        std::fs::write(f, &bytes[..bytes.len() - 1]).unwrap();
+    });
+    assert!(e.contains(tile), "{e}");
+    let e = damaged("missing", &|f| std::fs::remove_file(f).unwrap());
+    assert!(e.contains(tile), "{e}");
+    // B's checkpoint over A's tiles: both size 5, signed by the same key.
+    let e = damaged("mixed", &|f| {
+        let dir = f.ancestors().nth(4).unwrap();
+        std::fs::copy(b.log.join("checkpoint"), dir.join("checkpoint")).unwrap();
+    });
+    assert!(e.contains("root"), "{e}");
+    // The log's own tiles pass.
+    ok(&["consistency", p(&a.pin), p(&a.log), p(&out)], "");
+    assert_eq!(bodies_in(&out), [1, 2, 3, 4]);
+    let before = snapshot(&out);
+    // A pin of another key under the log's origin: the checkpoint is not
+    // signed by the log it pins.
+    let twin = field(
+        &ok(
+            &[
+                "keygen",
+                "log",
+                transparency::test_log::ORIGIN,
+                p(&t.path().join("twin-REHEARSAL.key")),
+            ],
+            "",
+        ),
+        "vkey",
+    );
+    let pin = write(
+        t.path(),
+        "twin.pin",
+        &std::fs::read_to_string(&a.pin)
+            .unwrap()
+            .replace(&a.keys.log_vkey, &twin),
+    );
+    refused(
+        &["consistency", p(&pin), p(&a.log), p(&out)],
+        "",
+        "not signed by the pinned log",
+    );
+    // Appended, not yet cosigned: short of the quorum.
+    let r6 = write(t.path(), "r6.json", "{\"a\":6}\n");
+    ok(&["append", p(&a.log), p(&a.keys.log_secret), p(&r6)], "");
+    refused(
+        &["consistency", p(&a.pin), p(&a.log), p(&out)],
+        "",
+        "quorum",
+    );
+    assert_eq!(snapshot(&out), before, "a refusal changed the bodies");
+}
+
+/// SECURITY: the bodies go where the output directory says, through no
+/// symbolic link: a link in place of `consistency/`, or of a body, is
+/// refused with nothing written, and what it names is left as it was; a
+/// link planted as a body's temporary is removed, not followed.
+#[test]
+fn consistency_writes_through_no_symbolic_link() {
+    use std::os::unix::fs::symlink;
+    let t = tempfile::tempdir().unwrap();
+    let mut a = TestLogRun::new(&t.path().join("a"));
+    a.grow(SDK_REFERENCE);
+    a.grow(b"{\"a\":2}\n");
+    a.grow(b"{\"a\":3}\n");
+    let elsewhere = t.path().join("elsewhere");
+    std::fs::create_dir(&elsewhere).unwrap();
+    let target = write(&elsewhere, "target", "left as it was\n");
+    let args = |out: &Path| -> Vec<String> {
+        vec![
+            "consistency".into(),
+            p(&a.pin).into(),
+            p(&a.log).into(),
+            p(out).into(),
+        ]
+    };
+    let run_in = |out: &Path| {
+        let args = args(out);
+        run(&args.iter().map(String::as_str).collect::<Vec<_>>(), "")
+    };
+    // The directory of the bodies is a link.
+    let out = t.path().join("out-1");
+    std::fs::create_dir(&out).unwrap();
+    symlink(&elsewhere, out.join("consistency")).unwrap();
+    let o = run_in(&out);
+    assert_eq!(o.code, 1, "{}{}", o.stdout, o.stderr);
+    assert!(o.stderr.contains("symbolic link"), "{}", o.stderr);
+    // A body is a link.
+    let out = t.path().join("out-2");
+    std::fs::create_dir_all(out.join("consistency")).unwrap();
+    symlink(&target, out.join("consistency/1")).unwrap();
+    let o = run_in(&out);
+    assert_eq!(o.code, 1, "{}{}", o.stdout, o.stderr);
+    assert!(o.stderr.contains("consistency/1"), "{}", o.stderr);
+    assert_eq!(
+        snapshot(&elsewhere),
+        [(target.clone(), b"left as it was\n".to_vec())],
+        "a write went through a link"
+    );
+    // A link planted as the temporary of a body.
+    let out = t.path().join("out-3");
+    std::fs::create_dir_all(out.join("consistency")).unwrap();
+    symlink(&target, out.join("consistency/1.tmp")).unwrap();
+    let o = run_in(&out);
+    assert_eq!(o.code, 0, "{}{}", o.stdout, o.stderr);
+    assert!(std::fs::symlink_metadata(out.join("consistency/1"))
+        .unwrap()
+        .is_file());
+    assert!(!out.join("consistency/1.tmp").exists());
+    assert_eq!(
+        snapshot(&elsewhere),
+        [(target, b"left as it was\n".to_vec())],
+        "a write went through a link"
+    );
+}
+
+/// SECURITY: every check is made before the first body is written, the
+/// names of the temporaries included: a directory planted as
+/// `consistency/2.tmp`, which no write could remove, is refused before
+/// `consistency/1` is written, and the output directory is left as it was,
+/// with no lock made in it.
+#[test]
+fn consistency_checks_every_name_before_the_first_body() {
+    let t = tempfile::tempdir().unwrap();
+    let mut a = TestLogRun::new(&t.path().join("a"));
+    a.grow(SDK_REFERENCE);
+    a.grow(b"{\"a\":2}\n");
+    a.grow(b"{\"a\":3}\n");
+    let out = t.path().join("out");
+    std::fs::create_dir_all(out.join("consistency/2.tmp")).unwrap();
+    let o = run(&["consistency", p(&a.pin), p(&a.log), p(&out)], "");
+    assert_eq!((o.code, o.stdout.as_str()), (1, ""), "{}", o.stderr);
+    assert!(o.stderr.contains("consistency/2.tmp"), "{}", o.stderr);
+    assert!(
+        !out.join("consistency/1").exists(),
+        "a body was written before the refusal"
+    );
+    assert!(!out.join(".lock").exists(), "a refusal made the lock");
+    std::fs::remove_dir(out.join("consistency/2.tmp")).unwrap();
+    ok(&["consistency", p(&a.pin), p(&a.log), p(&out)], "");
+    assert_eq!(bodies_in(&out), [1, 2]);
+}
+
+/// SECURITY: a symbolic link anywhere in the path of the output directory
+/// is refused before anything is made, and what it names is left as it
+/// was. Each body has mode 0644 whatever the umask: the log's server
+/// publishes it.
+#[test]
+fn consistency_follows_no_link_above_the_output_and_writes_bodies_0644() {
+    use std::os::unix::fs::symlink;
+    let t = tempfile::tempdir().unwrap();
+    let mut a = TestLogRun::new(&t.path().join("a"));
+    a.grow(SDK_REFERENCE);
+    a.grow(b"{\"a\":2}\n");
+    a.grow(b"{\"a\":3}\n");
+    let elsewhere = t.path().join("elsewhere");
+    std::fs::create_dir(&elsewhere).unwrap();
+    symlink(&elsewhere, t.path().join("link")).unwrap();
+    let out = t.path().join("link/served");
+    let o = run(&["consistency", p(&a.pin), p(&a.log), p(&out)], "");
+    assert_eq!((o.code, o.stdout.as_str()), (1, ""), "{}", o.stderr);
+    assert!(o.stderr.contains("symbolic link"), "{}", o.stderr);
+    assert_eq!(
+        std::fs::read_dir(&elsewhere).unwrap().count(),
+        0,
+        "a write went through the link"
+    );
+    let out = t.path().join("served");
+    let o = Command::new("sh")
+        .args(["-c", "umask 077 && exec \"$0\" \"$@\"", BIN, "consistency"])
+        .args([p(&a.pin), p(&a.log), p(&out)])
+        .output()
+        .unwrap();
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    for k in [1, 2] {
+        let mode = std::fs::metadata(out.join(format!("consistency/{k}")))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o644, "consistency/{k}");
+    }
+}
+
+/// SECURITY: a `.` or `..` in the path of the output directory is refused
+/// before anything is made. With `base/link` a symbolic link and
+/// `base/missing` absent, `base/missing/../link/served` would have made
+/// `base/missing` on the way to the link it then refuses.
+#[test]
+fn consistency_refuses_a_dot_in_the_output_path_before_anything_is_made() {
+    use std::os::unix::fs::symlink;
+    let t = tempfile::tempdir().unwrap();
+    let mut a = TestLogRun::new(&t.path().join("a"));
+    a.grow(SDK_REFERENCE);
+    a.grow(b"{\"a\":2}\n");
+    let base = t.path().join("base");
+    let elsewhere = t.path().join("elsewhere");
+    std::fs::create_dir_all(&base).unwrap();
+    std::fs::create_dir(&elsewhere).unwrap();
+    symlink(&elsewhere, base.join("link")).unwrap();
+    for out in ["missing/../link/served", "./served", "new/./served"] {
+        let o = run(
+            &["consistency", p(&a.pin), p(&a.log), p(&base.join(out))],
+            "",
+        );
+        assert_eq!((o.code, o.stdout.as_str()), (1, ""), "{out}: {}", o.stderr);
+        assert!(o.stderr.contains(". or .."), "{out}: {}", o.stderr);
+    }
+    let made: Vec<_> = std::fs::read_dir(&base)
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .collect();
+    assert_eq!(made, ["link"], "a refusal made a directory");
+    assert_eq!(std::fs::read_dir(&elsewhere).unwrap().count(), 0);
 }

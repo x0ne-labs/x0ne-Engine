@@ -1,7 +1,7 @@
 #!/bin/sh
 # x0ne Engine installer: downloads a release of x0ne-Engine, verifies it,
 # installs the client binaries. Where no release archive fits (a version or a
-# platform without one), the way in is the source build (README.md, "Quick start").
+# platform without one), the way in is the source build (docs/running.md, "Built from source").
 #
 #   curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/x0ne-labs/x0ne-Engine/main/install.sh | sh
 #   curl --proto '=https' --tlsv1.2 -fsSL <same URL> | sh -s -- --version 0.2.0-beta.7
@@ -92,11 +92,11 @@ EOF
 detect_target() {
     case "$(uname -s)" in
         Linux) ;;
-        *) die "unsupported OS: $(uname -s) (releases are built for Linux x86_64 only; build from source: README.md, Quick start)" ;;
+        *) die "unsupported OS: $(uname -s) (releases are built for Linux x86_64 only; build from source: docs/running.md, Built from source)" ;;
     esac
     case "$(uname -m)" in
         x86_64 | amd64) arch="x86_64" ;;
-        *) die "unsupported CPU: $(uname -m) (releases are built for x86_64 only; build from source: README.md, Quick start)" ;;
+        *) die "unsupported CPU: $(uname -m) (releases are built for x86_64 only; build from source: docs/running.md, Built from source)" ;;
     esac
     # Dynamic glibc binaries: without this loader (musl, as on Alpine) they cannot start.
     [ -e "$LOADER" ] ||

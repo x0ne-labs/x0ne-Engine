@@ -1554,7 +1554,7 @@ fn the_archive_key_is_pinned_and_the_test_key_never_ships() {
         let load = &body[body.find(start).unwrap_or_else(|| panic!("{file}: load"))..];
         let load = &load[..load.find("\n}\n").unwrap()];
         assert!(
-            load.contains("load_signed(path, explicit, key, log, state_dir, now_unix)?"),
+            load.contains("load_signed(path, explicit, key, log, state_dir, now_unix, how)?"),
             "{file}: load does not go through load_signed"
         );
         assert!(

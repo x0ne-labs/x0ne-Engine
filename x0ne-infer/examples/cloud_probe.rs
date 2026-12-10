@@ -4,10 +4,12 @@
 //! against the fake TD (`src/cloud_e2e_tests.rs`). Not a product: no anchor or
 //! check is relaxed; it calls the relay's code. Needs `--features probe`.
 //!
-//!   cloud_probe --out DIR --reference FILE [--measurements FILE]
+//!   cloud_probe --out DIR --reference FILE [--tlog-proof FILE] [--measurements FILE]
 //!               [--model qwen3:0.6b] [--machine-type a3-highgpu-1g] [--ttl-secs 3600]
 //!               [--usd-per-hour 6.60]
 //! Writes DIR/config.json (the x0ne-config metadata), then reads "IP:PORT" on stdin.
+//! `--tlog-proof` reads the reference's log proof there instead of
+//! `<reference>.tlog-proof`, as the relay's flag does.
 //!
 //! Phases, most information per VM second first, DIR/probe.json rewritten
 //! after each so a stop at the cost cap keeps what was measured:
@@ -87,6 +89,7 @@ fn answers(v: &[Result<probe::Answer, String>]) -> Vec<String> {
 async fn main() {
     let mut out: Option<PathBuf> = None;
     let mut reference_path: Option<PathBuf> = None;
+    let mut tlog_proof: Option<PathBuf> = None;
     let mut measurements_path: Option<PathBuf> = None;
     let mut model = "qwen3:0.6b".to_string();
     let mut machine_type = "a3-highgpu-1g".to_string();
@@ -98,6 +101,7 @@ async fn main() {
         match a.as_str() {
             "--out" => out = Some(v.into()),
             "--reference" => reference_path = Some(v.into()),
+            "--tlog-proof" => tlog_proof = Some(v.into()),
             "--measurements" => measurements_path = Some(v.into()),
             "--model" => model = v,
             "--machine-type" => machine_type = v,
@@ -128,6 +132,11 @@ async fn main() {
         &x0ne_infer::transparency::Anchor::production(),
         &out.join("tlog-state"),
         now_unix(),
+        &x0ne_infer::transparency::LogCheck {
+            proof: tlog_proof,
+            offline: false,
+            since: None,
+        },
     )
     .unwrap_or_else(|e| panic!("reference: {e}"));
     let catalog = registry::Catalog::embedded();

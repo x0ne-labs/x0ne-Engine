@@ -42,6 +42,8 @@ const EDITED: &[&str] = &[
     "docs/hardware-runs.md",
     "docs/sdk-e2e.md",
     "docs/verification.md",
+    // README.md's status, moved on 2026-12-09: pinned_tree::PIN_SENTENCES reads it.
+    "docs/limitations.md",
 ];
 const RING: &str = "x0ne-infer/archive-key/x0ne-archive-keyring.gpg";
 const ORIGIN: &str = "log.x0ne.example/engine/image-references";

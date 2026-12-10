@@ -20,7 +20,7 @@ use crate::model_spec::ModelSpec;
 
 /// The fingerprint `x0ne-core/PROVENANCE.md` gives the copy of Core's files.
 pub const CORE_COPY_SHA256: &str =
-    "44ccdf6ebfc73bdbd940813633ef5f249da9433667bd32005103f1f347941c7e";
+    "b9f62c524862a3bcf4473dfa019ef1e90b9988f7cc54bc41ffad60a3f9128183";
 
 /// `config.json` for Core's strict reader: a Qwen3 dense or Qwen3-MoE config,
 /// read first by Engine's parser; `rope_theta` nested under `rope_parameters`
@@ -72,11 +72,12 @@ pub enum CoreEngine {
     /// One answer at a time, on one lane.
     One,
     /// Answers served together in steps of `shape`
-    /// ([`crate::core_batch::CoreBatchModel`]), one step every `window`, on
-    /// a fixed grid.
+    /// ([`crate::core_batch::CoreBatchModel`]), each step its kind's window
+    /// of `windows` after the one before, on a fixed grid. A cloud config
+    /// names one window for both kinds.
     Batch {
         shape: crate::core_batch::BatchShape,
-        window: std::time::Duration,
+        windows: crate::core_batch::Windows,
     },
 }
 
@@ -85,7 +86,9 @@ impl CoreEngine {
     pub fn of(batch: Option<&crate::cloud_config::Batch>) -> Self {
         batch.map_or(Self::One, |b| Self::Batch {
             shape: crate::core_batch::BatchShape::of(b),
-            window: std::time::Duration::from_millis(u64::from(b.host_window_ms)),
+            windows: crate::core_batch::Windows::same(std::time::Duration::from_millis(u64::from(
+                b.host_window_ms,
+            ))),
         })
     }
 
@@ -97,12 +100,13 @@ impl CoreEngine {
         }
     }
 
-    /// Whether this build can serve it: the batch needs a step of Core's
-    /// that no build links yet, so a config that names one is refused
-    /// before anything is served.
+    /// Whether this build can serve it: the batch is stepped by x0ne Core's
+    /// `BatchEngine`, linked with the `cuda` feature only; a build without
+    /// it refuses a config that names one before anything is served.
     pub fn linked(&self) -> Result<(), String> {
         match self {
             Self::One => Ok(()),
+            Self::Batch { .. } if cfg!(feature = "cuda") => Ok(()),
             Self::Batch { .. } => Err(
                 "the cloud config names a batch, and this build links no engine that steps one"
                     .into(),
@@ -127,7 +131,9 @@ impl CoreEngine {
 }
 
 #[cfg(feature = "cuda")]
-pub use linked::{CoreBackend, CoreEntry, CoreModel, EngineFacts, PREFILL_CHUNK};
+pub use linked::{
+    open_engine, CoreBackend, CoreBatchStep, CoreEntry, CoreModel, EngineFacts, PREFILL_CHUNK,
+};
 
 // x0ne Core's fault hooks (calls that make the driver's next zeroings, stream
 // synchronizations or event records fail, or a request panic) are for Core's tests. A
@@ -145,15 +151,20 @@ mod linked {
     use std::sync::{Mutex, PoisonError};
 
     use tokenizers::Tokenizer;
+    use x0ne_core_runtime::batch::{self as core_batch, BatchEngine};
     use x0ne_core_runtime::engine::{Engine, EngineOptions, Greedy, Session};
+    use x0ne_core_runtime::error::Error as CoreError;
     use x0ne_core_runtime::st::SliceSource;
+    use zeroize::Zeroize;
 
-    use super::{check_device, core_config, CORE_COPY_SHA256};
+    use super::{check_device, core_config, CoreEngine, CORE_COPY_SHA256};
     use crate::backend::{
         Completion, GenerationParams, InferenceBackend, Isolation, LoadedModel, NoSink, TokenSink,
         WeightFiles,
     };
     use crate::backends::NamedBackend;
+    use crate::core_batch::{BatchShape, BatchStep, CoreBatchModel, Mode, SlotOp, StepIn};
+    use crate::core_batch::{LaunchIn, StepKind, StepOut};
     use crate::keys::ReleasedKey;
     use crate::model_spec::{served_digest, ModelArtifacts, ModelSpec};
     use crate::prompt::Prompt;
@@ -188,9 +199,19 @@ mod linked {
         facts: EngineFacts,
     }
 
-    impl CoreModel {
-        /// Loads `weights` with the metadata `artifacts` on `device`.
-        pub fn load(
+    /// What every load of Core reads before the GPU: the config for Core's
+    /// reader, the served digest, the tokenizer and its end ids, the context.
+    pub(super) struct Opened {
+        pub(super) config: String,
+        digest_hex: String,
+        tokenizer: Tokenizer,
+        eos_ids: Vec<u32>,
+        context_tokens: usize,
+    }
+
+    impl Opened {
+        /// `weights` with the metadata `artifacts`, checked for `device`.
+        pub(super) fn of(
             artifacts: &ModelArtifacts,
             weights: &WeightFiles<'_>,
             device: &str,
@@ -222,6 +243,30 @@ mod linked {
             let context_tokens = ModelSpec::parse(&artifacts.config_json)?
                 .decoder
                 .max_position_embeddings;
+            Ok(Self {
+                config,
+                digest_hex,
+                tokenizer,
+                eos_ids,
+                context_tokens,
+            })
+        }
+    }
+
+    impl CoreModel {
+        /// Loads `weights` with the metadata `artifacts` on `device`.
+        pub fn load(
+            artifacts: &ModelArtifacts,
+            weights: &WeightFiles<'_>,
+            device: &str,
+        ) -> anyhow::Result<Self> {
+            let Opened {
+                config,
+                digest_hex,
+                tokenizer,
+                eos_ids,
+                context_tokens,
+            } = Opened::of(artifacts, weights, device)?;
             let source = SliceSource::new(weights.index_json, &weights.files)?;
             let engine = Engine::load_from(
                 &config,
@@ -388,10 +433,240 @@ mod linked {
         }
     }
 
-    /// Core over a model's metadata, for loads through the released key.
+    /// Core over a model's metadata, for loads through the released key:
+    /// one answer at a time, or the blind batch, as the config asks.
     pub struct CoreBackend {
         artifacts: ModelArtifacts,
         device: String,
+        engine: CoreEngine,
+    }
+
+    impl CoreBackend {
+        /// The model `engine` asks for, over `weights`.
+        fn model(&self, weights: &WeightFiles<'_>) -> anyhow::Result<Box<dyn LoadedModel>> {
+            let model: Box<dyn LoadedModel> = match self.engine {
+                CoreEngine::One => {
+                    Box::new(CoreModel::load(&self.artifacts, weights, &self.device)?)
+                }
+                CoreEngine::Batch { shape, windows } => Box::new(load_batch(
+                    &self.artifacts,
+                    weights,
+                    &self.device,
+                    shape,
+                    windows,
+                    |step| Box::new(step),
+                )?),
+            };
+            Ok(model)
+        }
+    }
+
+    /// Core's blind batch over `weights`, on the grid of `windows`: dense
+    /// models only, each slot's context the shape's class. The step thread
+    /// steps what `wrap` makes of Core's engine: the engine itself, but in
+    /// make bench's step gauge (`step_gauge`, test builds only).
+    pub(super) fn load_batch(
+        artifacts: &ModelArtifacts,
+        weights: &WeightFiles<'_>,
+        device: &str,
+        shape: BatchShape,
+        windows: crate::core_batch::Windows,
+        wrap: impl FnOnce(CoreBatchStep) -> Box<dyn BatchStep>,
+    ) -> anyhow::Result<CoreBatchModel> {
+        shape.check()?;
+        let opened = Opened::of(artifacts, weights, device)?;
+        let (cfg, moe) = x0ne_core_runtime::config::read_any(&opened.config)?;
+        if moe.is_some() {
+            anyhow::bail!("the blind batch serves dense models only, not Qwen3-MoE");
+        }
+        let source = SliceSource::new(weights.index_json, &weights.files)?;
+        let engine = BatchEngine::build(
+            cfg,
+            None,
+            &source,
+            EngineOptions {
+                max_ctx: shape.class,
+            },
+            core_shape(shape),
+        )?;
+        let (kernel_set_sha256, nvcc_release) = x0ne_core_runtime::kernel_set();
+        eprintln!(
+            "x0ne-infer: core: copy {}, kernels {}, {}; {}",
+            &CORE_COPY_SHA256[..12],
+            &kernel_set_sha256[..12.min(kernel_set_sha256.len())],
+            nvcc_release,
+            engine.describe()
+        );
+        CoreBatchModel::over(
+            wrap(CoreBatchStep::new(engine)),
+            windows,
+            opened.tokenizer,
+            opened.eos_ids,
+            opened.digest_hex,
+            device.into(),
+        )
+    }
+
+    // A step's words mean the same on both sides.
+    const _: () = assert!(crate::core_batch::DUMMY_WORD == core_batch::DUMMY_WORD);
+    const _: () = assert!(crate::core_batch::FAILED_WORD == core_batch::FAILED_WORD);
+
+    pub(super) fn core_shape(s: BatchShape) -> core_batch::BatchShape {
+        core_batch::BatchShape {
+            slots: s.slots,
+            class: s.class,
+            chunk: s.chunk,
+            cadence: s.cadence,
+            host_rows: s.host_rows,
+        }
+    }
+
+    fn core_mode(m: Mode) -> core_batch::Mode {
+        match m {
+            Mode::Device => core_batch::Mode::Device,
+            Mode::Host => core_batch::Mode::Host,
+        }
+    }
+
+    fn core_op(op: SlotOp) -> core_batch::SlotOp {
+        match op {
+            SlotOp::Idle => core_batch::SlotOp::Idle,
+            SlotOp::Hold => core_batch::SlotOp::Hold,
+            SlotOp::Next { host_token } => core_batch::SlotOp::Next { host_token },
+            SlotOp::Release => core_batch::SlotOp::Release,
+        }
+    }
+
+    /// A step's or a scrub's error, for the TD's log: the driver's text, or
+    /// the kind alone. Core's refusals of an input name a chunk's length and
+    /// offset, and a step's error names no value of a request
+    /// ([`BatchStep::launch`]).
+    fn step_error(e: CoreError) -> anyhow::Error {
+        match e {
+            CoreError::Gpu(text) => anyhow::anyhow!("x0ne Core: {text}"),
+            CoreError::Format(_) => anyhow::anyhow!("x0ne Core refused the step's input"),
+            CoreError::Arena(_) => anyhow::anyhow!("x0ne Core: an arena misuse"),
+            CoreError::Io(_) => anyhow::anyhow!("x0ne Core: an I/O error"),
+            CoreError::NotImplemented(what) => {
+                anyhow::anyhow!("x0ne Core: {what} is not implemented")
+            }
+        }
+    }
+
+    /// x0ne Core's blind batch, as [`CoreBatchModel`] steps it.
+    pub struct CoreBatchStep {
+        engine: BatchEngine,
+        /// One step's ops in Core's type: refilled each step, zeroed after it.
+        ops: Vec<core_batch::SlotOp>,
+    }
+
+    impl CoreBatchStep {
+        pub fn new(engine: BatchEngine) -> Self {
+            let slots = engine.shape().slots;
+            Self {
+                engine,
+                ops: Vec::with_capacity(slots),
+            }
+        }
+    }
+
+    /// Zeroes the host tokens of a copy of the ops and leaves each idle:
+    /// after each step, in `scrub_all` (which the step thread calls after a
+    /// step that panicked), and on drop.
+    fn wipe_ops(ops: &mut [core_batch::SlotOp]) {
+        for op in ops {
+            if let core_batch::SlotOp::Next {
+                host_token: Some(t),
+            } = op
+            {
+                t.zeroize();
+            }
+            *op = core_batch::SlotOp::Idle;
+        }
+    }
+
+    impl Drop for CoreBatchStep {
+        fn drop(&mut self) {
+            wipe_ops(&mut self.ops);
+        }
+    }
+
+    impl BatchStep for CoreBatchStep {
+        fn shape(&self) -> BatchShape {
+            let s = self.engine.shape();
+            BatchShape {
+                slots: s.slots,
+                class: s.class,
+                chunk: s.chunk,
+                cadence: s.cadence,
+                host_rows: s.host_rows,
+            }
+        }
+        fn next_kind(&self) -> StepKind {
+            match self.engine.next_kind() {
+                core_batch::StepKind::Decode => StepKind::Decode,
+                core_batch::StepKind::Prefill => StepKind::Prefill,
+            }
+        }
+        fn prepare(&mut self, input: &StepIn<'_>) -> anyhow::Result<()> {
+            self.ops.clear();
+            self.ops.extend(input.ops.iter().map(|&op| core_op(op)));
+            let chunk = input.chunk.map(|c| core_batch::ChunkIn {
+                slot: c.slot,
+                offset: c.offset,
+                tokens: c.tokens,
+                last: c.last,
+                mode: core_mode(c.mode),
+            });
+            // Core copies the ops and the chunk into its input block, with no
+            // call to the device.
+            let prepared = self.engine.prepare(&core_batch::StepIn {
+                ops: &self.ops,
+                chunk,
+            });
+            // The host tokens of the copy, zeroed as the Engine's own ops are.
+            wipe_ops(&mut self.ops);
+            prepared.map_err(step_error)
+        }
+        fn launch(&mut self, _at: LaunchIn) -> anyhow::Result<StepOut<'_>> {
+            let out = self.engine.launch().map_err(step_error)?;
+            Ok(StepOut {
+                kind: match out.kind {
+                    core_batch::StepKind::Decode => StepKind::Decode,
+                    core_batch::StepKind::Prefill => StepKind::Prefill,
+                },
+                index: out.index,
+                words: out.words,
+                rows: out.rows,
+            })
+        }
+        fn slot_free(&self, slot: usize) -> bool {
+            self.engine.slot_free(slot)
+        }
+        fn scrub_all(&mut self) -> anyhow::Result<()> {
+            wipe_ops(&mut self.ops);
+            self.engine.scrub_all().map_err(step_error)
+        }
+    }
+
+    /// Core over `artifacts` on `device`, as `engine` asks: refused here, as
+    /// by [`CoreEntry`], for another device or family, and for a shape out of
+    /// its bounds.
+    pub fn open_engine(
+        artifacts: ModelArtifacts,
+        device: &str,
+        engine: CoreEngine,
+    ) -> anyhow::Result<Box<dyn InferenceBackend + Send + Sync>> {
+        check_device(device)?;
+        core_config(&artifacts.config_json)?;
+        if let CoreEngine::Batch { shape, .. } = engine {
+            shape.check()?;
+        }
+        Ok(Box::new(CoreBackend {
+            artifacts,
+            device: device.into(),
+            engine,
+        }))
     }
 
     impl InferenceBackend for CoreBackend {
@@ -422,11 +697,7 @@ mod linked {
                 index_json: None,
                 files: vec![(crate::shards::SINGLE_FILE, bytes)],
             };
-            Ok(Box::new(CoreModel::load(
-                &self.artifacts,
-                &files,
-                &self.device,
-            )?))
+            self.model(&files)
         }
         fn load_files(
             &self,
@@ -437,11 +708,7 @@ mod linked {
             if weights.files.iter().any(|(_, b)| crate::seal::is_sealed(b)) {
                 anyhow::bail!("sealed weights are one file, opened through load()");
             }
-            Ok(Box::new(CoreModel::load(
-                &self.artifacts,
-                weights,
-                &self.device,
-            )?))
+            self.model(weights)
         }
     }
 
@@ -457,15 +724,13 @@ mod linked {
             artifacts: ModelArtifacts,
             device: &str,
         ) -> anyhow::Result<Box<dyn InferenceBackend + Send + Sync>> {
-            check_device(device)?;
-            core_config(&artifacts.config_json)?;
-            Ok(Box::new(CoreBackend {
-                artifacts,
-                device: device.into(),
-            }))
+            open_engine(artifacts, device, CoreEngine::One)
         }
     }
 }
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+pub(crate) mod step_gauge;

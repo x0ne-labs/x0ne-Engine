@@ -1497,8 +1497,9 @@ impl Pinned {
     }
 
     /// A reference file, by its schema: signature and log first
-    /// (`reference::load_signed`), then the TDX or the SEV-SNP parser. An
-    /// unknown schema falls to the TDX parser, which names it and refuses.
+    /// (`reference::load_signed`, its proof where `how` says), then the TDX
+    /// or the SEV-SNP parser. An unknown schema falls to the TDX parser,
+    /// which names it and refuses.
     pub fn load(
         path: &std::path::Path,
         explicit: bool,
@@ -1506,12 +1507,13 @@ impl Pinned {
         log: &crate::transparency::Anchor,
         state_dir: &std::path::Path,
         now_unix: u64,
+        how: &crate::transparency::LogCheck,
     ) -> Result<Self, crate::reference::LoadError> {
         #[derive(Deserialize)]
         struct Head {
             schema: Option<serde_json::Value>,
         }
-        let s = crate::reference::load_signed(path, explicit, key, log, state_dir, now_unix)?;
+        let s = crate::reference::load_signed(path, explicit, key, log, state_dir, now_unix, how)?;
         let snp = serde_json::from_slice::<Head>(&s.bytes)
             .ok()
             .and_then(|h| h.schema)
@@ -2065,6 +2067,10 @@ pub struct ReadyStatus {
     /// Tokens per prefill pass at the full context.
     #[serde(default)]
     pub prefill_chunk: Option<u64>,
+    /// The ceiling on one answer a request's `max_completion_tokens` is cut
+    /// to; absent from a TD built before 2026-12-09.
+    #[serde(default)]
+    pub max_completion_tokens: Option<u64>,
     /// The TD streams chat answers; absent, false, from a TD that does not.
     #[serde(default)]
     pub streaming: bool,

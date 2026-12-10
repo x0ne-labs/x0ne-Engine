@@ -40,7 +40,9 @@ test-archive-key = []
 [dependencies]
 x0ne-confidential = { path = "../x0ne-confidential" }
 serde.workspace = true
-serde_json.workspace = true
+# `raw_value`: `tlog_consistency` is borrowed as the caller wrote it, its
+# length read before a character of it is unescaped (abi.rs). No crate added.
+serde_json = { workspace = true, features = ["raw_value"] }
 thiserror.workspace = true
 base64.workspace = true
 # The same versions as x0ne-infer: nothing new in Cargo.lock but this crate.

@@ -1183,7 +1183,10 @@ async fn run_cloud(
         }
     };
     timeline.mark(Stage::Hashing);
-    let backend = open_backend(artifacts, &device)?;
+    let backend = match engine {
+        x0ne_infer::core_backend::CoreEngine::One => open_backend(artifacts, &device)?,
+        batch => open_batch(artifacts, &device, batch)?,
+    };
     // Sealed: one envelope, opened under the released key (the plaintext is
     // held in memory beside it while the model loads).
     let loader: cloud_serve::Loader = Box::new(move |key| match &weights {
@@ -1384,6 +1387,29 @@ fn open_backend(
     entry
         .open(artifacts, device)
         .map_err(|e| (79, format!("{e:#}")))
+}
+
+/// Core's blind batch over `artifacts` on `device`: 80 in a build that does
+/// not link Core (refused before, by `CoreEngine::linked`), 79 for a device
+/// or a shape Core refuses.
+fn open_batch(
+    artifacts: x0ne_infer::model_spec::ModelArtifacts,
+    device: &str,
+    engine: x0ne_infer::core_backend::CoreEngine,
+) -> Result<Box<dyn x0ne_infer::backend::InferenceBackend + Send + Sync>, (i32, String)> {
+    #[cfg(feature = "cuda")]
+    {
+        x0ne_infer::core_backend::open_engine(artifacts, device, engine)
+            .map_err(|e| (79, format!("{e:#}")))
+    }
+    #[cfg(not(feature = "cuda"))]
+    {
+        let _ = (artifacts, device, engine);
+        Err((
+            80,
+            "the cloud config names a batch, and this build links no engine that steps one".into(),
+        ))
+    }
 }
 
 /// Whether this build may serve on the CPU: a test build only, which links

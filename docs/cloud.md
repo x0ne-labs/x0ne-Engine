@@ -1015,9 +1015,45 @@ signature and before it parses the file, the relay (`transparency.rs`):
   both are written next to it as `fork-<unix time>.txt`. A consistency proof
   read from the tiles that fails is refused and kept the same way: it shows
   a fork, or tiles that do not match the log's own signed checkpoints. The
-  larger one is kept.
+  larger one is kept. That directory and its `tlog/` are made 0700 when
+  missing and must be the relay user's alone: a link, another user's, or
+  writable by its group or by others is refused (109) before anything is
+  written in it, and so is a relay with neither `XDG_STATE_HOME` nor
+  `HOME`, rather than a directory of the temp dir, shared with every user
+  and emptied at boot. Every directory on the way to it from `/`, as the
+  path is given and once its links are followed, must be root's or the
+  relay user's and writable by no one else, unless it is root's and sticky
+  as `/tmp` is (OpenSSH's StrictModes checks the path to a key so): another
+  user could otherwise rename the state directory away, or point a link on
+  the way to it elsewhere, between two sessions. The path is walked from
+  `/` one directory at a time, each opened through no link, and a link is
+  followed only from a directory so checked, and only if it is root's or
+  the relay user's: its owner can point it elsewhere, in a sticky directory
+  too (as Linux's `protected_symlinks`). The first that is not is refused
+  (109), named. The state and
+  its lock are made 0600 and never chmod-ed, since a chmod does not take
+  back a descriptor opened before: a lock open to its group or to others
+  at all, or a state they can write, is refused (109) and left as found:
+  the lock can be removed by hand, while the state, which holds what a
+  fork is caught against, is kept and replaced with a copy made 0600 and
+  new (Upgrade, below); a state readable by others is accepted. A state
+  that cannot be read or written there (an error of the file system), or
+  that is not a checkpoint the pinned log signed, is refused (109) too: a
+  fault of this machine, where 100 would say the reference is not shown in
+  the log. One that is not a checkpoint is left as found, to be moved
+  aside and kept; the next check then begins anew. The tiles are
+  read with the state unlocked; the state is then read again, synced with
+  `tlog/` and each directory above it to `/` at each session,
+  compared and written under its lock, waited for 30 s at most (108, "tlog
+  state busy"), and compared again from the tiles when another check moved
+  it meanwhile, three times at most (108). The quorum is checked again
+  last, once the state is written and synced, at the time the whole
+  admission took since it began, before the reference was read: a proof
+  that expired meanwhile is refused (100), and the state written, a
+  consistent checkpoint, stays.
 
-Any failure is exit 100 before a config is written; `up` ends with 95 and the
+Any failure is exit 100, or 108 and 109 for the state, before a config is
+written; `up` ends with 95 and the
 relay's reason. A release build pins the log as it pins the archive key
 (`transparency::RELEASE`: origin, log key, witness keys, quorum, maximum age,
 HTTPS tile location). Its quorum is 31 at most: a checkpoint carries at most
@@ -1075,6 +1111,48 @@ heads. Debug test builds pin a TEST log whose keys are derived from public
 strings (`transparency::test_log`, with the TEST archive key); its files are
 read from `tlog/` next to the reference, and its freshness window is ten years
 so that committed fixtures stay valid.
+
+**Where the proof is read.** The relay reads `<file>.tlog-proof` next to
+the reference unless `--tlog-proof <proof>` names another file. That file is
+read as the one next to the reference is, a regular file under a size cap
+and never through a symbolic link, and checked against the same pins; a
+refusal names the file read (100). A proof cosigned within the maximum age
+stops being accepted alone once that age has passed, so a copy next to the
+reference that nothing renews is refused from then on: a gateway whose timer
+renews the proof elsewhere passes that file with `--tlog-proof`.
+`x0ne-engine-tlog verify` takes the same option.
+
+**Checking a reference before a session.** `x0ne-engine-proxy
+check-reference [--reference <file>] [--tlog-proof <proof>] [--offline]`
+runs the checks a session runs on its reference before it creates anything,
+by the same function, with no session and no VM: the archive key and log
+pins, the signature, the proof's inclusion, quorum and age, the last
+checkpoint verified here (under `$XDG_STATE_HOME`, kept as a session keeps
+it), the image's version floor and, for a TDX image, its RTMR0 policy. It
+prints one line on standard output, its paths and reason escaped,
+`x0ne-engine-proxy check-reference: accepted expires_at=<unix> (<UTC>); …`
+and exits 0, or `… refused (<code>): "<reason>"` and exits as the session
+would (89, 99, 100, 104, 108, 109); a usage error is 2. `expires_at` is the last
+second the checkpoint admitted is accepted without a read of the log: the
+oldest cosignature of its quorum (the `quorum`-th newest) plus the pinned
+maximum age. That checkpoint is the proof's own, or the log's current one
+when the proof alone was past its date, which the line then says. It reads
+the log only where a session would, a proof past its date or a checkpoint
+of another size than the last one verified, over HTTPS at the pinned
+location; `--offline` reads nothing of the log, over the network or from a
+directory, and refuses those (100). Online or offline, it writes what a
+session writes under `$XDG_STATE_HOME`: the last checkpoint verified when
+it is the first or a larger one, the lock of that file, and the evidence of
+a fork. Every check of one log on a machine, a relay per session and the
+probe, reads the log unlocked, then reads, compares and writes that state
+under the lock, so the state never goes back to a smaller checkpoint. A probe runs it as the relay's
+user, with the relay's environment and files, and alerts on `expires_at`
+well before it passes:
+
+```sh
+x0ne-engine-proxy check-reference --reference <reference.json> \
+  --tlog-proof <reference.json.tlog-proof> --offline
+```
 
 **Running the log.** `x0ne-engine-tlog` (in `x0ne-infer`, in no release
 archive) runs it on the operator's machine and opens no connection.
@@ -1148,6 +1226,56 @@ that signed the reference has a user ID that says TEST, the verdict's image
 line says "TEST key, not for release". `x0ne-engine-proxy pins` says
 `"test": true` for such a build, and `x0ne-engine cloud up` refuses its relay
 (exit 95, before the token).
+
+## Upgrade
+
+A relay of 2026-12-09 or later checks where it keeps the state of the
+transparency log, which earlier relays did not:
+
+- the state directory (`$XDG_STATE_HOME/x0ne-engine`, else
+  `$HOME/.local/state/x0ne-engine`) and its `tlog/` are the relay user's,
+  writable by no one else: one in 0775 or 0777, as a umask of 002 makes
+  it, is now refused (109); `chmod go-w` it. 0755 and 0700 are accepted;
+- every directory on the way to it from `/`, as the path is given and
+  once its links are followed, is root's or the relay user's, writable by
+  no one else unless root's and sticky (`/tmp`): a home directory in 0775,
+  or an `XDG_STATE_HOME` in a directory shared with other users or reached
+  through a link in one, is refused (109), the directory named; so is a
+  link on the way that is neither root's nor the relay user's, in `/tmp`
+  too;
+- `XDG_STATE_HOME` or `HOME` must name the directory, as an absolute path
+  (a relative one counts as unset): the temp dir is no longer used when
+  neither does, and the relay refuses instead (109);
+- a lock (`tlog/<16 hex>.lock`) open to its group or to others, or a state
+  (`tlog/<16 hex>.checkpoint`) they can write, is refused (109) and left
+  as found. Remove the lock, then run again. Keep the state: it holds the
+  last checkpoint verified, what a fork is caught against. The relay says
+  so only once it has checked every directory on the way to the state:
+  yours or root's, and writable by no one else, but a sticky directory of
+  root's above it, such as `/tmp`, where no one can rename another's
+  entry; so nothing beside the state can be swapped while you copy it; a
+  directory others can write is
+  refused first, and is to be fixed first. Replace the state with
+  a copy made 0600 and new, which no one else can have opened, and check
+  the copy, not the state, which others can still write: in a shell,
+  `new=$(mktemp -- <state>.XXXXXX) && cp -- <state> "$new"`, check
+  `"$new"`, then `mv -- "$new" <state>` and run again. `mktemp` makes the
+  copy under a name no file had, 0600 whatever the umask, a mode a
+  default ACL of the directory does not widen; `cp` keeps that mode. A
+  copy chmod-ed after it was made is not enough, since a chmod leaves
+  writable a descriptor opened before, nor one a shell redirection made,
+  since a default ACL overrides the umask. Never delete it: a deleted
+  state begins anew from the
+  next checkpoint verified, and a fork against the checkpoints verified
+  before goes unseen. To set it aside, move it (`mv -- <state>
+  <state>.kept`); moved back, it is compared again;
+- two exit codes are new: 108, the state busy (another check held its lock
+  for 30 s, or moved the state at each of four reads), and 109, the state
+  refused. `up` reports either as 95, with the relay's reason;
+  `check-reference` exits with them;
+- a state that cannot be read or written, or that is not a checkpoint the
+  pinned log signed, is refused with 109, the state's code; it was refused
+  with 100, the code of a reference the log does not show.
 
 ## Files
 
@@ -1223,7 +1351,7 @@ relay failure. The VM is deleted.
 | 92 | provider API |
 | 93 | VM lost: spot preemption, or boot or verdict timeout |
 | 94 | **deletion not confirmed**: run the commands printed |
-| 95 | the relay failed, or refused before its config: image reference unusable (its 89), not signed by the pinned archive key (its 99), not shown in the pinned transparency log (its 100), or reporting RTMR0 instead of pinning it (its 104: `rtmr0.policy` must be `gce-endorsed`); a relay built without an archive key or a log is refused before the token |
+| 95 | the relay failed, or refused before its config: image reference unusable (its 89), not signed by the pinned archive key (its 99), not shown in the pinned transparency log (its 100), or reporting RTMR0 instead of pinning it (its 104: `rtmr0.policy` must be `gce-endorsed`), or the state of the transparency log on this machine busy (its 108) or not the relay user's alone (its 109); a relay built without an archive key or a log is refused before the token |
 | 96 | `run`'s chat failed; the VM is deleted |
 | 97 | x0ne-infer in the VM refused to serve, a refusal its restarts will not change, or the model download it requires failed and is not started again; read on the serial console before the verdict; the VM is deleted |
 | 102 | the model owner's key policy (`--model-key`, `--key-policy`) refused the TD or the session, or its files are unusable: the relay's 102; what was created is deleted |

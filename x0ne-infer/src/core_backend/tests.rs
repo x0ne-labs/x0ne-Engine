@@ -111,12 +111,17 @@ fn batch_flag_off_uses_core_model() {
                 cadence: 4,
                 host_rows: 4,
             },
-            window: std::time::Duration::from_millis(3),
+            windows: crate::core_batch::Windows::same(std::time::Duration::from_millis(3)),
         }
     );
     assert_eq!(on.lanes(), Some(4));
-    let refused = on.linked().unwrap_err();
-    assert!(refused.contains("batch"), "{refused}");
+    // A build with Core's kernels steps the batch; one without refuses it.
+    if cfg!(feature = "cuda") {
+        assert_eq!(on.linked(), Ok(()));
+    } else {
+        let refused = on.linked().unwrap_err();
+        assert!(refused.contains("batch"), "{refused}");
+    }
     assert!(
         on.serves(Isolation::NONE_OF_IT).is_err(),
         "a batch, one at a time"
@@ -163,7 +168,7 @@ fn the_copy_of_core_is_the_one_provenance_fingerprints() {
     use sha2::{Digest, Sha256};
     let hex = |b: &[u8]| -> String { b.iter().map(|x| format!("{x:02x}")).collect() };
     let files = listed();
-    assert_eq!(files.len(), 31, "{files:?}");
+    assert_eq!(files.len(), 33, "{files:?}");
     let mut lines = String::new();
     for f in &files {
         let bytes = std::fs::read(core_dir().join(f)).unwrap_or_else(|e| panic!("{f}: {e}"));
@@ -379,6 +384,188 @@ mod linked_tests {
         #[ignore = "GPU: X0NE_INFER_CORE_QWEN3_8B"]
         fn core_passes_the_suite_8b() {
             suite("X0NE_INFER_CORE_QWEN3_8B");
+        }
+
+        /// `BatchEngine` driven directly, one request in slot 0, greedy on
+        /// the device: its tokens, cut at the first end id.
+        fn direct(
+            engine: &mut x0ne_core_runtime::batch::BatchEngine,
+            ids: &[u32],
+            max: usize,
+            eos: &[u32],
+        ) -> Vec<u32> {
+            use x0ne_core_runtime::batch::{ChunkIn, Mode, SlotOp, StepIn, StepKind};
+            let s = engine.shape();
+            let mut ops = vec![SlotOp::Idle; s.slots];
+            let (mut done, mut live, mut out) = (0usize, false, Vec::new());
+            while out.len() < max && !out.last().is_some_and(|t| eos.contains(t)) {
+                let chunk = (!live && engine.next_kind() == StepKind::Prefill).then(|| {
+                    let end = (done + s.chunk).min(ids.len());
+                    ChunkIn {
+                        slot: 0,
+                        offset: done,
+                        tokens: &ids[done..end],
+                        last: end == ids.len(),
+                        mode: Mode::Device,
+                    }
+                });
+                ops[0] = if live {
+                    SlotOp::Next { host_token: None }
+                } else {
+                    SlotOp::Idle
+                };
+                let word = engine.step(&StepIn { ops: &ops, chunk }).unwrap().words[0];
+                match chunk {
+                    Some(c) => {
+                        done += c.tokens.len();
+                        if c.last {
+                            live = true;
+                            out.push(word);
+                        }
+                    }
+                    None if live => out.push(word),
+                    None => {}
+                }
+            }
+            ops[0] = SlotOp::Release;
+            engine
+                .step(&StepIn {
+                    ops: &ops,
+                    chunk: None,
+                })
+                .unwrap();
+            ops[0] = SlotOp::Idle;
+            while !engine.slot_free(0) {
+                engine
+                    .step(&StepIn {
+                        ops: &ops,
+                        chunk: None,
+                    })
+                    .unwrap();
+            }
+            if let Some(at) = out.iter().position(|t| eos.contains(t)) {
+                out.truncate(at);
+            }
+            out
+        }
+
+        /// Three prompts: one of a few tokens, one under a chunk, one of
+        /// several chunks.
+        fn batch_prompts() -> Vec<String> {
+            let line = "The river runs north past the old mill, and the town counts \
+                        its bridges every spring. ";
+            vec![
+                "The capital of France is".into(),
+                "Write a short list of three colors and say why each one matters.".into(),
+                format!(
+                    "{}Summarize the text above in one sentence.",
+                    line.repeat(12)
+                ),
+            ]
+        }
+
+        /// The blind batch through the Engine (`CoreBatchModel` over
+        /// `CoreBatchStep`) gives each prompt the tokens `BatchEngine` gives
+        /// it driven directly, alone in slot 0: one request at a time, then
+        /// all at once. A failure is a token the adapter or the step thread
+        /// changed, or one that follows what the other slots hold.
+        #[test]
+        #[ignore = "GPU: X0NE_INFER_CORE_QWEN3_0_6B"]
+        fn slot_session_matches_batch_engine() {
+            let d = dir("X0NE_INFER_CORE_QWEN3_0_6B");
+            let weights = crate::shards::map_dir(&d).unwrap();
+            let files = weights.as_files();
+            let shape = crate::core_batch::BatchShape {
+                slots: 4,
+                class: 1024,
+                chunk: 64,
+                cadence: 4,
+                host_rows: 4,
+            };
+            let max = 48;
+            let tokenizer = crate::prompt::text_only(
+                tokenizers::Tokenizer::from_bytes(artifacts(&d).tokenizer_json).unwrap(),
+            );
+            let eos = crate::prompt::eos_ids(&tokenizer, &["<|im_end|>", "<|endoftext|>"]).unwrap();
+            let prompts = batch_prompts();
+            let want: Vec<(usize, String, usize)> = {
+                let opened =
+                    crate::core_backend::linked::Opened::of(&artifacts(&d), &files, "cuda")
+                        .unwrap();
+                let (cfg, _) = x0ne_core_runtime::config::read_any(&opened.config).unwrap();
+                let source =
+                    x0ne_core_runtime::st::SliceSource::new(files.index_json, &files.files)
+                        .unwrap();
+                let mut engine = x0ne_core_runtime::batch::BatchEngine::build(
+                    cfg,
+                    None,
+                    &source,
+                    x0ne_core_runtime::engine::EngineOptions {
+                        max_ctx: shape.class,
+                    },
+                    crate::core_backend::linked::core_shape(shape),
+                )
+                .unwrap();
+                prompts
+                    .iter()
+                    .map(|p| {
+                        let ids =
+                            crate::prompt::encode(&tokenizer, &Prompt::text(p.as_str())).unwrap();
+                        let got = direct(&mut engine, &ids, max, &eos);
+                        (ids.len(), tokenizer.decode(&got, true).unwrap(), got.len())
+                    })
+                    .collect()
+            };
+            let key = crate::keys::test_released_key(vec![7u8; 32]);
+            let backend = crate::core_backend::linked::open_engine(
+                artifacts(&d),
+                "cuda",
+                CoreEngine::Batch {
+                    shape,
+                    windows: crate::core_batch::Windows::same(std::time::Duration::from_millis(2)),
+                },
+            )
+            .unwrap();
+            let model = backend.load_files(&files, &key).unwrap();
+            let check = |how: &str, i: usize, c: &crate::backend::Completion| {
+                let (pt, text, ct) = &want[i];
+                let ok = c.text == *text
+                    && c.completion_tokens as usize == *ct
+                    && c.prompt_tokens as usize == *pt;
+                println!(
+                    "MEASURE batch {how} prompt {i}: {pt} prompt tokens, {} generated, identical {ok}",
+                    c.completion_tokens
+                );
+                ok
+            };
+            let mut same = 0;
+            for (i, p) in prompts.iter().enumerate() {
+                let c = model
+                    .generate_with(&Prompt::text(p.as_str()), &GenerationParams::greedy(max))
+                    .unwrap();
+                same += usize::from(check("alone", i, &c));
+            }
+            let together: Vec<crate::backend::Completion> = std::thread::scope(|scope| {
+                let model = &model;
+                let runs: Vec<_> = prompts
+                    .iter()
+                    .map(|p| {
+                        scope.spawn(move || {
+                            model
+                                .generate_with(
+                                    &Prompt::text(p.as_str()),
+                                    &GenerationParams::greedy(max),
+                                )
+                                .unwrap()
+                        })
+                    })
+                    .collect();
+                runs.into_iter().map(|r| r.join().unwrap()).collect()
+            });
+            for (i, c) in together.iter().enumerate() {
+                same += usize::from(check("together", i, c));
+            }
+            assert_eq!(same, 2 * prompts.len());
         }
 
         /// The five bench prompts: short, 31 tokens, 4k, 8k, 16k.

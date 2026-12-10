@@ -61,6 +61,13 @@
 #   BENCH_TICKS ("production short"), BENCH_CLIENTS ("1 2 4 8 16 32"), BENCH_LOAD_SECS (30),
 #   BENCH_LOAD_PROMPT (short), BENCH_LOAD_TOKENS (256), BENCH_MAX_QUEUE (8), BENCH_SOAK_MIN (10),
 #   BENCH_SOAK_CLIENTS (4), BENCH_SOAK_WINDOW (60 s)
+#   BENCH_BATCH                     slots,class,chunk,cadence,window_ms: the server's model is
+#                                   x0ne Core's blind batch of that shape (engine, load, soak);
+#                                   or slots,class,chunk,cadence,decode_ms,prefill_ms, a window
+#                                   per kind of step, prefill_ms a whole number of decode_ms;
+#                                   unset, one answer at a time
+#   BENCH_STEP_TIMES                set: that batch's steps are timed on the host (load tier:
+#                                   lines x0ne-bench-steps on its stderr, after each level)
 #   BENCH_LLAMA_SERVER              a llama-server built with CUDA for this GPU; its directory's
 #                                   parent (BENCH_LLAMA_ROOT) is bound, BENCH_LLAMA_LIB its libraries
 #   BENCH_GGUF_<MODEL>, BENCH_GGUF_<MODEL>_FROM   a GGUF of that model, the directory it was made from
@@ -640,6 +647,9 @@ one() {
   envs=(X0NE_BENCH_MODEL=/data/model)
   [ -z "$prompts" ] || envs+=(X0NE_BENCH_PROMPTS=/data/prompts)
   envs+=("X0NE_BENCH_REPS=$reps" "X0NE_BENCH_DECODE=$decode")
+  # The server's model as x0ne Core's blind batch (engine, load, soak), checked by the tests.
+  [ -z "${BENCH_BATCH:-}" ] || envs+=("X0NE_BENCH_BATCH=$BENCH_BATCH")
+  [ -z "${BENCH_STEP_TIMES:-}" ] || envs+=("X0NE_BENCH_STEP_TIMES=1")
   lens=$lengths
   if is_moe "$dir"; then lens=$moe_lengths; fi
   local tests=(--exact --include-ignored --test-threads=1 --nocapture)

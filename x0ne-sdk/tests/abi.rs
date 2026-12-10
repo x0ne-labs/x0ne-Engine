@@ -337,6 +337,51 @@ fn a_log_that_forks_or_outgrows_the_callers_checkpoint_is_refused_with_100_and_n
     );
 }
 
+/// SECURITY: `tlog_consistency` comes from a server the caller does not
+/// trust. One longer than any body a log writes (10 MiB of valid proof
+/// lines here) is refused with 100 at `log-consistency`, its length read
+/// before it is copied or decoded.
+#[test]
+fn a_consistency_body_past_its_cap_is_refused_with_100_before_it_is_read() {
+    use x0ne_sdk::attest::TestLog;
+    let mut log = TestLog::new();
+    log.append(b"entry 0");
+    log.append(REFERENCE.as_bytes());
+    let remembered = log.checkpoint_note(NOW);
+    log.append(b"entry 2");
+    let (sig, _) = x0ne_sdk::attest::sign_reference_under_test_keys(REFERENCE.as_bytes(), NOW);
+    let line = "BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc=\n";
+    let body = format!(
+        "old 2\n{}\n{}",
+        line.repeat((10 << 20) / line.len() + 1),
+        log.checkpoint_note(NOW)
+    );
+    let input = json!({
+        "document": document(KEY_SCHEMA, &a_point()),
+        "collateral": empty_collateral(),
+        "policy": {
+            "reference_json": REFERENCE,
+            "reference_sig_b64": b64(&sig),
+            "reference_tlog_proof": log.proof(1, NOW),
+            "reference_keys": "test",
+            "machine_type": MACHINE,
+            "model_digest_hex": model(),
+            "attest": "cpu+gpu",
+        },
+        "client_nonce_hex": "11".repeat(32),
+        "now": NOW,
+        "tlog_checkpoint": remembered,
+        "tlog_consistency": body,
+    });
+    let out = call(OP_VERIFY_KEY, input);
+    assert_eq!(
+        (out["code"].as_i64(), out["step"].as_str()),
+        (Some(100), Some("log-consistency")),
+        "{out}"
+    );
+    assert!(error(&out).contains("bytes, cap"), "{}", error(&out));
+}
+
 /// Without `reference_keys`, the production anchors decide. A debug build
 /// pins the TEST key and log there (`Anchor::production`): the reference
 /// passes and the next refusal is the key document's. A release build pins

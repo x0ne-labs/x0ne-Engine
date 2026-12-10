@@ -2,18 +2,22 @@
 
 ## The crates
 
-Five Rust crates. **`x0ne-infer`** is a confidential-native inference server
-that **refuses by construction to serve outside a cryptographically verified
-trusted execution environment**; **`x0ne-confidential`** is the attestation
-vocabulary it is built on (evidence, verdict, policy, key release, receipts);
-**`x0ne-engine-cloud`** quotes, creates, watches and deletes the one
-confidential GPU VM of a cloud session ([`docs/cloud.md`](cloud.md));
-**`x0ne-ohttp`** is a prototype of an Oblivious HTTP layer that no x0ne binary
-uses ([`x0ne-ohttp/README.md`](../x0ne-ohttp/README.md)); **`x0ne-sdk`** is a
-prototype of the caller's side, which checks a TD's attested key and seals a
-question to it, on the TD's `/v2/e2e/*` routes, tested on synthetic TDX
-evidence and run on an H100 TDX VM on 2026-10-28, 2026-10-30, 2026-10-31 and
-2026-11-01, under the TEST archive key and log ([`docs/sdk-e2e.md`](sdk-e2e.md)).
+Six crates in the workspace, and x0ne Core in a workspace of its own.
+
+| Crate | What it does |
+|---|---|
+| [`x0ne-infer`](../x0ne-infer) | The server, which refuses by construction to serve outside a cryptographically verified trusted execution environment; also the `x0ne-engine` command and its relay, `x0ne-engine-proxy` ([running.md](running.md)) |
+| [`x0ne-confidential`](../x0ne-confidential) | The attestation vocabulary the other crates share: evidence, verdict, policy, key release, receipts |
+| [`x0ne-engine-cloud`](../x0ne-engine-cloud) | `x0ne-engine cloud`: quotes, creates, watches and deletes the one confidential GPU VM of a session; it holds the cloud token, never a question ([cloud.md](cloud.md)) |
+| [`x0ne-cli`](../x0ne-cli) | The `x0ne` command, which replaces itself with `x0ne-engine`, `x0ne-run` or `x0ne-code` from its own directory ([pull-run.md](pull-run.md)) |
+| [`x0ne-sdk`](../x0ne-sdk) | The caller's side, a prototype: checks a TD's attested key and seals a question to it, on the TD's `/v2/e2e/*` routes ([sdk-e2e.md](sdk-e2e.md)) |
+| [`x0ne-ohttp`](../x0ne-ohttp) | A prototype of an Oblivious HTTP layer that no x0ne binary uses ([its README](../x0ne-ohttp/README.md)) |
+| [`x0ne-core`](../x0ne-core) | x0ne Core, in a workspace of its own (its kernels need `nvcc`), linked by `x0ne-infer` with the `cuda` feature only ([PROVENANCE.md](../x0ne-core/PROVENANCE.md)) |
+
+The SDK was tested on synthetic TDX evidence and ran on an H100 TDX VM on
+2026-10-28, 2026-10-30, 2026-10-31, 2026-11-01 and, on x0ne Core,
+2026-11-04, under the TEST archive key and log.
+
 Written for operators, and for students and researchers who want to read how
 an attested server is made ([related-work.md](related-work.md), `CITATION.cff`).
 

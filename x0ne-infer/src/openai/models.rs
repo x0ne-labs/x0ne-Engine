@@ -1,8 +1,9 @@
 //! `GET /v1/models` and the `model` a request names. A surface serves one
 //! model, by one id: the list names it as OpenAI's `Model` objects do (`id`,
-//! `object`, `created`, `owned_by`), with what the engine adds under `x0ne`;
-//! a request naming another id is refused, and the answer names the id
-//! served, never the request's.
+//! `object`, `created`, `owned_by`), with its limits beside them
+//! (`context_length`, `max_completion_tokens`) and what the engine adds under
+//! `x0ne`; a request naming another id is refused, and the answer names the
+//! id served, never the request's.
 
 use axum::http::StatusCode;
 use serde_json::{json, Value};
@@ -23,8 +24,38 @@ pub struct ModelCard {
     pub id: String,
     /// When the surface began serving it, in Unix seconds.
     pub created: u64,
+    /// The served limits, when the surface knows them: listed beside
+    /// OpenAI's fields.
+    pub limits: Limits,
     /// What the engine says of it beyond OpenAI's fields.
     pub x0ne: Value,
+}
+
+/// What one request may hold, as served. Each is listed only when known.
+///
+/// `context_length` is the name OpenRouter's model list gives the most tokens
+/// a prompt and its answer hold together (vLLM's is `max_model_len`); it is
+/// the context the model was loaded with ([`crate::backend::LoadedModel::serving_limits`]):
+/// `max_position_embeddings` of its `config.json`, or less where the load
+/// cut it (the GPU's memory, a batch's class). `max_completion_tokens` is the
+/// request field it bounds: the server's ceiling on one answer, to which the
+/// field is cut (OpenRouter lists the same name under `top_provider`). An
+/// answer also ends where the context does.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Limits {
+    pub context_length: Option<u64>,
+    pub max_completion_tokens: Option<u64>,
+}
+
+impl Limits {
+    /// The limits of `model`, served under the ceiling `max_completion_tokens`.
+    #[must_use]
+    pub fn of(model: &dyn crate::backend::LoadedModel, max_completion_tokens: usize) -> Self {
+        Self {
+            context_length: model.serving_limits().map(|(context, _)| context as u64),
+            max_completion_tokens: Some(max_completion_tokens as u64),
+        }
+    }
 }
 
 /// The body of `GET /v1/models`.
@@ -33,13 +64,22 @@ pub fn list(cards: &[ModelCard]) -> Value {
     let data: Vec<Value> = cards
         .iter()
         .map(|c| {
-            json!({
+            let mut model = json!({
                 "id": c.id,
                 "object": "model",
                 "created": c.created,
                 "owned_by": OWNED_BY,
                 "x0ne": c.x0ne,
-            })
+            });
+            for (name, value) in [
+                ("context_length", c.limits.context_length),
+                ("max_completion_tokens", c.limits.max_completion_tokens),
+            ] {
+                if let Some(value) = value {
+                    model[name] = json!(value);
+                }
+            }
+            model
         })
         .collect();
     json!({ "object": "list", "data": data })
@@ -95,15 +135,26 @@ mod tests {
 
     #[test]
     fn the_list_has_openais_fields_and_the_engines_beside_them() {
-        let list = list(&[ModelCard {
+        let card = |limits| ModelCard {
             id: "qwen3:0.6b".into(),
             created: 1_761_480_000,
+            limits,
             x0ne: json!({"digest_hex": "ab"}),
-        }]);
+        };
         assert_eq!(
-            list,
+            list(&[card(Limits::default())]),
             json!({"object": "list", "data": [{"id": "qwen3:0.6b", "object": "model",
                 "created": 1_761_480_000_u64, "owned_by": "x0ne-engine",
+                "x0ne": {"digest_hex": "ab"}}]})
+        );
+        assert_eq!(
+            list(&[card(Limits {
+                context_length: Some(40_960),
+                max_completion_tokens: Some(4096),
+            })]),
+            json!({"object": "list", "data": [{"id": "qwen3:0.6b", "object": "model",
+                "created": 1_761_480_000_u64, "owned_by": "x0ne-engine",
+                "context_length": 40_960, "max_completion_tokens": 4096,
                 "x0ne": {"digest_hex": "ab"}}]})
         );
     }

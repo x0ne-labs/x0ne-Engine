@@ -32,7 +32,7 @@ HEADNOTE = (
     "check (2026-10-14, 2026-10-17) or pinned a TEST archive key, and a TEST transparency log "
     "from 2026-10-25; no VM image is published and no external audit has been "
     "done. The README's "
-    "[What is left](README.md#what-is-left) is the reference."
+    "[What is left](docs/limitations.md#what-is-left-in-full) is the reference."
 )
 
 LEVELS = ("hardware", "local", "prototype", "planned", "retired")

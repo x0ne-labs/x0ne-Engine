@@ -172,5 +172,5 @@ exits 0. On a terminal it prints `Verification succeeded!` and the build
 workflow, `.github/workflows/release.yml@refs/tags/v0.2.0-beta.7`; piped,
 it prints nothing, and the exit code is the verdict.
 
-Other platforms build from source: the README's
-[Quick start](../README.md#quick-start).
+Other platforms build from source:
+[docs/running.md](running.md#built-from-source).

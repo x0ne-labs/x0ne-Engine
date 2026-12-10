@@ -563,6 +563,10 @@ impl LogMemory {
 /// 89, its signature's 99, its log proof's 100), else with 99. A release
 /// relay of this tree that checks the reference's signature, built before
 /// the signing ceremony, reads no reference and refuses every one with 99.
+/// A release build of this tree that pins the archive key and no log
+/// refuses every reference: past a size cap with that cap's code first,
+/// else with 100, before the signature is checked; such a relay reads no
+/// reference and refuses every one with 100.
 pub fn admit_reference(
     signed: &SignedReference<'_>,
     memory: &mut LogMemory,

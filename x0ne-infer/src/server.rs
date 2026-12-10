@@ -1880,14 +1880,16 @@ pub fn rethrow(e: tokio::task::JoinError) -> ! {
 }
 
 /// `GET /v1/models`: the model this TD serves, by the digest its answers
-/// name, `created` when serving began. Constant: nothing in it depends on a
-/// request, so it leaves at once, unpadded, outside the queue.
-fn listed(model: &dyn LoadedModel) -> Json<serde_json::Value> {
-    use crate::openai::models::{list, ModelCard};
+/// name, `created` when serving began, its context as loaded and the ceiling
+/// on one answer (`crate::openai::models::Limits`). Constant: nothing in it
+/// depends on a request, so it leaves at once, unpadded, outside the queue.
+fn listed(model: &dyn LoadedModel, max_completion_tokens: usize) -> Json<serde_json::Value> {
+    use crate::openai::models::{list, Limits, ModelCard};
     let digest = model.model_digest_hex();
     Json(list(&[ModelCard {
         id: digest.clone(),
         created: now_unix(),
+        limits: Limits::of(model, max_completion_tokens),
         x0ne: serde_json::json!({ "digest_hex": digest }),
     }]))
 }
@@ -1923,6 +1925,8 @@ pub async fn serve_http(
     head_timeout: std::time::Duration,
     stop: impl std::future::Future<Output = ()> + Send + 'static,
 ) {
+    let listener = Arc::new(listener);
+    hold_descriptor_table(&listener).await;
     let (stopping, stopped) = tokio::sync::watch::channel(());
     tokio::spawn(async move {
         stop.await;
@@ -1945,6 +1949,77 @@ pub async fn serve_http(
     drop(open);
     drop(listener);
     all_closed.closed().await;
+}
+
+/// The slots of the descriptor table a server takes before its first
+/// connection ([`hold_descriptor_table`]), the soft limit of open files when
+/// it is lower: 32 KiB of pointers.
+pub(crate) const DESCRIPTOR_TABLE: usize = 4096;
+
+/// Grows this process's descriptor table to [`DESCRIPTOR_TABLE`] slots now,
+/// once, before `listener` accepts anything.
+///
+/// The kernel grows the table of a process of several threads by powers of
+/// two, and waits for an RCU grace period each time (fs/file.c,
+/// `expand_fdtable`; kernel bugzilla 217366), while every other descriptor
+/// the process opens waits for it. Measured on the RTX 5090's VM on
+/// 2026-12-09: descriptor 64 came in an `accept4` of a tokio
+/// worker, which slept 22 to 464 ms, and the 14 connections behind it with
+/// it. Here the wait is paid before the first connection, on a
+/// blocking thread, and no connection meets it after, up to the table's
+/// size.
+///
+/// No descriptor is taken on the calling thread, a runtime worker: one taken
+/// there could be the very one that grows the table. The blocking thread
+/// shares `listener` and copies it itself. Shared, not moved there and back:
+/// whatever becomes of that thread, panic or a runtime that shuts down, the
+/// server keeps its listener. Best effort: a refusal leaves the table as it
+/// was, and is said on stderr.
+pub(crate) async fn hold_descriptor_table(listener: &Arc<tokio::net::TcpListener>) {
+    use std::os::fd::AsFd as _;
+    let held = Arc::clone(listener);
+    let grown = tokio::task::spawn_blocking(move || grow_descriptor_table(held.as_fd())).await;
+    // SECURITY: a panic's payload is not printed (`withhold_panic_payloads`).
+    let refused = match grown {
+        Ok(Ok(())) => return,
+        Ok(Err(e)) => e.to_string(),
+        Err(e) if e.is_panic() => "its thread panicked".to_string(),
+        Err(_) => "its thread was cancelled".to_string(),
+    };
+    eprintln!("x0ne-infer: descriptor table not grown before the first accept: {refused}");
+}
+
+/// The table grown to cover the descriptor [`DESCRIPTOR_TABLE`] - 1, or the
+/// soft limit - 1, through a copy of `fd` there, closed at once; or the
+/// error of the call that refused it.
+fn grow_descriptor_table(fd: std::os::fd::BorrowedFd<'_>) -> std::io::Result<()> {
+    use std::os::fd::{AsRawFd as _, FromRawFd as _};
+    let mut limit = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: getrlimit writes the rlimit it is handed, ours, and reads nothing else.
+    if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let slots = usize::try_from(limit.rlim_cur)
+        .unwrap_or(usize::MAX)
+        .min(DESCRIPTOR_TABLE);
+    let Ok(last) = libc::c_int::try_from(slots.saturating_sub(1)) else {
+        return Ok(());
+    };
+    if last <= fd.as_raw_fd() {
+        return Ok(());
+    }
+    // SAFETY: F_DUPFD_CLOEXEC copies `fd`, a descriptor open for the borrow,
+    // to the lowest free descriptor at `last` or above, and returns it or -1.
+    let copy = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_DUPFD_CLOEXEC, last) };
+    if copy < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: `copy` was just returned open, and nothing else holds it.
+    drop(unsafe { std::os::fd::OwnedFd::from_raw_fd(copy) });
+    Ok(())
 }
 
 /// The next connection. An error of the connection itself is passed over;
@@ -2003,7 +2078,7 @@ pub(crate) async fn serve_connection<I>(
 pub(crate) fn app(state: ServerState, serving: Arc<Serving>) -> Router {
     let hosts = Arc::new(serving.allowed_hosts.clone());
     let admitted = axum::middleware::from_fn_with_state(serving, admit);
-    let listed = listed(&*state.model);
+    let listed = listed(&*state.model, state.max_completion_tokens);
     Router::new()
         .route("/", get(console))
         .route("/v1/chat/completions", post(chat).layer(admitted))
@@ -2966,6 +3041,34 @@ pub(crate) mod tests {
         model: Box<dyn crate::backend::LoadedModel>,
         serving: Serving,
     ) -> std::net::SocketAddr {
+        spawn_serving_under(model, serving, 8).await
+    }
+
+    /// What `GET /v1/models` of a TD serving `model` under the ceiling
+    /// `ceiling` lists of it: its one entry.
+    pub(crate) async fn listed_entry(
+        model: Box<dyn crate::backend::LoadedModel>,
+        ceiling: usize,
+    ) -> serde_json::Value {
+        let addr = spawn_serving_under(model, short_tick(), ceiling).await;
+        let listed: serde_json::Value = reqwest::get(format!("http://{addr}/v1/models"))
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let [entry] = listed["data"].as_array().unwrap().as_slice() else {
+            panic!("not one model: {listed}");
+        };
+        entry.clone()
+    }
+
+    /// [`spawn_serving`] under the ceiling `ceiling` on one answer.
+    pub(crate) async fn spawn_serving_under(
+        model: Box<dyn crate::backend::LoadedModel>,
+        serving: Serving,
+        ceiling: usize,
+    ) -> std::net::SocketAddr {
         let p = proof();
         let identity = SessionIdentity::generate([7u8; 32], [9u8; 32]);
         let listener = crate::gate::bind(&p, "127.0.0.1:0").await.unwrap();
@@ -2978,7 +3081,7 @@ pub(crate) mod tests {
                     proof: p,
                     identity,
                     model,
-                    max_completion_tokens: 8,
+                    max_completion_tokens: ceiling,
                     lease: live_lease().ticking(serving.tick),
                     salt_source: Box::new(|| [3u8; 32]),
                     challenge_source: challenge_fixture(),
@@ -2988,6 +3091,124 @@ pub(crate) mod tests {
             .await;
         });
         addr
+    }
+
+    /// The size of this process's descriptor table: `FDSize` of
+    /// /proc/self/status, the slots the kernel holds, not the descriptors open.
+    fn descriptor_table() -> usize {
+        let status = std::fs::read_to_string("/proc/self/status").unwrap();
+        let line = status
+            .lines()
+            .find_map(|l| l.strip_prefix("FDSize:"))
+            .expect("FDSize in /proc/self/status");
+        line.trim().parse().unwrap()
+    }
+
+    /// `GET /v1/models` on a connection of its own, its head read: the
+    /// connection is accepted and served. The connection is kept open.
+    async fn served_connection(addr: std::net::SocketAddr) -> tokio::net::TcpStream {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let mut tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
+        tcp.write_all(b"GET /v1/models HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+            .await
+            .unwrap();
+        let mut head = Vec::new();
+        let mut buf = [0u8; 4096];
+        while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+            let n = tcp.read(&mut buf).await.unwrap();
+            assert!(n > 0, "the connection closed before its answer");
+            head.extend_from_slice(&buf[..n]);
+        }
+        assert!(
+            head.starts_with(b"HTTP/1.1 200"),
+            "{}",
+            String::from_utf8_lossy(&head)
+        );
+        tcp
+    }
+
+    /// The first wave of 16 streams of make bench's load tier
+    /// waited 22 to 464 ms before it was accepted, on the RTX 5090's VM.
+    /// Descriptor 64 of the process grew its descriptor table, and
+    /// the kernel grows the table of a process of several threads by
+    /// powers of two, each time after an RCU grace period (fs/file.c,
+    /// `expand_fdtable`): the worker in `accept4` slept that long, and
+    /// every other descriptor of the process waited for it. A server that
+    /// listens holds a table its connections do not grow. A failure is a
+    /// table that grows under them, each step of it a grace period that
+    /// some connection waits for.
+    ///
+    /// Measured in a process of its own: the table is the process's, and the
+    /// other tests of this one open hundreds of descriptors around it (600
+    /// sockets in `silent_sockets_past_the_descriptor_limit_leave_the_relay_served`).
+    /// A child starts with a table as large as its parent's highest open
+    /// descriptor needs, close-on-exec or not (fs/file.c, `dup_fd`; on
+    /// Linux 6.12 on 2026-12-09, 1024 slots under a parent holding
+    /// descriptor 700, 64 under one holding none past 63): the child that
+    /// measures is started by a first child, which holds a handful.
+    #[test]
+    fn connections_do_not_grow_the_descriptor_table_of_a_server() {
+        const CHILD: &str = "X0NE_DESCRIPTOR_TABLE_CHILD";
+        const MEASURED: &str = "child: descriptor table: ";
+        let stage = std::env::var(CHILD).ok();
+        if stage.as_deref() == Some("measure") {
+            let rt = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(4)
+                .enable_all()
+                .build()
+                .unwrap();
+            eprintln!("{MEASURED}{}", rt.block_on(table_under_connections()));
+            return;
+        }
+        let next = if stage.is_none() { "relay" } else { "measure" };
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "server::tests::connections_do_not_grow_the_descriptor_table_of_a_server",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env(CHILD, next)
+            .output()
+            .unwrap();
+        let journal = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(out.status.success(), "{journal}");
+        // libtest runs nothing, and succeeds, on a name it does not know.
+        assert!(journal.contains(MEASURED), "no measure: {journal}");
+        // The relay hands the measure up.
+        eprintln!("{journal}");
+    }
+
+    /// The descriptor table of this process from its start, then while a
+    /// server listens and serves 300 connections, each kept open. A table
+    /// that starts with room for them proves nothing and is refused.
+    async fn table_under_connections() -> String {
+        const CONNECTIONS: usize = 300;
+        let start = descriptor_table();
+        // Each connection is two descriptors here, the client's and the
+        // server's: past `start`, without the server's table they grow it.
+        assert!(
+            start < 2 * CONNECTIONS,
+            "the table starts at {start} slots, room for {CONNECTIONS} connections"
+        );
+        let ran = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let addr = spawn_serving(Box::new(EchoesItsBudget(ran)), short_tick()).await;
+        let mut held = vec![served_connection(addr).await];
+        let listening = descriptor_table();
+        for n in 2..=CONNECTIONS {
+            held.push(served_connection(addr).await);
+            assert_eq!(
+                descriptor_table(),
+                listening,
+                "connection {n} grew the descriptor table of a listening server \
+                 ({start} slots at the start)"
+            );
+        }
+        format!("{start} slots at the start, {listening} once listening and after {CONNECTIONS} connections")
     }
 
     /// The attested server has a bounded queue and survives a
@@ -5290,6 +5511,21 @@ pub(crate) mod tests {
         crate::candle_backend::CandleBackend::cpu(artifacts)
             .load(&weights, &key)
             .unwrap()
+    }
+
+    /// `GET /v1/models` lists the context the model was loaded with and the
+    /// server's ceiling on one answer: the CPU load keeps the config's
+    /// `max_position_embeddings` (64 in the fixture). A load that cut it lists
+    /// the cut (`candle_backend`'s and `core_batch`'s tests). A failure: a
+    /// client sizes its prompts on a number the server does not hold to.
+    #[tokio::test]
+    async fn the_model_list_says_the_loaded_context_and_the_ceiling() {
+        let model = fixture_model();
+        let loaded = model.serving_limits().map(|(context, _)| context);
+        assert_eq!(loaded, Some(64));
+        let entry = listed_entry(model, 1234).await;
+        assert_eq!(entry["context_length"], 64, "{entry}");
+        assert_eq!(entry["max_completion_tokens"], 1234, "{entry}");
     }
 
     /// `temperature` samples, `seed` repeats a draw, `top_p` keeps the nucleus;

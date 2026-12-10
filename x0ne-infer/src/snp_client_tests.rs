@@ -90,6 +90,7 @@ fn load(p: &std::path::Path) -> Result<Pinned, crate::reference::LoadError> {
         &crate::transparency::Anchor::of(crate::transparency::test_log::policy()),
         &p.parent().unwrap().join("state"),
         REF_NOW,
+        &crate::transparency::LogCheck::default(),
     )
 }
 

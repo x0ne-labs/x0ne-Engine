@@ -462,9 +462,21 @@ accepted as such:
 
 ## What is left, in full
 
-The README's [What is left](../README.md#what-is-left) gives these items
-short; here they are whole.
+Today, this is **not end-to-end confidential**, and the cloud path
+does not start from this source tree: its relay, built without debug
+assertions and without `test-archive-key`, pins the x0ne archive key with
+primary `4ABAB3DA15976EB6054D030B2467A45BD3127429` since 2026-12-02 and the
+transparency log `x0ne.co/tlog/engine` since 2026-12-06, but no image is
+published. A relay built from this tree takes only a reference signed by
+the key and shown in the log that it pins, so no session starts from it
+yet ([cloud.md](cloud.md)). A release build of the SDK without
+`test-anchor` admits an image reference only signed by the key and shown in
+the log it pins, and no image is published yet.
 
+- On the relay path, your application speaks plain HTTP to the relay on
+  your machine: the attested channel starts at the relay, not at the
+  application ([cloud.md](cloud.md) says where the text is in clear,
+  segment by segment).
 - The client-sealed path ran on TDX hardware on 2026-10-28, 2026-10-30,
   2026-10-31, 2026-11-01 and 2026-11-04, the last on x0ne Core. On
   2026-10-30 the SDK verified a real TD's key document of schema v2, which carries the GPU's evidence and NVIDIA's
@@ -474,7 +486,8 @@ short; here they are whole.
   receipt. Five runs of one question each, under a TEST archive key and a
   TEST transparency log, through a relay built with debug assertions
   ([docs/hardware-runs.md](hardware-runs.md)); the SDK ran in Node,
-  not in a browser tab. Since 2026-10-31 the SDK keeps the log's
+  not in a browser tab, and no image is published for a release build of
+  the SDK to admit. Since 2026-10-31 the SDK keeps the log's
   last verified checkpoint, as the caller's memory, and refuses a log that
   forks, goes back, or grows without a consistency proof (tested on the
   TEST log, not on hardware; [docs/sdk-e2e.md](sdk-e2e.md), "The
@@ -499,7 +512,8 @@ short; here they are whole.
 - The VERIFIED runs from 2026-10-18 on used a relay built with debug
   assertions, pinning a TEST archive key (and, since 2026-10-25, a TEST
   transparency log); the relays of 2026-10-14 and 2026-10-17 predate the
-  reference signature check and took their reference unsigned.
+  reference signature check and took their reference unsigned: no relay
+  that pins the release archive key has run on real hardware.
 - RTMR0 (the host's TD HOB, Secure Boot variables, ACPI tables and boot
   variables, with the configuration volume of Google's firmware) is pinned
   by the image reference since 2026-10-31 (`rtmr0.policy` `gce-endorsed`,
@@ -517,6 +531,13 @@ short; here they are whole.
   cosign a view of the log that it shows to one user alone; the state of
   one machine catches that fork only once the machine has seen both heads
   ([docs/cloud.md](cloud.md#the-transparency-log)).
+
+Next, in this order and without a date
+([sdk-e2e.md](sdk-e2e.md#what-is-left-in-order) details each step): the
+sealed stream opened in a browser tab; the TD fetching the OCSP responses of
+NVIDIA's signing chain; a third-party relay; for the cloud path, a published
+image; signed distribution of the SDK (npm, crates.io) and an external
+audit.
 
 ## What no TEE protects
 

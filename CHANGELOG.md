@@ -19,6 +19,26 @@ the first non-beta tag will freeze the receipt protocol below.
   and refuses every reference with 99.
 ### Security
 
+- `p521` 0.14.1 and `ecdsa` 0.17.1 in the root's and the fuzz targets'
+  locks, `ecdsa` 0.17.1 in local mode's, for RUSTSEC-2026-0662
+  (`SECURITY.md`, Known advisories): with `ecdsa` 0.17.0, two deterministic
+  P-521 signatures over chosen long prehashes give the private key away. A
+  build from these locks holds no P-521 ECDSA signer: `p521` comes in only
+  through `hpke`, built for key agreement without its `ecdsa` feature.
+  `THIRD_PARTY_LICENSES.html` names the new versions.
+- `x0ne-engine-tlog cosign` keeps a witness's state as the relay keeps its
+  own (2026-12-09). It checked the owner and the mode of neither the state
+  nor the directories on the way to it, nor the mode of its lock: another
+  user who could write in one of those directories could remove the state,
+  and the witness, back at size 0, would cosign a checkpoint its log signed
+  for another history. The state's directory is now reached and checked as
+  the relay's state directory is: walked from `/` through no link but
+  root's or the user's, every directory on the way root's or the user's and
+  writable by no one else unless root's and sticky, the directory itself the
+  user's alone. The state and its lock are the user's, the state writable
+  and the lock open by no one else, both opened relative to the directory
+  checked. A lock another request holds is waited for 30 s at most ("tlog
+  state busy"), where it was waited for without end.
 - `serde_json` 1.0.157 in the root's, x0ne Core's and the fuzz targets'
   locks, for RUSTSEC-2026-0650 and RUSTSEC-2026-0649 (`SECURITY.md`, Known
   advisories). With 1.0.151, which this tree had, a request body of 85,361
@@ -214,49 +234,29 @@ the first non-beta tag will freeze the receipt protocol below.
   refused. Two diagnostics that only return a boolean,
   `Engine::client_data_is_zero` and `Engine::host_buffers_are_zero`, still
   copy from the GPU and read the host buffers on a poisoned engine.
-- `curve25519-dalek` moves from 5.0.0 to 5.1.0 in the root's lock
-  (2026-12-02; x0ne Core's lock does not hold the crate), three days after
-  its release, an exemption from the 7-day rule like `url` 2.5.9's: it
-  fixes RUSTSEC-2026-0620, wrong results of a scalar multiplication by an
-  attacker-chosen Edwards or Ristretto point on the crate's AVX-512 backend
-  (`x25519-dalek`'s x-only multiplication is not affected; for
-  `ed25519-dalek` the advisory's worst case is a valid signature under an
-  attacker-chosen key found invalid). In 5.0.0 that backend is compiled
-  only when the crate is built with
+- `curve25519-dalek` moves from 5.0.0 to 5.1.0 in the root's and local
+  mode's locks (2026-12-01), two days after its release, an exemption from
+  the 7-day rule like `url` 2.5.9's: it fixes RUSTSEC-2026-0620, wrong
+  results of a scalar multiplication by an attacker-chosen Edwards or
+  Ristretto point on the crate's AVX-512 backend (`x25519-dalek`'s x-only
+  multiplication is not affected; for `ed25519-dalek` the advisory's worst
+  case is a valid signature under an attacker-chosen key found invalid).
+  In 5.0.0 that backend is chosen only when the crate is built with
   `--cfg curve25519_dalek_backend="avx512"` or with the `avx512ifma` and
-  `avx512vl` target features (`-C target-cpu=native` on a CPU that has
-  them). No build script, workflow, Makefile, CI script or Cargo
-  configuration of this repository sets either, and `ci/release-env.sh`
-  refuses `RUSTFLAGS` before the builds of what ships: a build made the way
-  this repository builds takes the `simd` backend on x86_64 (AVX2), which
-  the advisory says is not affected. Measured on 2026-12-02 on the builds
-  `make ci` made of 5.0.0, on a CPU that has both features: the crate's
-  build script printed `curve25519_dalek_backend="simd"` in each of the
-  four target directories, and the crate's release build holds no AVX-512
-  IFMA instruction (`objdump -d`: no `vpmadd52`). A build of 5.0.0 made
-  with `-C target-cpu=native` on such a CPU had the AVX-512 backend:
-  rebuild it from this lock. The repository's own calls into the crate are
-  X25519's (`hpke.rs` of `x0ne-infer` and of `x0ne-sdk`): the x-only
-  multiplication by the peer's point, and a multiplication of the base
-  point, which no peer chooses; its Ed25519 signatures go through
-  `ed25519-dalek`. `make ci` refused 5.0.0 in its step deny on 2026-12-02,
-  against the RustSec database at its commit 8b46c1a of 2026-12-01, and
-  passes with 5.1.0. The manifests of `x0ne-infer` and `x0ne-sdk` now ask
-  for 5.1.0 at least, where they asked for 5.0.0 and 5: a lock that holds
-  5.0.0 no longer resolves them (`cargo metadata --locked` refuses it), and
-  the lock is byte for byte the one of before. The lock's move also takes
-  `tempfile` 3.27.0's `getrandom` from 0.4.3 back to 0.3.4, the reverse of
-  the move recorded on 2026-11-14 below. No manifest asks for it:
-  `tempfile` accepts both (`>=0.3.0, <0.5`), and 5.1.0's manifest adds to
-  5.0.0's a development dependency and a directory of its package, nothing
-  else. Both versions of `getrandom` were in the lock and in the two builds
-  that ship, and still are; no crate enters or leaves the lock, and the
-  image's build and the .deb's hold the same packages but for
-  `curve25519-dalek`'s version
-  (`cargo tree -e normal -p x0ne-infer --features "cuda nvml"` and
-  `-p x0ne-infer -p x0ne-engine-cloud`). `THIRD_PARTY_LICENSES.html` is
-  regenerated: it names 5.1.0 and carries the copyright line 5.1.0's
-  license adds.
+  `avx512vl` target features (`-C target-cpu=native` on such a CPU). No
+  build script, workflow or Cargo configuration of this repository sets
+  them, and `ci/release-env.sh` refuses `RUSTFLAGS`: the binaries built so
+  far used another backend. Measured on 2026-12-02 on the builds `make ci`
+  made of 5.0.0 for the root's workspace, on a CPU that has both features:
+  the crate's build script printed `curve25519_dalek_backend="simd"` in each
+  of its four target directories, and the crate's release build holds no
+  AVX-512 IFMA instruction (`objdump -d`: no `vpmadd52`). `make ci` refused
+  5.0.0 in steps deny and local once the RustSec database listed it.
+  `curve25519-dalek` uses no `getrandom`, in 5.0.0 as in 5.1.0; the same
+  move took `tempfile`'s `getrandom` back from 0.4.3 to 0.3.4, two versions
+  its manifest allows and both already in the locks. Since 2026-12-02 the
+  manifests of `x0ne-infer` and `x0ne-sdk` ask for 5.1.0 at least, so a lock
+  made again from them cannot go back to 5.0.0.
 - A lease that ends while a generation runs stops it unsigned
   (2026-11-28). The key-release lease, and the platform's standing judged
   with it, were checked when a request was admitted and when it took the
@@ -285,10 +285,10 @@ the first non-beta tag will freeze the receipt protocol below.
   block freed while they run; `docs/limitations.md` lists the copies made
   by the code the Engine calls (tokenizer, serde, HTTP and TLS, `rand`),
   which this does not reach.
-- `pin-project-lite` moves from 0.2.17 to 0.2.19 in the root's and fuzz
-  targets' locks (2026-12-03; x0ne Core's lock does not hold the crate),
-  hours after its release, an exemption from the 7-day rule like
-  `curve25519-dalek` 5.1.0's: 0.2.19 came out on 2026-12-02 and its author yanked 0.2.14 to
+- `pin-project-lite` moves from 0.2.17 to 0.2.19 in the root's, local
+  mode's and fuzz targets' locks (2026-12-03; x0ne Core's lock does not
+  hold the crate), hours after its release, an exemption from the 7-day rule like `curve25519-dalek`
+  5.1.0's: 0.2.19 came out on 2026-12-02 and its author yanked 0.2.14 to
   0.2.18 the same day, and `cargo deny` refuses a yanked crate
   (`deny.toml`: `yanked = "deny"`). 0.2.19 fixes the macro, which accepted
   `project_replace` together with `PinnedDrop`, an unsound pair
@@ -299,9 +299,10 @@ the first non-beta tag will freeze the receipt protocol below.
   0.2.19's package, read against 0.2.17's, changes the macros, their
   documentation and tests, and a development dependency; it has no build
   script. No other crate of the lock moves. `THIRD_PARTY_LICENSES.html` is
-  regenerated: it names 0.2.19.
+  regenerated: it names 0.2.19, and `curve25519-dalek` 5.1.0, where it
+  still named 5.0.0, with the copyright line 5.1.0's license adds.
 - `serde`, `serde_core` and `serde_derive` move from 1.0.229 to 1.0.230 in
-  the root's, fuzz targets' and `x0ne-core`'s locks
+  the root's, local mode's, fuzz targets' and `x0ne-core`'s locks
   (2026-12-09), hours after their release, an exemption from the 7-day
   rule like `pin-project-lite` 0.2.19's: 1.0.230 came out on 2026-12-08 at
   22:29 UTC, and 1.0.229 was yanked by its author the same day, cause not
@@ -751,21 +752,20 @@ the first non-beta tag will freeze the receipt protocol below.
   unchanged: made again before and after the move, it differs from the
   files kept only by the witness cosignature lines, which carry their time
   (`x0ne-infer/tests/VENDORED.md`).
-- The two Rust locks, the root's and x0ne Core's, move to the latest versions
-  their manifests allow that are at least 7 days old, the rule of
-  `.github/dependabot.yml`, and that move no dependency edge (a crate's use of
-  another) across a semver-incompatible version (2026-11-23). Each lock starts
-  again from main's and takes these
+- The three Rust locks move to the latest versions their manifests allow that
+  are at least 7 days old, the rule of `.github/dependabot.yml`, and that move
+  no dependency edge (a crate's use of another) across a semver-incompatible
+  version (2026-11-23). Each lock starts again from main's and takes these
   moves one by one, `cargo update -p <crate>@<old> --precise <new>`. Two
   versions are exempt from the 7-day rule: `url` 2.5.9, two days old, which
   fixes RUSTSEC-2026-0592, a stack overflow in `Url::origin()` on nested
   `blob:` URLs, and `form_urlencoded` 1.2.3, published with it, which `url`
-  2.5.9 requires (^1.2.3). `url` 2.5.8 sat in the root's lock (x0ne Core's
-  has no `url`), and `x0ne-engine-cloud` calls
+  2.5.9 requires (^1.2.3). `url` 2.5.8 sat in the root's and local mode's
+  locks (x0ne Core's has no `url`), and `x0ne-engine-cloud` calls
   `Url::origin()` (`src/http.rs`) on the URLs of its API calls and of their
-  errors; `make ci` refused it in its step deny once the RustSec
+  errors; `make ci` refused it in steps deny and local once the RustSec
   database listed it (commit 8b75c83 of 2026-11-22). 57 crates move in the
-  root's lock and 8 in x0ne Core's (`libc`, `syn` and
+  root's lock, 52 in local mode's and 8 in x0ne Core's (`libc`, `syn` and
   `zerocopy` among them). Fourteen newer versions wait for their seventh day:
   five stop at the newest version old enough (`cc` 1.11.2, `smallvec` 1.16.5,
   `zerocopy` and `zerocopy-derive` 0.8.63, `zeroize` 1.9.1) and nine stay at
@@ -787,7 +787,7 @@ the first non-beta tag will freeze the receipt protocol below.
   pins exactly (`memmap2` 0.9.11, `serde_json` 1.0.151, `sha2` 0.10.9) and two
   a dependency pins (`generic-array` 0.14.7, `matchit` 0.8.4). `cargo deny
   check`, online against the same database (crates.io index read, yanked
-  versions included), passes on the root's workspace with no
+  versions included), passes on the root's and local mode's workspaces with no
   new ignore; `THIRD_PARTY_LICENSES.html` is regenerated.
 - SECURITY: the oldest image a release build accepts is 0.2.10
   (2026-11-19): `reference::MIN_IMAGE_VERSION` moves from 0.1 to 0.2.10. A
@@ -1017,8 +1017,55 @@ the first non-beta tag will freeze the receipt protocol below.
   the same floor for the check by hand. The parts of gh's version and the
   release tag are read as ASCII in every locale.
 
+- x0ne-sdk reads a `tlog_consistency` body only up to its cap
+  (2026-12-09): 68397 bytes, the `old` line of the largest size, 63 proof
+  lines and a note of 64 KiB, the longest a log writes. Before, its lines
+  were decoded and kept, then counted against 63, so that a server
+  answering with megabytes of valid lines made the chat or a gateway
+  decode and hold them before the body failed. A longer body now fails at
+  `log-consistency` before a line of it is read; the ABI, `abi::call`
+  included, takes the field as the JSON the caller wrote and reads its
+  length there before a character of it is unescaped; the 64th proof line
+  ends the reading, whatever follows it.
+
 ### Changed
 
+- A state of the transparency log that others can write is said to be kept
+  (2026-12-09), by the relay, by `x0ne-engine-tlog cosign` and by
+  `docs/cloud.md`: it holds the last checkpoint verified, what a fork is
+  caught against. The refusal said to remove it, and a removed state begins
+  anew, a fork against what was verified before unseen. It now says to
+  replace it with a copy made 0600 and new, which no one else can have
+  opened, and to check the copy, not the state, which others can still
+  write (`new=$(mktemp -- <state>.XXXXXX) && cp -- <state> "$new"`, then
+  `mv -- "$new" <state>`), and, to set it aside, to move it, never delete
+  it. A state that
+  is not a checkpoint is said to be moved aside and kept. A lock is still
+  to be removed: it holds nothing.
+- Three texts say what is measured (2026-12-09). `docs/limitations.md`: the
+  signed distribution still to come is the SDK's (npm, crates.io); the
+  client's is in place, `install.sh` refusing a release whose checksum list
+  the maintainer did not sign, as the README says. FEATURES: the test entry
+  gives no count and no coverage figure, which nothing kept current (it
+  said 1,355 tests and 92.58 %); `docs/running.md` gives x0ne-infer's
+  count, dated, and `ci/coverage-baseline.json` the coverage.
+  `docs/pull-run.md`: the releases up to the tag v0.2.0-beta.7 have no
+  `x0ne`; a build of this tree after it has, under the same version.
+- The README is shorter (2026-12-09): from 322 lines and 2649 words to about
+  90 lines and 600 words, with what the Engine is, the Preview line, the
+  install, a quick start, what a session proves and an index of the
+  documents. Its details moved: the status and what is left to
+  `docs/limitations.md` ("What is left, in full"); the crates table to
+  `docs/README.md`; the captured `x0ne` session of `catalog`, `pull`,
+  `list`, `verify` and `rm` to `docs/pull-run.md`; the recorded `cloud up`
+  session of 2026-10-18 to `docs/hardware-runs.md` ("A recorded session");
+  the build from source on Debian 13 to `docs/running.md` ("Built from
+  source"), where `install.sh` now sends a platform it does not cover. The
+  tests that held those texts in the README hold them in their new files.
+  `docs/api.md` says that a `content` given as an array of parts gets a 422.
+  `docs/README.md` counts six crates and x0ne Core, where it said five. The
+  README links the hosted API (x0ne.co/inference) and the chat
+  (inference.x0ne.co/chat).
 - `x0ne-infer fetch` hashes each weight file while it downloads
   (2026-12-05). The sha256 of a weight file is taken in order, from byte 0
   up to the first byte range not yet whole, as its ranges are written,
@@ -1345,6 +1392,15 @@ the first non-beta tag will freeze the receipt protocol below.
 
 ### Fixed
 
+- A state of the transparency log that the relay cannot use is refused
+  with 109, the code of the state, where it was refused with 100, the code
+  of a reference the log does not show (2026-12-09): a state, a lock or a
+  directory on the way to them that cannot be opened, read or written
+  (another user's file that this user cannot open, a `tlog/` it cannot
+  write in, a disk error), and a state that is not a checkpoint the pinned
+  log signed. A script that read 100 looked for a fault of the log;
+  `check-reference` and the session now name the state, and `up` reports
+  95 with the relay's reason, as before.
 - A sealed stream's turn, and the queue place it holds, end on the
   stream's own clock (2026-11-27). They ended at the first power of two of
   ticks after the request, counted on the TD's clock from the request,
@@ -1610,6 +1666,87 @@ the first non-beta tag will freeze the receipt protocol below.
   other three binaries and two links, and removes an earlier install's
   `x0ne` and its link.
 
+- `GET /v1/models` lists each model's limits beside OpenAI's fields
+  (2026-12-09): `context_length`, the context the model was loaded with
+  (the context of its `config.json`, or less where the load cut it: a GPU's
+  memory, a blind batch's class), until now written only to the node's
+  journal, and `max_completion_tokens`, the server's ceiling on one answer.
+  Names: OpenRouter's `context_length` (vLLM's `max_model_len`), and the
+  request field the ceiling bounds. On the TD served directly, on the relay (from
+  the TD's `/v2/ready`, which says `max_completion_tokens` too) and in local
+  mode (`docs/api.md`).
+- `x0ne-engine-tlog consistency` (2026-12-09) writes
+  `<out-dir>/consistency/<k>` for each size k below the size N of
+  the log's checkpoint: the `add-checkpoint` body from k to N, which
+  x0ne-sdk takes as `tlog_consistency` once the log has grown past the
+  checkpoint a client kept. Before, no tool wrote it from the files the
+  log serves, and a client that kept size 2 could not move to size 3. The
+  bodies are computed from `checkpoint` and `tile/` alone, one at a time:
+  every tile is held to the checkpoint's root, and every name of the
+  output to the bodies already served, before the first body is written,
+  and each body's proof is verified before it is written. Damaged tiles,
+  a head that does not extend the one of the bodies already served, a
+  symbolic link, a `.` or a `..` in the output's path, a name a body
+  could not replace, or a proof past the 63 hashes an `add-checkpoint`
+  body holds (past 2^62 entries) write nothing (exit 1); the bodies have
+  mode 0644 whatever the umask. Its memory does not grow with the log or
+  with the bodies already served.
+
+- The relay takes `--tlog-proof <file>` (2026-12-09): the reference's
+  transparency-log proof is read from that file instead of
+  `<reference>.tlog-proof`, by the same reader (a regular file, never
+  through a symbolic link) and against the same pins, and a refusal names
+  the file read. Without it nothing changes. A gateway passes the proof its
+  timer renews where it lies, instead of a copy next to the reference that
+  nothing renews and that stops being accepted alone once its cosignatures
+  are older than the maximum age. `x0ne-engine-tlog verify` and the
+  `cloud_probe` example take the same option.
+- `x0ne-engine-proxy check-reference [--reference FILE] [--tlog-proof FILE]
+  [--offline]` (2026-12-09) runs a session's checks of its image reference,
+  by the same function, with no session: the pins, the signature, the log
+  proof against the last checkpoint verified here, the image. One line,
+  paths and reasons escaped, `accepted expires_at=<unix> (<UTC>)` and 0, or
+  `refused (<code>)` and the session's exit; `expires_at` is the last
+  second the checkpoint admitted is accepted without a read of the log.
+  `--offline` reads nothing of the log, and writes the state as a session
+  does. The log check reports that date (`transparency::Logged::expires_at`).
+- SECURITY: the relay's state of the transparency log never goes back
+  (2026-12-09). The last checkpoint verified was read, compared and
+  written with no lock, through one temporary `<state>.tmp` every process
+  shared: two relays, or a relay and a probe, could leave a smaller
+  checkpoint over a larger one, after which a fork past the smaller one
+  was compared with it alone, or a torn note that refused the next
+  sessions. The state is now read, compared and written under an exclusive
+  lock (`flock`, `<state>.lock`, 0600, never through a link), written
+  through a temporary file of each write's own (created exclusively, 0600,
+  synced, renamed, the directory synced), and a smaller checkpoint is
+  never written. The evidence of a fork never replaces an earlier one.
+- SECURITY: the relay's state of the transparency log is its user's alone
+  and never waited for unbounded (2026-12-09). Without `XDG_STATE_HOME` and
+  `HOME` it was kept in a directory of the temp dir of one name for every
+  user, and no state directory was checked: one writable by others, a link
+  or another user's is now refused (exit 109) before anything is written in
+  it, as is a relay with neither variable. Each directory on the way to it
+  from `/`, as the path is given and once its links are followed, is
+  checked as OpenSSH's StrictModes checks the path to a key (root's or the
+  user's, writable by no one else unless root's and sticky), walked one
+  directory at a time through no link, a link followed only if it is
+  root's or the user's: another user could rename the state directory away,
+  or point a link on the way to it elsewhere, between two sessions (109).
+  A lock open to its group or to others, or a state they can write, is
+  refused (109), never chmod-ed: a chmod does not take back a descriptor
+  another user opened before. Each file is opened, written and renamed
+  relative to the directory checked (`openat`). A check waited for the lock
+  with no bound, and held it while it read the log over the network: it
+  now reads the log unlocked, waits 30 s at most (exit 108, "tlog state
+  busy"), and compares again from the log's tiles when another check moved
+  the state meanwhile, three times at most (108). The proof's quorum is
+  checked again last, once the state is written and synced, at the time the
+  admission took since it began, before the reference was read: a proof
+  that expired meanwhile is refused (100). The state read, `tlog/` and each
+  directory above it to `/` are synced at each session before anything is
+  decided on them. docs/cloud.md, "Upgrade", says what
+  an existing setup may have to change.
 - A cloud start writes its timeline in the TD's journal (2026-12-04): one
   line per stage, `x0ne-infer: start-up: <stage> +<seconds> s (<seconds> s
   since the process began, <seconds> s since boot)`, for `process`,

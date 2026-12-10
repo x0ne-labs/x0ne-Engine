@@ -275,7 +275,7 @@ Revocation answers about NVIDIA's signing certificates are verified; a revoked o
 -- none key key+log: the feature's record in FEATURES.toml (x0ne-infer/src/nras_ocsp.rs, docs/limitations.md); the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
 CHANGELOG 0.2.0-beta.7 (the NRAS signing chain's revocation, 2026-10-31); x0ne-infer/src/nras_ocsp.rs (tests on an in-process responder); docs/limitations.md (NRAS chain)
 
--- none: the planned item while archive_key::RELEASE is None: no release key is pinned, no distribution is signed and no image is published (README, What is left); the key pin replaces this title with "Signed binaries and a published image"
+-- none: the planned item while archive_key::RELEASE is None: no release key is pinned, no distribution is signed and no image is published (docs/limitations.md, What is left, in full); the key pin replaces this title with "Signed binaries and a published image"
 A release key, a signed distribution, a published image
 
 -- none: archive_key::RELEASE is None in this state
@@ -284,7 +284,7 @@ Planned: the archive key's signing ceremony, then signed binaries and a publishe
 -- none: the records it cites; archive_key::RELEASE None in this state
 README (What is left); CHANGELOG 0.2.0-beta.5 (RELEASE is None); docs/cloud.md, The image reference (the key, and scripts/pin-archive-key.sh, which pins it); x0ne-infer/tests/pin_archive_key.rs (the pin, on keys the test makes)
 
--- none key: the planned item while transparency::RELEASE is None: no public log of image references is pinned (README, What is left); the log pin replaces this title with "A relay run by a third party"
+-- none key: the planned item while transparency::RELEASE is None: no public log of image references is pinned (docs/limitations.md, What is left, in full); the log pin replaces this title with "A relay run by a third party"
 A public log of every image reference
 
 -- none key: transparency::RELEASE is None in this state, and no third party runs a relay
@@ -326,14 +326,14 @@ This source tree pins the x0ne archive key since <pin date> (docs/cloud.md, The 
 -- key key+log: measurements/*.json: every provenance says release false
 Provenance test-archive-key, release false: no measurements file has release provenance; cloud mode pins the image reference instead.
 
--- key key+log: the planned item once the key pin has set archive_key::RELEASE: neither pin signs a binary or publishes an image (they write only the two RELEASE constants, the keyring and the listed texts), so both stay planned (README, What is left); the key pin writes this title
+-- key key+log: the planned item once the key pin has set archive_key::RELEASE: neither pin signs a binary or publishes an image (they write only the two RELEASE constants, the keyring and the listed texts), so both stay planned (docs/limitations.md, What is left, in full); the key pin writes this title
 Signed binaries and a published image
 
 -- key key+log: archive_key::RELEASE, written on that date by scripts/pin-archive-key.sh; FEATURES.toml gives signed binaries and a published image the status planned; no pin signs a binary or publishes an image
 Planned: signed binaries and a published VM image you can pin. The archive key is pinned since <pin date>.
 
 -- key key+log: the CHANGELOG entry and the docs the key pin writes
-README (What is left); CHANGELOG (the archive key pinned on <pin date>); docs/cloud.md, The image reference (the key, and scripts/pin-archive-key.sh, which pinned it); x0ne-infer/tests/pin_archive_key.rs (the pin, on keys the test makes)
+docs/limitations.md (What is left, in full); CHANGELOG (the archive key pinned on <pin date>); docs/cloud.md, The image reference (the key, and scripts/pin-archive-key.sh, which pinned it); x0ne-infer/tests/pin_archive_key.rs (the pin, on keys the test makes)
 
 -- key+log: transparency::RELEASE, written on that date by scripts/pin-transparency-log.sh; no image is published; archive_key::RELEASE written on 2026-12-02 by scripts/pin-archive-key.sh; Anchor::production pins the TEST key only with test-archive-key under debug assertions, Anchor::test only with test-anchor
 This source tree pins the x0ne archive key since <pin date> (docs/cloud.md, The image reference). It pins the transparency log since <pin date> (docs/cloud.md, The transparency log); no image is published. Debug builds with test-archive-key and SDK builds with test-anchor pin the TEST key.
@@ -344,14 +344,14 @@ CHANGELOG 0.2.0-beta.7 (tlog-proof, 2026-10-22; tests/tlog_http.rs); docs/pinnin
 -- key+log: written by the log pin: the tests read the TEST log only (transparency.rs `test`, tests/tlog_http.rs) and no run read the pinned log (docs/hardware-runs.md); the relay keeps its state directory (transparency::remember, state_file) and reads tiles (TileSource); the SDK's memory is the caller's (sdk-log-memory)
 Tested on a TEST log only, no public log has been read; the relay compares with its state directory and reads the log's tiles; the SDK's memory is the caller's (sdk-log-memory).
 
--- key+log: the planned item the log pin writes in place of the public log: every relay of this tree is run by x0ne and none by a third party (README, What is left); no pin starts one
+-- key+log: the planned item the log pin writes in place of the public log: every relay of this tree is run by x0ne and none by a third party (docs/limitations.md, What is left, in full); no pin starts one
 A relay run by a third party
 
 -- key+log: transparency::RELEASE, written on that date by scripts/pin-transparency-log.sh
 Planned: a relay run by a third party. The transparency log of image references is pinned since <pin date>.
 
--- key+log: written by the log pin: transparency::RELEASE then names a log, and no run or test reads it (tests/tlog_http.rs reads the TEST log only; docs/hardware-runs.md records no read of a public log); README (What is left) lists what remains
-README (What is left); docs/pinning.md (no public log has been read)
+-- key+log: written by the log pin: transparency::RELEASE then names a log, and no run or test reads it (tests/tlog_http.rs reads the TEST log only; docs/hardware-runs.md records no read of a public log); docs/limitations.md (What is left, in full) lists what remains
+docs/limitations.md (What is left, in full); docs/pinning.md (no public log has been read)
 
 -- key+log: written by the log pin: the tests read the TEST log only (tests/tlog_http.rs) and no run read the pinned log (docs/hardware-runs.md); the SDK holds each checkpoint to the one it remembers (sdk-log-memory, x0ne-sdk/tests/tlog_consistency.rs)
 Tested on a TEST log only, no public log has been read; the SDK already holds each checkpoint to the one it remembers (sdk-log-memory).

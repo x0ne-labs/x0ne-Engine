@@ -223,6 +223,24 @@ fn bits(signals: &[i32]) -> u64 {
     signals.iter().fold(0, |mask, &s| mask | 1 << (s - 1))
 }
 
+/// The number of read(2): 0 on x86_64, 63 on aarch64.
+const SYS_READ: &str = if cfg!(target_arch = "x86_64") {
+    "0"
+} else {
+    "63"
+};
+
+/// Whether the thread `tid` of `tasks` (/proc/<pid>/task) waits in read(2): the first field
+/// of its `syscall` file, a number while it sleeps in a system call, "running" otherwise (a
+/// thread not scheduled yet included). The file is read under ptrace's rules, which Yama may
+/// narrow to a process's descendants (ptrace_scope 1): x0ne is this test's child, as the
+/// launcher execs it.
+fn waits_in_read(tasks: &str, tid: u32) -> bool {
+    let path = format!("{tasks}/{tid}/syscall");
+    let syscall = fs::read_to_string(&path).unwrap_or_else(|e| panic!("{path}: {e}"));
+    syscall.split_whitespace().next() == Some(SYS_READ)
+}
+
 /// Signals 32 and 33, glibc's own, which the tests leave out: neither the launcher nor x0ne can
 /// set them through glibc (its signal() refuses them, its pthread_sigmask() never blocks them),
 /// and its posix_spawn gives a child SIG_IGN for each one its parent handles. Measured in the
@@ -1783,6 +1801,15 @@ fn version_answers_when_x0ne_starts_with_sigchld_ignored() {
 // While x0ne probes, only its main thread takes the signals that end it: the thread
 // that reads a probe's answer blocks all four, the main thread keeps its caller's mask. A
 // handler run on the reader could kill a probe number the main thread has just reaped.
+//
+// The masks are read once the reader waits in read(2) for the probe's answer, not as soon as
+// the main thread has its mask back: glibc's pthread_create blocks every signal around
+// clone(), so a new thread starts with all of them blocked, more than its creator's mask and
+// never fewer, and takes that mask only when it first runs, which may come after the main
+// thread has put its own back. Measured in the CI container under load, sampling as soon as
+// the main thread's mask was back: 34 runs of 1992 read the reader with SigBlk
+// fffffffffffbfeff; in a run that also read its schedstat, 11 such readers of 11 had never
+// been scheduled ("0 0 0").
 #[test]
 fn only_the_main_thread_of_x0ne_takes_the_signals_that_end_it() {
     let i = Install::new();
@@ -1791,18 +1818,28 @@ fn only_the_main_thread_of_x0ne_takes_the_signals_that_end_it() {
     c.stdout(Stdio::piped()).stderr(Stdio::piped());
     let x0ne = spawn(&mut c);
     started(&i, "real", "x0ne-engine");
-    // The reader starts right after the probe, and the main thread takes its mask back right
-    // after the reader starts: both waited for, up to 4 s.
+    // The reader starts right after the probe and waits in read(2) until the probe answers,
+    // which this test lets it do once the masks are read; the main thread takes its mask back
+    // right after pthread_create returns. Both waited for, up to 4 s.
     let pid = x0ne.id();
     let tasks = format!("/proc/{pid}/task");
     let callers = bits(&[SIGUSR2]);
     let ending = bits(&[SIGHUP, SIGINT, SIGQUIT, SIGTERM]);
     let t0 = Instant::now();
-    let states: Vec<(u32, Signals)> = loop {
-        let states: Vec<(u32, Signals)> = fs::read_dir(&tasks)
+    let (states, settled): (Vec<(u32, Signals)>, bool) = loop {
+        let tids: Vec<u32> = fs::read_dir(&tasks)
             .unwrap()
             .filter_map(|e| e.ok()?.file_name().to_str()?.parse().ok())
-            .map(|tid: u32| {
+            .collect();
+        // Before the masks: a thread seen in read(2) has run its start, so the mask read
+        // after is the one it keeps.
+        let reading = tids
+            .iter()
+            .filter(|&&tid| tid != pid)
+            .all(|&tid| waits_in_read(&tasks, tid));
+        let states: Vec<(u32, Signals)> = tids
+            .into_iter()
+            .map(|tid| {
                 let status = fs::read_to_string(format!("{tasks}/{tid}/status")).unwrap();
                 (tid, Signals::parse(&status))
             })
@@ -1810,8 +1847,9 @@ fn only_the_main_thread_of_x0ne_takes_the_signals_that_end_it() {
         let main_back = states
             .iter()
             .any(|(tid, state)| *tid == pid && state.blocked == callers);
-        if (states.len() > 1 && main_back) || t0.elapsed() > Duration::from_secs(4) {
-            break states;
+        let settled = states.len() > 1 && reading && main_back;
+        if settled || t0.elapsed() > Duration::from_secs(4) {
+            break (states, settled);
         }
         std::thread::sleep(Duration::from_millis(10));
     };
@@ -1819,6 +1857,11 @@ fn only_the_main_thread_of_x0ne_takes_the_signals_that_end_it() {
     let out = x0ne.wait_with_output().unwrap();
     assert_ok(&out, "--version");
     assert!(states.len() > 1, "no reader thread: {states:?}");
+    assert!(
+        settled,
+        "within 4 s, no moment with the reader in read(2) and the main thread's mask back: \
+         {states:?}"
+    );
     for (tid, state) in states {
         let want = if tid == pid {
             callers

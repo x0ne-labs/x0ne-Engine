@@ -4,12 +4,50 @@
 //! `check-log-pin`). Nothing here talks to
 //! the network: the witness request is sent with any HTTP client, and its
 //! answer read back on standard input.
+//!
+//! `consistency` is for the clients that keep the log's last checkpoint
+//! between two admissions, x0ne-sdk's `attest::LogMemory`: the gateway, a
+//! Rust caller of `attest::admit_reference`, and the chat in the browser,
+//! through `js/x0ne-sdk.mjs` (`localStorage` by default). Once the
+//! log has grown past the size a client kept, the SDK admits a reference
+//! proven against the newer checkpoint only with a consistency proof from
+//! that size (`transparency::remember`), and refuses it otherwise with 100
+//! at `log-consistency`. The operator, after each new cosigned checkpoint
+//! and the `prove` of each reference against it, runs
+//!
+//! ```text
+//! x0ne-engine-tlog consistency <log.pin> <log-dir> <log-dir>
+//! ```
+//!
+//! and publishes `consistency/` with `checkpoint` and `tile/`, so that
+//! `https://inference.x0ne.co/tlog/engine/consistency/<k>` serves the body
+//! from size `k` to the current checkpoint, one file per size a client can
+//! hold. A client picks the file by the size of the checkpoint it kept
+//! (the second line of the note; `LogMemory::checkpoint` reads it), only
+//! when the reference's checkpoint is larger, and hands its text over
+//! unchanged:
+//!
+//! - the gateway: `admit_reference(&signed, &mut memory, Some(&body), now)`,
+//!   then keeps `memory.note()` for the next admission;
+//! - the chat: `connect(sdk, baseUrl, policy, { consistency })` with
+//!   `consistency = async (oldSize) => (await fetch(tiles + "consistency/" +
+//!   oldSize)).text()`; `connect` passes it to OP_VERIFY_KEY as
+//!   `tlog_consistency` and stores the returned `tlog_checkpoint`.
+//!
+//! A body is from `k` to the checkpoint the tool last ran on, so each
+//! reference's proof must be against that same checkpoint: a proof made
+//! before the last append is refused by a client that kept a larger size
+//! (`log-rollback`), and a body to another size than the proof's is refused
+//! (`log-consistency`). The body is not trusted by the client: it is
+//! checked against the checkpoint the client kept and the reference's, so
+//! any carrier may serve it. One file is written per size, from 1 to N-1:
+//! the log of image references grows by a few entries per release.
 
 use std::io::Read as _;
 use std::os::unix::fs::DirBuilderExt as _;
 use std::path::Path;
 use x0ne_infer::tlog::{KeyKind, NoteKey};
-use x0ne_infer::tlog_ops::{self, Log, PinFile, Secret};
+use x0ne_infer::tlog_ops::{self, Consistency, Log, PinFile, Secret};
 use x0ne_infer::transparency;
 
 const USAGE: &str = "\
@@ -35,7 +73,11 @@ USAGE:
       and a signature under the log's name is the log's. The state
       is read and replaced under a lock on <state-file>.lock, created next
       to it, and is on disk before the line is printed. <state-file> names
-      the file itself: a symbolic link is refused.
+      the file itself: a symbolic link is refused. It is kept as the relay
+      keeps its own: the state and its lock yours, the state writable and
+      the lock open by no one else; its directory yours alone; every
+      directory above it, and every link on the way, root's or yours, and
+      a directory writable by no one else unless root's and sticky.
   x0ne-engine-tlog add-cosignatures <log-dir> <witness-verifier-key>...
       Reads cosignature lines on standard input; each must verify under one
       of the keys given, or nothing is added. A key named as the log is
@@ -44,9 +86,34 @@ USAGE:
   x0ne-engine-tlog prove <log-dir> <reference>
       Writes <reference>.tlog-proof against the cosigned checkpoint: one
       that carries a signature line under another name than the log's.
-  x0ne-engine-tlog verify <log.pin> <reference> [<log-dir>]
+  x0ne-engine-tlog verify <log.pin> <reference> [<log-dir>] [--tlog-proof <file>]
       The relay's check of <reference>.tlog-proof under the pin file, the
       log's files read from <log-dir> or from the pinned https location.
+      With --tlog-proof, the proof is read from <file> instead, as the
+      relay's --tlog-proof reads it: a regular file, never through a link.
+  x0ne-engine-tlog consistency <log.pin> <log-dir> <out-dir> [<checkpoint>...]
+      For the clients that keep the last checkpoint they verified (the
+      SDK): writes <out-dir>/consistency/<k> for each size k from 1 to N-1,
+      N the size of <log-dir>/checkpoint, the tlog-witness add-checkpoint
+      body from k to N that the SDK takes as tlog_consistency: old <k>, the
+      consistency proof, a blank line, the checkpoint as served. Reads only
+      checkpoint and tile/ in <log-dir>, the layout the log is served in.
+      Refused before anything is written: a checkpoint not signed by the
+      pin's log or short of its quorum of cosignatures, tiles that do not
+      lead to its root, a fork or a log that went back (a head this
+      checkpoint does not extend: the one of the bodies already in
+      <out-dir>/consistency, or of a <checkpoint> file given), a symbolic
+      link, a . or a .. in the path of <out-dir>, a name in
+      <out-dir>/consistency that a body or its temporary could not
+      replace, a proof longer than the 63 hashes of a tlog-witness body
+      (past 2^62 entries). Checked again under
+      <out-dir>/.lock, made with the directories if missing; then each body
+      is built, its proof verified against the signed root, written to a
+      new temporary of mode 0644 and renamed over the old one, through the
+      directory checked, never its path again. A failure while writing
+      leaves complete bodies only, each verified. Run it after each new
+      cosigned checkpoint, once prove has written each reference's proof
+      against it.
   x0ne-engine-tlog check-archive-key <keyring.gpg> <primary-fingerprint> <YYYY-MM-DD>
       The check of an archive key before it is pinned, stricter than the
       release relay's reader, which skips a user ID certification made by
@@ -78,8 +145,8 @@ Every write of a log holds <log-dir>/.lock, and is refused if another
 write changed the log since this one read it. That file is not part of
 the published log: serve or copy the directory without it.
 
-EXIT: 0 done, 1 refused (the reason on standard error, nothing written),
-2 usage.
+EXIT: 0 done, 1 refused (the reason on standard error, nothing written;
+consistency once it writes: see above), 2 usage.
 ";
 
 fn main() {
@@ -260,7 +327,54 @@ fn run(args: &[&str]) -> Result<String, Fail> {
                 built()
             ))
         }
-        ["verify", pin, reference, rest @ ..] if rest.len() <= 1 => {
+        ["consistency", pin, dir, out, seen @ ..] => {
+            let text = x0ne_infer::fsread::read_capped(Path::new(pin), 64 * 1024)
+                .map_err(|e| format!("{pin}: {e}"))?;
+            let policy = PinFile::parse(&String::from_utf8_lossy(&text))
+                .and_then(|f| f.policy())
+                .map_err(|e| format!("{pin}: {e}"))?;
+            let tiles = transparency::DirTiles(dir.into());
+            let c = Consistency::of(&policy, &tiles).map_err(|e| format!("{dir}: {e}"))?;
+            for file in seen {
+                let note = x0ne_infer::fsread::read_capped(
+                    Path::new(file),
+                    x0ne_infer::tlog::MAX_NOTE_BYTES as u64,
+                )
+                .map_err(|e| format!("{file}: {e}"))?;
+                c.extends(&policy, &String::from_utf8_lossy(&note))
+                    .map_err(|e| format!("{file}: {e}"))?;
+            }
+            let written = c.write(&policy, Path::new(out))?;
+            let head = format!(
+                "consistency: {} size {} root {}, cosigned by {}",
+                c.origin,
+                c.size,
+                x0ne_infer::tlog::hex(&c.root),
+                c.cosigned_by
+                    .iter()
+                    .map(|(w, t)| format!("{w} at {t}"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            );
+            let dir = Path::new(out).join(tlog_ops::CONSISTENCY_DIR);
+            Ok(if written == 0 {
+                format!("{head}; no body: no client holds a smaller checkpoint\n")
+            } else {
+                format!(
+                    "{head}; {written} bodies written, {} to {}\n",
+                    dir.join("1").display(),
+                    dir.join(written.to_string()).display()
+                )
+            })
+        }
+        ["verify", pin, reference, rest @ ..] => {
+            let (rest, proof) = match rest {
+                [rest @ .., "--tlog-proof", file] => (rest, Some(Path::new(*file))),
+                _ => (rest, None),
+            };
+            if rest.len() > 1 || rest.iter().any(|a| a.starts_with("--")) {
+                return Err(Fail::Usage);
+            }
             let text = x0ne_infer::fsread::read_capped(Path::new(pin), 64 * 1024)
                 .map_err(|e| format!("{pin}: {e}"))?;
             let pin = PinFile::parse(&String::from_utf8_lossy(&text))?;
@@ -280,6 +394,7 @@ fn run(args: &[&str]) -> Result<String, Fail> {
                 rest.first().map(Path::new),
                 &state,
                 now(),
+                proof,
             );
             let _ = std::fs::remove_dir_all(&state);
             let l = logged.map_err(|e| format!("not logged: {e}"))?;

@@ -862,6 +862,7 @@ async fn follow_load(rx: &mut mpsc::Receiver<Cmd>, client: &TdClient, env: &Env)
             r = client.ready() => match r {
                 Ok(s) if s.ready => return Load::Ready(local_api::Limits {
                     context_tokens: s.context_tokens,
+                    max_completion_tokens: s.max_completion_tokens,
                     streaming: s.streaming,
                     prefill_chunk: s.prefill_chunk,
                     prefill_chunks: s.prefill_chunks,

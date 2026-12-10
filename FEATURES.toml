@@ -20,7 +20,7 @@ version = "0.2.0-beta.2"
 title_en = "The VM is verified before each question"
 sentence_en = "A relay on your machine checks the VM's hardware proof before any question or key leaves your computer."
 figure = "relay verdict in 1.2 s, key released and model ready 2.4 s later (2026-10-14); 10 recorded runs"
-proof = "CHANGELOG 2026-10-12 (the attested channel); docs/hardware-runs.md, runs of 2026-10-14, 10-17, 10-18, 10-22, 10-25, 10-28, 10-30, 10-31, 11-01 and 11-04; README (VERIFIED on 10-18 qwen3:32b, 10-25 qwen3:0.6b, 10-28 ministral3:14b)"
+proof = "CHANGELOG 2026-10-12 (the attested channel); docs/hardware-runs.md, runs of 2026-10-14, 10-17, 10-18, 10-22, 10-25, 10-28, 10-30, 10-31, 11-01 and 11-04"
 limit = "The relays of 2026-10-14 (the apt package) and 10-17 (built `--release`) predate the reference signature check and took their reference unsigned; from 10-18 on the relay pinned the TEST archive key (debug assertions and `test-archive-key`), and from 10-25 on the TEST log too (10-18 and 10-22 predate the log check). No relay that pins the release archive key has run on real hardware, no published image. Not confidential against the host, which still sees timing, sizes and the model name."
 
 [[feature]]
@@ -813,7 +813,7 @@ version = "0.2.0-beta.7"
 title_en = "Small release binaries"
 sentence_en = "Release binaries are stripped: x0ne-infer goes from 89.6 MB to 9.9 MB."
 figure = "89.6 MB to 9.9 MB"
-proof = "CHANGELOG 0.2.0-beta.7 (stripped binaries, 2026-10-25); README (the Quick start's build, without cuda, in the CI image, Debian 12, 2026-11-04)"
+proof = "CHANGELOG 0.2.0-beta.7 (stripped binaries, 2026-10-25); docs/running.md (Built from source: the build without cuda, in the CI image, Debian 12, 2026-11-04)"
 limit = "Sizes of the build without cuda. Built with cuda and nvml in a CUDA 13.3.1 build image, x0ne-infer goes from 100.1 MB to 15.9 MB (2026-11-04)."
 
 [[feature]]
@@ -822,11 +822,10 @@ level = "local"
 order = 21
 since = "2026-08-22"
 version = "0.2.0-beta.7"
-title_en = "1,355 tests, 92.58 % line coverage, in a local CI"
-sentence_en = "cargo test -p x0ne-infer passes 1,355 tests; make ci adds every feature, strict lints and licence and advisory checks; 92.58 % line coverage."
-figure = "1,355 tests, 92.58 % of x0ne-infer's lines"
-proof = "README (1355 tests pass, 33 ignored, in the CI image, 2026-11-04); make coverage on 2026-11-04 (ci/coverage-baseline.json: x0ne-infer 92.58 % of lines); CHANGELOG 0.2.0-beta.7 (make coverage, CI entries); CHANGELOG 2026-08-22 (CI)"
-limit = "cargo deny, not cargo audit; deny.toml ignores paste, which cargo audit reports as a warning (SECURITY.md, 2026-11-17). x0ne Core, compiled with cuda only, is in neither this count nor this coverage."
+title_en = "Workspace tests and line coverage, in a local CI"
+sentence_en = "make ci runs the tests with every feature, strict lints, licence and advisory checks; make coverage holds each crate's line coverage to a baseline."
+proof = "make ci (Makefile, ci/ci.sh; its verdict in out/ci/<sha>.json); make coverage, outside make ci, red when a crate loses more than 0.2 points of lines or regions against ci/coverage-baseline.json, which make coverage-update raises; docs/running.md (the test count of cargo test -p x0ne-infer, dated, and how it was measured); CHANGELOG 0.2.0-beta.7 (make coverage, CI entries); CHANGELOG 2026-08-22 (CI)"
+limit = "cargo deny, not cargo audit; deny.toml ignores paste, which cargo audit reports as a warning (SECURITY.md, 2026-11-17). x0ne Core is not in this coverage, and make ci runs only those of its tests that need no GPU."
 
 [[feature]]
 id = "public-claims-held-by-tests"
@@ -927,7 +926,7 @@ level = "planned"
 order = 1
 title_en = "Sealed streams opened in a browser tab"
 sentence_en = "Next: the sealed stream opened in a browser tab, as it was from Node on hardware; no machine in between reads it."
-proof = "README (What is left, first item); docs/sdk-e2e.md (what is left, in order, point 6); docs/hardware-runs.md 2026-11-01 (from Node)"
+proof = "docs/limitations.md (What is left, in full: the client-sealed path); docs/sdk-e2e.md (what is left, in order, point 6); docs/hardware-runs.md 2026-11-01 (from Node)"
 limit = "The browser SDK has chatStream, run in Node and not in a browser tab; the one sealed stream on hardware came from Node too."
 
 [[feature]]
@@ -936,7 +935,7 @@ level = "planned"
 order = 2
 title_en = "Signed binaries and a published image"
 sentence_en = "Planned: signed binaries and a published VM image you can pin. The archive key is pinned since 2026-12-02."
-proof = "README (What is left); CHANGELOG (the archive key pinned on 2026-12-02); docs/cloud.md, The image reference (the key, and scripts/pin-archive-key.sh, which pinned it); x0ne-infer/tests/pin_archive_key.rs (the pin, on keys the test makes)"
+proof = "docs/limitations.md (What is left, in full); CHANGELOG (the archive key pinned on 2026-12-02); docs/cloud.md, The image reference (the key, and scripts/pin-archive-key.sh, which pinned it); x0ne-infer/tests/pin_archive_key.rs (the pin, on keys the test makes)"
 limit = "Until then every reference, image and measurements file is TEST."
 
 [[feature]]
@@ -945,7 +944,7 @@ level = "planned"
 order = 3
 title_en = "A relay run by a third party"
 sentence_en = "Planned: a relay run by a third party. The transparency log of image references is pinned since 2026-12-06."
-proof = "README (What is left); docs/pinning.md (no public log has been read)"
+proof = "docs/limitations.md (What is left, in full); docs/pinning.md (no public log has been read)"
 limit = "Tested on a TEST log only, no public log has been read; the SDK already holds each checkpoint to the one it remembers (sdk-log-memory)."
 
 [[feature]]
@@ -954,7 +953,7 @@ level = "planned"
 order = 4
 title_en = "An external security audit"
 sentence_en = "Planned: an independent security audit of the engine, the relay and the SDK, its report published."
-proof = "README (What is left)"
+proof = "docs/limitations.md (What is left, in full)"
 limit = "No external audit has been done yet."
 
 [[feature]]
@@ -963,7 +962,7 @@ level = "planned"
 order = 5
 title_en = "Confidential serving on your own servers"
 sentence_en = "Planned: the same verified serving on your own Intel TDX host with an H100, not only on Google Cloud."
-proof = "README (Google Cloud is the only setup supported today; other clouds and your own TDX hosts are planned); docs/limitations.md (transport not attested outside cloud mode)"
+proof = "docs/cloud.md (Google Cloud the one provider; Azure); docs/limitations.md (transport not attested outside cloud mode)"
 limit = "The lifecycle is Google Cloud only today."
 
 [[feature]]

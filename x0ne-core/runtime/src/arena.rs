@@ -434,6 +434,31 @@ impl<B: Backing> Arena<Frozen<B>> {
     }
 
     /// True when the last zeroing failed: dropping the arena now keeps its allocation.
+    /// Zeroes the bytes from `first`'s start to `last`'s end, one memset: both slices must be of
+    /// this arena, as `read` and `write` require, and every region in that span client data. A
+    /// failure is kept as a failed zeroing is ([`Arena::keeps_its_allocation`]).
+    pub fn zero_client_span(&mut self, first: Slice, last: Slice) -> Result<()> {
+        self.check(first, 0, 0)?;
+        self.check(last, 0, 0)?;
+        let (from, to) = (first.offset(), last.offset() + last.len());
+        let Frozen {
+            regions,
+            mem,
+            unzeroed,
+            ..
+        } = &mut self.state;
+        if to <= from
+            || regions
+                .iter()
+                .any(|r| r.offset < to && r.offset + r.len > from && r.class != Class::ClientData)
+        {
+            return Err(Error::Arena(format!(
+                "bytes {from}..{to}: not a span of client data"
+            )));
+        }
+        mem.zero(from, to - from).inspect_err(|_| *unzeroed = true)
+    }
+
     pub fn keeps_its_allocation(&self) -> bool {
         self.state.unzeroed
     }

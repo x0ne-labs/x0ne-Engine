@@ -247,6 +247,21 @@ mod tests {
             cert.primary_fingerprint(),
             "4ABAB3DA15976EB6054D030B2467A45BD3127429"
         );
+        // The key a build trusts (`pinned`, which refuses a REHEARSAL user
+        // ID), and the one a build without the TEST key pins: this one.
+        let trusted = pinned(pin).expect("a build trusts the release pin");
+        assert_eq!(
+            trusted.primary_fingerprint(),
+            "4ABAB3DA15976EB6054D030B2467A45BD3127429"
+        );
+        #[cfg(not(all(feature = "test-archive-key", debug_assertions)))]
+        assert_eq!(
+            Anchor::production()
+                .key()
+                .expect("a build without the TEST key pins the release key")
+                .primary_fingerprint(),
+            "4ABAB3DA15976EB6054D030B2467A45BD3127429"
+        );
         let err = Anchor::none().verify(b"x", b"", 0).unwrap_err();
         assert!(err.contains("pins no x0ne archive key"), "{err}");
         assert!(err.contains("built before the signing ceremony"), "{err}");

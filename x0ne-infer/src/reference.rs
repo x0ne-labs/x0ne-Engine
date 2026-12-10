@@ -243,6 +243,30 @@ pub enum LoadError {
     /// Signed, logged and valid, but `rtmr0.policy` is not `gce-endorsed`:
     /// RTMR0 would be reported, not pinned ([`EXIT_RTMR0_UNPINNED`]).
     Rtmr0Unpinned(String),
+    /// "tlog state busy": another check of the log on this machine held its
+    /// state past `transparency::STATE_WAIT`, or the state moved under this
+    /// one at each of its reads of the log (`transparency::EXIT_STATE_BUSY`).
+    #[cfg(not(x0ne_sdk))]
+    StateBusy(String),
+    /// The state directory, or a file of it, is a link, another user's, or
+    /// writable by others, or there is no state directory of this user's
+    /// own: nothing written; or the state cannot be read or written there, or
+    /// is not a checkpoint the pinned log signed
+    /// (`transparency::EXIT_STATE_UNSAFE`).
+    #[cfg(not(x0ne_sdk))]
+    StateUnsafe(String),
+}
+
+#[cfg(not(x0ne_sdk))]
+impl From<crate::transparency::Refused> for LoadError {
+    fn from(e: crate::transparency::Refused) -> Self {
+        use crate::transparency::Refused;
+        match e {
+            Refused::NotLogged(e) => LoadError::NotLogged(e),
+            Refused::Busy(e) => LoadError::StateBusy(e),
+            Refused::Unsafe(e) => LoadError::StateUnsafe(e),
+        }
+    }
 }
 
 impl LoadError {
@@ -252,6 +276,10 @@ impl LoadError {
             LoadError::Signature(_) | LoadError::NoKey(_) => EXIT_SIGNATURE,
             LoadError::NotLogged(_) => crate::transparency::EXIT_NOT_LOGGED,
             LoadError::Rtmr0Unpinned(_) => EXIT_RTMR0_UNPINNED,
+            #[cfg(not(x0ne_sdk))]
+            LoadError::StateBusy(_) => crate::transparency::EXIT_STATE_BUSY,
+            #[cfg(not(x0ne_sdk))]
+            LoadError::StateUnsafe(_) => crate::transparency::EXIT_STATE_UNSAFE,
         }
     }
 }
@@ -265,6 +293,10 @@ impl std::fmt::Display for LoadError {
                 write!(f, "not in the transparency log this build pins: {e}")
             }
             LoadError::Rtmr0Unpinned(e) => write!(f, "RTMR0 not pinned: {e}"),
+            #[cfg(not(x0ne_sdk))]
+            LoadError::StateBusy(e) => write!(f, "tlog state busy: {e}"),
+            #[cfg(not(x0ne_sdk))]
+            LoadError::StateUnsafe(e) => write!(f, "tlog state refused: {e}"),
         }
     }
 }
@@ -426,7 +458,8 @@ impl Reference {
 }
 
 /// Load a reference file, its signature `<file>.sig` and its proof of
-/// inclusion `<file>.tlog-proof`. A build without a usable archive key or
+/// inclusion, `<file>.tlog-proof` or the file `how` names (`--tlog-proof`).
+/// A build without a usable archive key or
 /// transparency log pin refuses first, whatever the files. The signature is
 /// checked against the pinned archive key, then the bytes are shown in the
 /// pinned log (`transparency.rs`, consistent with the last checkpoint kept
@@ -441,9 +474,10 @@ pub fn load(
     log: &crate::transparency::Anchor,
     state_dir: &Path,
     now_unix: u64,
+    how: &crate::transparency::LogCheck,
 ) -> Result<Loaded, LoadError> {
     from_signed(
-        load_signed(path, explicit, key, log, state_dir, now_unix)?,
+        load_signed(path, explicit, key, log, state_dir, now_unix, how)?,
         path,
         explicit,
     )
@@ -493,6 +527,7 @@ pub(crate) fn load_signed(
     log: &crate::transparency::Anchor,
     state_dir: &Path,
     now_unix: u64,
+    how: &crate::transparency::LogCheck,
 ) -> Result<SignedBytes, LoadError> {
     key.key().map_err(LoadError::NoKey)?;
     log.policy().map_err(LoadError::NotLogged)?;
@@ -501,7 +536,8 @@ pub(crate) fn load_signed(
     let sig = crate::fsread::read_capped(&sig_path, crate::openpgp::MAX_SIGNATURE_BYTES)
         .map_err(|e| LoadError::Signature(format!("{}: {e}", sig_path.display())))?;
     let (signed_by, logged) = admit_signed(&bytes, &sig, key, log, now_unix, |_| {
-        crate::transparency::check_file(path, &bytes, log, state_dir, now_unix)
+        crate::transparency::check_file(path, &bytes, log, state_dir, now_unix, how)
+            .map_err(LoadError::from)
     })
     .map_err(|e| match e {
         LoadError::Signature(e) => LoadError::Signature(format!("{}: {e}", sig_path.display())),
@@ -526,14 +562,14 @@ pub(crate) fn admit_signed(
     key: &crate::archive_key::Anchor,
     log: &crate::transparency::Anchor,
     now_unix: u64,
-    logged: impl FnOnce(&crate::transparency::Policy) -> Result<crate::transparency::Logged, String>,
+    logged: impl FnOnce(&crate::transparency::Policy) -> Result<crate::transparency::Logged, LoadError>,
 ) -> Result<(crate::openpgp::Signer, crate::transparency::Logged), LoadError> {
     key.key().map_err(LoadError::NoKey)?;
     let policy = log.policy().map_err(LoadError::NotLogged)?;
     let signed_by = key
         .verify(bytes, signature, now_unix)
         .map_err(LoadError::Signature)?;
-    let logged = logged(policy).map_err(LoadError::NotLogged)?;
+    let logged = logged(policy)?;
     Ok((signed_by, logged))
 }
 
@@ -584,6 +620,7 @@ pub fn admit_offline(
     }
     let (signed_by, logged) = admit_signed(bytes, signature, key, log, now_unix, |policy| {
         crate::transparency::check_offline(bytes, proof, policy, now_unix)
+            .map_err(LoadError::NotLogged)
     })?;
     let reference = parse(bytes).map_err(LoadError::Unusable)?;
     require_not_retired(&reference.image.version, key.min_image_version())
@@ -1669,7 +1706,15 @@ pub(crate) mod tests {
         key: &crate::archive_key::Anchor,
         now: u64,
     ) -> Result<Loaded, LoadError> {
-        super::load(p, explicit, key, &test_log(), &state_of(p), now)
+        super::load(
+            p,
+            explicit,
+            key,
+            &test_log(),
+            &state_of(p),
+            now,
+            &crate::transparency::LogCheck::default(),
+        )
     }
 
     fn test_log() -> crate::transparency::Anchor {
@@ -1934,7 +1979,16 @@ pub(crate) mod tests {
         // A build that pins no log: every reference, logged or not.
         std::fs::write(crate::transparency::proof_path(&p), &proof).unwrap();
         let none = crate::transparency::Anchor::none();
-        let err = super::load(&p, true, &test_anchor(), &none, &state_of(&p), NOW).unwrap_err();
+        let err = super::load(
+            &p,
+            true,
+            &test_anchor(),
+            &none,
+            &state_of(&p),
+            NOW,
+            &crate::transparency::LogCheck::default(),
+        )
+        .unwrap_err();
         assert_eq!(
             err.exit_code(),
             crate::transparency::EXIT_NOT_LOGGED,

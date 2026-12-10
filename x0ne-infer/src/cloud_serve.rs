@@ -1199,7 +1199,7 @@ async fn load(
 
 async fn ready(State(st): State<Arc<CloudState>>) -> Json<serde_json::Value> {
     let phase = st.phase.read().unwrap_or_else(|e| e.into_inner());
-    let (ready, detail, code, digest, limits, chunks) = match &*phase {
+    let (ready, detail, code, digest, limits, chunks, ceiling) = match &*phase {
         Phase::Ready(s) => (
             true,
             None,
@@ -1207,14 +1207,23 @@ async fn ready(State(st): State<Arc<CloudState>>) -> Json<serde_json::Value> {
             Some(s.model.model_digest_hex()),
             s.model.serving_limits(),
             crate::backend::prefill_chunks(&*s.model),
+            Some(s.max_completion_tokens),
         ),
-        Phase::Failed { code, detail } => {
-            (false, Some(detail.clone()), Some(*code), None, None, None)
-        }
-        _ => (false, None, None, None, None, None),
+        Phase::Failed { code, detail } => (
+            false,
+            Some(detail.clone()),
+            Some(*code),
+            None,
+            None,
+            None,
+            None,
+        ),
+        _ => (false, None, None, None, None, None, None),
     };
     // A prompt of context_tokens or more is a 413 and a completion stops at the
     // context (backend.rs): the client reads the bound here, not by failing.
+    // max_completion_tokens is the ceiling a request's is cut to: the relay
+    // lists both in its `GET /v1/models`.
     Json(serde_json::json!({
         "ready": ready,
         "state": phase.name(),
@@ -1224,6 +1233,7 @@ async fn ready(State(st): State<Arc<CloudState>>) -> Json<serde_json::Value> {
         "model_digest_hex": digest,
         "context_tokens": limits.map(|l| l.0),
         "prefill_chunk": limits.map(|l| l.1),
+        "max_completion_tokens": ceiling,
         // A relay streams only from a TD that says so; an older one is emulated.
         "streaming": true,
         "prefill_chunks": chunks,
@@ -1581,6 +1591,8 @@ pub(crate) async fn serve_tls_app(
     state: Arc<CloudState>,
     app: Router,
 ) -> std::io::Result<()> {
+    let listener = Arc::new(listener);
+    crate::server::hold_descriptor_table(&listener).await;
     let acceptor = tokio_rustls::TlsAcceptor::from(tls);
     let client_nonce = state.config.config.nonce();
     let limits = state.handshakes.limits;

@@ -260,7 +260,8 @@ fn the_reference_signature_is_described_as_the_code_checks_it() {
         "docs/attested-channel.md",
         "x0ne-infer/THREAT_MODEL.md",
         "CHANGELOG.md",
-        "README.md",
+        // README.md's status, with the fingerprint, moved here on 2026-12-09.
+        "docs/limitations.md",
     ] {
         assert!(flat(&read(rel)).contains(&fpr), "{rel} does not name {fpr}");
     }

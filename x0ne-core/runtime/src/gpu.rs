@@ -103,6 +103,12 @@ struct Tally {
     dtoh: AtomicU64,
     memsets: AtomicU64,
     syncs: AtomicU64,
+    /// Every entry into the driver, counted only with the `fault-hooks` feature: each `bind`,
+    /// which every call of a step goes through first, and each `cuCtxSetCurrent` of a drop or a
+    /// release, which do not. It sees the calls `Counts` leaves out (event records and waits,
+    /// releases), for the tests that look for any call at all.
+    #[cfg(feature = "fault-hooks")]
+    entries: AtomicU64,
     /// The counters of the fault hooks (`Faults`), which only a build with the `fault-hooks`
     /// feature has: x0ne Core's tests, never a build that serves.
     #[cfg(feature = "fault-hooks")]
@@ -296,6 +302,8 @@ impl Core {
     }
 
     pub fn bind(&self) -> Result<()> {
+        #[cfg(feature = "fault-hooks")]
+        bump(&self.tally.entries);
         // SAFETY: the primary context retained in `Gpu::new`, released when the last Core goes.
         check(
             unsafe { (self.drv.ctx_set_current)(self.ctx) },
@@ -483,6 +491,8 @@ impl Backing for DeviceBacking {
 impl Drop for DeviceBacking {
     fn drop(&mut self) {
         let c = &self.core;
+        #[cfg(feature = "fault-hooks")]
+        bump(&c.tally.entries);
         // SAFETY: the stream is drained, so no queued work uses the allocation; freed once,
         // here. The Arc keeps the context alive.
         unsafe {
@@ -633,13 +643,25 @@ pub struct Funcs {
     pub embedding: Kernel,
     pub add_rmsnorm: Kernel,
     pub qk_norm_rope_kv_write: Kernel,
+    /// The blind batch's K/V write: each row at its own slot and position, dummy rows in the spare.
+    pub qk_norm_rope_kv_write_rows: Kernel,
     pub attention_decode: Kernel,
     pub attention_decode_split: Kernel,
     /// The split-K kernel with one block per (kv head, slice), for GQA groups of 1, 2, 4, 8.
     pub attention_decode_split_group: [(u32, Kernel); 4],
     pub attention_merge: Kernel,
+    /// The blind batch's decode attention (`launch_decode_blind`): one block per (slot, kv head,
+    /// slice), over the whole context class, for GQA groups of 1, 2, 4, 8; and its merge.
+    pub attention_decode_blind_group: [(u32, Kernel); 4],
+    pub attention_merge_blind: Kernel,
     pub attention_prefill: Kernel,
     pub attention_prefill_mma: Kernel,
+    /// The blind batch's prefill attention (`launch_prefill_blind`): one chunk, its place read on
+    /// the GPU, over every tile of the context class; and, for the tests, the f32 states of the
+    /// tensor-core kernel and of the blind one.
+    pub attention_prefill_blind_mma: Kernel,
+    pub attention_prefill_mma_states: Kernel,
+    pub attention_prefill_blind_mma_states: Kernel,
     pub swiglu: Kernel,
     pub argmax: Kernel,
     pub advance: Kernel,
@@ -647,6 +669,12 @@ pub struct Funcs {
     pub moe_gemv_bf16: Kernel,
     pub moe_gemv_f32: Kernel,
     pub moe_combine: Kernel,
+    /// The blind batch's own kernels (cuda/batch.cu): the feed of a step's rows, the zeroing of
+    /// one K/V region, the copy of a chunk's last real row to the head, the output box.
+    pub batch_feed: Kernel,
+    pub batch_scrub: Kernel,
+    pub batch_last_row: Kernel,
+    pub batch_outbox: Kernel,
 }
 
 /// A captured launch sequence, instantiated once, replayed with `Gpu::launch_graph`.
@@ -674,6 +702,8 @@ impl Graph {
 impl Drop for Graph {
     fn drop(&mut self) {
         let c = &self.core;
+        #[cfg(feature = "fault-hooks")]
+        bump(&c.tally.entries);
         // SAFETY: the stream is drained, so no replay is queued; destroyed once, here.
         unsafe {
             (c.drv.ctx_set_current)(c.ctx);
@@ -719,6 +749,8 @@ impl Event {
 
 impl Drop for Event {
     fn drop(&mut self) {
+        #[cfg(feature = "fault-hooks")]
+        bump(&self.core.tally.entries);
         // SAFETY: destroyed once, here; the driver releases a recorded event once it completes.
         unsafe {
             (self.core.drv.ctx_set_current)(self.core.ctx);
@@ -925,6 +957,8 @@ impl Uncovered {
 /// `ptr` is a live cuMemHostAlloc allocation of `words` 4-byte words made under `core`'s
 /// context, and nothing uses it after this call.
 unsafe fn release_host(core: &Core, ptr: *mut u32, words: usize) {
+    #[cfg(feature = "fault-hooks")]
+    bump(&core.tally.entries);
     // SAFETY: the context and the stream live as long as `core`.
     let drained = unsafe {
         (core.drv.ctx_set_current)(core.ctx);
@@ -976,6 +1010,9 @@ pub struct HostFloats {
     /// Recorded behind each copy into the values.
     event: Event,
     uncovered: Uncovered,
+    /// True when no copy into the values was queued since the last wait for their event (or
+    /// since the allocation): `waited` reads them then with no driver call.
+    waited: std::cell::Cell<bool>,
 }
 
 // SAFETY: as for Graph: page-locked values and their event, used under `bind`; not Sync.
@@ -1011,6 +1048,7 @@ impl HostFloats {
         self.uncovered.check(&self.core)?;
         let c = &self.core;
         c.bind()?;
+        self.waited.set(false);
         bump(&c.tally.dtoh);
         let queued = check(
             // SAFETY: the first `n` values of this page-locked allocation, freed only after a
@@ -1029,9 +1067,20 @@ impl HostFloats {
     pub fn values(&self) -> Result<&[f32]> {
         self.uncovered.check(&self.core)?;
         self.event.wait()?;
+        self.waited.set(true);
         // SAFETY: len values of this live page-locked allocation, initialized (zeroed at
         // allocation); the last copy is done and the next one (`fetch`) needs `&mut self`.
         Ok(unsafe { std::slice::from_raw_parts(self.ptr, self.len) })
+    }
+
+    /// The values if the last copy into them was already waited for (`values`, `zero`), with
+    /// no driver call; `None` if a copy was queued since.
+    pub fn waited(&self) -> Option<&[f32]> {
+        // SAFETY: as in `values`: `waited` is set only once the event of the last copy was
+        // waited for, and cleared before a copy is queued (`fetch`, which needs `&mut self`).
+        self.waited
+            .get()
+            .then(|| unsafe { std::slice::from_raw_parts(self.ptr, self.len) })
     }
 
     /// Zeroes every value once the last copy is done; refused while a copy without its event
@@ -1039,6 +1088,7 @@ impl HostFloats {
     pub fn zero(&mut self) -> Result<()> {
         self.uncovered.check(&self.core)?;
         self.event.wait()?;
+        self.waited.set(true);
         // SAFETY: len values of this live allocation; no copy is in flight (event waited) and
         // `&mut self` excludes any borrowed slice.
         unsafe { std::ptr::write_bytes(self.ptr, 0, self.len) };
@@ -1215,6 +1265,7 @@ impl Gpu {
             embedding: get("x0ne_embedding_bf16")?,
             add_rmsnorm: get("x0ne_add_rmsnorm_bf16")?,
             qk_norm_rope_kv_write: get("x0ne_qk_norm_rope_kv_write_bf16")?,
+            qk_norm_rope_kv_write_rows: get("x0ne_qk_norm_rope_kv_write_rows_bf16")?,
             attention_decode: get("x0ne_attention_decode_bf16")?,
             attention_decode_split: get("x0ne_attention_decode_split_bf16")?,
             attention_decode_split_group: [
@@ -1224,8 +1275,18 @@ impl Gpu {
                 (8, get("x0ne_attention_decode_split_g8_bf16")?),
             ],
             attention_merge: get("x0ne_attention_merge_bf16")?,
+            attention_decode_blind_group: [
+                (1, get("x0ne_attention_decode_blind_g1_bf16")?),
+                (2, get("x0ne_attention_decode_blind_g2_bf16")?),
+                (4, get("x0ne_attention_decode_blind_g4_bf16")?),
+                (8, get("x0ne_attention_decode_blind_g8_bf16")?),
+            ],
+            attention_merge_blind: get("x0ne_attention_merge_blind_bf16")?,
             attention_prefill: get("x0ne_attention_prefill_bf16")?,
             attention_prefill_mma: get("x0ne_attention_prefill_mma_bf16")?,
+            attention_prefill_blind_mma: get("x0ne_attention_prefill_blind_mma_bf16")?,
+            attention_prefill_mma_states: get("x0ne_attention_prefill_mma_states_f32")?,
+            attention_prefill_blind_mma_states: get("x0ne_attention_prefill_blind_mma_states_f32")?,
             swiglu: get("x0ne_swiglu_bf16")?,
             argmax: get("x0ne_argmax_f32")?,
             advance: get("x0ne_advance_u32")?,
@@ -1233,6 +1294,10 @@ impl Gpu {
             moe_gemv_bf16: get("x0ne_moe_gemv_bf16")?,
             moe_gemv_f32: get("x0ne_moe_gemv_f32")?,
             moe_combine: get("x0ne_moe_combine_bf16")?,
+            batch_feed: get("x0ne_batch_feed_u32")?,
+            batch_scrub: get("x0ne_batch_scrub_u32")?,
+            batch_last_row: get("x0ne_batch_last_row_bf16")?,
+            batch_outbox: get("x0ne_batch_outbox_f32")?,
         };
 
         let b = cuda::blas()?;
@@ -1334,6 +1399,49 @@ impl Gpu {
             grouped,
             per_sm,
             // grid_x is a head count, not 0 (checked above).
+            splits: (self.sms.saturating_mul(per_sm) / grid_x).max(1),
+        })
+    }
+
+    /// The blind batch's decode attention for `slots` slots of a geometry: a block serves the
+    /// q heads of one kv head of one slot (grid slots * kv_heads x P), for the GQA group sizes
+    /// with a compiled kernel (1, 2, 4, 8) only: the blind batch has no per-q-head kernel. P is
+    /// one wave of that kernel over the GPU, as in `split_plan`, with slots * kv_heads blocks
+    /// along x, at least 1. It depends on the GPU, the geometry and the slot count only, never
+    /// on a position. Refused: what `split_plan` refuses, no slot, a group without a kernel, a
+    /// grid beyond u32.
+    pub fn blind_plan(&self, q_heads: usize, kv_heads: usize, slots: usize) -> Result<SplitPlan> {
+        if q_heads == 0 || kv_heads == 0 || !q_heads.is_multiple_of(kv_heads) {
+            return Err(Error::Gpu(format!(
+                "{q_heads} q heads for {kv_heads} kv heads"
+            )));
+        }
+        if slots == 0 {
+            return Err(Error::Gpu("blind decode: no slot".into()));
+        }
+        let group = q_heads / kv_heads;
+        let Some(&(g, kernel)) = self
+            .f
+            .attention_decode_blind_group
+            .iter()
+            .find(|(g, _)| *g as usize == group)
+        else {
+            return Err(Error::Gpu(format!(
+                "blind decode: no kernel for a GQA group of {group}"
+            )));
+        };
+        let grid_x = slots
+            .checked_mul(kv_heads)
+            .and_then(|x| u32::try_from(x).ok())
+            .ok_or_else(|| Error::Gpu("blind decode: grid exceeds u32".into()))?;
+        let per_sm = self.blocks_per_sm(kernel, x0ne_core_kernels::SPLIT_BLOCK)?;
+        Ok(SplitPlan {
+            kernel,
+            grid_x,
+            group: g,
+            grouped: false,
+            per_sm,
+            // grid_x is slots times kv heads, both not 0 (checked above).
             splits: (self.sms.saturating_mul(per_sm) / grid_x).max(1),
         })
     }
@@ -1687,6 +1795,7 @@ impl Gpu {
             len: n,
             event,
             uncovered: Uncovered::new(),
+            waited: std::cell::Cell::new(true),
         })
     }
 
@@ -1736,6 +1845,14 @@ impl Gpu {
     /// Driver calls made through this context so far.
     pub fn counts(&self) -> Counts {
         self.core.counts()
+    }
+
+    /// Entries into the driver through this context so far (`Tally::entries`); only with the
+    /// `fault-hooks` feature.
+    #[cfg(feature = "fault-hooks")]
+    #[doc(hidden)]
+    pub fn driver_entries(&self) -> u64 {
+        self.core.tally.entries.load(Ordering::Relaxed)
     }
 
     /// (free, total) device bytes, as cuMemGetInfo reports them for the whole device.

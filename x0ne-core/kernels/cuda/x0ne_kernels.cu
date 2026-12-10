@@ -8,3 +8,4 @@
 #include "argmax.cu"
 #include "advance.cu"
 #include "moe.cu"
+#include "batch.cu"

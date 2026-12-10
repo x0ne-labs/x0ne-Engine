@@ -334,7 +334,9 @@ fn revocations_are_not_said_to_be_unread() {
 /// The NRAS signing chain's OCSP responses are judged when a document
 /// staples them (`nras_ocsp::judge_chain`, 2026-10-31): no document still
 /// says the chain's revocation is unchecked. What is left is said as it is:
-/// no TD staples a response yet.
+/// no TD staples a response yet. README.md said it until 2026-12-09, when its
+/// "What is left" moved to docs/limitations.md; docs/verification.md, which
+/// names the policy, is held to it in its place.
 #[test]
 fn the_nras_chain_ocsp_is_not_said_to_be_unchecked() {
     if !read("x0ne-infer/src/nras_ocsp.rs").contains("pub fn judge_chain") {
@@ -349,8 +351,8 @@ fn the_nras_chain_ocsp_is_not_said_to_be_unchecked() {
         "the ocsp of the nras token's own chain is not read",
     ]);
     for rel in [
-        "README.md",
         "docs/limitations.md",
+        "docs/verification.md",
         "x0ne-infer/THREAT_MODEL.md",
     ] {
         let text = read(rel).to_lowercase();
@@ -450,7 +452,7 @@ fn toml_list(cargo_toml: &str, key: &str) -> Option<Vec<String>> {
     )
 }
 
-/// The rows of README's table "The crates", header and rule left out: the
+/// The rows of a text's table "The crates", header and rule left out: the
 /// crate each names in `code` in its first cell, and the row itself.
 fn crate_table(readme: &str) -> Vec<(String, String)> {
     let Some(at) = readme.find("\n## The crates\n") else {
@@ -471,7 +473,7 @@ fn crate_table(readme: &str) -> Vec<(String, String)> {
         .collect()
 }
 
-/// What README's table "The crates" says wrong about the workspace: every
+/// What a table "The crates" says wrong about the workspace: every
 /// member and every excluded crate has one row that names it in code, no
 /// other crate has one, and an excluded crate's row says it is a workspace
 /// of its own.
@@ -510,11 +512,13 @@ fn crate_table_problems(members: &[String], excluded: &[String], readme: &str) -
     out
 }
 
-/// README's table "The crates" names each crate of the workspace and the one
-/// Cargo.toml excludes, said to be a workspace of its own, and no other; each
-/// is a directory of the tree with a Cargo.toml.
+/// The table "The crates" of docs/README.md names each crate of the
+/// workspace and the one Cargo.toml excludes, said to be a workspace of its
+/// own, and no other; each is a directory of the tree with a Cargo.toml. The
+/// table was README.md's until 2026-12-09; README.md links docs/README.md
+/// for it, and holds no other copy that could drift.
 #[test]
-fn the_readme_counts_and_names_every_crate() {
+fn the_docs_index_counts_and_names_every_crate() {
     let toml = read("Cargo.toml");
     let members = workspace_members(&toml);
     let excluded = workspace_excluded(&toml);
@@ -525,10 +529,14 @@ fn the_readme_counts_and_names_every_crate() {
             "Cargo.toml names {c}, which has no Cargo.toml of its own"
         );
     }
-    let readme = read("README.md");
-    let p = crate_table_problems(&members, &excluded, &readme);
-    assert!(p.is_empty(), "README.md: {}", p.join("; "));
-    assert_eq!(crate_table(&readme).len(), members.len() + excluded.len());
+    let index = read("docs/README.md");
+    let p = crate_table_problems(&members, &excluded, &index);
+    assert!(p.is_empty(), "docs/README.md: {}", p.join("; "));
+    assert_eq!(crate_table(&index).len(), members.len() + excluded.len());
+    assert!(
+        crate_table(&read("README.md")).is_empty(),
+        "README.md has a crates table again: keep the one of docs/README.md"
+    );
 }
 
 #[test]

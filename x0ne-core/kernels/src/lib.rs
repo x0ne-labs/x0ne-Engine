@@ -25,6 +25,7 @@ macro_rules! cubin {
 pub const CUBINS: &[Cubin] = &[
     cubin!("sm_90a", 9, 0),
     cubin!("sm_100a", 10, 0),
+    cubin!("sm_103a", 10, 3),
     cubin!("sm_120a", 12, 0),
 ];
 
@@ -41,6 +42,7 @@ pub const KERNEL_NAMES: &[&str] = &[
     "x0ne_embedding_bf16",
     "x0ne_add_rmsnorm_bf16",
     "x0ne_qk_norm_rope_kv_write_bf16",
+    "x0ne_qk_norm_rope_kv_write_rows_bf16",
     "x0ne_attention_decode_bf16",
     "x0ne_attention_decode_split_bf16",
     "x0ne_attention_decode_split_g1_bf16",
@@ -48,8 +50,16 @@ pub const KERNEL_NAMES: &[&str] = &[
     "x0ne_attention_decode_split_g4_bf16",
     "x0ne_attention_decode_split_g8_bf16",
     "x0ne_attention_merge_bf16",
+    "x0ne_attention_decode_blind_g1_bf16",
+    "x0ne_attention_decode_blind_g2_bf16",
+    "x0ne_attention_decode_blind_g4_bf16",
+    "x0ne_attention_decode_blind_g8_bf16",
+    "x0ne_attention_merge_blind_bf16",
     "x0ne_attention_prefill_bf16",
     "x0ne_attention_prefill_mma_bf16",
+    "x0ne_attention_prefill_blind_mma_bf16",
+    "x0ne_attention_prefill_mma_states_f32",
+    "x0ne_attention_prefill_blind_mma_states_f32",
     "x0ne_swiglu_bf16",
     "x0ne_argmax_f32",
     "x0ne_advance_u32",
@@ -57,6 +67,10 @@ pub const KERNEL_NAMES: &[&str] = &[
     "x0ne_moe_gemv_bf16",
     "x0ne_moe_gemv_f32",
     "x0ne_moe_combine_bf16",
+    "x0ne_batch_feed_u32",
+    "x0ne_batch_scrub_u32",
+    "x0ne_batch_last_row_bf16",
+    "x0ne_batch_outbox_f32",
 ];
 
 /// C type of a kernel parameter in `cuda/x0ne_kernels.h`: a device pointer, `uint32_t` or
@@ -83,6 +97,13 @@ use Param::{Ptr, F32, U32};
 /// Parameters of the grouped split-K kernels: q, k, v, state, counter, out, pos, then q_heads,
 /// kv_heads, max_ctx, splits, scale.
 const SPLIT_GROUP: &[Param] = &[Ptr, Ptr, Ptr, Ptr, Ptr, Ptr, Ptr, U32, U32, U32, U32, F32];
+/// Parameters of the blind decode kernels: q, kv, state, pos, then kv_heads, class, slot_stride,
+/// splits, scale.
+const BLIND_GROUP: &[Param] = &[Ptr, Ptr, Ptr, Ptr, U32, U32, U32, U32, F32];
+
+/// Parameters of the blind prefill kernels: q, kv, out or state, desc, then q_heads, kv_heads,
+/// class, slot_stride, slots, scale.
+const BLIND_PREFILL: &[Param] = &[Ptr, Ptr, Ptr, Ptr, U32, U32, U32, U32, U32, F32];
 
 /// Parameters of the MoE expert GEMVs: w, ids, x, y, then rows, cols, experts, x_group, x_stride.
 const MOE_GEMV: &[Param] = &[Ptr, Ptr, Ptr, Ptr, U32, U32, U32, U32, U32];
@@ -99,6 +120,12 @@ pub const KERNEL_PARAMS: &[(&str, &[Param])] = &[
         &[Ptr, Ptr, Ptr, Ptr, Ptr, Ptr, Ptr, Ptr, U32, U32, U32, F32],
     ),
     (
+        "x0ne_qk_norm_rope_kv_write_rows_bf16",
+        &[
+            Ptr, Ptr, Ptr, Ptr, Ptr, Ptr, Ptr, Ptr, U32, U32, U32, U32, U32, U32, F32,
+        ],
+    ),
+    (
         "x0ne_attention_decode_bf16",
         &[Ptr, Ptr, Ptr, Ptr, Ptr, U32, U32, U32, F32],
     ),
@@ -111,6 +138,11 @@ pub const KERNEL_PARAMS: &[(&str, &[Param])] = &[
     ("x0ne_attention_decode_split_g4_bf16", SPLIT_GROUP),
     ("x0ne_attention_decode_split_g8_bf16", SPLIT_GROUP),
     ("x0ne_attention_merge_bf16", &[Ptr, Ptr, Ptr, U32, U32]),
+    ("x0ne_attention_decode_blind_g1_bf16", BLIND_GROUP),
+    ("x0ne_attention_decode_blind_g2_bf16", BLIND_GROUP),
+    ("x0ne_attention_decode_blind_g4_bf16", BLIND_GROUP),
+    ("x0ne_attention_decode_blind_g8_bf16", BLIND_GROUP),
+    ("x0ne_attention_merge_blind_bf16", &[Ptr, Ptr, U32]),
     (
         "x0ne_attention_prefill_bf16",
         &[Ptr, Ptr, Ptr, Ptr, Ptr, U32, U32, U32, U32, F32],
@@ -119,6 +151,12 @@ pub const KERNEL_PARAMS: &[(&str, &[Param])] = &[
         "x0ne_attention_prefill_mma_bf16",
         &[Ptr, Ptr, Ptr, Ptr, Ptr, U32, U32, U32, U32, F32],
     ),
+    ("x0ne_attention_prefill_blind_mma_bf16", BLIND_PREFILL),
+    (
+        "x0ne_attention_prefill_mma_states_f32",
+        &[Ptr, Ptr, Ptr, Ptr, Ptr, U32, U32, U32, U32, F32],
+    ),
+    ("x0ne_attention_prefill_blind_mma_states_f32", BLIND_PREFILL),
     ("x0ne_swiglu_bf16", &[Ptr, Ptr, U32]),
     ("x0ne_argmax_f32", &[Ptr, U32, Ptr]),
     ("x0ne_advance_u32", &[Ptr]),
@@ -126,6 +164,19 @@ pub const KERNEL_PARAMS: &[(&str, &[Param])] = &[
     ("x0ne_moe_gemv_bf16", MOE_GEMV),
     ("x0ne_moe_gemv_f32", MOE_GEMV),
     ("x0ne_moe_combine_bf16", &[Ptr, Ptr, Ptr, U32, U32]),
+    (
+        "x0ne_batch_feed_u32",
+        &[Ptr, Ptr, Ptr, Ptr, Ptr, Ptr, Ptr, U32, U32, U32],
+    ),
+    (
+        "x0ne_batch_scrub_u32",
+        &[Ptr, Ptr, Ptr, Ptr, U32, U32, U32, U32, U32, U32],
+    ),
+    ("x0ne_batch_last_row_bf16", &[Ptr, Ptr, Ptr, U32, U32, U32]),
+    (
+        "x0ne_batch_outbox_f32",
+        &[Ptr, Ptr, Ptr, Ptr, Ptr, U32, U32],
+    ),
 ];
 
 /// The declared parameters of kernel `name`.
@@ -154,6 +205,26 @@ pub const MOE_MAX_EXPERTS: usize = 1024;
 /// Expert index the routing kernel writes for a row with a non-finite router logit
 /// (`X0NE_MOE_NO_EXPERT`): the expert kernels then write NaN.
 pub const MOE_NO_EXPERT: u32 = u32::MAX;
+
+/// The slot of a dummy row of the per-row K/V write (`X0NE_BLIND_SPARE`): the row goes to the
+/// spare region after the slots, as does a row of any slot from the slot count on.
+pub const BLIND_SPARE: u32 = u32::MAX;
+
+/// The word of the blind batch's output box for a slot with no real row in a step
+/// (`X0NE_BATCH_DUMMY_WORD`, cuda/batch.cu).
+pub const BATCH_DUMMY_WORD: u32 = 0xFFFF_FFFE;
+
+/// The op of a slot in the blind batch's input block (cuda/batch.cu): no real row, the next
+/// token from the device (the slot's last argmax), or from the host.
+pub const BATCH_OP_NONE: u32 = 0;
+pub const BATCH_OP_DEVICE: u32 = 1;
+pub const BATCH_OP_HOST: u32 = 2;
+
+/// The output flags of a slot in the blind batch's input block (cuda/batch.cu): its word leaves,
+/// its row leaves, both come from the head row (a chunk's last real row).
+pub const BATCH_EMIT_WORD: u32 = 1;
+pub const BATCH_EMIT_ROW: u32 = 2;
+pub const BATCH_EMIT_HEAD: u32 = 4;
 
 /// The cubin for an exact compute capability. `a` targets do not run on any other
 /// major.minor, so there is no fallback: an unknown GPU is refused.
@@ -259,17 +330,20 @@ mod tests {
 
     #[test]
     fn cubins_differ_per_architecture() {
-        assert_ne!(CUBINS[0].bytes, CUBINS[1].bytes);
-        assert_ne!(CUBINS[1].bytes, CUBINS[2].bytes);
-        assert_ne!(CUBINS[0].bytes, CUBINS[2].bytes);
+        for (i, a) in CUBINS.iter().enumerate() {
+            for b in &CUBINS[i + 1..] {
+                assert_ne!(a.bytes, b.bytes, "{} and {}", a.arch, b.arch);
+            }
+        }
     }
 
     #[test]
     fn compute_capability_maps_exactly_or_is_refused() {
         assert_eq!(cubin_for(9, 0).unwrap().arch, "sm_90a");
         assert_eq!(cubin_for(10, 0).unwrap().arch, "sm_100a");
+        assert_eq!(cubin_for(10, 3).unwrap().arch, "sm_103a");
         assert_eq!(cubin_for(12, 0).unwrap().arch, "sm_120a");
-        for (major, minor) in [(8, 9), (9, 1), (10, 3), (12, 1), (11, 0)] {
+        for (major, minor) in [(8, 9), (9, 1), (10, 1), (10, 2), (12, 1), (11, 0)] {
             assert!(
                 cubin_for(major, minor).is_none(),
                 "{major}.{minor} must be refused"

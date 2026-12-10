@@ -1723,7 +1723,13 @@ pub struct Env {
     /// The binary under test, linked next to the fake relay.
     pub bin: PathBuf,
     pub runtime: PathBuf,
+    /// XDG_STATE_HOME, under `_state_dir`.
     pub state: PathBuf,
+    /// Apart from `dir`: the real relay refuses a state directory below one
+    /// that others can write in (exit 109), and the target directory may be
+    /// group-writable (mode 775 in the image of make ci). The system's
+    /// temporary directory is a sticky one of root's, as the relay requires.
+    _state_dir: tempfile::TempDir,
     pub homedir: PathBuf,
     /// First in $PATH: decoys that record it if they ever run.
     pub decoys: PathBuf,
@@ -1739,6 +1745,10 @@ impl Env {
             .tempdir_in(env!("CARGO_TARGET_TMPDIR"))
             .unwrap();
         let d = dir.path();
+        let state_dir = tempfile::Builder::new()
+            .prefix("cloud-state-")
+            .tempdir()
+            .unwrap();
         let mk = |p: &Path| {
             fs::create_dir_all(p).unwrap();
             fs::set_permissions(p, fs::Permissions::from_mode(0o700)).unwrap();
@@ -1746,7 +1756,7 @@ impl Env {
         let (bindir, runtime, state, home, decoys, references) = (
             d.join("bin"),
             d.join("run"),
-            d.join("state"),
+            state_dir.path().join("state"),
             d.join("home"),
             d.join("decoys"),
             d.join("reference"),
@@ -1781,6 +1791,7 @@ impl Env {
             bin,
             runtime,
             state,
+            _state_dir: state_dir,
             homedir: home,
             decoys,
             references,

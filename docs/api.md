@@ -308,7 +308,9 @@ largest of its kind gets 413 and `sealed_request_too_large` before the TD.
 Tool calling (`tools`,
 `tool_choice`, `functions`, `function_call`, `parallel_tool_calls`, a `tool`
 message or `tool_calls`) gets a 400 saying it is not supported yet. Any other
-field (`logprobs`, penalties, `user`…) gets a 400 that names it. An ignored
+field (`logprobs`, penalties, `user`…) gets a 400 that names it. A message
+whose `content` is an array of parts, not a string, gets a 422
+(`api_contract_tests.rs`, "content in parts"). An ignored
 parameter is an answer to a question the caller did not ask. The receipt
 commits to the text returned, and names the sampling, its seed and the
 digest of a `json_schema` ([below](#response_format-json-held-to-a-schema)).
@@ -371,6 +373,21 @@ TD served directly: the model digest; the relay: the session's model name),
 `owned_by` is `"x0ne-engine"`, `created` is when serving began, and `x0ne`
 holds `digest_hex` (with `attested: true` from the relay). The TD answers it
 at once, unpadded and outside the queue: the list depends on no request.
+
+Since 2026-12-09 each model also lists its limits, beside OpenAI's fields:
+`context_length`, the most tokens a prompt and its answer hold together, as
+the model was loaded (the context its `config.json` gives, or less where the
+load cut it: a GPU's memory, the class of a blind batch's slot), and
+`max_completion_tokens`, the server's ceiling on one answer, to which a
+request's `max_completion_tokens` is cut. `context_length` is the name
+OpenRouter's model list uses (vLLM lists `max_model_len`);
+`max_completion_tokens` is the name of the request field it bounds. The relay
+lists what the TD's `/v2/ready` said (`context_tokens`, and since the same day
+`max_completion_tokens`), and neither before the TD is ready nor from a TD
+that does not say it. A prompt of `context_length` tokens or more gets a 413
+(on a blind batch, so does one whose `max_completion_tokens` does not fit
+beside it in the class); an answer stops at the ceiling or where the context
+ends, with `finish_reason: "length"`.
 
 ### `response_format`: JSON held to a schema
 

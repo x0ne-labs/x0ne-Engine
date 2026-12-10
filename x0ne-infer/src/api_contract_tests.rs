@@ -832,7 +832,8 @@ async fn models_of(target: &Target) -> Answer {
 
 /// `GET /v1/models` lists the one model the surface serves, by the id its
 /// answers name, as OpenAI's `Model` objects with the engine's fields under
-/// `x0ne`.
+/// `x0ne`, and its limits beside them (`openai::models::Limits`): the ceiling
+/// on one answer always, the context when the surface knows it.
 fn check_models(a: &Answer, s: &Surface) -> Result<(), String> {
     if !s.lists_models {
         return match a.status {
@@ -851,11 +852,38 @@ fn check_models(a: &Answer, s: &Surface) -> Result<(), String> {
     let [model] = v["data"].as_array().map(Vec::as_slice).unwrap_or_default() else {
         return Err(format!("data is not one model: {}", v["data"]));
     };
-    exactly(
-        "the model",
-        model,
-        &["created", "id", "object", "owned_by", "x0ne"],
-    )?;
+    let listed = keys(model);
+    let with_context = set(&[
+        "context_length",
+        "created",
+        "id",
+        "max_completion_tokens",
+        "object",
+        "owned_by",
+        "x0ne",
+    ]);
+    if listed != with_context {
+        exactly(
+            "the model",
+            model,
+            &[
+                "created",
+                "id",
+                "max_completion_tokens",
+                "object",
+                "owned_by",
+                "x0ne",
+            ],
+        )?;
+    }
+    for limit in ["context_length", "max_completion_tokens"] {
+        if model
+            .get(limit)
+            .is_some_and(|n| n.as_u64().is_none_or(|n| n == 0))
+        {
+            return Err(format!("{limit} is not a count of tokens: {model}"));
+        }
+    }
     if model["id"] != s.served.as_str() {
         return Err(format!("id {}, not {}", model["id"], s.served));
     }

@@ -9,7 +9,7 @@ padding of the answer's time. The product path ran the same day on another
 VM, `qwen3:8b` only:
 [`2026-11-04-h100-tdx-cc-core-e2e/`](../2026-11-04-h100-tdx-cc-core-e2e/README.md).
 None of it changes what the README says under
-[What is left](../../../README.md#what-is-left) about the confidentiality of
+[What is left](../../../docs/limitations.md#what-is-left-in-full) about the confidentiality of
 the Engine today. `summarize.py` does not read this directory.
 
 GCP `a3-highgpu-1g` spot, us-east5-a, the VM from 16:27 to 16:52 UTC, the

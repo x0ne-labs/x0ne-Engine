@@ -262,8 +262,9 @@ fn launch_arguments_are_accepted_only_with_the_kernels_types() {
     for (name, params) in table {
         assert!(x0ne_core_kernels::KERNEL_NAMES.contains(name));
         assert_eq!(x0ne_core_kernels::params_of(name), Some(*params));
+        // The runtime's launch passes at most 16 (`MAX_ARGS`, runtime/src/gpu.rs).
         assert!(
-            params.len() <= 12,
+            params.len() <= 16,
             "{name} takes {} parameters",
             params.len()
         );

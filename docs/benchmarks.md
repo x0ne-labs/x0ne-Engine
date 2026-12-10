@@ -30,7 +30,7 @@ Dates are UTC.
   log; not a release measurement. Read on the client's clock through the
   relay, they do not compare directly with x0ne Core's own bench.
 - None of these figures changes what the README says under
-  [What is left](../README.md#what-is-left) about the confidentiality of the
+  [What is left](limitations.md#what-is-left-in-full) about the confidentiality of the
   Engine today, nor what [cloud.md](cloud.md) says about who holds the text
   where.
 - One request at a time, BF16 weights, greedy decoding (temperature 0 or

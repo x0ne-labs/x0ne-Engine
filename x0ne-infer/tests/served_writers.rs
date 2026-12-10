@@ -84,6 +84,11 @@ const ALLOWED: &[(&str, &str, &str)] = &[
         CORE_UNZEROED,
     ),
     (
+        "x0ne-core/runtime/src/batch.rs",
+        r#"eprintln!("x0ne-core: client data not zeroed when the batch was dropped: {e}")"#,
+        CORE_UNZEROED,
+    ),
+    (
         "x0ne-core/runtime/src/gpu.rs",
         r#"eprintln!("x0ne-core: {} page-locked host bytes are kept, not freed: the stream could not be drained to zero them", words * 4)"#,
         CORE_KEPT,
@@ -236,6 +241,11 @@ const ALLOWED: &[(&str, &str, &str)] = &[
     (
         "x0ne-infer/src/core_backend.rs",
         r#"eprintln!("x0ne-infer: core: copy {}, kernels {}, {}; {}", &facts.core_copy_sha256[..12], &facts.kernel_set_sha256[..12.min(facts.kernel_set_sha256.len())], facts.nvcc_release, facts.decode)"#,
+        CORE_LOAD,
+    ),
+    (
+        "x0ne-infer/src/core_backend.rs",
+        r#"eprintln!("x0ne-infer: core: copy {}, kernels {}, {}; {}", &CORE_COPY_SHA256[..12], &kernel_set_sha256[..12.min(kernel_set_sha256.len())], nvcc_release, engine.describe())"#,
         CORE_LOAD,
     ),
     (
@@ -602,6 +612,11 @@ const ALLOWED: &[(&str, &str, &str)] = &[
         PANIC,
     ),
     (
+        "x0ne-infer/src/server.rs",
+        r#"eprintln!("x0ne-infer: descriptor table not grown before the first accept: {refused}")"#,
+        IO,
+    ),
+    (
         "x0ne-infer/src/startup.rs",
         r#"Some(boot) => writeln!(std::io::stderr(), "x0ne-infer: start-up: {} +{:.3} s ({:.3} s since the process began, {:.3} s since boot)", stage.name(), took.as_secs_f64(), at.process.as_secs_f64(), boot.as_secs_f64()), None => writeln!(std::io::stderr(), "x0ne-infer: start-up: {} +{:.3} s ({:.3} s since the process began, boot clock unreadable)", stage.name(), took.as_secs_f64(), at.process.as_secs_f64()),"#,
         TIMELINE,
@@ -642,7 +657,8 @@ const TIMELINE: &str = "the start-up timeline, both formats: a stage's name of a
     (Stage::name) and three clock readings; Timeline::mark takes a stage and no text";
 const STANDING: &str = "the platform's TCB standing, re-read from Intel PCS: verdicts and reasons";
 const CORE_LOAD: &str = "Core at load (at start, or once the owner's key opens the sealed \
-    weights), before any chat request: copy and kernel digests, nvcc release, decode settings";
+    weights), before any chat request: copy and kernel digests, nvcc release, decode settings, \
+    or the blind batch's public shape and its layout in the arena";
 const CORE_KEPT: &str = "Core keeps memory whose zeroing failed: its size, and that of its \
     client regions; the engine's arena and page-locked buffers are laid out at load from the \
     config, and the per-call arenas of Kernels serve no request (x0ne-infer calls Engine only)";
@@ -1205,9 +1221,10 @@ fn every_writer_of_the_served_code_is_listed_with_its_text() {
 }
 
 /// SECURITY: the Core backend, which serves in the TD, writes only while it
-/// loads (`CoreModel::load`: the copy, its kernels and the device, before any
-/// chat request): a session's step, its decision and its errors write nothing.
-/// A failure names the site outside `load`.
+/// loads (`CoreModel::load`, or `load_batch` for the blind batch: the copy,
+/// its kernels and the device, before any chat request): a session's step,
+/// a batch's step, their decisions and their errors write nothing. A failure
+/// names the site outside both.
 #[test]
 fn the_core_backend_writes_only_in_load() {
     let (found, sources) = all_sites();
@@ -1226,17 +1243,26 @@ fn the_core_backend_writes_only_in_load() {
         1,
         "core_backend.rs: one impl CoreModel, found {model:?}"
     );
+    let body_of = |at: usize, name: &str| {
+        let open = (at..b.len())
+            .find(|&j| kind[j] == Kind::Code && b[j] == b'{')
+            .unwrap_or_else(|| panic!("{name} has a body"));
+        open..matching(b, kind, open)
+    };
     let load = code_at("fn load(")
         .into_iter()
         .find(|&i| i > model[0])
         .expect("CoreModel::load");
-    let open = (load..b.len())
-        .find(|&j| kind[j] == Kind::Code && b[j] == b'{')
-        .expect("load has a body");
-    let body = open..matching(b, kind, open);
+    let batch = code_at("fn load_batch(");
+    assert_eq!(
+        batch.len(),
+        1,
+        "core_backend.rs: one fn load_batch, found {batch:?}"
+    );
+    let bodies = [body_of(load, "load"), body_of(batch[0], "load_batch")];
     let outside: Vec<String> = found
         .iter()
-        .filter(|site| site.file == file && !body.contains(&site.start))
+        .filter(|site| site.file == file && !bodies.iter().any(|body| body.contains(&site.start)))
         .map(|site| format!("{file}:{}: {}", site.line, site.text))
         .collect();
     assert!(outside.is_empty(), "outside load:\n{}", outside.join("\n"));

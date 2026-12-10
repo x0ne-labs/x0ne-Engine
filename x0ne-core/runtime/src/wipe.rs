@@ -74,13 +74,15 @@ pub fn wipe_vec<T: Plain>(v: &mut Vec<T>) {
     unsafe { wipe_bytes(v.as_mut_ptr().cast(), n) }
 }
 
+// Read by the tests of this module and by those of `ops`, hence `pub(crate)`; a crate that
+// compiles this file without `ops` leaves nothing unused.
 #[cfg(test)]
 thread_local! {
     /// Bytes of the allocations the drops of `Wiped` released on this thread.
-    static DROPPED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(crate) static DROPPED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// Of the bytes `Wiped` released on this thread (drops, and the buffers `push` left), those
     /// that were not zero: read from the allocation after the zeroing and before the free.
-    static LEFT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(crate) static LEFT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// Test-only observer: reads every byte of the allocation `v` is about to give back and

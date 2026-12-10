@@ -21,20 +21,30 @@
 //!
 //! - every step is handed an op for every slot, idle ones included, and steps
 //!   go on while no slot is live;
-//! - the steps keep to one grid: a step starts on every boundary of the host
-//!   window, counted from when the thread started, whatever the modes of its
-//!   slots. The thread's own work for a step (handing out the output of the
-//!   step before, draining what the sessions handed over, filling free
-//!   slots, building the ops) ends before the step's boundary: what the
-//!   sessions hand over is drained a quarter of a window before it. Work
-//!   that overruns the boundary puts the step on the first boundary after
-//!   the work, never between two, and every boundary passed is counted
+//! - the steps keep to one grid, whose boundaries are a decode window apart,
+//!   counted from when the thread started: each step takes the window of its
+//!   kind ([`Windows`](crate::core_batch::Windows)), a decode step one
+//!   boundary, a prefill step the whole number of them its window holds. A
+//!   step's kind is the engine's, by the step's index alone
+//!   ([`BatchStep::next_kind`](crate::core_batch::BatchStep::next_kind)),
+//!   whatever the modes of the slots or how many are live. The thread's own
+//!   work for a step (handing out the output of the step before, draining
+//!   what the sessions handed over, filling free slots, building the ops,
+//!   and the engine's preparation of the step, its ops and chunk copied into
+//!   its input with no call to the device,
+//!   [`BatchStep::prepare`](crate::core_batch::BatchStep::prepare)) ends
+//!   before the step's boundary, where the step is launched
+//!   ([`BatchStep::launch`](crate::core_batch::BatchStep::launch)): what the
+//!   sessions hand over is drained a quarter of a decode window before it.
+//!   Work that overruns the boundary puts the step on the first boundary
+//!   after the work, never between two, and every boundary passed is counted
 //!   ([`CoreBatchModel::overruns`](crate::core_batch::CoreBatchModel::overruns)).
 //!   The code keeps that grid for the thread's own work. How late the
 //!   operating system wakes the thread is not bounded by the code, and is
 //!   yet to be measured.
-//!   A step and the thread's work around it must fit in one window: whoever
-//!   sets the window measures that with the engine that steps the batch;
+//!   A step and the thread's work around it must fit in its kind's window:
+//!   whoever sets the windows measures that with the engine that steps the
+//!   batch;
 //! - a host slot whose token is not drained before a step is held
 //!   ([`SlotOp::Hold`](crate::core_batch::SlotOp::Hold)), its state
 //!   unchanged, and fed at the first step after its token is drained. That
@@ -71,6 +81,15 @@ use crate::wiped;
 
 /// The word a step returns for a slot that holds no request.
 pub const DUMMY_WORD: u32 = 0xFFFF_FFFE;
+
+/// The word of a slot whose row has no finite maximum: its request has
+/// failed, and the engine refuses a further `Next` on the slot until its
+/// release (x0ne Core's `FAILED_WORD`).
+pub const FAILED_WORD: u32 = 0xFFFF_FFFF;
+
+/// What a request whose slot failed is told: one fixed text, which names no
+/// value of it.
+const FAILED: &str = "the batch engine could not compute this answer";
 
 /// The public shape of every step of a batch: the same for the whole life
 /// of the engine, and the only thing a step's time and transfers follow.
@@ -121,6 +140,72 @@ impl BatchShape {
             self.slots
         );
         Ok(())
+    }
+}
+
+/// The host windows of a batch's steps, by kind, public as the shape is: the
+/// grid's boundaries are a decode window apart, and a prefill step takes a
+/// whole number of them, one or more. A cloud config names one window, the
+/// same for both kinds ([`Windows::same`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Windows {
+    /// A decode step's window: the grid's period.
+    decode: Duration,
+    /// A prefill step's window, in decode windows: one or more.
+    prefill_spans: u64,
+}
+
+impl Windows {
+    /// One window for both kinds of step.
+    pub fn same(window: Duration) -> Self {
+        Self {
+            decode: window,
+            prefill_spans: 1,
+        }
+    }
+
+    /// `decode` for a decode step and `prefill` for a prefill step: refused
+    /// unless `decode` is some time and `prefill` a whole number of
+    /// `decode`s, one or more. Whole, so that the grid stays one of decode
+    /// windows: a step that overruns goes on a boundary of it, as with one
+    /// window, never between two. At most `u32::MAX` of them, so that
+    /// [`Windows::prefill`] gives back the window the grid keeps.
+    pub fn by_kind(decode: Duration, prefill: Duration) -> anyhow::Result<Self> {
+        anyhow::ensure!(!decode.is_zero(), "batch: a decode window of no time");
+        let (d, p) = (decode.as_nanos(), prefill.as_nanos());
+        anyhow::ensure!(
+            p >= d && p % d == 0,
+            "batch: a prefill window of {prefill:?}: a whole number of decode \
+             windows of {decode:?}, one or more"
+        );
+        let spans = u32::try_from(p / d).map_err(|_| {
+            anyhow::anyhow!(
+                "batch: a prefill window of {prefill:?}: more than {} decode \
+                 windows of {decode:?}",
+                u32::MAX
+            )
+        })?;
+        Ok(Self {
+            decode,
+            prefill_spans: u64::from(spans),
+        })
+    }
+
+    /// A decode step's window: the grid's period.
+    pub fn decode(&self) -> Duration {
+        self.decode
+    }
+
+    /// A prefill step's window.
+    pub fn prefill(&self) -> Duration {
+        self.decode
+            .saturating_mul(u32::try_from(self.prefill_spans).unwrap_or(u32::MAX))
+    }
+
+    /// The boundaries of the grid a prefill step takes: its window in
+    /// decode windows.
+    pub fn prefill_spans(&self) -> u64 {
+        self.prefill_spans
     }
 }
 
@@ -176,10 +261,6 @@ pub struct ChunkIn<'a> {
 pub struct StepIn<'a> {
     pub ops: &'a [SlotOp],
     pub chunk: Option<ChunkIn<'a>>,
-    /// The boundary of the grid the step thread put the step on, counted
-    /// from its origin: for the tests to check the thread's own choice.
-    #[cfg(test)]
-    pub(crate) on: u64,
     /// The host tokens the drain before the step took: for the tests to
     /// check each is fed at the step that took it.
     #[cfg(test)]
@@ -188,6 +269,15 @@ pub struct StepIn<'a> {
     /// for the tests to check it looked once and went on.
     #[cfg(test)]
     pub(crate) empties: usize,
+}
+
+/// What the launch of a prepared step is handed: nothing outside the tests.
+#[derive(Debug, Clone, Copy)]
+pub struct LaunchIn {
+    /// The boundary of the grid the step thread put the step on, counted
+    /// from its origin: for the tests to check the thread's own choice.
+    #[cfg(test)]
+    pub(crate) on: u64,
 }
 
 /// Which kind a step is: fixed by its index alone.
@@ -214,15 +304,23 @@ pub trait BatchStep: Send {
     fn shape(&self) -> BatchShape;
     /// The kind of the next step: a prefill one every `cadence` steps.
     fn next_kind(&self) -> StepKind;
-    /// Runs one step over every slot. An error stops the batch, and its
-    /// text goes to the TD's log, which the host reads, and to no session:
-    /// it names no value of a request (no token, nor a length or an offset
-    /// of one).
-    fn step(&mut self, input: &StepIn<'_>) -> anyhow::Result<StepOut<'_>>;
+    /// Prepares the next step over every slot, with no call to the device:
+    /// its ops and its chunk copied into the engine's input, so that what
+    /// this takes, which may follow the chunk, is the step thread's own work,
+    /// done before the step's boundary. A step prepared before and not
+    /// launched is dropped. An error stops the batch, as one of
+    /// [`BatchStep::launch`].
+    fn prepare(&mut self, input: &StepIn<'_>) -> anyhow::Result<()>;
+    /// Runs the step [`BatchStep::prepare`] made, over every slot: called on
+    /// the step's boundary, its first work a call to the device. An error
+    /// stops the batch, and its text goes to the TD's log, which the host
+    /// reads, and to no session: it names no value of a request (no token,
+    /// nor a length or an offset of one).
+    fn launch(&mut self, at: LaunchIn) -> anyhow::Result<StepOut<'_>>;
     /// Whether `slot` holds nothing: never used, or cleared by its release.
     fn slot_free(&self, slot: usize) -> bool;
     /// Clears every slot: when the batch stops, whatever it held. An
-    /// error's text goes to the TD's log, as [`BatchStep::step`]'s, and
+    /// error's text goes to the TD's log, as [`BatchStep::launch`]'s, and
     /// names no value of a request either.
     fn scrub_all(&mut self) -> anyhow::Result<()>;
 }
@@ -252,6 +350,9 @@ enum Out {
     /// A device slot's next word, in a buffer of one.
     Word(wiped::Buf<u32>),
     Released(Result<(), String>),
+    /// The slot's row had no finite maximum: [`FAILED`], to this request
+    /// alone.
+    Failed,
     /// The batch stopped: [`STOPPED`], the one text every session is told.
     Stopped,
 }
@@ -272,6 +373,11 @@ struct Lane {
     /// A host slot's token, handed over and not yet fed, in its buffer.
     token: Option<wiped::Buf<u32>>,
     release: bool,
+    /// Its row had no finite maximum: released at the next step.
+    failed: bool,
+    /// Steps since the one that released its slot, while the engine has not
+    /// filled it yet.
+    draining: Option<usize>,
 }
 
 /// The one value a buffer of one carries.
@@ -284,8 +390,16 @@ fn op_for(lane: Option<&mut Lane>) -> SlotOp {
     let Some(l) = lane else {
         return SlotOp::Idle;
     };
+    // A failed slot takes no further token: it is released.
+    l.release |= l.failed;
     if l.release {
-        SlotOp::Release
+        // Released once; then idle until the engine has filled the slot.
+        if l.draining.is_some() {
+            SlotOp::Idle
+        } else {
+            l.draining = Some(0);
+            SlotOp::Release
+        }
     } else if !l.live {
         SlotOp::Idle
     } else if l.mode == Mode::Device {
@@ -309,7 +423,7 @@ fn op_for(lane: Option<&mut Lane>) -> SlotOp {
 /// Ends the batch: every request in it or waiting for it is told
 /// [`STOPPED`], and nothing else. A failure's `why` goes to the TD's log
 /// alone: a fixed text, a slot's index, or the engine's error, which names
-/// no value of a request ([`BatchStep::step`]). The slots are cleared when
+/// no value of a request ([`BatchStep::launch`]). The slots are cleared when
 /// the thread ends ([`steps_then_scrub`]).
 fn stop(lanes: &mut [Option<Lane>], waiting: &mut VecDeque<Lane>, why: Option<&str>) {
     if let Some(why) = why {
@@ -332,13 +446,13 @@ fn stop(lanes: &mut [Option<Lane>], waiting: &mut VecDeque<Lane>, why: Option<&s
 /// slots could be cleared or not.
 fn steps_then_scrub(
     engine: &mut dyn BatchStep,
-    window: Duration,
+    windows: Windows,
     origin: Instant,
     from: &Receiver<In>,
     overruns: &AtomicU64,
 ) {
     let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        run_steps(engine, window, origin, from, overruns);
+        run_steps(engine, windows, origin, from, overruns);
     }));
     if ran.is_err() {
         eprintln!("x0ne-infer: {STOPPED}: its step thread panicked");
@@ -351,10 +465,22 @@ fn steps_then_scrub(
     }
 }
 
-/// The share of a window, before each boundary, in which the thread does
-/// its own work for the step on it: a quarter. What the sessions hand over
-/// before then goes into that step; later, into the next.
+/// The share of a decode window, before each boundary, in which the
+/// thread does its own work for the step on it: a quarter. What the
+/// sessions hand over before then goes into that step; later, into the
+/// next.
 const WORK_SHARE: u32 = 4;
+
+/// How many boundaries of the grid a step of `kind` takes, from the one it
+/// is launched on to the one the next step goes on: one for a decode step;
+/// for a prefill step, the decode windows its window holds. The kind is the
+/// engine's, by the step's index alone: nothing the slots hold moves it.
+fn spans(windows: Windows, kind: StepKind) -> u64 {
+    match kind {
+        StepKind::Decode => 1,
+        StepKind::Prefill => windows.prefill_spans,
+    }
+}
 
 /// Where the grid of `window` from `origin` has its boundary `k`.
 fn boundary(origin: Instant, window: Duration, k: u64) -> Instant {
@@ -392,15 +518,16 @@ fn sleep_until(at: Instant) {
 }
 
 /// The step thread: steps `engine` at its shape until every sender is gone
-/// or the engine fails, one step on every boundary of the grid of `window`
-/// from `origin`. Its own work for a step ends before the step's boundary;
-/// work that overruns it puts the step on the first boundary after the
-/// work, never between two, and adds the boundaries it passed to `overruns`
-/// (`step_boundary`). How late the OS wakes the thread is not its work, and
-/// the code does not bound it.
+/// or the engine fails, on the grid of decode windows of `windows` from
+/// `origin`: each step takes the boundaries of its kind's window (`spans`),
+/// and the next goes on the boundary after them. Its own work for a step
+/// ends before the step's boundary; work that overruns it puts the step on
+/// the first boundary after the work, never between two, and adds the
+/// boundaries it passed to `overruns` (`step_boundary`). How late the OS
+/// wakes the thread is not its work, and the code does not bound it.
 fn run_steps(
     engine: &mut dyn BatchStep,
-    window: Duration,
+    windows: Windows,
     origin: Instant,
     from: &Receiver<In>,
     overruns: &AtomicU64,
@@ -413,8 +540,10 @@ fn run_steps(
     let mut prefill: VecDeque<usize> = VecDeque::new();
     let mut ops: Zeroizing<Vec<SlotOp>> = Zeroizing::new(vec![SlotOp::Idle; n]);
     let mut row_len: Option<usize> = None;
+    let window = windows.decode;
     let work = window / WORK_SHARE;
-    // The next step's boundary: the first is a window after the origin.
+    // The next step's boundary: the first is a decode window after the
+    // origin.
     let mut k: u64 = 1;
     loop {
         let at = boundary(origin, window, k);
@@ -447,6 +576,8 @@ fn run_steps(
                     left: budget,
                     token: None,
                     release: false,
+                    failed: false,
+                    draining: None,
                 }),
                 Ok(In::Token { id, token }) => {
                     #[cfg(test)]
@@ -494,6 +625,8 @@ fn run_steps(
             *op = op_for(lane.as_mut());
         }
         let kind = engine.next_kind();
+        // The boundaries this step takes: its kind's window.
+        let span = spans(windows, kind);
         let chunk = match (kind, prefill.front()) {
             (StepKind::Prefill, Some(&slot)) => lanes[slot].as_ref().map(|l| {
                 let start = l.done;
@@ -509,25 +642,32 @@ fn run_steps(
             _ => None,
         };
         let prefilled = chunk.map(|c| (c.slot, c.tokens.len(), c.last));
+        let input = StepIn {
+            ops: &ops,
+            chunk,
+            #[cfg(test)]
+            tokens,
+            #[cfg(test)]
+            empties,
+        };
+        // The engine's preparation of the step is the thread's own work too:
+        // it ends before the clock read that puts the step on its boundary.
+        let prepared = engine.prepare(&input);
         // The step on its boundary; past it, on the first one after the
         // work, each boundary passed counted.
         let (on, passed) = step_boundary(origin, window, k, Instant::now());
         if passed > 0 {
             overruns.fetch_add(passed, Ordering::Relaxed);
         }
-        let input = StepIn {
-            ops: &ops,
-            chunk,
-            #[cfg(test)]
-            on,
-            #[cfg(test)]
-            tokens,
-            #[cfg(test)]
-            empties,
-        };
         sleep_until(boundary(origin, window, on));
-        k = on.saturating_add(1);
-        let failed = match engine.step(&input) {
+        k = on.saturating_add(span);
+        let launched = prepared.and_then(|()| {
+            engine.launch(LaunchIn {
+                #[cfg(test)]
+                on,
+            })
+        });
+        let failed = match launched {
             Err(e) => Some(format!("a step failed: {e}")),
             Ok(out) => {
                 let vocab = out.rows.len() / shape.host_rows;
@@ -551,14 +691,25 @@ fn run_steps(
         if let Some((slot, _, true)) = prefilled {
             prefill.retain(|&s| s != slot);
         }
-        // Released slots, judged once the step is over: one the engine did
-        // not clear fails its answer and stops the batch.
+        // Released slots, judged once each step is over. The engine fills one
+        // released slot a step, in the order of the releases, so a slot is
+        // free at most `n` steps after the one that released it; one still
+        // not free then fails its answer and stops the batch.
         let mut uncleared = false;
         for (slot, lane) in lanes.iter_mut().enumerate() {
-            let Some(released) = lane.take_if(|l| l.release) else {
+            let Some(waited) = lane.as_ref().and_then(|l| l.draining) else {
                 continue;
             };
             let cleared = engine.slot_free(slot);
+            if !cleared && waited < n {
+                if let Some(l) = lane.as_mut() {
+                    l.draining = Some(waited + 1);
+                }
+                continue;
+            }
+            let Some(released) = lane.take() else {
+                continue;
+            };
             let answer = if cleared {
                 Ok(())
             } else {
@@ -606,6 +757,13 @@ fn dispatch(
             (false, SlotOp::Next { host_token }) => host_token.is_none(),
             _ => continue,
         };
+        // Its row had no finite maximum: the engine takes no further token
+        // for the slot. Its request alone fails, and the slot is released.
+        if out.words[slot] == FAILED_WORD {
+            lane.failed = true;
+            let _ = lane.out.send(Out::Failed);
+            continue;
+        }
         // A session gone has sent its release: what is sent to it is dropped.
         if device {
             let word = out.words[slot];
@@ -676,6 +834,7 @@ impl SlotSession {
         match self.from.recv() {
             // Stopped, or the thread gone: the one text either way.
             Ok(Out::Stopped) | Err(_) => Err(anyhow::anyhow!(STOPPED)),
+            Ok(Out::Failed) => Err(anyhow::anyhow!(FAILED)),
             Ok(out) => Ok(out),
         }
     }
@@ -712,11 +871,11 @@ impl LogitsSession for SlotSession {
             .send(In::Release { id: self.id })
             .map_err(|_| anyhow::anyhow!(STOPPED))?;
         loop {
-            match self.recv()? {
-                Out::Released(r) => return r.map_err(|e| anyhow::anyhow!(e)),
-                // Words computed before the release, for nobody now.
-                Out::Word(_) | Out::Row(_) => {}
-                Out::Stopped => anyhow::bail!(STOPPED),
+            match self.from.recv() {
+                Ok(Out::Released(r)) => return r.map_err(|e| anyhow::anyhow!(e)),
+                // Outputs computed before the release, for nobody now.
+                Ok(Out::Word(_) | Out::Row(_) | Out::Failed) => {}
+                Ok(Out::Stopped) | Err(_) => anyhow::bail!(STOPPED),
             }
         }
     }
@@ -778,10 +937,11 @@ pub struct CoreBatchModel {
 
 impl CoreBatchModel {
     /// The model over `engine`, its step thread started: steps run from
-    /// now on, one every `window`, on a grid that starts now.
+    /// now on, each its kind's window of `windows` after the one before, on
+    /// a grid that starts now.
     pub fn over(
         engine: Box<dyn BatchStep>,
-        window: Duration,
+        windows: Windows,
         tokenizer: Tokenizer,
         eos_ids: Vec<u32>,
         digest_hex: String,
@@ -789,7 +949,10 @@ impl CoreBatchModel {
     ) -> anyhow::Result<Self> {
         let shape = engine.shape();
         shape.check()?;
-        anyhow::ensure!(!window.is_zero(), "batch: a host window of no time");
+        anyhow::ensure!(
+            !windows.decode.is_zero() && windows.prefill_spans >= 1,
+            "batch: a host window of no time"
+        );
         let (to, from) = std::sync::mpsc::channel();
         let origin = Instant::now();
         let overruns = std::sync::Arc::new(AtomicU64::new(0));
@@ -798,7 +961,7 @@ impl CoreBatchModel {
             .name("x0ne-batch-steps".into())
             .spawn(move || {
                 let mut engine = engine;
-                steps_then_scrub(&mut *engine, window, origin, &from, &counted);
+                steps_then_scrub(&mut *engine, windows, origin, &from, &counted);
             })?;
         Ok(Self {
             to,
@@ -952,7 +1115,10 @@ mod tests {
     /// What one step was handed, and what it moved.
     #[derive(Debug, Clone)]
     struct Seen {
+        /// When the step was launched.
         at: Instant,
+        /// When its preparation ended.
+        prepared: Instant,
         /// The boundary the step thread put the step on.
         on: u64,
         /// The host tokens the drain before it took.
@@ -992,6 +1158,8 @@ mod tests {
         acc: u32,
         prefilled: usize,
         cleared: bool,
+        /// Released, its filling step still to come.
+        queued: bool,
     }
 
     impl Default for FakeSlot {
@@ -1004,6 +1172,7 @@ mod tests {
                 acc: 0,
                 prefilled: 0,
                 cleared: true,
+                queued: false,
             }
         }
     }
@@ -1029,10 +1198,24 @@ mod tests {
         seen: Arc<Mutex<Vec<Seen>>>,
         /// A slot a release does not clear.
         stuck: Option<usize>,
+        /// A slot whose words are [`FAILED_WORD`] while its request lives,
+        /// until its release: a `Next` on it is refused, as Core does.
+        failed: Option<usize>,
+        /// Released slots, in the order of their releases, each with the
+        /// first step that may fill it: one is filled per step, as Core does.
+        queue: std::collections::VecDeque<(usize, u64)>,
+        /// Steps a released slot waits before it may be filled, beyond
+        /// Core's queue: below the slot count, as Core's wait is.
+        fill_lag: u64,
         /// The thread's own work before step `.0` made `.1` longer, once:
         /// it asks the kind of that step then.
         nap: Option<(u64, Duration)>,
         napped: Cell<bool>,
+        /// The preparation of step `.0` takes `.1` longer, once.
+        prepare_nap: Option<(u64, Duration)>,
+        prepare_napped: bool,
+        /// The step prepared and not yet launched.
+        pending: Option<Pending>,
         /// What step `.0` does instead of running.
         fault: Option<(u64, Fault)>,
         /// How many times `scrub_all` ran.
@@ -1045,6 +1228,19 @@ mod tests {
         Panic,
         /// An error whose text is this.
         Fail(&'static str),
+        /// The step's preparation panics.
+        PreparePanic,
+        /// The step's preparation fails, its error's text this.
+        PrepareFail(&'static str),
+    }
+
+    /// A step as its preparation copied it, for its launch.
+    struct Pending {
+        ops: Vec<SlotOp>,
+        chunk: Option<(usize, usize, Vec<u32>, bool, Mode)>,
+        tokens: usize,
+        empties: usize,
+        prepared: Instant,
     }
 
     impl Fake {
@@ -1058,8 +1254,14 @@ mod tests {
                 rows: vec![0.0; shape.host_rows * vocab],
                 seen,
                 stuck: None,
+                failed: None,
+                queue: std::collections::VecDeque::new(),
+                fill_lag: 0,
                 nap: None,
                 napped: Cell::new(false),
+                prepare_nap: None,
+                prepare_napped: false,
+                pending: None,
                 fault: None,
                 scrubs: Arc::default(),
             }
@@ -1087,7 +1289,78 @@ mod tests {
             }
             self.kind_of(self.index)
         }
-        fn step(&mut self, input: &StepIn<'_>) -> anyhow::Result<StepOut<'_>> {
+        fn prepare(&mut self, input: &StepIn<'_>) -> anyhow::Result<()> {
+            self.pending = None;
+            match self.fault {
+                Some((at, Fault::PreparePanic)) if at == self.index => {
+                    panic!("the preparation of step {at} panicked")
+                }
+                Some((at, Fault::PrepareFail(text))) if at == self.index => anyhow::bail!("{text}"),
+                _ => {}
+            }
+            if let Some((at, nap)) = self.prepare_nap {
+                if at == self.index && !self.prepare_napped {
+                    self.prepare_napped = true;
+                    std::thread::sleep(nap);
+                }
+            }
+            self.pending = Some(Pending {
+                ops: input.ops.to_vec(),
+                chunk: input
+                    .chunk
+                    .as_ref()
+                    .map(|c| (c.slot, c.offset, c.tokens.to_vec(), c.last, c.mode)),
+                tokens: input.tokens,
+                empties: input.empties,
+                prepared: Instant::now(),
+            });
+            Ok(())
+        }
+        fn launch(&mut self, at: LaunchIn) -> anyhow::Result<StepOut<'_>> {
+            let Some(p) = self.pending.take() else {
+                anyhow::bail!("no prepared step");
+            };
+            let chunk = p
+                .chunk
+                .as_ref()
+                .map(|(slot, offset, tokens, last, mode)| ChunkIn {
+                    slot: *slot,
+                    offset: *offset,
+                    tokens,
+                    last: *last,
+                    mode: *mode,
+                });
+            let input = StepIn {
+                ops: &p.ops,
+                chunk,
+                tokens: p.tokens,
+                empties: p.empties,
+            };
+            self.run(&input, at.on, p.prepared)
+        }
+        fn slot_free(&self, slot: usize) -> bool {
+            let s = self.slots[slot];
+            !s.live && s.cleared
+        }
+        fn scrub_all(&mut self) -> anyhow::Result<()> {
+            self.scrubs
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.slots.fill(FakeSlot::default());
+            self.queue.clear();
+            self.pending = None;
+            Ok(())
+        }
+    }
+
+    impl Fake {
+        /// The step `launch` runs, as its preparation copied it, on the
+        /// boundary `on`, its preparation ended at `prepared`.
+        fn run(
+            &mut self,
+            input: &StepIn<'_>,
+            on: u64,
+            prepared: Instant,
+        ) -> anyhow::Result<StepOut<'_>> {
             let at = Instant::now();
             match self.fault {
                 Some((at, Fault::Panic)) if at == self.index => panic!("step {at} panicked"),
@@ -1114,6 +1387,7 @@ mod tests {
                 anyhow::ensure!(input.ops[c.slot] == SlotOp::Idle, "a prefilling slot's op");
             }
             let stuck = self.stuck;
+            let failed = self.failed;
             for (s, op) in input.ops.iter().enumerate() {
                 let slot = &mut self.slots[s];
                 match *op {
@@ -1121,6 +1395,10 @@ mod tests {
                     SlotOp::Hold => anyhow::ensure!(slot.live, "slot {s}: held, not live"),
                     SlotOp::Next { host_token } => {
                         anyhow::ensure!(slot.live, "slot {s}: fed, not live");
+                        anyhow::ensure!(
+                            !(slot.live && failed == Some(s)),
+                            "slot {s} failed (its last row had no finite maximum): release it"
+                        );
                         slot.last = match (slot.mode, host_token) {
                             (Some(Mode::Device), None) => next(slot.last, slot.pos, v),
                             (Some(Mode::Host), Some(t)) => t,
@@ -1129,11 +1407,30 @@ mod tests {
                         slot.pos += 1;
                     }
                     SlotOp::Release => {
-                        *slot = FakeSlot {
-                            cleared: stuck != Some(s),
-                            ..FakeSlot::default()
+                        anyhow::ensure!(!slot.queued, "slot {s} is already released");
+                        anyhow::ensure!(
+                            slot.live || slot.prefilled > 0,
+                            "Release of free slot {s}"
+                        );
+                        if slot.live && failed == Some(s) {
+                            self.failed = None;
                         }
+                        *slot = FakeSlot {
+                            cleared: false,
+                            queued: true,
+                            ..FakeSlot::default()
+                        };
+                        self.queue.push_back((s, self.index + self.fill_lag));
                     }
+                }
+            }
+            // The filling step of the first slot released, once it may be.
+            if self.queue.front().is_some_and(|&(_, at)| at <= self.index) {
+                if let Some((t, _)) = self.queue.pop_front() {
+                    self.slots[t] = FakeSlot {
+                        cleared: stuck != Some(t),
+                        ..FakeSlot::default()
+                    };
                 }
             }
             if let Some(c) = &input.chunk {
@@ -1155,7 +1452,9 @@ mod tests {
                 let row = &mut self.rows[s * v..(s + 1) * v];
                 row.fill(0.0);
                 self.words[s] = DUMMY_WORD;
-                if slot.live {
+                if slot.live && self.failed == Some(s) {
+                    self.words[s] = FAILED_WORD;
+                } else if slot.live {
                     let w = next(slot.last, slot.pos, v);
                     self.words[s] = w;
                     if slot.mode == Some(Mode::Host) {
@@ -1165,7 +1464,8 @@ mod tests {
             }
             self.seen.lock().unwrap().push(Seen {
                 at,
-                on: input.on,
+                prepared,
+                on,
                 tokens: input.tokens,
                 empties: input.empties,
                 kind,
@@ -1184,16 +1484,6 @@ mod tests {
                 words: &self.words,
                 rows: &self.rows,
             })
-        }
-        fn slot_free(&self, slot: usize) -> bool {
-            let s = self.slots[slot];
-            !s.live && s.cleared
-        }
-        fn scrub_all(&mut self) -> anyhow::Result<()> {
-            self.scrubs
-                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            self.slots.fill(FakeSlot::default());
-            Ok(())
         }
     }
 
@@ -1269,14 +1559,15 @@ mod tests {
     struct Rig {
         model: CoreBatchModel,
         seen: Arc<Mutex<Vec<Seen>>>,
-        window: Duration,
+        windows: Windows,
     }
 
-    /// Where the steps' grid starts, and its period.
+    /// Where the steps' grid starts, its period (the decode window), and
+    /// the boundaries a step of each kind takes.
     #[derive(Clone, Copy)]
     struct Grid {
         origin: Instant,
-        window: Duration,
+        windows: Windows,
     }
 
     impl Grid {
@@ -1285,7 +1576,7 @@ mod tests {
         /// boundary the thread put the step on (`Seen::on`).
         fn of(&self, s: &Seen) -> (u128, Duration) {
             let since = s.at - self.origin;
-            let w = self.window.as_nanos();
+            let w = self.windows.decode.as_nanos();
             let late = since.as_nanos() % w;
             (
                 since.as_nanos() / w,
@@ -1295,7 +1586,12 @@ mod tests {
 
         /// Where boundary `k` is.
         fn boundary(&self, k: u64) -> Instant {
-            self.origin + self.window * u32::try_from(k).unwrap()
+            self.origin + self.windows.decode * u32::try_from(k).unwrap()
+        }
+
+        /// The boundaries a step of `kind` takes.
+        fn spans(&self, kind: StepKind) -> u64 {
+            spans(self.windows, kind)
         }
     }
 
@@ -1328,12 +1624,23 @@ mod tests {
             tokenizer: tokenizers::Tokenizer,
             set: impl FnOnce(&mut Fake),
         ) -> Self {
+            Self::windowed(shape, Windows::same(window), vocab, tokenizer, set)
+        }
+
+        /// A rig of `windows`, whose fake `set` changes before it starts.
+        fn windowed(
+            shape: BatchShape,
+            windows: Windows,
+            vocab: usize,
+            tokenizer: tokenizers::Tokenizer,
+            set: impl FnOnce(&mut Fake),
+        ) -> Self {
             let seen = Arc::new(Mutex::new(Vec::new()));
             let mut fake = Fake::new(shape, vocab, seen.clone());
             set(&mut fake);
             let model = CoreBatchModel::over(
                 Box::new(fake),
-                window,
+                windows,
                 tokenizer,
                 vec![],
                 "d".repeat(64),
@@ -1343,7 +1650,7 @@ mod tests {
             Self {
                 model,
                 seen,
-                window,
+                windows,
             }
         }
 
@@ -1351,7 +1658,7 @@ mod tests {
         fn grid(&self) -> Grid {
             Grid {
                 origin: self.model.origin,
-                window: self.window,
+                windows: self.windows,
             }
         }
 
@@ -1417,14 +1724,15 @@ mod tests {
 
     /// Every step of `steps` moves what its shape says, an op per slot,
     /// follows a drain that found its channel empty once, starts no earlier
-    /// than the boundary of `grid` the thread put it on, a later boundary
-    /// than the step before's, and starts in a later window than the step
-    /// before, the first in window 1 or later: two steps never share a
-    /// window. That holds however late the OS wakes the thread: a late wake
-    /// only delays a step, and the next one goes on a boundary after the
-    /// instant the step before began. Every boundary with no step is one the
-    /// thread counted as passed: `overruns`, read once it ended, is the sum
-    /// of the gaps between the boundaries it chose, a count with no clock.
+    /// than the boundary of `grid` the thread put it on, a boundary no
+    /// earlier than the step before's and those its kind takes
+    /// (`Grid::spans`), and starts in a later window than the step before,
+    /// the first in window 1 or later: two steps never share a window. That
+    /// holds however late the OS wakes the thread: a late wake only delays a
+    /// step, and the next one goes on a boundary after the instant the step
+    /// before began. Every boundary with no step, past those the step before
+    /// took, is one the thread counted as passed: `overruns`, read once it
+    /// ended, is the sum of those gaps, a count with no clock.
     /// How long after its boundary a step starts is not bounded here; the
     /// thread's own choice of boundary is checked with no clock
     /// (`a_step_goes_on_its_boundary_or_after_the_work_that_overran_it`).
@@ -1448,11 +1756,12 @@ mod tests {
             assert_eq!(s.kind == StepKind::Prefill, prefill, "{name}: step {i}");
             assert_eq!(s.empties, 1, "{name}: step {i}: its drain looked again");
         }
-        let (mut last, mut last_on, mut passed) = (0, 0, 0);
+        // The boundary each step goes on unless the work before it overran.
+        let (mut last, mut due, mut passed) = (0, 1, 0);
         for (i, s) in steps.iter().enumerate() {
             assert!(
-                s.on > last_on,
-                "{name}: step {i} put on boundary {}, after {last_on}",
+                s.on >= due,
+                "{name}: step {i} put on boundary {}, before {due}",
                 s.on
             );
             assert!(
@@ -1462,8 +1771,8 @@ mod tests {
             );
             let (k, _) = grid.of(s);
             assert!(k > last, "{name}: step {i} in window {k}, after {last}");
-            passed += s.on - last_on - 1;
-            (last, last_on) = (k, s.on);
+            passed += s.on - due;
+            (last, due) = (k, s.on + grid.spans(s.kind));
         }
         assert_eq!(
             overruns, passed,
@@ -1681,14 +1990,24 @@ mod tests {
     }
 
     /// What the step thread's boundaries are made of, in `run_steps`: the
-    /// grid (`origin`, `window`), the share of a window for the thread's own
-    /// work (`work`), the boundary it steps on next (`k`), when it drains
-    /// (`at`) and the boundary its step goes on (`on`).
-    const GRID: [&str; 6] = ["k", "at", "on", "origin", "window", "work"];
+    /// grid (`origin`, `window`, the decode window of `windows`), the share
+    /// of a window for the thread's own work (`work`), the boundary it steps
+    /// on next (`k`), when it drains (`at`), the boundary its step goes on
+    /// (`on`), the step's kind as the engine tells it (`kind`) and the
+    /// boundaries that kind takes (`span`).
+    const GRID: [&str; 9] = [
+        "k", "at", "on", "origin", "window", "work", "windows", "kind", "span",
+    ];
 
     /// The grid's own functions: what they compute is the boundary itself,
     /// so the test lists them whole, line for line, whatever names they use.
-    const GRID_FNS: [&str; 4] = ["boundary", "boundary_after", "step_boundary", "sleep_until"];
+    const GRID_FNS: [&str; 5] = [
+        "boundary",
+        "boundary_after",
+        "step_boundary",
+        "sleep_until",
+        "spans",
+    ];
 
     /// What declares a name: an item or an import. Inside the step thread's
     /// code, one could take the name of the grid or of a function the test
@@ -1714,7 +2033,7 @@ mod tests {
         "a change to the step thread's waits or grid: review it, then update this test";
 
     /// The engine's own calls, through its trait: code of no function here.
-    const ENGINE: [&str; 4] = ["shape", "slot_free", "next_kind", "step"];
+    const ENGINE: [&str; 5] = ["shape", "slot_free", "next_kind", "prepare", "launch"];
 
     /// SECURITY: the step thread waits for nothing but its grid, and puts
     /// each step on the boundary that grid gives. Its code in this file
@@ -1861,18 +2180,22 @@ mod tests {
         assert_eq!(
             grid,
             [
-                "run_steps: window: Duration,",
+                "run_steps: windows: Windows,",
                 "run_steps: origin: Instant,",
+                "run_steps: let window = windows.decode;",
                 "run_steps: let work = window / WORK_SHARE;",
                 "run_steps: let mut k: u64 = 1;",
                 "run_steps: let at = boundary(origin, window, k);",
                 "run_steps: sleep_until(at.checked_sub(work).unwrap_or(at));",
                 "run_steps: if let Some(at) = waiting.iter().position(|l| l.id == id) {",
                 "run_steps: if let Some(lane) = waiting.remove(at) {",
+                "run_steps: let kind = engine.next_kind();",
+                "run_steps: let span = spans(windows, kind);",
+                "run_steps: let chunk = match (kind, prefill.front()) {",
                 "run_steps: let (on, passed) = step_boundary(origin, window, k, Instant::now());",
-                "run_steps: on,",
                 "run_steps: sleep_until(boundary(origin, window, on));",
-                "run_steps: k = on.saturating_add(1);",
+                "run_steps: k = on.saturating_add(span);",
+                "run_steps: on,",
                 "boundary: fn boundary(origin: Instant, window: Duration, k: u64) -> Instant {",
                 "boundary: let ns = window.as_nanos().saturating_mul(u128::from(k));",
                 "boundary: origin + Duration::from_nanos(u64::try_from(ns).unwrap_or(u64::MAX))",
@@ -1891,6 +2214,11 @@ mod tests {
                 "boundary_after: let w = window.as_nanos().max(1);",
                 "boundary_after: let after = at.saturating_duration_since(origin).as_nanos();",
                 "boundary_after: u64::try_from(after.div_ceil(w)).unwrap_or(u64::MAX)",
+                "spans: fn spans(windows: Windows, kind: StepKind) -> u64 {",
+                "spans: match kind {",
+                "spans: StepKind::Decode => 1,",
+                "spans: StepKind::Prefill => windows.prefill_spans,",
+                "spans: }",
             ],
             "the boundaries: {REVIEW}"
         );
@@ -1918,7 +2246,7 @@ mod tests {
     /// and grid were last reviewed: the model's code (its functions, impls,
     /// attributes, imports and items) and these tests, comments and strings
     /// in, this hash itself written as 64 zeros.
-    const REVIEWED: &str = "02e28797d15992082c43bf6e2b72b3a1e815d3652f8785ae09c8c75ac0478155";
+    const REVIEWED: &str = "f522640f483e19006e05016f432a9591a8e4e74c994144069536671dae1f2dcc";
 
     /// What a failure of `the_step_thread_runs_the_code_reviewed` asks.
     const RE_REVIEW: &str = "core_batch.rs changed: re-review the step thread's waits and \
@@ -2072,6 +2400,240 @@ mod tests {
         assert_eq!(step_boundary(origin, w, 4, woke + w / 8), (4, 0));
     }
 
+    /// SECURITY: each step takes its kind's window, with no clock. With a
+    /// decode window of 16 ms and a prefill window of 32 ms, a prefill step
+    /// takes two boundaries of the grid and a decode step one: a prefill,
+    /// three decodes and the next prefill, their work ended before their
+    /// boundaries, go on boundaries 1, 3, 4, 5 and 6, that is 16, 48, 64, 80
+    /// and 96 ms after the origin, a cycle of four steps in 80 ms. One window
+    /// for both kinds takes one boundary a step. Refused: a decode window of
+    /// no time, a prefill window shorter than a decode window or not a whole
+    /// number of them. A failure is a step on a boundary its kinds' windows
+    /// do not give, or windows accepted that put a step between two
+    /// boundaries of the grid.
+    #[test]
+    fn each_step_takes_its_kinds_window() {
+        let origin = Instant::now();
+        let windows = Windows::by_kind(ms(16), ms(32)).unwrap();
+        let w = windows.decode;
+        let (d, p) = (StepKind::Decode, StepKind::Prefill);
+        let (mut k, mut on) = (1, Vec::new());
+        for kind in [p, d, d, d, p] {
+            // The thread's work, ended before the step's boundary.
+            let ready = boundary(origin, w, k).checked_sub(w / WORK_SHARE).unwrap();
+            let (at, passed) = step_boundary(origin, w, k, ready);
+            assert_eq!(passed, 0, "{kind:?} on {at}");
+            on.push(at);
+            k = at + spans(windows, kind);
+        }
+        assert_eq!(on, [1, 3, 4, 5, 6]);
+        let times: Vec<Duration> = on
+            .iter()
+            .map(|&k| boundary(origin, w, k) - origin)
+            .collect();
+        assert_eq!(times, [ms(16), ms(48), ms(64), ms(80), ms(96)]);
+        assert_eq!(
+            (windows.decode(), windows.prefill(), windows.prefill_spans()),
+            (ms(16), ms(32), 2)
+        );
+        let same = Windows::same(ms(18));
+        assert_eq!((spans(same, p), spans(same, d)), (1, 1));
+        assert_eq!(Windows::by_kind(ms(18), ms(18)).unwrap(), same);
+        for (decode, prefill) in [
+            (ms(0), ms(32)),
+            (ms(16), ms(0)),
+            (ms(16), ms(8)),
+            (ms(16), ms(24)),
+            // More decode windows than prefill() can give back: the window
+            // it reports would not be the one the grid keeps.
+            (Duration::from_nanos(1), Duration::from_secs(5)),
+        ] {
+            assert!(
+                Windows::by_kind(decode, prefill).is_err(),
+                "{decode:?} {prefill:?}"
+            );
+        }
+        let most = Duration::from_nanos(u64::from(u32::MAX));
+        let widest = Windows::by_kind(Duration::from_nanos(1), most).unwrap();
+        assert_eq!(widest.prefill(), most);
+    }
+
+    /// SECURITY: an overrun in either kind of step puts the step on the
+    /// first boundary of the same grid at or after the work, never between
+    /// two, and counts the boundaries passed; the step after it takes its
+    /// own kind's window from there. Decode window 16 ms, prefill window
+    /// 32 ms, with no clock: a prefill on boundary 1 takes 1 and 2, so the
+    /// decode after it is due on 3; its work ends 1 ns past 3: on 4, one
+    /// passed. A prefill due on 7 whose work ends half a decode window past
+    /// 8: on 9, two passed, and the decode after it due on 11. A failure is
+    /// a step between two boundaries, a boundary passed and not counted, or
+    /// a prefill whose overrun shortens its window.
+    #[test]
+    fn an_overrun_in_either_kind_goes_on_the_grid() {
+        let origin = Instant::now();
+        let windows = Windows::by_kind(ms(16), ms(32)).unwrap();
+        let w = windows.decode;
+        let at = |k| boundary(origin, w, k);
+        let (d, p) = (StepKind::Decode, StepKind::Prefill);
+        // A decode after a prefill on 1, its work late.
+        let due = 1 + spans(windows, p);
+        assert_eq!(due, 3);
+        let (on, passed) = step_boundary(origin, w, due, at(3) + Duration::from_nanos(1));
+        assert_eq!((on, passed), (4, 1));
+        assert_eq!(on + spans(windows, d), 5);
+        // A prefill due on 7, its work late.
+        let (on, passed) = step_boundary(origin, w, 7, at(8) + w / 2);
+        assert_eq!((on, passed), (9, 2));
+        assert_eq!(on + spans(windows, p), 11);
+        // On time, either kind stays on its boundary.
+        assert_eq!(step_boundary(origin, w, 7, at(7)), (7, 0));
+    }
+
+    /// SECURITY: on a fake engine, a decode window of 20 ms, a prefill
+    /// window of 40 ms and a prefill step every four, the steps keep to the
+    /// grid of their kinds while a request is served, and work that overruns
+    /// in either kind moves its step, counted: the thread's work before step
+    /// 8 (a prefill) and the preparation of step 13 (a decode) are each made
+    /// a window and a half longer, once. Checked through the boundary the
+    /// thread put each step on (`fixed`), and so however late the OS wakes
+    /// it: no step before its boundary nor before the boundaries the step
+    /// before took, every other boundary counted; steps 8 and 13 after
+    /// theirs. A failure is a step that does not wait out the window of the
+    /// one before, an overrun that did not move its step, or a boundary
+    /// passed and not counted.
+    #[test]
+    fn steps_keep_to_the_grid_of_their_kinds() {
+        let windows = Windows::by_kind(ms(20), ms(40)).unwrap();
+        let s = BatchShape {
+            cadence: 4,
+            ..shape(2)
+        };
+        let rig = Rig::windowed(
+            s,
+            windows,
+            VOCAB,
+            crate::stepped::tests::tokenizer(VOCAB),
+            |fake| {
+                fake.nap = Some((8, ms(30)));
+                fake.prepare_nap = Some((13, ms(30)));
+            },
+        );
+        rig.model
+            .generate_with(&prompt(0), &GenerationParams::greedy(4))
+            .unwrap();
+        wait_for(
+            "step 16",
+            || rig.seen.lock().unwrap().len() > 16,
+            || rig.ended(),
+        );
+        let grid = rig.grid();
+        let (steps, overruns) = rig.finish();
+        assert!(steps.len() > 16, "{} steps", steps.len());
+        assert!(
+            steps.iter().any(|s| s.chunk.is_some()),
+            "no prompt in a step"
+        );
+        fixed("kinds", &steps, s, VOCAB, grid, overruns);
+        let due = |i: usize| steps[i - 1].on + grid.spans(steps[i - 1].kind);
+        for (i, kind) in [(8, StepKind::Prefill), (13, StepKind::Decode)] {
+            assert_eq!(steps[i].kind, kind, "step {i}");
+            assert!(
+                steps[i].on > due(i),
+                "step {i} on boundary {}, due on {}",
+                steps[i].on,
+                due(i)
+            );
+        }
+        assert!(overruns >= 2, "{overruns} boundaries counted");
+    }
+
+    /// SECURITY: the grid is the same however many slots are live. A fake
+    /// engine of 16 slots, a decode window of 5 ms, a prefill window of
+    /// 10 ms, a prefill step every four: served once with one request, once
+    /// with sixteen at once, all live together. Each run keeps to the grid
+    /// of its kinds (`fixed`), and the boundary each step went on, less the
+    /// boundaries counted as passed before it, is the same in both, step for
+    /// step: 1, 3, 4, 5, then 6, 8, 9, 10, and so on, five boundaries a
+    /// cycle; with no overrun, the boundaries themselves. A failure is a
+    /// boundary that how many slots are live moved, or a run in which they
+    /// were not one and sixteen.
+    #[test]
+    fn the_grid_is_the_same_whatever_the_slots_live() {
+        let windows = Windows::by_kind(ms(5), ms(10)).unwrap();
+        let s = BatchShape {
+            class: 128,
+            cadence: 4,
+            ..shape(16)
+        };
+        let run = |requests: usize| {
+            let rig = Rig::windowed(
+                s,
+                windows,
+                VOCAB,
+                crate::stepped::tests::tokenizer(VOCAB),
+                |_| {},
+            );
+            std::thread::scope(|scope| {
+                for _ in 0..requests {
+                    let model = &rig.model;
+                    scope.spawn(move || {
+                        let c = model
+                            .generate_with(&prompt(1), &GenerationParams::greedy(72))
+                            .unwrap();
+                        assert_eq!(c.completion_tokens, 72);
+                    });
+                }
+            });
+            let grid = rig.grid();
+            let (steps, overruns) = rig.finish();
+            fixed(
+                &format!("{requests} live"),
+                &steps,
+                s,
+                VOCAB,
+                grid,
+                overruns,
+            );
+            let live = steps
+                .iter()
+                .map(|st| {
+                    st.ops
+                        .iter()
+                        .filter(|op| matches!(op, SlotOp::Next { .. } | SlotOp::Hold))
+                        .count()
+                })
+                .max();
+            // Each step's boundary, less the boundaries counted before it.
+            let (mut counted, mut due) = (0, 1);
+            let net: Vec<(StepKind, u64)> = steps
+                .iter()
+                .map(|st| {
+                    counted += st.on - due;
+                    due = st.on + grid.spans(st.kind);
+                    (st.kind, st.on - counted)
+                })
+                .collect();
+            (live, net)
+        };
+        let (one_live, one) = run(1);
+        let (all_live, all) = run(16);
+        assert_eq!((one_live, all_live), (Some(1), Some(16)));
+        let n = one.len().min(all.len());
+        assert!(n >= 60, "{} and {} steps", one.len(), all.len());
+        let want: Vec<(StepKind, u64)> = (0..n as u64)
+            .map(|i| {
+                let kind = if i % 4 == 0 {
+                    StepKind::Prefill
+                } else {
+                    StepKind::Decode
+                };
+                (kind, 1 + 5 * (i / 4) + [0, 2, 3, 4][(i % 4) as usize])
+            })
+            .collect();
+        assert_eq!(one[..n], want[..]);
+        assert_eq!(all[..n], want[..]);
+    }
+
     /// SECURITY: the steps keep to one grid, a step every window, whatever
     /// the modes of the slots and the requests that join: the thread's own
     /// work between two steps (handing out a step's output, draining the
@@ -2168,6 +2730,66 @@ mod tests {
         }
         assert!(overruns >= 1, "the overrun was not counted");
         assert_eq!(overruns, passed, "every boundary passed, counted");
+    }
+
+    /// SECURITY: the engine prepares each step (its ops and its chunk copied
+    /// into its input, with no call to the device) as part of the thread's
+    /// own work, before the step's boundary, and launches it on that
+    /// boundary: how long the preparation takes, which may follow the chunk,
+    /// is never the time between the boundary and the step's first call to
+    /// the device. A preparation that overruns the boundary puts the step on
+    /// the first boundary after it, counted, as any overrun of the thread's
+    /// work. Here the preparation of step 6 is made half a window longer,
+    /// once, and a request's prompt is prefilled. A failure is a step
+    /// launched before its boundary, one prepared after it, or step 6 left
+    /// on the boundary its preparation overran.
+    #[test]
+    fn each_step_is_prepared_before_its_boundary_and_launched_on_it() {
+        let window = ms(100);
+        let rig = Rig::faking(
+            shape(2),
+            window,
+            VOCAB,
+            crate::stepped::tests::tokenizer(VOCAB),
+            |fake| fake.prepare_nap = Some((6, window / 2)),
+        );
+        rig.model
+            .generate_with(&prompt(0), &GenerationParams::greedy(4))
+            .unwrap();
+        wait_for(
+            "step 8",
+            || rig.seen.lock().unwrap().len() > 8,
+            || rig.ended(),
+        );
+        let grid = rig.grid();
+        let (steps, overruns) = rig.finish();
+        assert!(steps.len() > 8, "{} steps", steps.len());
+        assert!(
+            steps.iter().any(|s| s.chunk.is_some()),
+            "no prompt in a step"
+        );
+        let mut last_on = 0;
+        for (i, s) in steps.iter().enumerate() {
+            assert!(
+                s.prepared <= grid.boundary(s.on),
+                "step {i} prepared after its boundary {}",
+                s.on
+            );
+            assert!(
+                s.at >= grid.boundary(s.on),
+                "step {i} launched before its boundary {}",
+                s.on
+            );
+            if i == 6 {
+                assert!(
+                    s.on - last_on >= 2,
+                    "step 6 on boundary {}, after {last_on}",
+                    s.on
+                );
+            }
+            last_on = s.on;
+        }
+        assert!(overruns >= 1, "the overrun was not counted");
     }
 
     /// A `json_schema` request takes a slot in host mode: its tokens are
@@ -2358,33 +2980,39 @@ mod tests {
         )
     }
 
-    /// SECURITY: a step that panics leaves no client's state on the
-    /// engine: its slots are scrubbed on that way out of the step thread
-    /// too, the request in the slot and the one waiting for it get an error,
-    /// and so does every later request, the batch closed for good. A failure
-    /// is a panic that leaves a slot as it was, or a session left waiting.
+    /// SECURITY: a step that panics, in its preparation or in its launch,
+    /// leaves no client's state on the engine: its slots are scrubbed on that
+    /// way out of the step thread too, the request in the slot and the one
+    /// waiting for it get an error, and so does every later request, the
+    /// batch closed for good. A failure is a panic that leaves a slot as it
+    /// was, or a session left waiting.
     #[test]
     fn a_step_that_panics_scrubs_the_slots_and_fails_every_session() {
-        let (failed, scrubs) = faulted(Fault::Panic);
-        assert!(scrubs >= 1, "the slots were not scrubbed");
-        for (who, e) in ["live", "waiting", "later"].iter().zip(&failed) {
-            assert_eq!(e.to_string(), STOPPED, "{who}: {e:#}");
+        for fault in [Fault::Panic, Fault::PreparePanic] {
+            let (failed, scrubs) = faulted(fault);
+            assert!(scrubs >= 1, "the slots were not scrubbed");
+            for (who, e) in ["live", "waiting", "later"].iter().zip(&failed) {
+                assert_eq!(e.to_string(), STOPPED, "{who}: {e:#}");
+            }
         }
     }
 
-    /// SECURITY: a batch stopped by a step's error tells each request in it
-    /// or waiting for it the one fixed text, never the error, which names
-    /// another request's chunk: that text goes to the TD's log alone. A
-    /// failure is one client's answer that says why another's step failed.
+    /// SECURITY: a batch stopped by a step's error, in its preparation or in
+    /// its launch, tells each request in it or waiting for it the one fixed
+    /// text, never the error, which names another request's chunk: that text
+    /// goes to the TD's log alone. A failure is one client's answer that
+    /// says why another's step failed.
     #[test]
     fn a_stop_tells_every_session_the_fixed_text_only() {
         const MARKER: &str = "MARKER-of-another-request-0x5eed";
-        let (failed, scrubs) = faulted(Fault::Fail(MARKER));
-        assert!(scrubs >= 1, "the slots were not scrubbed");
-        for (who, e) in ["live", "waiting", "later"].iter().zip(&failed) {
-            let said = format!("{e:#}");
-            assert!(!said.contains(MARKER), "{who}: {said}");
-            assert_eq!(said, STOPPED, "{who}");
+        for fault in [Fault::Fail(MARKER), Fault::PrepareFail(MARKER)] {
+            let (failed, scrubs) = faulted(fault);
+            assert!(scrubs >= 1, "the slots were not scrubbed");
+            for (who, e) in ["live", "waiting", "later"].iter().zip(&failed) {
+                let said = format!("{e:#}");
+                assert!(!said.contains(MARKER), "{who}: {said}");
+                assert_eq!(said, STOPPED, "{who}");
+            }
         }
     }
 
@@ -2405,5 +3033,74 @@ mod tests {
             .generate_with(&prompt(1), &GenerationParams::greedy(4))
             .unwrap_err();
         assert!(later.to_string().contains("stopped"), "{later:#}");
+    }
+
+    /// A released slot is free once the engine's filling step has run, which
+    /// may come steps after its release: x0ne Core fills one released slot
+    /// per step, in the order of the releases. The answer that released it
+    /// waits for it and is given whole, the batch goes on, and the slot
+    /// takes no request before then. A failure is a slot judged not cleared
+    /// on the step of its release, which stops the batch, or a request let
+    /// into a slot before its filling step.
+    #[test]
+    fn a_release_waits_for_its_filling_step() {
+        let rig = Rig::faking(
+            shape(2),
+            ms(2),
+            VOCAB,
+            crate::stepped::tests::tokenizer(VOCAB),
+            |fake| fake.fill_lag = 1,
+        );
+        for i in 0..3 {
+            if let Err(e) = rig
+                .model
+                .generate_with(&prompt(i), &GenerationParams::greedy(4))
+            {
+                panic!("request {i}: {e:#}");
+            }
+        }
+        assert!(!rig.ended(), "the batch stopped");
+    }
+
+    /// A slot whose row has no finite maximum ([`FAILED_WORD`]) fails its own
+    /// answer, with the one fixed text [`FAILED`], and is released: the
+    /// batch goes on serving the request beside it and every later one. A
+    /// failure is a `Next` fed on that slot, which the engine refuses and
+    /// which stops the batch for every client, or the failed word handed to
+    /// the request as a token.
+    #[test]
+    fn a_failed_word_fails_its_answer_alone() {
+        let rig = Rig::faking(
+            shape(2),
+            ms(2),
+            VOCAB,
+            crate::stepped::tests::tokenizer(VOCAB),
+            |fake| fake.failed = Some(0),
+        );
+        let (first, beside) = std::thread::scope(|scope| {
+            let model = &rig.model;
+            // The first request takes slot 0, the one whose row fails.
+            let first =
+                scope.spawn(move || model.generate_with(&prompt(1), &GenerationParams::greedy(48)));
+            wait_for(
+                "the first prompt in a step",
+                || rig.seen.lock().unwrap().iter().any(|s| s.chunk.is_some()),
+                || first.is_finished(),
+            );
+            let beside = model.generate_with(&prompt(2), &GenerationParams::greedy(4));
+            (first.join().unwrap(), beside)
+        });
+        let e = first.expect_err("the failed slot's answer");
+        assert_eq!(format!("{e:#}"), FAILED);
+        if let Err(e) = beside {
+            panic!("the request beside it: {e:#}");
+        }
+        let later = rig
+            .model
+            .generate_with(&prompt(1), &GenerationParams::greedy(4));
+        if let Err(e) = later {
+            panic!("a later request: {e:#}");
+        }
+        assert!(!rig.ended(), "the batch stopped");
     }
 }

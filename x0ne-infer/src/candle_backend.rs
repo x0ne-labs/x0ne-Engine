@@ -2122,6 +2122,20 @@ pub(crate) mod tests {
         assert!(cut.text.starts_with(&within.text), "the same greedy answer");
     }
 
+    /// A load that cut the context below the config's (on a GPU, its memory:
+    /// [`serving_limits`]) lists the cut in `GET /v1/models`, not the
+    /// config's `max_position_embeddings`. A failure: a client sends prompts
+    /// the server answers with a 413.
+    #[tokio::test]
+    async fn the_model_list_says_the_context_the_load_cut() {
+        let loaded = fixture_loaded(vec![], Some(40));
+        assert_eq!(loaded.decoder.max_position_embeddings, 64);
+        assert_eq!(loaded.serving_limits().map(|(c, _)| c), Some(40));
+        let entry = crate::server::tests::listed_entry(Box::new(loaded), 4096).await;
+        assert_eq!(entry["context_length"], 40, "{entry}");
+        assert_eq!(entry["max_completion_tokens"], 4096, "{entry}");
+    }
+
     /// The qwen3 fixture behind the candle loop, with these EOS ids and this context.
     fn fixture_loaded(eos_ids: Vec<u32>, context: Option<usize>) -> Loaded {
         fixture_loaded_with(&word_tokenizer(40), eos_ids, context)

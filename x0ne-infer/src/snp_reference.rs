@@ -313,9 +313,10 @@ pub fn load(
     log: &crate::transparency::Anchor,
     state_dir: &Path,
     now_unix: u64,
+    how: &crate::transparency::LogCheck,
 ) -> Result<Loaded, crate::reference::LoadError> {
     from_signed(
-        crate::reference::load_signed(path, explicit, key, log, state_dir, now_unix)?,
+        crate::reference::load_signed(path, explicit, key, log, state_dir, now_unix, how)?,
         path,
         explicit,
     )
@@ -543,16 +544,43 @@ pub(crate) mod tests {
         ));
         let log = crate::transparency::Anchor::of(crate::transparency::test_log::policy());
         let state = dir.path().join("state");
-        let e = load(&p, true, &anchor, &log, &state, NOW).unwrap_err();
+        let e = load(
+            &p,
+            true,
+            &anchor,
+            &log,
+            &state,
+            NOW,
+            &crate::transparency::LogCheck::default(),
+        )
+        .unwrap_err();
         assert_eq!(e.exit_code(), crate::reference::EXIT_SIGNATURE, "{e}");
         let bytes = std::fs::read(&p).unwrap();
         let sig =
             crate::archive_key::test_key::sign(&bytes, crate::archive_key::test_key::CREATED + 1);
         std::fs::write(crate::reference::signature_path(&p), sig).unwrap();
-        let e = load(&p, true, &anchor, &log, &state, NOW).unwrap_err();
+        let e = load(
+            &p,
+            true,
+            &anchor,
+            &log,
+            &state,
+            NOW,
+            &crate::transparency::LogCheck::default(),
+        )
+        .unwrap_err();
         assert_eq!(e.exit_code(), crate::transparency::EXIT_NOT_LOGGED, "{e}");
         crate::transparency::test_log::log_reference(&p, NOW).unwrap();
-        let loaded = load(&p, true, &anchor, &log, &state, NOW).expect("signed and logged");
+        let loaded = load(
+            &p,
+            true,
+            &anchor,
+            &log,
+            &state,
+            NOW,
+            &crate::transparency::LogCheck::default(),
+        )
+        .expect("signed and logged");
         assert_eq!(loaded.reference, reference());
         assert_eq!(loaded.sha256_hex.len(), 64);
         // SECURITY: under the floor a release build carries, the same files,
@@ -562,7 +590,16 @@ pub(crate) mod tests {
         let release = crate::archive_key::Anchor::with_release_floor(crate::openpgp::Cert::parse(
             &crate::archive_key::test_key::keyring(),
         ));
-        let e = load(&p, true, &release, &log, &state, NOW).unwrap_err();
+        let e = load(
+            &p,
+            true,
+            &release,
+            &log,
+            &state,
+            NOW,
+            &crate::transparency::LogCheck::default(),
+        )
+        .unwrap_err();
         assert_eq!(e.exit_code(), crate::reference::EXIT_UNUSABLE, "{e}");
         assert!(
             e.to_string().ends_with(
@@ -580,7 +617,16 @@ pub(crate) mod tests {
             crate::archive_key::test_key::sign(&bytes, crate::archive_key::test_key::CREATED + 1);
         std::fs::write(crate::reference::signature_path(&current), sig).unwrap();
         crate::transparency::test_log::log_reference(&current, NOW).unwrap();
-        let loaded = load(&current, true, &release, &log, &state, NOW).expect("0.2.10 passes");
+        let loaded = load(
+            &current,
+            true,
+            &release,
+            &log,
+            &state,
+            NOW,
+            &crate::transparency::LogCheck::default(),
+        )
+        .expect("0.2.10 passes");
         assert_eq!(loaded.reference.image.version, "0.2.10");
         // A TDX reference is not an SNP one, signed or not.
         let tdx = dir.path().join("x0ne-cvm-0.1.0.json");
@@ -598,7 +644,16 @@ pub(crate) mod tests {
             crate::archive_key::test_key::sign(&bytes, crate::archive_key::test_key::CREATED + 1);
         std::fs::write(crate::reference::signature_path(&tdx), sig).unwrap();
         crate::transparency::test_log::log_reference(&tdx, NOW).unwrap();
-        let e = load(&tdx, true, &anchor, &log, &state, NOW).unwrap_err();
+        let e = load(
+            &tdx,
+            true,
+            &anchor,
+            &log,
+            &state,
+            NOW,
+            &crate::transparency::LogCheck::default(),
+        )
+        .unwrap_err();
         assert_eq!(e.exit_code(), crate::reference::EXIT_UNUSABLE, "{e}");
         assert!(e.to_string().contains("schema"), "{e}");
     }

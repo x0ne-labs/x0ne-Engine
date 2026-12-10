@@ -380,8 +380,9 @@ NEW
 swap('README.md', <<'OLD', '');
 Built from this source tree, `cloud run` goes no further than its relay: the
 relay pins no transparency log yet and refuses every image reference, so
-nothing is asked and nothing is created. Captured on 2026-12-05 from a release
-build of this tree, in a container with no network and an empty home:
+nothing is asked and nothing is created. Captured on 2026-12-03 from a release
+build of a copy of these sources in which `scripts/pin-archive-key.sh` had
+pinned an archive key, in a container with no network and an empty home:
 
 ```console
 $ x0ne cloud run qwen3:0.6b --project my-project

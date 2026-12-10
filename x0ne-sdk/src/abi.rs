@@ -243,7 +243,7 @@ struct PolicyIn {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct VerifyIn {
+struct VerifyIn<'a> {
     document: KeyDocument,
     collateral: Collateral,
     policy: PolicyIn,
@@ -257,8 +257,36 @@ struct VerifyIn {
     tlog_checkpoint: Option<String>,
     /// A tlog-witness `add-checkpoint` body from the remembered size to the
     /// reference's checkpoint: required once the log has grown since.
-    #[serde(default)]
-    tlog_consistency: Option<String>,
+    #[serde(default, borrow)]
+    tlog_consistency: Option<&'a serde_json::value::RawValue>,
+}
+
+/// The text of `tlog_consistency`, from its JSON as the caller wrote it,
+/// borrowed from the input: its length there is held to six times
+/// `tlog::MAX_ADD_CHECKPOINT_BYTES`, two quotes added (a byte is six
+/// characters at most once escaped, `\u00XX`), before a character of it is
+/// unescaped, and the text unescaped to `tlog::MAX_ADD_CHECKPOINT_BYTES`
+/// itself. Past either, the call fails at `log-consistency`.
+fn consistency_text(raw: &serde_json::value::RawValue) -> Result<String, Failure> {
+    const CAP: usize = crate::tlog::MAX_ADD_CHECKPOINT_BYTES;
+    let over = |len: usize, cap: usize, what: &str| -> Failure {
+        attest::Refusal {
+            step: "log-consistency",
+            code: crate::transparency::EXIT_NOT_LOGGED,
+            reason: format!("tlog_consistency: {len} bytes, cap {cap}{what}"),
+        }
+        .into()
+    };
+    let json = raw.get();
+    if json.len() > 6 * CAP + 2 {
+        return Err(over(json.len(), 6 * CAP + 2, " as JSON"));
+    }
+    let text: String =
+        serde_json::from_str(json).map_err(|e| format!("input: tlog_consistency: {e}"))?;
+    if text.len() > CAP {
+        return Err(over(text.len(), CAP, ""));
+    }
+    Ok(text)
 }
 
 #[derive(Deserialize)]
@@ -553,8 +581,8 @@ fn verify(input: &[u8]) -> Result<Value, Failure> {
         Some(note) => attest::LogMemory::from_note(note),
         None => attest::LogMemory::new(),
     };
-    let (policy, model_digest_hex) =
-        policy(v.policy, &mut memory, v.tlog_consistency.as_deref(), v.now)?;
+    let consistency = v.tlog_consistency.map(consistency_text).transpose()?;
+    let (policy, model_digest_hex) = policy(v.policy, &mut memory, consistency.as_deref(), v.now)?;
     let key = attest::verify_key(&v.document, &v.collateral, &policy, &nonce, v.now)?;
     let summary = json!({
         "tcb_platform": key.tcb_platform,

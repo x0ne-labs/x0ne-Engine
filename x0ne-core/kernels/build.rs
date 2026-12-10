@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 /// Order matters: it is the order of the hash and of `CUBINS`.
-const ARCHS: &[&str] = &["sm_90a", "sm_100a", "sm_120a"];
+const ARCHS: &[&str] = &["sm_90a", "sm_100a", "sm_103a", "sm_120a"];
 const UNIT: &str = "cuda/x0ne_kernels.cu";
 
 fn nvcc() -> PathBuf {
