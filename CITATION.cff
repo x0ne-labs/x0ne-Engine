@@ -12,7 +12,7 @@ abstract: >-
   absence of prefix cache, shared KV cache and cross-client batching.
 authors:
   - name: "x0ne"
-version: "0.2.0-beta.7"
+version: "0.2.0-beta.8"
 license:
   - AGPL-3.0-only
   - Apache-2.0

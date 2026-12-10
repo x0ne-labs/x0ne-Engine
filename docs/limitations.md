@@ -186,10 +186,11 @@ documentation that can drift. It does not carry all of the list below. Today:
 - **The published measurements (`measurements/*.json`) are measured once
   and not signed** — see
   [Pinning an image](pinning.md). The published file is the default pin and a release
-  refuses without one (exit 87). `measurements/0.2.0-beta.7.json` names the
+  refuses without one (exit 87). `measurements/0.2.0-beta.7.json` and
+  `measurements/0.2.0-beta.8.json` name the
   RTMR1 and RTMR2 of one GCE boot of x0ne-cvm 0.2.4 (2026-10-25), equal to
   what the same predictor computed for that image, with TEST provenance: a
-  release build refuses it (exit 87). `measurements/0.2.0-beta.6.json` names
+  release build refuses them (exit 87). `measurements/0.2.0-beta.6.json` names
   no register; `measurements/0.2.0-beta.5.json` names the
   RTMR1 and RTMR2 of one GCE boot of x0ne-cvm 0.2 (2026-10-17), equal to what
   the x0ne OS measurement predictor computes for that image. Their `signature` is null, so a client
@@ -390,6 +391,33 @@ caller-sealed route. The
 [threat model](../x0ne-infer/THREAT_MODEL.md) has the row "Network, host or
 another caller of the same TD timing a whole answer", not countered.
 
+### The prompt's content changes the GPU's speed
+
+A known weakness, left open: it is not a line of code to fix. Measured on
+an RTX 5090 on 2026-11-27, on a path this release does not serve (x0ne
+Core's prefill of Qwen3-30B-A3B, a mixture of experts): a prompt of one
+token repeated finished 3.4 to 4.6 ms earlier, out of 640 ms, than the
+bench's text or random tokens of the same length, which did not differ.
+Timed step by step, the gap fell on every step that runs on the tensor
+cores, at the same rate, and on none of the light ones. With the clock
+locked at 1,500 MHz it fell 10 to 40 times, to 0.1 to 0.4 ms, and changed
+sign: the repeated prompt then finished slightly later. It did not close,
+and the first token came 40 to 64 % later. So the gap follows the clock;
+that the clock moved with a power draw that depends on the values computed
+is deduced from that pattern, not measured. That would be the class of
+[Hertzbleed](https://www.hertzbleed.com/) (USENIX Security 2022) and of
+[Hot Pixels](https://www.usenix.org/conference/usenixsecurity23/presentation/taneja)
+(USENIX Security 2023).
+
+- **Not measured**: an H100, and the dense Qwen3 models this release
+  serves. They run the same kind of tensor-core steps, so the same effect
+  is expected there; deduced, not measured.
+- **Who reads it**: whoever times a whole answer (above). A stream's frames
+  leave on 100 ms ticks, which hide a gap smaller than a tick except when
+  it moves the end across a tick's edge; deduced, not measured.
+- **Next**: the next H100 run measures the gap with the default clocks and
+  with locked clocks, and what locking costs.
+
 ### Conversations kept between turns
 
 Since 2026-10-30 a request may ask the TD to keep its conversation's keys
@@ -469,9 +497,9 @@ primary `4ABAB3DA15976EB6054D030B2467A45BD3127429` since 2026-12-02 and the
 transparency log `x0ne.co/tlog/engine` since 2026-12-06, but no image is
 published. A relay built from this tree takes only a reference signed by
 the key and shown in the log that it pins, so no session starts from it
-yet ([cloud.md](cloud.md)). A release build of the SDK without
-`test-anchor` admits an image reference only signed by the key and shown in
-the log it pins, and no image is published yet.
+on a published image yet ([cloud.md](cloud.md)). A release build of the
+SDK without `test-anchor` admits an image reference only signed by the key
+and shown in the log it pins, and no image is published yet.
 
 - On the relay path, your application speaks plain HTTP to the relay on
   your machine: the attested channel starts at the relay, not at the
@@ -509,11 +537,14 @@ the log it pins, and no image is published yet.
   length, and a host that reads them would count the tokens. Deduced, not
   measured in CC mode (the [threat model](../x0ne-infer/THREAT_MODEL.md),
   row "Host reading an answer's length from the computation").
-- The VERIFIED runs from 2026-10-18 on used a relay built with debug
-  assertions, pinning a TEST archive key (and, since 2026-10-25, a TEST
-  transparency log); the relays of 2026-10-14 and 2026-10-17 predate the
-  reference signature check and took their reference unsigned: no relay
-  that pins the release archive key has run on real hardware.
+- The VERIFIED runs from 2026-10-18 to 2026-11-04 used a relay built with
+  debug assertions, pinning a TEST archive key (and, since 2026-10-25, a
+  TEST transparency log); the relays of 2026-10-14 and 2026-10-17 predate
+  the reference signature check and took their reference unsigned. A relay
+  that pins the release archive key ran on real hardware on 2026-12-07: a
+  release build, which pins the log `x0ne.co/tlog/engine` too, verified
+  x0ne-cvm 0.2.13, an image that is not published
+  ([hardware runs](hardware-runs.md)).
 - RTMR0 (the host's TD HOB, Secure Boot variables, ACPI tables and boot
   variables, with the configuration volume of Google's firmware) is pinned
   by the image reference since 2026-10-31 (`rtmr0.policy` `gce-endorsed`,

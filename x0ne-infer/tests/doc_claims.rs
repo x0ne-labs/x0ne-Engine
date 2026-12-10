@@ -7,7 +7,7 @@
 //!   (`reference::load`). No text says it is unchecked; and while this tree
 //!   pins no archive key (`archive_key::RELEASE` is `None`), docs/cloud.md,
 //!   THREAT_MODEL.md and CHANGELOG.md say so (CHANGELOG.md in a released
-//!   entry, kept as published; once pinned, Unreleased says the pin), and the relay and `status
+//!   entry, kept as published; once pinned, the part above 0.2.0-beta.7 says the pin), and the relay and `status
 //!   --limits` name the signing ceremony; once it pins one, they, README.md
 //!   and docs/attested-channel.md name its primary fingerprint instead. Until 2026-10-17 up.rs promised a
 //!   check no code made. docs/attested-channel.md puts that check at the
@@ -282,6 +282,47 @@ fn the_public_texts_say_what_this_tree_pins() {
     let (key, log) = pinned_tree::pins(&read).unwrap();
     if let Err(e) = pinned_tree::sweep_public_texts(&workspace(), key, log, &read) {
         panic!("{e}");
+    }
+}
+
+/// A relay that pins the release archive key and the release log ran on
+/// real hardware on 2026-12-07 (docs/hardware-runs.md): the texts that said
+/// none had say it ran, and no public text says otherwise.
+#[test]
+fn the_texts_say_a_relay_that_pins_the_release_key_ran() {
+    if let Err(e) = pinned_tree::release_relay_ran(&workspace(), &read) {
+        panic!("{e}");
+    }
+}
+
+/// That rule reads sentences: the words the key pin wrote, or other words
+/// that a release relay has not run, planted in a text, each fail it.
+#[test]
+fn a_text_that_says_the_release_relay_has_not_run_fails() {
+    if !pinned_tree::pins(&read).is_ok_and(|(key, log)| key && log) {
+        return;
+    }
+    for planted in [
+        "No relay that pins the release archive key has run on real hardware.",
+        "The release relay has never run on an H100.",
+        "The relay that pins the release key hasn't run anywhere.",
+    ] {
+        let planted_in = |rel: &str| {
+            let text = read(rel);
+            if rel == "docs/benchmarks.md" {
+                format!("{text}\n{planted}\n")
+            } else {
+                text
+            }
+        };
+        let e = pinned_tree::release_relay_ran(&workspace(), &planted_in).expect_err(planted);
+        assert!(
+            e.contains(&format!(
+                "docs/benchmarks.md: {}",
+                pinned_tree::RELEASE_PIN_RAN
+            )) && e.contains(&flat(planted)),
+            "{planted}: {e}"
+        );
     }
 }
 

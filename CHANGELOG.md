@@ -5,6 +5,12 @@ the first non-beta tag will freeze the receipt protocol below.
 
 ## Unreleased
 
+## 0.2.0-beta.8 — 2026-12-10
+
+- docs/limitations.md names a known weakness, left open: the prompt's
+  content changes the GPU's speed under its power limit (measured on an
+  RTX 5090 on 2026-11-27, on a path this release does not serve; not
+  measured on an H100 nor on the dense models served) (2026-12-10).
 - The transparency log `x0ne.co/tlog/engine` is pinned since 2026-12-06
   (`scripts/pin-transparency-log.sh`): 2 witnesses, quorum 2, maximum age
   604800 s, tiles at `https://inference.x0ne.co/tlog/engine/`. A release relay of this tree that checks the

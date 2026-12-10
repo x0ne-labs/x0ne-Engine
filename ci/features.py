@@ -27,10 +27,11 @@ SCRIPT = "ci/features.py"
 # A hardware entry's hardware_since must be a date one of these files names.
 RUN_FILES = ["docs/hardware-runs.md"]
 HEADNOTE = (
-    "Not end-to-end confidential: the host still sees timing, sizes and the model name; none "
-    "of the recorded runs pinned the release key: their relays predate the reference signature "
-    "check (2026-10-14, 2026-10-17) or pinned a TEST archive key, and a TEST transparency log "
-    "from 2026-10-25; no VM image is published and no external audit has been "
+    "Not end-to-end confidential: the host still sees timing, sizes and the model name; the "
+    "relay of one recorded run, on 2026-12-07, pinned the release key; the relays of the others "
+    "predate the reference signature check (2026-10-14, 2026-10-17) or pinned a TEST archive "
+    "key, and a TEST transparency log from 2026-10-25; "
+    "no VM image is published and no external audit has been "
     "done. The README's "
     "[What is left](docs/limitations.md#what-is-left-in-full) is the reference."
 )

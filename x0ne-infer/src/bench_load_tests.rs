@@ -28,7 +28,12 @@ pub(crate) struct Seen {
     pub completion_tokens: Option<u64>,
     pub finish: Option<String>,
     pub error: Option<String>,
+    /// A 503's message, cut at [`REFUSAL_CHARS`]: which of the server's two refusals it was.
+    pub refusal: Option<String>,
 }
+
+/// Long enough to tell the server's 503 messages apart.
+const REFUSAL_CHARS: usize = 60;
 
 impl Seen {
     /// Answered, and nothing wrong in the answer.
@@ -107,6 +112,12 @@ pub(crate) async fn chat(
         if seen.status != 503 {
             let head: String = text.chars().take(160).collect();
             seen.error = Some(format!("HTTP {}: {head}", seen.status));
+        } else {
+            let message = serde_json::from_str::<Value>(&text)
+                .ok()
+                .and_then(|v| v["error"]["message"].as_str().map(str::to_owned))
+                .unwrap_or(text);
+            seen.refusal = Some(message.chars().take(REFUSAL_CHARS).collect());
         }
     } else if body["stream"] == true {
         read_stream(&mut resp, sent, &mut seen).await;
@@ -357,10 +368,40 @@ pub(crate) fn fifo(seen: &[Seen]) -> (usize, usize) {
     (inversions, pairs)
 }
 
+/// A 503 sent this soon after its client's previous answer ended was sent on that answer's
+/// heels: the place that answer held was not given back yet, or only just.
+const RIGHT_AFTER_S: f64 = 0.005;
+
+/// The key of a 503 whose body named no message.
+const NO_REFUSAL_MESSAGE: &str = "(no message)";
+
+/// The 503s sent less than [`RIGHT_AFTER_S`] after their client's previous request was
+/// answered 200.
+fn rejected_right_after_an_answer(seen: &[Seen]) -> usize {
+    let mut order: Vec<&Seen> = seen.iter().collect();
+    order.sort_by(|a, b| a.client.cmp(&b.client).then(a.sent_s.total_cmp(&b.sent_s)));
+    order
+        .windows(2)
+        .filter(|w| {
+            let (before, s) = (w[0], w[1]);
+            before.client == s.client
+                && before.ok()
+                && s.rejected()
+                && s.sent_s - before.ended_at() < RIGHT_AFTER_S
+        })
+        .count()
+}
+
 /// What one level of `clients` callers over `seconds` came to.
 pub(crate) fn level_summary(seen: &[Seen], clients: usize, seconds: f64) -> Value {
     let ok: Vec<&Seen> = seen.iter().filter(|s| s.ok()).collect();
     let rejected = seen.iter().filter(|s| s.rejected()).count();
+    let mut by_message = std::collections::BTreeMap::<&str, usize>::new();
+    for s in seen.iter().filter(|s| s.rejected()) {
+        *by_message
+            .entry(s.refusal.as_deref().unwrap_or(NO_REFUSAL_MESSAGE))
+            .or_default() += 1;
+    }
     let retry: Vec<f64> = seen
         .iter()
         .filter(|s| s.rejected())
@@ -390,6 +431,8 @@ pub(crate) fn level_summary(seen: &[Seen], clients: usize, seconds: f64) -> Valu
                    "max": retry.iter().copied().fold(f64::NEG_INFINITY, f64::max)})
         },
         "rejected_without_retry_after": rejected - retry.len(),
+        "rejected_by_message": by_message,
+        "rejected_right_after_an_answer": rejected_right_after_an_answer(seen),
         "errors": errors.len(), "error_samples": samples,
         "ttft_s": percentiles(&ok.iter().filter_map(|s| s.ttft_s).collect::<Vec<_>>()),
         "e2e_s": percentiles(&ok.iter().map(|s| s.end_s).collect::<Vec<_>>()),
@@ -583,7 +626,9 @@ fn a_level_sums_its_answers_refusals_and_errors() {
         json!({
             "clients": 4, "seconds": 10.0, "requests": 9, "ok": 3, "rejected": 3,
             "rejected_frac": 3.0 / 9.0, "retry_after_s": {"min": 1.0, "max": 5.0},
-            "rejected_without_retry_after": 1, "errors": 3,
+            "rejected_without_retry_after": 1,
+            "rejected_by_message": {"(no message)": 3}, "rejected_right_after_an_answer": 0,
+            "errors": 3,
             "error_samples": ["HTTP 500: boom", "no answer: reset"],
             "ttft_s": {"p50": 0.1, "p95": 0.2, "p99": 0.2, "n": 3},
             "e2e_s": {"p50": 1.0, "p95": 2.0, "p99": 2.0, "n": 3},
@@ -600,6 +645,34 @@ fn a_level_sums_its_answers_refusals_and_errors() {
         ),
         (&json!(0), &json!(0.0), &Value::Null)
     );
+}
+
+/// Two 503s that differ by their message, counted apart; one sent 1 ms after its client's
+/// answer ended, one 0.5 s after, one with no answer before it: only the first is quick.
+#[test]
+fn a_level_names_its_refusals_and_those_sent_right_after_an_answer() {
+    let refused = |client, sent_s, why: &str| Seen {
+        client,
+        sent_s,
+        status: 503,
+        retry_after_s: Some(5.0),
+        end_s: 0.01,
+        refusal: Some(why.into()),
+        ..Seen::default()
+    };
+    let seen = [
+        answer(0, 0.0, 0.1, 1.0, 10),
+        refused(0, 1.001, "busy: the queue"),
+        answer(1, 0.0, 0.1, 1.0, 10),
+        refused(1, 1.5, "busy: the streams"),
+        refused(2, 0.0, "busy: the queue"),
+    ];
+    let v = level_summary(&seen, 3, 10.0);
+    assert_eq!(
+        v["rejected_by_message"],
+        json!({"busy: the queue": 2, "busy: the streams": 1})
+    );
+    assert_eq!(v["rejected_right_after_an_answer"], 1);
 }
 
 /// A soak of 30 s: three whole windows of 10 s at 10, 11 and 12 tok/s; an answer that ends

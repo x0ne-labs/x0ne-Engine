@@ -17,7 +17,7 @@ curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/x0ne-lab
 127.0.0.1, as an ordinary user without network, in Debian 13, Ubuntu 24.04,
 Fedora 43 and Alpine 3 containers. What the script does, and nothing else:
 
-- installs the release named on its `VERSION` line (0.2.0-beta.7);
+- installs the release named on its `VERSION` line (0.2.0-beta.8);
   `--version <v>` or `X0NE_ENGINE_VERSION` picks another
   (`curl ... | sh -s -- --version <v>`);
 - stops before any download on an OS other than Linux, a CPU other than
@@ -79,7 +79,7 @@ first, download it with `curl -fsSLO`, read it, then run `sh install.sh`.
 
 The release also carries `x0ne-engine_amd64.deb`: the same binaries in
 `/usr/bin`, byte for byte (the release workflow checks it), three in
-v0.2.0-beta.7 and `x0ne` with them in a release built from this tree. It installs
+v0.2.0-beta.7, and `x0ne` with them from v0.2.0-beta.8. It installs
 with `dpkg -i`, runs and removes in Debian 13 and Ubuntu 24.04 containers
 (`ENGINE_DEB=<file> make install-check`). It needs `libc6`, `libstdc++6`,
 `libgcc-s1` and `ca-certificates`.
@@ -94,7 +94,7 @@ its SHA-256, and runs `dpkg` as root. It needs curl and `ssh-keygen`
 ```sh
 (
   set -eu
-  tag=v0.2.0-beta.7
+  tag=v0.2.0-beta.8
   url=https://github.com/x0ne-labs/x0ne-Engine/releases/download/$tag
   dir=$(mktemp -d)
   cd "$dir"
@@ -124,7 +124,7 @@ verify.
 ```sh
 (
   set -eu
-  tag=v0.2.0-beta.7
+  tag=v0.2.0-beta.8
   asset=x0ne-engine-x86_64-unknown-linux-gnu.tar.gz
   url=https://github.com/x0ne-labs/x0ne-Engine/releases/download/$tag
   dir=$(mktemp -d)

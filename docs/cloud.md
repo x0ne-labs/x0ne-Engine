@@ -64,8 +64,8 @@ must be executable and must not be writable by group or others.
 
 Each GitHub release, from v0.2.0-beta.7, carries the client binaries
 prebuilt, for Linux on x86_64 with glibc ([Install](../README.md#install)):
-`x0ne-engine`, `x0ne-engine-cloud` and `x0ne-engine-proxy`, and `x0ne` in a
-release built from this tree (v0.2.0-beta.7 and the releases before it have
+`x0ne-engine`, `x0ne-engine-cloud` and `x0ne-engine-proxy`, and `x0ne` from
+v0.2.0-beta.8 (v0.2.0-beta.7 and the releases before it have
 no `x0ne`); no VM image is published. They also build from this tree into one
 directory, where `x0ne-engine` finds the other two, and `x0ne` the programs it
 runs:
@@ -1253,8 +1253,8 @@ transparency log, which earlier relays did not:
   so only once it has checked every directory on the way to the state:
   yours or root's, and writable by no one else, but a sticky directory of
   root's above it, such as `/tmp`, where no one can rename another's
-  entry; so nothing beside the state can be swapped while you copy it; a
-  directory others can write is
+  entry; so nothing beside the state can be swapped while you copy it; any
+  other directory on the way that its group or others can write is
   refused first, and is to be fixed first. Replace the state with
   a copy made 0600 and new, which no one else can have opened, and check
   the copy, not the state, which others can still write: in a shell,

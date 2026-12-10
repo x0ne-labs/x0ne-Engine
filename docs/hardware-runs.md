@@ -524,6 +524,20 @@ item says without naming a file rests on this account alone:
   measurements too, not published. Its rows:
   [`bench/results/2026-11-04-h100-tdx-cc-core-bench/`](../bench/results/2026-11-04-h100-tdx-cc-core-bench/);
   nothing else of the run is published.
+- 2026-12-07, GCP `a3-highgpu-1g` spot in us-east5-a, TDX and an H100 in
+  CC mode: the first run of this list whose relay pins the release archive
+  key. The relay and `up` were a release build (`make deb-repro`) of the
+  0.2.0-beta.7 sources of 2026-12-06; the relay's `pins` printed the x0ne
+  archive key, primary `4ABAB3DA15976EB6054D030B2467A45BD3127429`, the
+  transparency log `x0ne.co/tlog/engine` and `"test":false`. The image
+  x0ne-cvm 0.2.13, not published, its reference signed by that key and held
+  in that log; `qwen3:8b`: verdict VERIFIED under the transparent TCB
+  policy, `up`'s default, then the session served and a bench ran through
+  the relay to its end (exit 0); its figures are not published. The relay
+  kept the checkpoint it verified: `x0ne.co/tlog/engine` at size 1, signed
+  by the log and cosigned by its two witnesses, `x0ne.co/witness/a` and
+  `x0ne.co/witness/b`. Estimated cost 1.10 USD; the VM deleted, the image
+  kept in the project. No file of this run is in this repository.
 - The DCAP and collateral verifiers against a genuine TD Quote v4 and
   in x0ne-sdk's build too, offline, on the quote of the 2026-10-18 run
   (`x0ne-sdk/tests/real_quote_2026_10_18.rs`). That quote binds the relay's
@@ -556,10 +570,9 @@ checked here), a model larger than `qwen3:0.6b` served in a TD by the
 Engine of 2026-10-25 (the three VMs of that day meant to serve `qwen3:32b`
 were refused by their host's TCB level), the caller-sealed path past one
 question per run (asked whole, then streamed, on 2026-11-01) or under keys
-other than the TEST ones, a sealed stream opened in a browser tab (the SDK
-ran in Node), and the relay's
-transparency-log
-check against a log other than the TEST one.
+other than the TEST ones, and a sealed stream opened in a browser tab (the
+SDK ran in Node). The relay's transparency-log check ran against a log
+other than the TEST one on 2026-12-07, `x0ne.co/tlog/engine`.
 Where a [limitation](limitations.md) says "not yet", it means not yet,
 not "probably fine".
 

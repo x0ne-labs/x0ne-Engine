@@ -7,8 +7,8 @@ are the highest-value contribution this project can receive.
 
 ## Supported versions
 
-Security fixes go to 0.2.0-beta.7 only, the version this repository is
-published at: no earlier version was published.
+Security fixes go to the latest release only, 0.2.0-beta.8. 0.2.0-beta.7,
+the first version published, gets none.
 
 ## Reporting
 

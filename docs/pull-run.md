@@ -35,8 +35,8 @@ cargo build --release -p x0ne-infer --bin x0ne-engine
 `x0ne`, in a release built from this tree, replaces itself with `x0ne-engine`,
 installed next to it, and passes it the same command line (`x0ne-cli`).
 The releases up to the tag v0.2.0-beta.7 (2026-11-07) have no `x0ne`: with
-them, type `x0ne-engine` where this section types `x0ne`. A build of this
-tree has it, though its crates still carry the version 0.2.0-beta.7.
+them, type `x0ne-engine` where this section types `x0ne`. v0.2.0-beta.8 and
+a build of this tree have it.
 
 ```console
 $ x0ne catalog
@@ -64,7 +64,7 @@ x0ne-engine: removed qwen3:0.6b
 ```
 
 Captured on 2026-12-03 from a release build of this tree, after the tag
-v0.2.0-beta.7 (its crates still carry the version 0.2.0-beta.7), in
+v0.2.0-beta.7 (its crates then carried the version 0.2.0-beta.7), in
 containers, as an ordinary user with an empty home, the binaries laid out as
 `install.sh` lays them out; `pull` had the network, the other commands none;
 each download line shows its final state. The `catalog` lines are the same

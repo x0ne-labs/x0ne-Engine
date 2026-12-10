@@ -36,7 +36,7 @@ version it is built as:
 ```json
 {
   "format": 1,
-  "version": "0.2.0-beta.7",
+  "version": "0.2.0-beta.8",
   "algorithm": "sha384",
   "image": { "name": "…", "built": "YYYY-MM-DD", "source": "…" },
   "provenance": { "reference_signed_by": "…", "release": true },
@@ -64,7 +64,7 @@ Both sides pin it, and either can override:
 # Server: the published file, or another file for this version, or explicit
 # registers (overrides the file). Protects an honest operator.
 x0ne-infer …
-x0ne-infer --measurements /path/to/0.2.0-beta.7.json …
+x0ne-infer --measurements /path/to/0.2.0-beta.8.json …
 x0ne-infer --expect-measurement rtmr1=<96 hex> --expect-measurement rtmr2=<96 hex> …
 
 # Client: `x0ne-engine cloud` pins the image by its signed reference instead

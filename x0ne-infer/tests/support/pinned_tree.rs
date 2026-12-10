@@ -106,10 +106,28 @@ fn link_texts(text: &str) -> String {
     out
 }
 
+/// The last release whose tree pinned nothing (2026-11-07). The archive key
+/// (2026-12-02) and the log (2026-12-06) were pinned after it: CHANGELOG.md
+/// says so above its section, in the Unreleased part while no release
+/// carried them, then in the section of the release that did (0.2.0-beta.8).
+pub const LAST_RELEASE_BEFORE_PINS: &str = "0.2.0-beta.7";
+
+/// CHANGELOG.md down to the section of `LAST_RELEASE_BEFORE_PINS`: the
+/// Unreleased part and the sections of the releases made since.
+pub fn changelog_since_pins(changelog: &str) -> Result<&str, String> {
+    let heading = format!("\n## {LAST_RELEASE_BEFORE_PINS} ");
+    let at = changelog
+        .find(&heading)
+        .ok_or_else(|| format!("CHANGELOG.md: no section {LAST_RELEASE_BEFORE_PINS}"))?;
+    Ok(&changelog[..at])
+}
+
 /// While no archive key is pinned, docs/cloud.md, THREAT_MODEL.md and
 /// CHANGELOG.md say so; once one is, the first two say it no more. CHANGELOG.md
-/// keeps its released entries as they were published: the pin is said by its
-/// Unreleased part. `read` reads a file of the tree by its relative path.
+/// keeps its released entries as they were published: the pin is said above
+/// the section of the last release before it (`changelog_since_pins`), in the
+/// Unreleased part or in a section released since. `read` reads a file of the
+/// tree by its relative path.
 pub fn archive_key_status(read: &dyn Fn(&str) -> String) -> Result<(), String> {
     const NONE: &str = "this source tree pins no archive key";
     const PINNED: &str = "the x0ne archive key is pinned since";
@@ -126,23 +144,20 @@ pub fn archive_key_status(read: &dyn Fn(&str) -> String) -> Result<(), String> {
         }
     }
     let changelog = read("CHANGELOG.md");
-    let at = changelog
-        .find("\n## 0.")
-        .ok_or("CHANGELOG.md: no released version")?;
-    let unreleased = flat(&changelog[..at]);
+    let since = flat(changelog_since_pins(&changelog)?);
     if unpinned && !flat(&changelog).contains(NONE) {
         return Err(format!(
             "CHANGELOG.md: \"{NONE}\" is gone while RELEASE is None"
         ));
     }
-    if !unpinned && unreleased.contains(NONE) {
+    if !unpinned && since.contains(NONE) {
         return Err(format!(
-            "CHANGELOG.md: its Unreleased part says \"{NONE}\" while RELEASE is Some"
+            "CHANGELOG.md: above {LAST_RELEASE_BEFORE_PINS} it says \"{NONE}\" while RELEASE is Some"
         ));
     }
-    if unreleased.contains(PINNED) == unpinned {
+    if since.contains(PINNED) == unpinned {
         return Err(format!(
-            "CHANGELOG.md: its Unreleased part says \"{PINNED}\" exactly while RELEASE is Some"
+            "CHANGELOG.md: above {LAST_RELEASE_BEFORE_PINS} it says \"{PINNED}\" exactly while RELEASE is Some"
         ));
     }
     Ok(())
@@ -192,7 +207,9 @@ const HEADNOTE: &[&str] = &["ci/features.py", "FEATURES.md"];
 /// README.md's status moved to docs/limitations.md ("What is left, in
 /// full") on 2026-12-09, after both pins, and its rows with it: the scripts,
 /// which refuse a tree that pins a key, still name README.md for the texts
-/// they would rewrite in a tree that pins nothing.
+/// they would rewrite in a tree that pins nothing. What the key pin wrote
+/// in the words of `NO_RELEASE_PIN_RAN` has no row since the run of
+/// 2026-12-07, which made it false: `release_relay_ran` holds those texts.
 pub const PIN_SENTENCES: &[(&[&str], Said, &str)] = &[
     (&["docs/limitations.md"], Said::NoKey, "it pins no release key and no log"),
     (&["docs/limitations.md"], Said::NoKey, "no image is published and no release key is pinned"),
@@ -226,7 +243,6 @@ pub const PIN_SENTENCES: &[(&[&str], Said, &str)] = &[
     ),
     (&["docs/limitations.md"], Said::NoLog, "a public transparency log and a published image"),
     (&["docs/limitations.md"], Said::Key, "pins the x0ne archive key with primary"),
-    (&["docs/limitations.md"], Said::Key, NO_RELEASE_PIN_RAN),
     (
         &["docs/limitations.md"],
         Said::Both,
@@ -281,11 +297,6 @@ pub const PIN_SENTENCES: &[(&[&str], Said, &str)] = &[
     (
         &["docs/attested-channel.md"],
         Said::Key,
-        "release archive key has run on real hardware.",
-    ),
-    (
-        &["docs/attested-channel.md"],
-        Said::Key,
         "a release relay of this tree that checks the reference's signature, built before then without debug assertions and without test-archive-key, pins none and refuses every reference",
     ),
     (
@@ -293,7 +304,6 @@ pub const PIN_SENTENCES: &[(&[&str], Said, &str)] = &[
         Said::NoKey,
         "a relay that pins the release archive key waits for the signing ceremony",
     ),
-    (&["docs/benchmarks.md"], Said::Key, NO_RELEASE_PIN_RAN),
     (
         &["docs/verification.md"],
         Said::NoKey,
@@ -441,16 +451,6 @@ pub const PIN_SENTENCES: &[(&[&str], Said, &str)] = &[
     (
         BOTH_LISTS,
         Said::Key,
-        "predate the log check). no relay that pins the release archive key has run on real hardware, no published image",
-    ),
-    (
-        BOTH_LISTS,
-        Said::Key,
-        "up from an earlier build; no relay that pins the release archive key has run on real hardware.",
-    ),
-    (
-        BOTH_LISTS,
-        Said::Key,
         "release false: no measurements file has release provenance",
     ),
     (BOTH_LISTS, Said::Key, "signed binaries and a published image"),
@@ -468,14 +468,36 @@ pub const PIN_SENTENCES: &[(&[&str], Said, &str)] = &[
     ),
 ];
 
-/// What the texts say of the release relay once the archive key is pinned.
+/// What the key pin wrote of the release relay, true when it was written.
 /// A relay built `--release` ran on 2026-10-17, on the operator's machine,
 /// in a container, while the H100 ran the TD (bench/results/README.md);
-/// what has not run on real hardware is a relay that pins the release
+/// what had not run on real hardware was a relay that pins the release
 /// archive key. A sentence a pin writes that says a relay has not run says
-/// it in these words (`relay_sentences_written`).
+/// it in these words (`relay_sentences_written`). One ran on 2026-12-07
+/// (`RELEASE_PIN_RAN`): no public text says these words since
+/// (`release_relay_ran`).
 pub const NO_RELEASE_PIN_RAN: &str =
     "no relay that pins the release archive key has run on real hardware";
+
+/// What the texts say of the release relay since the run of 2026-12-07,
+/// dated in docs/hardware-runs.md (`RELEASE_RUN_ENTRY`): its relay pinned
+/// the release archive key and the release log, and the session served.
+pub const RELEASE_PIN_RAN: &str =
+    "a relay that pins the release archive key ran on real hardware on 2026-12-07";
+
+/// The texts that said `NO_RELEASE_PIN_RAN` until the run of 2026-12-07:
+/// each says `RELEASE_PIN_RAN` since (`release_relay_ran`).
+pub const RELEASE_PIN_RAN_IN: &[&str] = &[
+    "docs/limitations.md",
+    "docs/benchmarks.md",
+    "docs/attested-channel.md",
+    "FEATURES.toml",
+    "FEATURES.md",
+];
+
+/// The start of the entry of the run of 2026-12-07 in "Proven on
+/// hardware" (docs/hardware-runs.md).
+pub const RELEASE_RUN_ENTRY: &str = "\n- 2026-12-07, GCP `a3-highgpu-1g`";
 
 /// What a release relay of this tree that checks the reference's signature,
 /// built before the log pin, does, in the
@@ -1041,6 +1063,58 @@ pub fn sweep_public_texts(
         ] {
             if due {
                 wrong.extend(stale_words(rel, &text, said, stays, why));
+            }
+        }
+    }
+    if wrong.is_empty() {
+        Ok(())
+    } else {
+        Err(wrong.join("\n"))
+    }
+}
+
+/// What the texts of the tree at `root` say of the release relay once it
+/// has run. In a tree that pins the archive key and the log, as the relay
+/// of 2026-12-07 did: docs/hardware-runs.md dates that run
+/// (`RELEASE_RUN_ENTRY`), each text of `RELEASE_PIN_RAN_IN` says
+/// `RELEASE_PIN_RAN`, and no public text (`public_texts`, cut by
+/// `public_text`) says `NO_RELEASE_PIN_RAN`, nor, in a sentence that names
+/// a release, that a relay has not run (`says_a_relay_has_not_run`). A
+/// tree that pins less is not one that relay was built from: nothing is
+/// held there. `read` reads a file of the tree by its relative path.
+pub fn release_relay_ran(root: &Path, read: &dyn Fn(&str) -> String) -> Result<(), String> {
+    let (key, log) = pins(read)?;
+    if !(key && log) {
+        return Ok(());
+    }
+    let mut wrong = Vec::new();
+    if !read("docs/hardware-runs.md").contains(RELEASE_RUN_ENTRY) {
+        wrong.push(format!(
+            "docs/hardware-runs.md: no entry {:?} for the run of the release relay",
+            RELEASE_RUN_ENTRY.trim_start()
+        ));
+    }
+    for rel in RELEASE_PIN_RAN_IN {
+        if !flat(&read(rel)).contains(RELEASE_PIN_RAN) {
+            wrong.push(format!("{rel}: {RELEASE_PIN_RAN:?} is missing"));
+        }
+    }
+    for rel in public_texts(root) {
+        let text = match public_text(&rel, &read(&rel)) {
+            Ok(t) => flat(&t),
+            Err(e) => {
+                wrong.push(e);
+                continue;
+            }
+        };
+        for s in sentences(&text) {
+            if s.contains(NO_RELEASE_PIN_RAN)
+                || (s.contains("release") && says_a_relay_has_not_run(s))
+            {
+                wrong.push(format!(
+                    "{rel}: {RELEASE_PIN_RAN} (docs/hardware-runs.md), and it says a relay \
+                     has not run: \"{s}\""
+                ));
             }
         }
     }

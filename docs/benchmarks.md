@@ -264,10 +264,11 @@ each answer, `usage`, `finish_reason` and the receipt fields named in
 
 - **Speed with confidential computing off.** This page publishes runs in CC
   mode only, and gives no cost of confidential computing.
-- **A release build of this Engine on x0ne Core on the H100.** No relay
-  that pins the release archive key has run on real hardware
-  ([hardware-runs.md](hardware-runs.md));
-  the run of 2026-11-04 pinned the TEST keys.
+- **A release build of this Engine on x0ne Core on the H100.** The run of
+  2026-11-04 pinned the TEST keys; a relay that pins the release archive
+  key ran on real hardware on 2026-12-07
+  ([hardware-runs.md](hardware-runs.md)), and this page has no figure of
+  that run.
 - **Other engines** on the same machines.
 - **Concurrency and throughput.** Every figure is one request at a time. The
   three streams sent at once on 2026-10-22 were not decoded together.

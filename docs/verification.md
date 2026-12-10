@@ -9,9 +9,10 @@ session's challenge*. It means *this exact image is running* only through a
 pin: the measurements published for the release (`measurements/<version>.json`,
 built into server and clients, pinned by default) or the client's own
 `--expect-measurement`. A release build with nothing to pin refuses to serve
-or to verify (exit 87). The file of 0.2.0-beta.7 names the RTMR1 and RTMR2
+or to verify (exit 87). The files of 0.2.0-beta.7 and 0.2.0-beta.8 name the
+RTMR1 and RTMR2
 that x0ne-cvm 0.2.4 (disk tar `03d53a41…`) quoted on GCE on 2026-10-25. That
-run's reference was signed by the TEST archive key, so the file's
+run's reference was signed by the TEST archive key, so each file's
 `provenance` says `"release": false` and a release build refuses it (exit
 87); it stays TEST provenance: no measurements file has release
 provenance. The file of 0.2.0-beta.6 names no register.

@@ -6,9 +6,11 @@
 > and the transparency log `x0ne.co/tlog/engine` since 2026-12-06. No `x0ne-cvm` image is
 > published, and
 > [`x0ne-engine cloud`](cloud.md#building) needs one built with
-> [x0ne OS](https://x0ne.co/x0ne-os/). The runs on real hardware used a
-> relay from before the reference signature check (2026-10-14, 2026-10-17)
-> or one that pinned the TEST archive key (2026-10-18).
+> [x0ne OS](https://x0ne.co/x0ne-os/). The runs on real hardware before
+> 2026-12-07 used a relay from before the reference signature check
+> (2026-10-14, 2026-10-17) or one that pinned the TEST archive key (from
+> 2026-10-18); the relay of 2026-12-07 pinned the release archive key and
+> the log ([hardware runs](hardware-runs.md)).
 
 ## How it works
 
@@ -62,15 +64,16 @@ or `qwen3:14b` on an H100.
 The attested channel is the two ends and the proof between them. Its tests
 run against a fake TD on the loopback (`src/cloud_e2e_tests.rs`): the real
 relay, the real server code, synthetic quotes and tokens under test roots,
-and one real Google endorsement (`tests/VENDORED.md`). **It has run three
-times on real hardware**, each time on one GCP TDX + H100 spot VM ([hardware runs](hardware-runs.md)): 0.2.0-beta.2 on 2026-10-14
+and one real Google endorsement (`tests/VENDORED.md`). **It has run on
+real hardware since 2026-10-14**, each time on one GCP TDX + H100 spot VM
+([hardware runs](hardware-runs.md)); the first three runs: 0.2.0-beta.2 on 2026-10-14
 ([`x0ne-infer/RUN_2026-10-14_beta2.md`](../x0ne-infer/RUN_2026-10-14_beta2.md)),
 and 0.2.0-beta.5 on 2026-10-17, with a TD `x0ne-infer` built
 from pre-release 0.2.0-beta.5 sources, which carry the TD side of 0.2.0-beta.3 (bounded TLS
 handshakes, attestation before the model pull); no test on that VM aimed at
 those two; and 0.2.0-beta.7 on 2026-10-18, whose relay checked the
-reference's signature under the TEST archive key. No relay that pins the
-release archive key has run on real hardware.
+reference's signature under the TEST archive key. A relay that pins the
+release archive key ran on real hardware on 2026-12-07.
 
 When it starts, before it writes a config or contacts anything, the relay
 loads the image reference (`reference.rs`) and checks its signature by

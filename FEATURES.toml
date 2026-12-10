@@ -19,9 +19,9 @@ hardware_since = "2026-10-14"
 version = "0.2.0-beta.2"
 title_en = "The VM is verified before each question"
 sentence_en = "A relay on your machine checks the VM's hardware proof before any question or key leaves your computer."
-figure = "relay verdict in 1.2 s, key released and model ready 2.4 s later (2026-10-14); 10 recorded runs"
-proof = "CHANGELOG 2026-10-12 (the attested channel); docs/hardware-runs.md, runs of 2026-10-14, 10-17, 10-18, 10-22, 10-25, 10-28, 10-30, 10-31, 11-01 and 11-04"
-limit = "The relays of 2026-10-14 (the apt package) and 10-17 (built `--release`) predate the reference signature check and took their reference unsigned; from 10-18 on the relay pinned the TEST archive key (debug assertions and `test-archive-key`), and from 10-25 on the TEST log too (10-18 and 10-22 predate the log check). No relay that pins the release archive key has run on real hardware, no published image. Not confidential against the host, which still sees timing, sizes and the model name."
+figure = "relay verdict in 1.2 s, key released and model ready 2.4 s later (2026-10-14); 11 recorded runs"
+proof = "CHANGELOG 2026-10-12 (the attested channel); docs/hardware-runs.md, runs of 2026-10-14, 10-17, 10-18, 10-22, 10-25, 10-28, 10-30, 10-31, 11-01, 11-04 and 12-07"
+limit = "The relays of 2026-10-14 (the apt package) and 10-17 (built `--release`) predate the reference signature check and took their reference unsigned; from 10-18 to 11-04 the relay pinned the TEST archive key (debug assertions and `test-archive-key`), and from 10-25 the TEST log too (10-18 and 10-22 predate the log check). A relay that pins the release archive key ran on real hardware on 2026-12-07: a release build, which pins the log `x0ne.co/tlog/engine` too, on an image that is not published. Not confidential against the host, which still sees timing, sizes and the model name."
 
 [[feature]]
 id = "sdk-caller-sealed-path"
@@ -96,7 +96,7 @@ title_en = "GPU inference inside the confidential VM"
 sentence_en = "x0ne Core serves the model on the GPU inside the confidential VM, through this Engine: a test run on an H100, not a release."
 figure = "qwen3:8b on an H100 in CC mode, through this Engine and the relay: 136.87 tok/s after 58 prompt tokens (TEST); x0ne Core alone, its own bench: 138.62 tok/s after 20"
 proof = "docs/hardware-runs.md 2026-11-04 (this Engine on x0ne Core, VERIFIED under transparent, a TEST measurement; earlier that day up refused the run's test relay, exit 95) and 2026-11-03 (x0ne Core alone, bench image, CC mode); bench/results/2026-11-04-h100-tdx-cc-core-e2e; bench/results/2026-11-03-h100-tdx-cc-core; the runs of 2026-10-17 to 2026-11-01 served on the engine before x0ne Core"
-limit = "One run through this Engine, a TEST measurement: TEST archive key and TEST log, up from an earlier build; no relay that pins the release archive key has run on real hardware. qwen3:8b only on that path; under strict the SDK refused this host (76). Qwen3 dense in BF16 only; one GPU, no MIG, no multi-GPU run."
+limit = "One measured run through this Engine, a TEST measurement: TEST archive key and TEST log, up from an earlier build; the run of 2026-12-07, its relay pinning the release archive key, has no figure published. qwen3:8b only on that path; under strict the SDK refused this host (76). Qwen3 dense in BF16 only; one GPU, no MIG, no multi-GPU run."
 
 [[feature]]
 id = "tdx-quote-verification-live-pcs"
@@ -370,7 +370,7 @@ hardware_since = "2026-10-22"
 version = "0.2.0-beta.7"
 title_en = "Clients retry only when told to"
 sentence_en = "A busy model answers 503 with a wait time; other relay errors say do not retry, so a standard OpenAI client generates once."
-proof = "CHANGELOG 0.2.0-beta.7 (Relay: 503 with Retry-After; openai-python 3.36.0 and 1.109.1, 2026-10-22); docs/hardware-runs.md 2026-10-22 (49 requests); CHANGELOG Unreleased (the cloud TD keeps no queue, code busy, 2026-11-23)"
+proof = "CHANGELOG 0.2.0-beta.7 (Relay: 503 with Retry-After; openai-python 3.36.0 and 1.109.1, 2026-10-22); docs/hardware-runs.md 2026-10-22 (49 requests); CHANGELOG 0.2.0-beta.8 (the cloud TD keeps no queue, code busy, 2026-11-23)"
 limit = "A failed session proof (503 session quote unavailable) still loses the session. Since 2026-11-23 the cloud VM keeps no queue: a request sent while another runs gets this 503 (code busy) and is sent again by its caller; tested in the lab, not yet on hardware."
 
 [[feature]]
