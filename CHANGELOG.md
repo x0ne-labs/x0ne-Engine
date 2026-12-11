@@ -1753,6 +1753,18 @@ the first non-beta tag will freeze the receipt protocol below.
   directory above it to `/` are synced at each session before anything is
   decided on them. docs/cloud.md, "Upgrade", says what
   an existing setup may have to change.
+- The relay's state of the transparency log, its directories and every
+  directory on the way to it may be writable by their group when that
+  group has one member, their owner, counted as Debian's OpenSSH counts a
+  group's members (`debian/patches/user-group-modes.patch`), so the private
+  group and umask 002 of Debian's and Ubuntu's defaults pass: without this,
+  `x0ne-engine cloud up` was refused (95, the relay's 109) before it made
+  anything on such a machine (measured on Debian 13, 2026-12-10, before this
+  release). A group with another
+  member, with none, or that the account databases do not give is refused
+  (109), the member named, and so is group write through a POSIX access
+  ACL that names a user or a group, whose mask the group bits then are;
+  writable by others, and a lock open to its group, still are (2026-12-10).
 - A cloud start writes its timeline in the TD's journal (2026-12-04): one
   line per stage, `x0ne-infer: start-up: <stage> +<seconds> s (<seconds> s
   since the process began, <seconds> s since boot)`, for `process`,

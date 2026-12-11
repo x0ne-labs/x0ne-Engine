@@ -173,6 +173,9 @@ pub mod openpgp;
 /// An answer's length rounded up to one of few sizes (Padme), for the host.
 pub mod padding;
 pub mod pcs;
+/// Whether a group is its owner's alone, as Debian's OpenSSH counts its
+/// members: the tlog state's directories and files its group can write.
+pub(crate) mod private_group;
 /// Chat prompts: the template's control markers apart from the messages' text.
 pub mod prompt;
 /// Seeded property testing by hand: generators, a JSON reader, scripted models.

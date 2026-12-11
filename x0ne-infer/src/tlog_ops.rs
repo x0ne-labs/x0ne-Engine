@@ -1634,17 +1634,22 @@ mod tests {
     /// SECURITY: a witness keeps its state as the relay keeps its own. A
     /// witness that loses the size it cosigned cosigns, from size 0, a
     /// checkpoint its log signed for another history. Refused, "tlog state
-    /// refused", nothing cosigned and the state left as found: a state its
-    /// group or others can write, a lock open to them, its directory
-    /// writable by its group, a directory above it others can write in (not
-    /// sticky; nothing is made in it), and, as root only, where they can be
-    /// made, a state of another user's and a link of another user's on the
-    /// way to it. The state is said to be kept, never removed: removed, the
-    /// witness would begin again from size 0. Then the state, this user's
-    /// alone again, is cosigned from.
+    /// refused", nothing cosigned and the state left as found: a state
+    /// others, or a group with another member, can write, a lock open to its
+    /// group or to others, its directory writable by a group with another
+    /// member, a directory above it others can write in (not sticky;
+    /// nothing is made in it), and, as root only, where they can be made, a
+    /// state of another user's and a link of another user's on the way to
+    /// it. The state is said to be kept, never removed: removed, the witness
+    /// would begin again from size 0. Its directory in 0775 and the state in
+    /// 0664, their group this user's alone, but an access ACL naming another
+    /// user, whose mask the group bits are: refused. Without it (a umask of
+    /// 002 under Debian's defaults), no one else's: the witness cosigns.
     #[test]
     fn a_witness_state_not_this_users_alone_is_refused() {
-        use crate::transparency::tests::{given_away, listed, set_mode};
+        use crate::transparency::tests::{
+            given_away, listed, set_mode, with_accounts, with_acl, Team,
+        };
         let t = tempfile::tempdir().unwrap();
         let (log_key, witness, first, second) = witnessed(t.path());
         let w = t.path().join("w");
@@ -1652,7 +1657,9 @@ mod tests {
         cosign(&witness, &log_key.key, &state, &first, 1).unwrap();
         let kept = std::fs::read(&state).unwrap();
         let refused = |at: &Path, what: &str| {
-            let got = cosign(&witness, &log_key.key, at, &second, 2);
+            let got = with_accounts(Team(vec!["mallory"]), || {
+                cosign(&witness, &log_key.key, at, &second, 2)
+            });
             assert!(
                 got.as_ref()
                     .is_err_and(|e| e.contains("tlog state refused") && e.contains(what)),
@@ -1663,7 +1670,10 @@ mod tests {
         for m in [0o664, 0o646] {
             set_mode(&state, m);
             refused(&state, &format!("{}: mode {m:o}", state.display()));
-            let said = cosign(&witness, &log_key.key, &state, &second, 2).unwrap_err();
+            let said = with_accounts(Team(vec!["mallory"]), || {
+                cosign(&witness, &log_key.key, &state, &second, 2)
+            })
+            .unwrap_err();
             assert!(
                 said.contains("never delete it") && !said.contains("remove"),
                 "{said}"
@@ -1677,15 +1687,16 @@ mod tests {
         set_mode(&w, 0o770);
         refused(
             &state,
-            &format!("{}: writable by its group or by others", w.display()),
+            &format!("{}: writable by its group (mode 770)", w.display()),
         );
+        refused(&state, "has another member: mallory");
         set_mode(&w, 0o700);
         let open = t.path().join("open");
         std::fs::create_dir(&open).unwrap();
         set_mode(&open, 0o777);
         refused(
             &open.join("w").join("state"),
-            &format!("{}: writable by its group or by others", open.display()),
+            &format!("{}: writable by others (mode 777)", open.display()),
         );
         assert!(listed(&open).is_empty(), "{:?}", listed(&open));
         let theirs = w.join("theirs");
@@ -1707,7 +1718,30 @@ mod tests {
                 &format!("{}: a symbolic link of uid 65534", link.display()),
             );
         }
-        cosign(&witness, &log_key.key, &state, &second, 2).unwrap();
+        set_mode(&w, 0o775);
+        set_mode(&state, 0o664);
+        let named = with_accounts(Team(vec![]), || {
+            with_acl(
+                |_| Ok(Some(crate::private_group::acl_naming(65534))),
+                || cosign(&witness, &log_key.key, &state, &second, 2),
+            )
+        });
+        assert!(
+            named
+                .as_ref()
+                .is_err_and(|e| e.contains("tlog state refused")
+                    && e.contains(&format!(
+                        "{}: writable by its group (mode 775), and its access ACL",
+                        w.display()
+                    ))
+                    && e.contains("user 65534 rwx")),
+            "{named:?}"
+        );
+        assert_eq!(std::fs::read(&state).unwrap(), kept);
+        with_accounts(Team(vec![]), || {
+            cosign(&witness, &log_key.key, &state, &second, 2)
+        })
+        .unwrap();
         assert_ne!(std::fs::read(&state).unwrap(), kept);
     }
 

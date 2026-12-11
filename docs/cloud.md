@@ -1017,15 +1017,40 @@ signature and before it parses the file, the relay (`transparency.rs`):
   a fork, or tiles that do not match the log's own signed checkpoints. The
   larger one is kept. That directory and its `tlog/` are made 0700 when
   missing and must be the relay user's alone: a link, another user's, or
-  writable by its group or by others is refused (109) before anything is
-  written in it, and so is a relay with neither `XDG_STATE_HOME` nor
-  `HOME`, rather than a directory of the temp dir, shared with every user
-  and emptied at boot. Every directory on the way to it from `/`, as the
-  path is given and once its links are followed, must be root's or the
-  relay user's and writable by no one else, unless it is root's and sticky
-  as `/tmp` is (OpenSSH's StrictModes checks the path to a key so): another
-  user could otherwise rename the state directory away, or point a link on
-  the way to it elsewhere, between two sessions. The path is walked from
+  writable by another user is refused (109) before anything is written in
+  it, and so is a relay with neither `XDG_STATE_HOME` nor `HOME`, rather
+  than a directory of the temp dir, shared with every user and emptied at
+  boot. Every directory on the way to it from `/`, as the path is given
+  and once its links are followed, must be root's or the relay user's and
+  writable by no one else, unless it is root's and sticky as `/tmp` is
+  (OpenSSH's StrictModes checks the path to a key so): another user could
+  otherwise rename the state directory away, or point a link on the way to
+  it elsewhere, between two sessions. Writable by its group counts as
+  writable by no one else when that group has one member, the directory's
+  or the file's owner, counted as Debian's OpenSSH counts a group's members
+  before it accepts a group-writable `~/.ssh/config`
+  (`debian/patches/user-group-modes.patch`): the accounts whose primary
+  group it is and the names its entry lists. That is the private group
+  each user has under Debian's and Ubuntu's defaults, where a umask of 002
+  leaves `~/.local` and `~/.local/state` in 0775 and the files a user
+  makes in 0664: they pass. A group with another member, with none, or
+  that the account databases do not give, is refused (109), the member
+  named. So is a group-writable one with a POSIX access ACL that names a
+  user or a group (`setfacl -m u:<user>:rwx`), or has a mask: the group
+  bits of its mode are then the ACL's mask, which lets those it names
+  write (acl(5)); the ACL is read on the open directory or file
+  (`system.posix_acl_access`), its entries named, and one that cannot be
+  read is refused too. Writable by others (0777) is refused whatever the
+  group. The
+  group's members are read from the account databases, as root configured
+  them, not from what the kernel grants: a process can hold the group
+  without being listed in it (given by root with `setgroups`, kept by a
+  session opened before its user was taken out of the group, or taken with
+  `newgrp` and a group password), and a user database that does not list
+  every account when walked (an NSS source with enumeration off) hides the
+  accounts whose primary group it is. Debian's OpenSSH reads them the same
+  way. The
+  path is walked from
   `/` one directory at a time, each opened through no link, and a link is
   followed only from a directory so checked, and only if it is root's or
   the relay user's: its owner can point it elsewhere, in a sticky directory
@@ -1033,7 +1058,8 @@ signature and before it parses the file, the relay (`transparency.rs`):
   (109), named. The state and
   its lock are made 0600 and never chmod-ed, since a chmod does not take
   back a descriptor opened before: a lock open to its group or to others
-  at all, or a state they can write, is refused (109) and left as found:
+  at all, its group the relay user's own included, or a state another user
+  can write (by the rule above), is refused (109) and left as found:
   the lock can be removed by hand, while the state, which holds what a
   fork is caught against, is kept and replaced with a copy made 0600 and
   new (Upgrade, below); a state readable by others is accepted. A state
@@ -1234,21 +1260,30 @@ transparency log, which earlier relays did not:
 
 - the state directory (`$XDG_STATE_HOME/x0ne-engine`, else
   `$HOME/.local/state/x0ne-engine`) and its `tlog/` are the relay user's,
-  writable by no one else: one in 0775 or 0777, as a umask of 002 makes
-  it, is now refused (109); `chmod go-w` it. 0755 and 0700 are accepted;
+  writable by no one else: one in 0777, or in 0775 with a group another
+  user is in, is now refused (109), the member named; `chmod go-w` it.
+  0755 and 0700 are accepted, and so is 0775 when its group has the relay
+  user alone as member, as the private group of Debian's and Ubuntu's
+  defaults (`USERGROUPS_ENAB yes`, umask 002) has, and no access ACL
+  names another user or group (`getfacl` shows one; `chmod g-w` or
+  `setfacl -b` it);
 - every directory on the way to it from `/`, as the path is given and
   once its links are followed, is root's or the relay user's, writable by
-  no one else unless root's and sticky (`/tmp`): a home directory in 0775,
-  or an `XDG_STATE_HOME` in a directory shared with other users or reached
-  through a link in one, is refused (109), the directory named; so is a
-  link on the way that is neither root's nor the relay user's, in `/tmp`
-  too;
+  no one else unless root's and sticky (`/tmp`), its group counted the
+  same way: a home directory in 0777, or in 0775 with a group another user
+  is in, or an `XDG_STATE_HOME` in a directory shared with other users or
+  reached through a link in one, is refused (109), the directory named;
+  so is a link on the way that is neither root's nor the relay user's, in
+  `/tmp` too;
 - `XDG_STATE_HOME` or `HOME` must name the directory, as an absolute path
   (a relative one counts as unset): the temp dir is no longer used when
   neither does, and the relay refuses instead (109);
 - a lock (`tlog/<16 hex>.lock`) open to its group or to others, or a state
-  (`tlog/<16 hex>.checkpoint`) they can write, is refused (109) and left
-  as found. Remove the lock, then run again. Keep the state: it holds the
+  (`tlog/<16 hex>.checkpoint`) others, or a group with another member, can
+  write, is refused (109) and left as found; a state in 0664 whose group
+  has the relay user alone as member, and no access ACL beyond its owner,
+  group and others, passes. Remove the lock, then run
+  again. Keep the state: it holds the
   last checkpoint verified, what a fork is caught against. The relay says
   so only once it has checked every directory on the way to the state:
   yours or root's, and writable by no one else, but a sticky directory of

@@ -27,7 +27,12 @@
 //! the way to it, a link's included, is writable by others (root's and
 //! sticky aside) or neither root's nor the user's, or a link on the way is
 //! neither root's nor the user's, and when the state cannot be read or
-//! written there, or is not a checkpoint the pinned log signed. A build pins its
+//! written there, or is not a checkpoint the pinned log signed. Writable by
+//! others is by another user: by others, or by its group unless that
+//! group's one member is its owner, as Debian's OpenSSH counts a group's
+//! members, and no access ACL names another user or group, whose mask the
+//! group bits then are (the private group and umask 002 of Debian's and
+//! Ubuntu's defaults pass); the lock is refused open to its group at all. A build pins its
 //! log the way it pins the archive key (`archive_key.rs`): `RELEASE` names
 //! the log pinned on
 //! 2026-12-06 (`scripts/pin-transparency-log.sh`); a release relay of this tree
@@ -927,11 +932,14 @@ pub fn remember(
 pub const EXIT_STATE_BUSY: i32 = 108;
 /// The relay's exit when the state directory, its `tlog/`, or the state or
 /// its lock there, is a link, not this user's own, or writable by others
-/// (the lock: open to them at all), or a directory on the way to the state
-/// directory (as given, or once its links are followed) is neither root's
-/// nor this user's, or writable by others without being root's and sticky,
-/// or a link on the way is neither root's nor this user's; nothing is
-/// written. The relay also exits so when it
+/// (the lock: open to its group or to others at all), or a directory on the
+/// way to the state directory (as given, or once its links are followed) is
+/// neither root's nor this user's, or writable by others without being
+/// root's and sticky, or a link on the way is neither root's nor this
+/// user's; nothing is written. Writable by its group counts as by others
+/// unless that group's one member is its owner, as Debian's OpenSSH counts
+/// a group's members, and no access ACL names another user or group. The
+/// relay also exits so when it
 /// has no state directory of its own (no `XDG_STATE_HOME`, no `HOME`), and
 /// when the state cannot be used there: an error of the file system on the
 /// way to it or in it (a directory or a file it cannot open, read or write),
@@ -1184,6 +1192,27 @@ pub(crate) struct StateDir {
     wait: Duration,
 }
 
+/// What a refusal of a state another user can write says to do: keep
+/// it, replaced by a copy no one else can have opened.
+#[cfg(not(x0ne_sdk))]
+const KEEP_STATE: &str = "a descriptor opened then stays \
+             writable after a chmod. Keep it: it holds the last checkpoint verified, \
+             what a fork is caught against. It was checked first that every directory on \
+             the way to it is yours or root's and no one else can write it, but a sticky \
+             directory of root's above it, such as /tmp, where no one can rename another's \
+             entry; so nothing beside it can be swapped while you copy it. Replace it with \
+             a copy made \
+             0600 and new, \
+             which no one else can have opened: never a copy chmod-ed after it was made, \
+             nor one a shell redirection made, which a default ACL of the directory \
+             widens. In a shell, with <state> its path: \
+             new=$(mktemp -- <state>.XXXXXX) && cp -- <state> \"$new\"; then check the \
+             copy, \"$new\", not the state, which others can still write; then \
+             mv -- \"$new\" <state>, and run again. To set it aside, move it, never \
+             delete it: \
+             deleted, the state begins anew and a fork against what was verified before \
+             goes unseen; moved back, it is compared again";
+
 #[cfg(not(x0ne_sdk))]
 impl StateDir {
     fn open(state_dir: &Path, wait: Duration) -> Result<Self, Refused> {
@@ -1278,8 +1307,14 @@ impl StateDir {
     /// `f`, opened as `name`, is a regular file of this user with none of
     /// the bits `closed` of its mode set; otherwise refused, saying `fix`.
     /// It is never made so here: a chmod does not take back a descriptor
-    /// another user opened while it was open to them. Its length.
-    fn own(&self, f: &std::fs::File, name: &str, closed: u32, fix: &str) -> Result<u64, Refused> {
+    /// another user opened while it was open to them. Its metadata.
+    fn own(
+        &self,
+        f: &std::fs::File,
+        name: &str,
+        closed: u32,
+        fix: &str,
+    ) -> Result<std::fs::Metadata, Refused> {
         use std::os::unix::fs::MetadataExt as _;
         let path = self.file(name);
         let m = f.metadata().map_err(|e| state_fault(&path, e))?;
@@ -1304,16 +1339,19 @@ impl StateDir {
                 m.mode() & 0o7777
             )));
         }
-        Ok(m.len())
+        Ok(m)
     }
 
     /// The state `name`, None if there is none: a regular file of this user
-    /// that neither its group nor others can write (readable is accepted: it
-    /// holds nothing secret), at most a signed note's size. `synced`: the
+    /// that others cannot write, nor its group unless that group is this
+    /// user's alone and no access ACL names anyone else ([`group_alone`];
+    /// readable is accepted: it holds nothing secret), at most a signed
+    /// note's size. `synced`: the
     /// file and the directories of the state are synced first
     /// ([`StateDir::sync_tree`]), so that what is decided on is on disk,
     /// whoever left it there and however that process ended.
     pub(crate) fn read(&self, name: &str, synced: bool) -> Result<Option<String>, Refused> {
+        use std::os::unix::fs::MetadataExt as _;
         let path = self.file(name);
         let flags = libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK;
         let f = match self.open_file(name, flags, 0) {
@@ -1326,28 +1364,19 @@ impl StateDir {
             }
             Err(e) => return Err(self.refused(name, &e)),
         };
-        let len = self.own(
-            &f,
-            name,
-            0o022,
-            "writable by its group or by others, and a descriptor opened then stays \
-             writable after a chmod. Keep it: it holds the last checkpoint verified, \
-             what a fork is caught against. It was checked first that every directory on \
-             the way to it is yours or root's and no one else can write it, but a sticky \
-             directory of root's above it, such as /tmp, where no one can rename another's \
-             entry; so nothing beside it can be swapped while you copy it. Replace it with \
-             a copy made \
-             0600 and new, \
-             which no one else can have opened: never a copy chmod-ed after it was made, \
-             nor one a shell redirection made, which a default ACL of the directory \
-             widens. In a shell, with <state> its path: \
-             new=$(mktemp -- <state>.XXXXXX) && cp -- <state> \"$new\"; then check the \
-             copy, \"$new\", not the state, which others can still write; then \
-             mv -- \"$new\" <state>, and run again. To set it aside, move it, never \
-             delete it: \
-             deleted, the state begins anew and a fork against what was verified before \
-             goes unseen; moved back, it is compared again",
-        )?;
+        let shared =
+            |how: &str| Refused::Unsafe(format!("{}: {how}; {KEEP_STATE}", path.display()));
+        let m = self.own(&f, name, 0, "")?;
+        let mode = m.mode() & 0o7777;
+        if mode & 0o002 != 0 {
+            return Err(shared(&format!("mode {mode:o}: writable by others")));
+        }
+        if mode & 0o020 != 0 {
+            group_alone(&f, &m).map_err(|why| {
+                shared(&format!("mode {mode:o}: writable by its group, and {why}"))
+            })?;
+        }
+        let len = m.len();
         if synced {
             f.sync_all().map_err(|e| state_fault(&path, e))?;
             self.sync_tree()?;
@@ -1686,12 +1715,14 @@ fn above(
 
 /// `d`, opened as `path` on the way to the state directory `state_dir`, as
 /// OpenSSH's StrictModes checks the path to a key (`safe_path`): owned by
-/// root or by this user, and writable by neither its group nor others,
-/// unless it is root's and sticky (as /tmp), where no one else can rename
-/// or replace what another user made. Otherwise another user could rename
-/// the state directory away, or point a link on the way to it elsewhere,
-/// between two admissions, and the next one would begin a new state:
-/// refused ([`Refused::Unsafe`]), named.
+/// root or by this user, and writable by no one else: not by others, nor by
+/// its group unless that group's one member is its owner and no access ACL
+/// names anyone else ([`group_alone`]; the group's count is Debian's
+/// OpenSSH's), unless it is root's and sticky (as /tmp),
+/// where no one else can rename or replace what another user made.
+/// Otherwise another user could rename the state directory away, or point
+/// a link on the way to it elsewhere, between two admissions, and the next
+/// one would begin a new state: refused ([`Refused::Unsafe`]), named.
 #[cfg(not(x0ne_sdk))]
 fn safe_dir(d: &std::fs::File, path: &Path, state_dir: &Path) -> Result<(), Refused> {
     use std::os::unix::fs::MetadataExt as _;
@@ -1706,19 +1737,86 @@ fn safe_dir(d: &std::fs::File, path: &Path, state_dir: &Path) -> Result<(), Refu
             state_dir.display()
         )));
     }
-    let sticky_root = m.uid() == 0 && m.mode() & 0o1000 != 0;
-    if m.mode() & 0o022 != 0 && !sticky_root {
-        return Err(Refused::Unsafe(format!(
-            "{}: writable by its group or by others (mode {:o}), and not a sticky \
-             directory of root's: another user could rename the state directory {} \
-             away, or a link on the way to it (chmod go-w it, or set XDG_STATE_HOME to a \
-             directory of this user's)",
+    let mode = m.mode() & 0o7777;
+    if m.uid() == 0 && mode & 0o1000 != 0 {
+        return Ok(());
+    }
+    let shared = |how: String, fix: &str| {
+        Refused::Unsafe(format!(
+            "{}: {how}: another user could rename the state directory {} away, or a link \
+             on the way to it ({fix} it, or set XDG_STATE_HOME to a directory of this \
+             user's)",
             path.display(),
-            m.mode() & 0o7777,
             state_dir.display()
-        )));
+        ))
+    };
+    if mode & 0o002 != 0 {
+        return Err(shared(
+            format!("writable by others (mode {mode:o}), and not a sticky directory of root's"),
+            "chmod go-w",
+        ));
+    }
+    if mode & 0o020 != 0 {
+        group_alone(d, &m).map_err(|why| {
+            shared(
+                format!("writable by its group (mode {mode:o}), and {why}"),
+                "chmod g-w",
+            )
+        })?;
     }
     Ok(())
+}
+
+/// `m`, the metadata of `f`, a directory or a file of the state its group
+/// can write: Ok when that group's one member is its owner, as Debian's
+/// OpenSSH counts a group's members before it accepts a group-writable
+/// `~/.ssh/config` (`secure_permissions`,
+/// `debian/patches/user-group-modes.patch`): the private group each user
+/// has under Debian's and Ubuntu's defaults, whose umask of 002 leaves what
+/// the user makes writable by it; and when `f` has no access ACL beyond its
+/// owner, group and others. With one, the group bits of the mode are the
+/// ACL's mask, which also lets the users and groups it names write
+/// (acl(5)). Its owner is then the only user its group bits let write.
+/// Otherwise why not, the member or the ACL's entries named
+/// ([`crate::private_group::alone`], [`crate::private_group::base_acl_only`]);
+/// a database or an ACL that cannot be read refuses too. Read through NSS,
+/// and the ACL on the descriptor, each time it is asked, never cached.
+#[cfg(not(x0ne_sdk))]
+fn group_alone(f: &std::fs::File, m: &std::fs::Metadata) -> Result<(), String> {
+    use std::os::unix::fs::MetadataExt as _;
+    let (gid, owner) = (m.gid(), m.uid());
+    let alone = || {
+        #[cfg(test)]
+        {
+            let faked = tests::ACCOUNTS.with(|a| {
+                a.borrow()
+                    .as_ref()
+                    .map(|db| crate::private_group::alone(db.as_ref(), gid, owner))
+            });
+            if let Some(said) = faked {
+                return said;
+            }
+        }
+        crate::private_group::alone(&crate::private_group::System, gid, owner)
+    };
+    let acl = || {
+        #[cfg(test)]
+        {
+            let faked = tests::ACLS.with(|a| a.borrow().as_ref().map(|read| read(f)));
+            if let Some(read) = faked {
+                return read;
+            }
+        }
+        crate::private_group::access_acl(f)
+    };
+    alone()?;
+    match acl() {
+        Ok(None) => Ok(()),
+        Ok(Some(x)) => crate::private_group::base_acl_only(&x),
+        Err(e) => Err(format!(
+            "its access ACL could not be read (system.posix_acl_access): {e}"
+        )),
+    }
 }
 
 /// An error opening `name` in `dir`, at `path`, as a directory through no
@@ -1794,8 +1892,9 @@ fn read_link_at(dir: &std::fs::File, name: &std::ffi::OsStr) -> std::io::Result<
     Ok(PathBuf::from(std::ffi::OsString::from_vec(buf)))
 }
 
-/// `dir`, opened as `path`, is a directory of this user that neither its
-/// group nor others can write in.
+/// `dir`, opened as `path`, is a directory of this user that no one else
+/// can write in: not others, nor its group unless that group's one member
+/// is this user and no access ACL names anyone else ([`group_alone`]).
 #[cfg(not(x0ne_sdk))]
 fn own_dir(dir: &std::fs::File, path: &Path) -> Result<(), Refused> {
     use std::os::unix::fs::MetadataExt as _;
@@ -1815,13 +1914,23 @@ fn own_dir(dir: &std::fs::File, path: &Path) -> Result<(), Refused> {
             m.uid()
         )));
     }
-    if m.mode() & 0o022 != 0 {
+    let mode = m.mode() & 0o7777;
+    if mode & 0o002 != 0 {
         return Err(Refused::Unsafe(format!(
-            "{}: writable by its group or by others (mode {:o}); the state of the log is \
-             kept in a directory of this user alone (chmod go-w)",
-            path.display(),
-            m.mode() & 0o7777
+            "{}: writable by others (mode {mode:o}); the state of the log is kept in a \
+             directory of this user alone (chmod go-w)",
+            path.display()
         )));
+    }
+    if mode & 0o020 != 0 {
+        group_alone(dir, &m).map_err(|why| {
+            Refused::Unsafe(format!(
+                "{}: writable by its group (mode {mode:o}), and {why}; the state of the log \
+                 is kept in a directory of this user alone, or of a group whose one member \
+                 is this user (chmod g-w)",
+                path.display()
+            ))
+        })?;
     }
     Ok(())
 }
@@ -2444,6 +2553,100 @@ pub(crate) mod tests {
     /// could be, as root only.
     pub(crate) fn given_away(p: &Path) -> bool {
         euid() == 0 && std::os::unix::fs::lchown(p, Some(65534), Some(65534)).is_ok()
+    }
+
+    thread_local! {
+        /// The account databases the checks of this thread read in place of
+        /// the system's, while a test sets them ([`with_accounts`]).
+        pub(crate) static ACCOUNTS: std::cell::RefCell<Option<Box<dyn crate::private_group::Accounts>>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
+    /// Databases where the group of every file is `team`, the primary group
+    /// of this user alone, its entry listing the names given: none, `team`
+    /// is this user's private group; another, `team` has another member.
+    pub(crate) struct Team(pub Vec<&'static str>);
+
+    impl crate::private_group::Accounts for Team {
+        fn group(&self, _: u32) -> Result<Option<crate::private_group::Group>, String> {
+            Ok(Some(crate::private_group::Group {
+                name: "team".into(),
+                listed: self.0.iter().map(|n| String::from(*n)).collect(),
+            }))
+        }
+        fn primary(&self, _: u32) -> Result<Vec<(String, u32)>, String> {
+            Ok(vec![("me".into(), euid())])
+        }
+        fn user(&self, uid: u32) -> Result<Option<String>, String> {
+            Ok((uid == euid()).then(|| "me".into()))
+        }
+    }
+
+    /// What reads an object's access ACL in place of the system
+    /// (`private_group::access_acl`): the bytes of one, None, or an error.
+    pub(crate) type AclReader = Box<dyn Fn(&std::fs::File) -> std::io::Result<Option<Vec<u8>>>>;
+
+    thread_local! {
+        /// The access ACL reader the checks of this thread use in place of
+        /// the system's, while a test sets one ([`with_acl`]).
+        pub(crate) static ACLS: std::cell::RefCell<Option<AclReader>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
+    /// `f` run with the checks of this thread reading every access ACL with
+    /// `read`, then the system's again.
+    pub(crate) fn with_acl<T>(
+        read: impl Fn(&std::fs::File) -> std::io::Result<Option<Vec<u8>>> + 'static,
+        f: impl FnOnce() -> T,
+    ) -> T {
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                ACLS.with(|a| *a.borrow_mut() = None);
+            }
+        }
+        ACLS.with(|a| *a.borrow_mut() = Some(Box::new(read)));
+        let _reset = Reset;
+        f()
+    }
+
+    /// The access ACL of the object `path` set to `acl` (its xattr bytes),
+    /// as setfacl sets it: Err when this file system keeps none.
+    pub(crate) fn set_acl(path: &Path, acl: &[u8]) -> std::io::Result<()> {
+        use std::os::unix::ffi::OsStrExt as _;
+        let c = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+        // SAFETY: both strings are NUL-terminated and `acl` readable for its
+        // length; all alive for the call.
+        let r = unsafe {
+            libc::setxattr(
+                c.as_ptr(),
+                c"system.posix_acl_access".as_ptr(),
+                acl.as_ptr().cast(),
+                acl.len(),
+                0,
+            )
+        };
+        if r != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
+    /// `f` run with the checks of this thread reading `db`, then the
+    /// system's again.
+    pub(crate) fn with_accounts<T>(
+        db: impl crate::private_group::Accounts + 'static,
+        f: impl FnOnce() -> T,
+    ) -> T {
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                ACCOUNTS.with(|a| *a.borrow_mut() = None);
+            }
+        }
+        ACCOUNTS.with(|a| *a.borrow_mut() = Some(Box::new(db)));
+        let _reset = Reset;
+        f()
     }
 
     /// [`super::check_file`], its refusal as text, as these tests read it.
@@ -3494,9 +3697,10 @@ pub(crate) mod tests {
     }
 
     /// SECURITY: the state directory and its
-    /// `tlog/` are this user's alone. Writable by the group or by others, a
-    /// link, or another user's (as root only, where it can be made): refused,
-    /// "tlog state refused", naming the directory, and nothing written in it.
+    /// `tlog/` are this user's alone. Writable by a group with another
+    /// member or by others, a link, or another user's (as root only, where
+    /// it can be made): refused, "tlog state refused", naming the directory,
+    /// and nothing written in it.
     #[cfg(unix)]
     #[test]
     fn a_state_directory_not_this_users_alone_is_refused_untouched() {
@@ -3506,16 +3710,21 @@ pub(crate) mod tests {
                 "{what}: {err}"
             );
         };
-        // The state directory, writable by its group.
+        // The state directory, writable by its group, which has another member.
         let (dir, refs) = setup(1);
         let st = state(&dir);
         std::fs::create_dir(&st).unwrap();
         set_mode(&st, 0o770);
-        let err = checked(&refs[0], &dir, NOW).unwrap_err();
+        let err =
+            with_accounts(Team(vec!["mallory"]), || checked(&refs[0], &dir, NOW)).unwrap_err();
         refused(
             &err,
-            &format!("{}: writable by its group or by others", st.display()),
+            &format!(
+                "{}: writable by its group (mode 770), and its group team",
+                st.display()
+            ),
         );
+        refused(&err, "has another member: mallory");
         assert!(listed(&st).is_empty(), "{:?}", listed(&st));
         // Its tlog/, writable by others.
         set_mode(&st, 0o700);
@@ -3525,7 +3734,7 @@ pub(crate) mod tests {
         refused(
             &err,
             &format!(
-                "{}: writable by its group or by others",
+                "{}: writable by others (mode 703)",
                 st.join("tlog").display()
             ),
         );
@@ -3557,12 +3766,14 @@ pub(crate) mod tests {
     /// SECURITY: the state and its lock are
     /// never made safe here, since a chmod does not take back a descriptor
     /// another user opened before. A state readable by others passes (it
-    /// holds nothing secret) and is left so; one its group or others can
-    /// write, and a lock open to them at all, are refused (109), saying what
-    /// to do, and left as found. The state is said to be kept, replaced by a
-    /// copy no one else can write, and never to be removed: it holds the last
-    /// checkpoint verified, what a fork is caught against. A lock of another
-    /// user's (as root only, where it can be made) is refused.
+    /// holds nothing secret) and is left so; one others, or a group with
+    /// another member, can write, and a lock open to its group or to others
+    /// at all, its group this user's alone included, are refused (109),
+    /// saying what to do, and left as found. The state is said to be kept,
+    /// replaced by a copy no one else can write, and never to be removed: it
+    /// holds the last checkpoint verified, what a fork is caught against. A
+    /// lock of another user's (as root only, where it can be made) is
+    /// refused.
     #[cfg(unix)]
     #[test]
     fn a_state_or_lock_others_could_write_or_hold_is_refused() {
@@ -3576,14 +3787,15 @@ pub(crate) mod tests {
         checked(&refs[0], &dir, NOW).unwrap();
         assert_eq!(mode(&file), 0o644);
         let kept = std::fs::read(&file).unwrap();
-        for (path, m, says) in [
-            (&file, 0o664, COPY),
-            (&file, 0o646, "move it, never delete it"),
-            (&lock, 0o644, "remove it"),
-            (&lock, 0o640, "remove it"),
+        for (path, m, says, members) in [
+            (&file, 0o664, COPY, vec!["mallory"]),
+            (&file, 0o646, "move it, never delete it", vec![]),
+            (&lock, 0o644, "remove it", vec![]),
+            (&lock, 0o640, "remove it", vec![]),
+            (&lock, 0o660, "remove it", vec![]),
         ] {
             set_mode(path, m);
-            let err = checked(&refs[0], &dir, NOW).unwrap_err();
+            let err = with_accounts(Team(members), || checked(&refs[0], &dir, NOW)).unwrap_err();
             assert!(
                 err.contains("tlog state refused")
                     && err.contains(&format!("{}: mode {m:o}", path.display()))
@@ -3603,6 +3815,385 @@ pub(crate) mod tests {
                     && err.contains(&format!("{}: owned by uid 65534", lock.display())),
                 "{err}"
             );
+        }
+    }
+
+    /// SECURITY: the state as a umask of 002 leaves it under Debian's and
+    /// Ubuntu's defaults, where each user has a group of their own: a
+    /// directory above the state directory, the state directory and `tlog/`
+    /// in 0775, the state in 0664, made by an older relay. Their group has
+    /// one member, this user, by primary group: no one else can write them,
+    /// and they pass, left as found (as Debian's OpenSSH accepts
+    /// `~/.ssh/config` so). The same group with another member: each is
+    /// refused (109) in turn, from `/` down, naming the member, and the
+    /// state is kept. Writable by others: refused whatever the group. The
+    /// lock is open to no group at all, as this code makes it (0600).
+    #[cfg(unix)]
+    #[test]
+    fn what_a_group_of_this_user_alone_can_write_passes() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o7777;
+        let (dir, refs) = setup(1);
+        let bytes = std::fs::read(&refs[0]).unwrap();
+        let local = dir.path().join("local");
+        let st = local.join("state");
+        let at = |members: Vec<&'static str>| {
+            with_accounts(Team(members), || {
+                check_file(
+                    &refs[0],
+                    &bytes,
+                    &Anchor::of(day()),
+                    &st,
+                    NOW,
+                    &LogCheck::default(),
+                )
+            })
+        };
+        at(vec![]).unwrap();
+        let tlog = st.join("tlog");
+        let file = state_file(&st, ORIGIN);
+        let lock = file.with_extension("lock");
+        let shared = [
+            (&local, 0o775),
+            (&st, 0o775),
+            (&tlog, 0o775),
+            (&file, 0o664),
+        ];
+        for (p, m) in shared {
+            set_mode(p, m);
+        }
+        let kept = std::fs::read(&file).unwrap();
+        at(vec![]).unwrap();
+        at(vec![]).unwrap();
+        for (p, m) in shared {
+            assert_eq!(mode(p), m, "{}: left as found", p.display());
+        }
+        assert_eq!(std::fs::read(&file).unwrap(), kept);
+        // Another member: refused from the top down, the member named.
+        for (p, m) in shared {
+            let err = at(vec!["mallory"]).unwrap_err();
+            let said = if p == &file {
+                format!(
+                    "{}: mode {m:o}: writable by its group, and its group team",
+                    p.display()
+                )
+            } else {
+                format!(
+                    "{}: writable by its group (mode {m:o}), and its group team",
+                    p.display()
+                )
+            };
+            assert!(
+                err.contains("tlog state refused")
+                    && err.contains(&said)
+                    && err.contains("has another member: mallory"),
+                "{said}: {err}"
+            );
+            assert_eq!(std::fs::read(&file).unwrap(), kept);
+            set_mode(p, if p == &file { 0o644 } else { 0o755 });
+        }
+        at(vec!["mallory"]).unwrap();
+        // Writable by others: refused, the group this user's alone or not.
+        for (p, m) in [
+            (&local, 0o777),
+            (&st, 0o777),
+            (&tlog, 0o757),
+            (&file, 0o666),
+        ] {
+            set_mode(p, m);
+            let err = at(vec![]).unwrap_err();
+            let said = if p == &file {
+                format!("{}: mode {m:o}: writable by others", p.display())
+            } else {
+                format!("{}: writable by others (mode {m:o})", p.display())
+            };
+            assert!(
+                err.contains("tlog state refused") && err.contains(&said),
+                "{said}: {err}"
+            );
+            set_mode(p, if p == &file { 0o664 } else { 0o775 });
+        }
+        at(vec![]).unwrap();
+        // The lock: open to its group, this user's alone, refused.
+        set_mode(&lock, 0o660);
+        let err = at(vec![]).unwrap_err();
+        assert!(
+            err.contains(&format!("{}: mode 660", lock.display())) && err.contains("remove it"),
+            "{err}"
+        );
+        assert_eq!(std::fs::read(&file).unwrap(), kept);
+    }
+
+    /// SECURITY: the group bits of a mode are an access ACL's mask when it
+    /// has one, and the mask also bounds the users and groups it names
+    /// (acl(5)): a directory of this user's group alone, 0775 through
+    /// `setfacl -m u:65534:rwx`, lets uid 65534 rename what is in it. A
+    /// directory above the state directory, the state directory, `tlog/` and
+    /// the state, their group this user's alone, each with such an ACL in
+    /// turn: refused (109) from the top down, the entry named, the state
+    /// kept. An ACL of the base entries alone, no ACL, or a file system that
+    /// keeps none passes; an ACL that cannot be read is refused, its error
+    /// said. Group write is the only bit read through the mask: 0755 with
+    /// the same ACL's mask r-x passes.
+    #[cfg(unix)]
+    #[test]
+    fn a_group_writable_state_whose_acl_names_another_user_is_refused() {
+        use crate::private_group::{acl_base, acl_naming};
+        let (dir, refs) = setup(1);
+        let bytes = std::fs::read(&refs[0]).unwrap();
+        let local = dir.path().join("local");
+        let st = local.join("state");
+        let at = || {
+            check_file(
+                &refs[0],
+                &bytes,
+                &Anchor::of(day()),
+                &st,
+                NOW,
+                &LogCheck::default(),
+            )
+        };
+        with_accounts(Team(vec![]), at).unwrap();
+        let tlog = st.join("tlog");
+        let file = state_file(&st, ORIGIN);
+        let shared = [
+            (local.clone(), 0o775),
+            (st.clone(), 0o775),
+            (tlog.clone(), 0o775),
+            (file.clone(), 0o664),
+        ];
+        for (p, m) in &shared {
+            set_mode(p, *m);
+        }
+        let kept = std::fs::read(&file).unwrap();
+        let id = |p: &Path| {
+            use std::os::unix::fs::MetadataExt as _;
+            let m = std::fs::metadata(p).unwrap();
+            (m.dev(), m.ino())
+        };
+        // Each object in turn carries the ACL; the others none.
+        for (p, m) in &shared {
+            let named = id(p);
+            let err = with_accounts(Team(vec![]), || {
+                with_acl(
+                    move |f| {
+                        use std::os::unix::fs::MetadataExt as _;
+                        let m = f.metadata()?;
+                        Ok(((m.dev(), m.ino()) == named).then(|| acl_naming(65534)))
+                    },
+                    at,
+                )
+            })
+            .unwrap_err();
+            let said = if *p == file {
+                format!(
+                    "{}: mode {m:o}: writable by its group, and its access ACL",
+                    p.display()
+                )
+            } else {
+                format!(
+                    "{}: writable by its group (mode {m:o}), and its access ACL",
+                    p.display()
+                )
+            };
+            assert!(
+                err.contains("tlog state refused")
+                    && err.contains(&said)
+                    && err.contains("(user 65534 rwx, mask rwx)"),
+                "{said}: {err}"
+            );
+            assert_eq!(std::fs::read(&file).unwrap(), kept);
+        }
+        // Base entries alone, none, no ACL kept: pass.
+        let base = || with_acl(|_| Ok(Some(acl_base())), at);
+        with_accounts(Team(vec![]), base).unwrap();
+        with_accounts(Team(vec![]), || with_acl(|_| Ok(None), at)).unwrap();
+        // An ACL that cannot be read: refused, said.
+        let err = with_accounts(Team(vec![]), || {
+            with_acl(|_| Err(std::io::Error::from_raw_os_error(libc::EIO)), at)
+        })
+        .unwrap_err();
+        assert!(
+            err.contains(&format!(
+                "{}: writable by its group (mode 775), and its access ACL could not be read",
+                local.display()
+            )),
+            "{err}"
+        );
+        // The mask without write: no group write, nothing read through it.
+        set_mode(&local, 0o755);
+        let masked = || with_acl(|_| Ok(Some(acl_naming(65534))), at);
+        let err = with_accounts(Team(vec![]), masked).unwrap_err();
+        assert!(
+            err.contains(&format!("{}: writable by its group", st.display())),
+            "{err}"
+        );
+        for (p, _) in &shared {
+            set_mode(p, if *p == file { 0o644 } else { 0o755 });
+        }
+        with_accounts(Team(vec![]), masked).unwrap();
+        assert_eq!(std::fs::read(&file).unwrap(), kept);
+    }
+
+    /// The same on this machine's file system, the ACL written as setfacl
+    /// writes it (`system.posix_acl_access`), the kernel's own: a directory
+    /// above the state directory, of this user's group alone, given
+    /// `u:65534:rwx` (0755 becomes 0775), is refused, the entry named; the
+    /// state, given it, too. The ACL removed, they pass. Skipped, said, where
+    /// the file system keeps no ACL.
+    #[cfg(unix)]
+    #[test]
+    fn a_group_writable_state_whose_acl_names_another_user_is_refused_on_this_machine() {
+        use crate::private_group::acl_naming;
+        let (dir, refs) = setup(1);
+        let bytes = std::fs::read(&refs[0]).unwrap();
+        let local = dir.path().join("local");
+        let st = local.join("state");
+        let at = || {
+            with_accounts(Team(vec![]), || {
+                check_file(
+                    &refs[0],
+                    &bytes,
+                    &Anchor::of(day()),
+                    &st,
+                    NOW,
+                    &LogCheck::default(),
+                )
+            })
+        };
+        at().unwrap();
+        set_mode(&local, 0o755);
+        if let Err(e) = set_acl(&local, &acl_naming(65534)) {
+            eprintln!("skipped: this file system keeps no access ACL here: {e}");
+            return;
+        }
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = std::fs::metadata(&local).unwrap().permissions().mode() & 0o7777;
+            assert_eq!(mode, 0o775, "the mask is the group bits");
+        }
+        let err = at().unwrap_err();
+        assert!(
+            err.contains(&format!(
+                "{}: writable by its group (mode 775), and its access ACL names more than its \
+                 owner, group and others (user 65534 rwx, mask rwx)",
+                local.display()
+            )),
+            "{err}"
+        );
+        set_acl(&local, &crate::private_group::acl_base()).unwrap();
+        at().unwrap();
+        let file = state_file(&st, ORIGIN);
+        let kept = std::fs::read(&file).unwrap();
+        set_mode(&file, 0o644);
+        set_acl(&file, &acl_naming(65534)).unwrap();
+        let err = at().unwrap_err();
+        assert!(
+            err.contains(&format!(
+                "{}: mode 775: writable by its group, and its access ACL names more than its \
+                 owner, group and others (user 65534 rwx, mask rwx)",
+                file.display()
+            )),
+            "{err}"
+        );
+        assert_eq!(std::fs::read(&file).unwrap(), kept);
+    }
+
+    /// Whether the group `gid` is the account `uid`'s alone, as `getent`
+    /// shows the databases this machine uses (Debian's count: the accounts
+    /// whose primary group it is, the names its entry lists): Ok, or why
+    /// not. None when getent cannot be run.
+    fn private_by_getent(gid: u32, uid: u32) -> Option<Result<(), String>> {
+        let getent = |args: &[&str]| -> std::io::Result<Option<String>> {
+            let o = std::process::Command::new("getent").args(args).output()?;
+            Ok(o.status
+                .success()
+                .then(|| String::from_utf8_lossy(&o.stdout).into_owned()))
+        };
+        let Some(group) = getent(&["group", &gid.to_string()]).ok()? else {
+            return Some(Err(format!("no group of gid {gid}")));
+        };
+        let listed: Vec<String> = group
+            .trim_end()
+            .rsplit(':')
+            .next()
+            .unwrap_or("")
+            .split(',')
+            .filter(|n| !n.is_empty())
+            .map(String::from)
+            .collect();
+        let me = getent(&["passwd", &uid.to_string()])
+            .ok()?
+            .and_then(|l| l.split(':').next().map(String::from));
+        let mut primary = Vec::new();
+        for line in getent(&["passwd"]).ok()?.unwrap_or_default().lines() {
+            let f: Vec<&str> = line.split(':').collect();
+            if f.len() > 3 && f[3].parse::<u32>().ok() == Some(gid) {
+                primary.push((f[0].to_string(), f[2].parse::<u32>().unwrap_or(u32::MAX)));
+            }
+        }
+        if let Some((n, u)) = primary.iter().find(|(_, u)| *u != uid) {
+            return Some(Err(format!("{n} (uid {u}) has gid {gid} as primary group")));
+        }
+        if let Some(n) = listed.iter().find(|n| Some(*n) != me.as_ref()) {
+            return Some(Err(format!("gid {gid} lists {n}")));
+        }
+        if primary.is_empty() && listed.is_empty() {
+            return Some(Err(format!("gid {gid} has no member")));
+        }
+        Some(Ok(()))
+    }
+
+    /// The same on this machine's own databases, read through NSS: the
+    /// state's directories in 0775 and the state in 0664, their group this
+    /// process's. Where `getent` shows that group as this user's private
+    /// group (as in the image of make ci, and under Debian's and Ubuntu's
+    /// defaults), they pass; where it shows another member, they are
+    /// refused, the group named. Skipped, said, only without getent.
+    #[cfg(unix)]
+    #[test]
+    fn what_a_group_of_this_user_alone_can_write_passes_on_this_machine() {
+        // SAFETY: getegid has no preconditions.
+        let gid = unsafe { libc::getegid() };
+        let Some(private) = private_by_getent(gid, euid()) else {
+            eprintln!("skipped: getent cannot be run, so whose group gid {gid} is is not known");
+            return;
+        };
+        let (dir, refs) = setup(1);
+        let bytes = std::fs::read(&refs[0]).unwrap();
+        let local = dir.path().join("local");
+        std::fs::create_dir(&local).unwrap();
+        let st = local.join("state");
+        let at = || {
+            check_file(
+                &refs[0],
+                &bytes,
+                &Anchor::of(day()),
+                &st,
+                NOW,
+                &LogCheck::default(),
+            )
+        };
+        set_mode(&local, 0o775);
+        match private {
+            Ok(()) => {
+                at().unwrap();
+                set_mode(&st, 0o775);
+                set_mode(&st.join("tlog"), 0o775);
+                set_mode(&state_file(&st, ORIGIN), 0o664);
+                at().unwrap();
+            }
+            Err(why) => {
+                eprintln!("gid {gid} is not this user's private group here: {why}");
+                let err = at().unwrap_err();
+                assert!(
+                    err.contains(&format!(
+                        "{}: writable by its group (mode 775), and its group",
+                        local.display()
+                    )),
+                    "{why}: {err}"
+                );
+            }
         }
     }
 
@@ -3636,7 +4227,7 @@ pub(crate) mod tests {
         assert!(
             err.contains("tlog state refused")
                 && err.contains(&format!(
-                    "{}: writable by its group or by others",
+                    "{}: writable by others (mode 777)",
                     open.display()
                 )),
             "{err}"
@@ -3719,7 +4310,7 @@ pub(crate) mod tests {
             assert!(
                 err.contains("tlog state refused")
                     && err.contains(&format!(
-                        "{}: writable by its group or by others",
+                        "{}: writable by others (mode 777)",
                         open.display()
                     )),
                 "{link}: {err}"
