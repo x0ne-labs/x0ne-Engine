@@ -41,7 +41,10 @@
 # command that does not lead to the program installed (a fake ln; as root, ~/.local/bin
 # under a mount with nosymfollow): refused, no command changed; started from a directory
 # that cannot be opened: installs; the same version again,
-# a rename failing or the installer stopped there (SIGTERM, SIGINT, SIGHUP, SIGQUIT, SIGPIPE): the
+# a rename failing or the installer stopped there (SIGTERM, SIGINT, SIGHUP, SIGQUIT, SIGPIPE,
+# each in the state the run was started with, then set to its default and ignored by GNU env:
+# 130 when taken, 1 when ignored on entry, which POSIX leaves a script no way to take; and
+# copies of install.sh whose trap 'exit 130' loses SIGPIPE, or is not there, caught): the
 # version never away, each
 # of its files the old one or the new one, whole, what the refusal says, and the next
 # install completes it; a file reaches its name there by a hard link and a rename, never by
@@ -203,6 +206,55 @@ for tool in curl openssl python3 tar gzip ssh-keygen cmp; do
         exit 1
     }
 done
+# The signals this run was started with ignored, of the five the installer traps, as a
+# program this shell runs inherits them through env and exec, the installer as any: SigIgn
+# in the /proc/self/status of such a program, a mask in hex where signal n is bit n-1. That
+# program is sed, which sets no signal (gawk ignores SIGPIPE in itself); and not this
+# shell's own status: bash and busybox ash ignore SIGQUIT in themselves whatever they were
+# started with, and give the programs they run the state they were started with. A
+# non-interactive shell can neither trap nor reset a signal that was ignored on entry
+# (POSIX, trap): the installer's trap 'exit 130' is not set for it, and a run sent that
+# signal at a rename stops there by the rename's failure, exit 1. A runner may start its
+# steps so (SIGPIPE, on GitHub's ubuntu-24.04). The cases that send one expect by that state
+# (expect_signal); a mask that cannot be read fails the run, never taken for "none ignored".
+sigign=$(sed -n 's/^SigIgn:[[:space:]]*//p' /proc/self/status 2>/dev/null) || sigign=
+case $sigign in
+    *[!0-9a-fA-F]*) sigign= ;;
+    ????????*) ;;
+    *) sigign= ;;
+esac
+if [ -z "$sigign" ]; then
+    echo "FAIL  no SigIgn read from /proc/self/status: which of HUP INT QUIT PIPE TERM this run was started with ignored is not known, and the cases that send one expect by it"
+    exit 1
+fi
+# Signals 1 to 32: the last 8 hex digits.
+sigign_low=${sigign#"${sigign%????????}"}
+# sig_of <hup|int|quit|pipe|term>: its name in s_name (HUP), its number on Linux in s_n.
+sig_of() {
+    case $1 in
+        hup) s_name=HUP s_n=1 ;;
+        int) s_name=INT s_n=2 ;;
+        quit) s_name=QUIT s_n=3 ;;
+        pipe) s_name=PIPE s_n=13 ;;
+        term) s_name=TERM s_n=15 ;;
+        *) echo "FAIL  sig_of: no signal $1" && exit 1 ;;
+    esac
+}
+# ignored_on_entry <hup|int|quit|pipe|term>: true if this run was started with it ignored.
+ignored_on_entry() {
+    sig_of "$1"
+    [ $(((0x$sigign_low >> (s_n - 1)) & 1)) = 1 ]
+}
+sig_ignored=
+for s in hup int quit pipe term; do
+    if ignored_on_entry "$s"; then sig_ignored="$sig_ignored SIG$s_name"; fi
+done
+[ -z "$sig_ignored" ] || echo "installer: started with$sig_ignored ignored (SigIgn $sigign), which the installer inherits and, by POSIX, cannot take: a case that sends one at a rename expects exit 1 for it, not 130, and one that sends it where the installer ignores the signals cannot tell"
+# GNU env sets a signal to its default, or ignores it, for the program it runs (coreutils
+# 8.31 or later): the cases that send one at a rename run in both states, whatever this run
+# was started with. busybox env has neither option: the state this run was started with only.
+sig_forced=
+if env --default-signal=PIPE true >/dev/null 2>&1 && env --ignore-signal=PIPE true >/dev/null 2>&1; then sig_forced=1; fi
 version=$(sed -n 's/^VERSION="\(.*\)"$/\1/p' "$installer")
 repo=$(sed -n 's/^REPO="\(.*\)"$/\1/p' "$installer")
 if [ -z "$version" ] || [ -z "$repo" ]; then
@@ -1281,19 +1333,22 @@ chmod 0755 "$tmp/sudo/sudo"
 # x0ne, once renamed onto its name there, has no x permission left (FAKE_MV=spoil), as a
 # program is where none can run; or the rename of the link of the second command,
 # x0ne-engine, waits until the file FAKE_MV_GO is there, a minute at most (FAKE_MV=hold).
+# Just before it sends a signal, it writes the signal's name and the name renamed onto to
+# the file FAKE_MV_MARK, when that is set.
 mkdir "$tmp/fakemv"
 cat >"$tmp/fakemv/mv" <<EOF
 #!/bin/sh
 # TEST fake mv, see above.
+sent() { [ -z "\${FAKE_MV_MARK:-}" ] || echo "\$1 \$2" >"\$FAKE_MV_MARK"; }
 for last; do :; done
 for a; do
     case \${FAKE_MV:-}:\$a in
         fail:*/.local/lib/x0ne/v*/\${FAKE_MV_AT:-x0ne-engine-cloud} | linkfail:*/.x0ne-link.*) echo "mv: TEST failure" >&2 && exit 1 ;;
-        term:*/.local/lib/x0ne/v*/\${FAKE_MV_AT:-x0ne-engine-cloud}) kill -TERM "\$PPID" && exit 1 ;;
-        int:*/.local/lib/x0ne/v*/x0ne-engine-cloud) kill -INT "\$PPID" && exit 1 ;;
-        hup:*/.local/lib/x0ne/v*/x0ne-engine-cloud) kill -HUP "\$PPID" && exit 1 ;;
-        quit:*/.local/lib/x0ne/v*/x0ne-engine-cloud) kill -QUIT "\$PPID" && exit 1 ;;
-        pipe:*/.local/lib/x0ne/v*/x0ne-engine-cloud) kill -PIPE "\$PPID" && exit 1 ;;
+        term:*/.local/lib/x0ne/v*/\${FAKE_MV_AT:-x0ne-engine-cloud}) sent TERM "\$a"; kill -TERM "\$PPID" && exit 1 ;;
+        int:*/.local/lib/x0ne/v*/x0ne-engine-cloud) sent INT "\$a"; kill -INT "\$PPID" && exit 1 ;;
+        hup:*/.local/lib/x0ne/v*/x0ne-engine-cloud) sent HUP "\$a"; kill -HUP "\$PPID" && exit 1 ;;
+        quit:*/.local/lib/x0ne/v*/x0ne-engine-cloud) sent QUIT "\$a"; kill -QUIT "\$PPID" && exit 1 ;;
+        pipe:*/.local/lib/x0ne/v*/x0ne-engine-cloud) sent PIPE "\$a"; kill -PIPE "\$PPID" && exit 1 ;;
         spoil:*/.local/lib/x0ne/v*/x0ne)
             "$(command -v mv)" "\$@" || exit
             exec "$(command -v chmod)" a-x "\$last"
@@ -2730,21 +2785,26 @@ kept reinstall-first-rename-fails "$url/good2" "cannot rename x0ne into" PATH="$
 # there (SIGTERM): the version is never away. Its eight files are there, each the previous
 # one or the new one, whole; the commands lead to it and x0ne runs; nothing of the
 # installer's own is left; and the next install completes it.
-# halfway <label> <VAR=value ...>: a good install, then one of the other archive of that
-# version with those variables. Each file is told by its SHA-256: that of the second archive
-# (new), that of the install before (previous), or neither (not whole); and the x0ne the
-# commands lead to must still print the line of x0ne-engine.
+# halfway <label> <VAR=value ...>: a good install, which must succeed, then one of the other
+# archive of that version with those variables. Each file is told by its SHA-256: that of the
+# second archive (new), that of the install before (previous), or neither (not whole); and
+# the x0ne the commands lead to must still print the line of x0ne-engine. half_run does the
+# runs and sets, without a verdict: h_prep, the status of the install before; h_rc, that of
+# the run stopped; h_new and h_old; h_good, 1 when all of the above holds and the next
+# install completes it, with status 0.
 mkdir "$tmp/x2"
 tar -xzf "$good2rel/$asset" -C "$tmp/x2"
 for f in $bins $docs; do sha "$tmp/x2/x0ne-engine-$target/$f"; done >"$tmp/good2.sha"
-halfway() {
+half_run() {
     h_label=$1
     shift
     run "$h_label" "$url/good"
+    h_prep=$rc
     for f in $bins $docs; do sha "$ldir/v$version/$f" 2>/dev/null || echo none; done >"$tmp/$h_label.before"
     run "$h_label" "$url/good2" PATH="$tmp/fakemv:$tmp/nogh" "$@"
     cp "$tmp/$h_label.log" "$tmp/$h_label.stopped.log"
     h_rc=$rc h_good=1 h_old=0 h_new=0 h_n=0
+    [ "$h_prep" = 0 ] || h_good=0
     for f in $bins $docs; do
         h_n=$((h_n + 1))
         h_sha=$(sha "$ldir/v$version/$f" 2>/dev/null || echo missing)
@@ -2767,10 +2827,14 @@ halfway() {
         h_n=$((h_n + 1))
         [ "$(sha "$ldir/v$version/$f" 2>/dev/null)" = "$(sed -n "${h_n}p" "$tmp/good2.sha")" ] || h_good=0
     done
-    if [ "$h_good" = 1 ] && [ "$rc" = 0 ]; then
+    [ "$rc" = 0 ] || h_good=0
+}
+halfway() {
+    half_run "$@"
+    if [ "$h_good" = 1 ]; then
         ok "$h_label: stopped (exit $h_rc) at the third rename: $h_new files the new ones, $h_old the previous ones, the commands lead to them and x0ne runs, nothing left; the next install completes it"
     else
-        ko "$h_label: exit $h_rc, $h_new new and $h_old previous files of 8 (expected 2 and 6), then exit $rc"
+        ko "$h_label: the install before exit $h_prep; then exit $h_rc, $h_new new and $h_old previous files of 8 (expected 2 and 6), then exit $rc"
         sed 's/^/      /' "$tmp/$h_label.log" "$tmp/$h_label.ran"
     fi
 }
@@ -2785,16 +2849,179 @@ check reinstall-mv-fails "the refusal names the file, says that those before it 
 halfway reinstall-ln-fails PATH="$tmp/fakeln:$tmp/nogh" FAKE_LN=fail FAKE_LN_AT=x0ne-engine-cloud
 check reinstall-ln-fails "the refusal names the file, says that those before it are renamed and that no link of a command was changed" \
     sh -c "grep -qF 'cannot link x0ne-engine-cloud into $ldir/v$version (ln: TEST failure): the install stopped at that file; those before it are renamed there already, and no link of a command was changed' '$tmp/reinstall-ln-fails.stopped.log'"
+# A sh for the cases that send a signal: with FAKE_SIG (HUP, INT, QUIT, PIPE or TERM), the
+# installer starts with that signal at its default (FAKE_SIG_STATE=default) or ignored
+# (ignored), set by GNU env; without FAKE_SIG, in the state this run was started with.
+mkdir "$tmp/sigsh"
+cat >"$tmp/sigsh/sh" <<'SIGSH'
+#!/bin/sh
+# TEST sh, see above.
+[ -n "${FAKE_SIG:-}" ] || exec sh "$@"
+case ${FAKE_SIG_STATE:-} in
+    default) exec env "--default-signal=$FAKE_SIG" sh "$@" ;;
+    ignored) exec env "--ignore-signal=$FAKE_SIG" sh "$@" ;;
+esac
+echo "TEST sh: FAKE_SIG_STATE is neither default nor ignored: ${FAKE_SIG_STATE:-unset}" >&2
+exit 2
+SIGSH
+chmod 0755 "$tmp/sigsh/sh"
+# expect_signal <hup|int|quit|pipe|term> [default|ignored]: the exit status of a run that the
+# fake mv sent that signal at a rename before it failed, in e_rc, and why, in e_why. In the
+# state given (set by GNU env), or else in the one this run was started with, which the
+# installer inherits. Taken: 130, the installer's trap. Ignored on entry: 1, the rename's
+# failure, since POSIX leaves a script no way to take a signal ignored on entry; nothing is
+# left all the same (halfway holds both to that).
+expect_signal() {
+    sig_of "$1"
+    e_state=${2:-} e_from="on entry, set by env --default-signal"
+    [ "$e_state" != ignored ] || e_from="on entry, set by env --ignore-signal"
+    if [ -z "$e_state" ]; then
+        e_state=default e_from="on entry to this run"
+        ! ignored_on_entry "$1" || e_state=ignored
+    fi
+    if [ "$e_state" = ignored ]; then
+        e_rc=1 e_why="1, the rename's failure: SIG$s_name was ignored $e_from, and POSIX leaves a script no way to take a signal ignored on entry"
+    else
+        e_rc=130 e_why="130, SIG$s_name taken (at its default $e_from)"
+    fi
+}
 halfway reinstall-term FAKE_MV=term
-check reinstall-term "the exit status of a run a signal stopped is 130 (the signal was taken, not ignored)" test "$h_rc" = 130
+expect_signal term
+check reinstall-term "the exit status of a run a signal stopped is $e_why" test "$h_rc" = "$e_rc"
 # Stopped there by the other signals a script can catch: an interrupt (SIGINT), a terminal
 # that closes (SIGHUP), SIGQUIT, a reader of its output that leaves (SIGPIPE). The same:
 # nothing of the installer's own is left, its lock least of all, which would refuse the next
 # install.
 for sig in int hup quit pipe; do
     halfway "reinstall-$sig" FAKE_MV="$sig"
-    check "reinstall-$sig" "the exit status is 130" test "$h_rc" = 130
+    expect_signal "$sig"
+    check "reinstall-$sig" "the exit status is $e_why" test "$h_rc" = "$e_rc"
 done
+# Each of the five again in both states, whatever this run was started with: set to its
+# default, taken (130); and ignored, as a runner may start its steps (1, nothing left). Where
+# env cannot set them (busybox), the state this run was started with only, said.
+if [ -n "$sig_forced" ]; then
+    for sig in term int hup quit pipe; do
+        sig_of "$sig"
+        for state in default ignored; do
+            SH="$tmp/sigsh/sh"
+            halfway "reinstall-$sig-$state" FAKE_MV="$sig" FAKE_SIG="$s_name" FAKE_SIG_STATE="$state"
+            SH='sh'
+            expect_signal "$sig" "$state"
+            check "reinstall-$sig-$state" "the exit status is $e_why" test "$h_rc" = "$e_rc"
+        done
+    done
+else
+    echo "skip  reinstall-<signal>-default, reinstall-<signal>-ignored: this env has no --default-signal or --ignore-signal (GNU coreutils 8.31 or later; busybox has neither): the five signals in the state this run was started with only (ignored:${sig_ignored:- none})"
+fi
+# The checks of the exit status above, on copies of install.sh that break the trap they hold
+# to, as a later change could: each trap 'exit 130' without PIPE (SIGPIPE stays ignored, from
+# the trap '' before it), and none of those traps (the five stay ignored). Each signal sent
+# at a rename, taken (set to its default by GNU env, else as this run was started), the check
+# must go red for those the copy breaks and stay green for the others; and each run must be
+# seen to reach that signal.
+# witness_case <label> <signal> <broken|kept> [VAR=value ...]: the copy $installer names, as
+# halfway runs it (with those variables too); its verdict in w_ok (1: what is expected of the
+# copy) and w_why. Always: the install before succeeded (exit 0), the fake mv sent the signal
+# at the rename of the third file (its mark: the signal and $ldir/v<version>/x0ne-engine-cloud,
+# read then removed), and the state halfway holds to (2 files new, 6 previous, the commands
+# lead to them and x0ne runs, nothing left, the next install completes it). A copy that
+# breaks the signal: exit 1 and the rename's refusal (the check of 130 goes red); one that
+# keeps it: 130.
+witness_case() {
+    wc_label=$1 wc_sig=$2 wc_want=$3
+    shift 3
+    sig_of "$wc_sig"
+    rm -f "$tmp/mv.mark"
+    SH="$tmp/sigsh/sh"
+    half_run "$wc_label" FAKE_MV="$wc_sig" FAKE_MV_MARK="$tmp/mv.mark" FAKE_SIG="${sig_forced:+$s_name}" FAKE_SIG_STATE=default "$@"
+    SH='sh'
+    expect_signal "$wc_sig" "${sig_forced:+default}"
+    wc_mark=$(cat "$tmp/mv.mark" 2>/dev/null) || wc_mark=
+    rm -f "$tmp/mv.mark"
+    w_ok=0
+    if [ "$h_prep" != 0 ]; then
+        w_why="the install before failed (exit $h_prep): the signal was never tried"
+    elif [ "$wc_mark" != "$s_name $ldir/v$version/x0ne-engine-cloud" ]; then
+        w_why="exit $h_rc, but the fake mv sent no SIG$s_name at the rename of x0ne-engine-cloud (mark: ${wc_mark:-none})"
+    elif [ "$h_good" != 1 ]; then
+        w_why="exit $h_rc, $h_new new and $h_old previous files of 8 (expected 2 and 6), then exit $rc: not the state of a run stopped at the third rename"
+    elif [ "$wc_want" = broken ]; then
+        if [ "$h_rc" = 1 ] && [ "$h_rc" != "$e_rc" ] && grep -qF "cannot rename x0ne-engine-cloud into $ldir/v$version (mv's error is above): the install stopped at that file" "$tmp/$wc_label.stopped.log"; then
+            w_ok=1 w_why="SIG$s_name sent at the third rename, not taken: exit 1 and the rename's refusal, 2 new and 6 previous files, nothing left; the check of reinstall-$wc_sig ($e_rc) goes red"
+        else
+            w_why="SIG$s_name sent at the third rename: exit $h_rc, not 1 with the rename's refusal: the check of reinstall-$wc_sig does not see the copy's trap"
+        fi
+    elif [ "$h_rc" = "$e_rc" ]; then
+        w_ok=1 w_why="SIG$s_name sent at the third rename: exit $h_rc still, the copy keeps it"
+    else
+        w_why="SIG$s_name sent at the third rename: exit $h_rc, not $e_rc, though the copy keeps it"
+    fi
+}
+# witness <label> <sed program> <signals the copy breaks>
+witness() {
+    w_label=$1 w_prog=$2 w_broken=$3
+    sed "$w_prog" "$installer" >"$tmp/witness-$w_label.sh"
+    if ! grep -qF "trap 'exit 130' HUP INT QUIT PIPE TERM" "$installer" || grep -qF "trap 'exit 130' HUP INT QUIT PIPE TERM" "$tmp/witness-$w_label.sh"; then
+        ko "witness $w_label: install.sh holds no trap 'exit 130' HUP INT QUIT PIPE TERM, or the copy holds one still"
+        return
+    fi
+    w_was=$installer
+    installer=$tmp/witness-$w_label.sh
+    for sig in term int hup quit pipe; do
+        sig_of "$sig"
+        if [ -z "$sig_forced" ] && ignored_on_entry "$sig"; then
+            echo "skip  witness-$w_label-$sig: SIG$s_name was ignored on entry to this run, and this env cannot set it to its default"
+            continue
+        fi
+        case " $w_broken " in
+            *" $sig "*) witness_case "witness-$w_label-$sig" "$sig" broken ;;
+            *) witness_case "witness-$w_label-$sig" "$sig" kept ;;
+        esac
+        if [ "$w_ok" = 1 ]; then
+            ok "witness-$w_label-$sig: $w_why"
+        else
+            ko "witness-$w_label-$sig: $w_why"
+            sed 's/^/      /' "$tmp/witness-$w_label-$sig.stopped.log"
+        fi
+    done
+    installer=$w_was
+}
+witness nopipe "s/^\( *trap 'exit 130' HUP INT QUIT\) PIPE TERM\$/\1 TERM/" pipe
+witness notrap "/^ *trap 'exit 130' HUP INT QUIT PIPE TERM\$/d" "term int hup quit pipe"
+# The witness itself, on runs of the copy without traps that never reach the signal, as a
+# later change of these tests could make them: the download fails before any rename (a fake
+# head that fails), or the fake mv fails at that rename without sending the signal
+# (FAKE_MV=fail), exit 1 and the rename's refusal as a copy without traps gives. Neither
+# tried the trap: the witness must report it, not take it for a detection. The signal: one
+# this run can have taken.
+wp_sig=
+for s in pipe term int hup quit; do
+    if [ -n "$sig_forced" ] || ! ignored_on_entry "$s"; then
+        wp_sig=$s
+        break
+    fi
+done
+# witness_planted <label> <VAR=value ...>
+witness_planted() {
+    if [ -z "$wp_sig" ]; then
+        echo "skip  witness check, $1: the five signals were ignored on entry to this run, and this env cannot set them to their default"
+        return
+    fi
+    wp_label=$1
+    shift
+    wp_was=$installer
+    installer=$tmp/witness-notrap.sh
+    witness_case "witness-planted-$wp_label" "$wp_sig" broken "$@"
+    installer=$wp_was
+    if [ "$w_ok" = 0 ]; then
+        ok "witness check, $wp_label: reported ($w_why)"
+    else
+        ko "witness check, $wp_label: not reported ($w_why)"
+    fi
+}
+witness_planted download-fails PATH="$tmp/fakemv:$tmp/headfake:$tmp/nogh" FAKE_HEAD=fails
+witness_planted mv-never-signals FAKE_MV=fail
 # The release's own directory, when it is there before, is held as the four above it. Not
 # yours (a mount made with uid=: here a fake ls), or a link: refused, the previous install
 # as it was, nothing written where the link leads. One that its group or others can write:
@@ -3890,7 +4117,9 @@ fi
 # on a write error): it goes on, removes its lock, names what stays, the work directory with
 # rmdir's own words too, and the run fails, though the commands are linked: never "it holds
 # what this script did not put there". After an error or a signal, the status of that one is
-# kept (130), and the link not yet renamed that rm leaves is named too.
+# kept (130; SIGTERM set to its default by GNU env, else in the state this run was started
+# with: ignored on entry, the rename's failure, 1), and the link not yet renamed that rm
+# leaves is named too.
 run cleanup-rm-fails "$url/good" PATH="$tmp/fakerm:$tmp/nogh" FAKE_RM_FAIL='*/.install.*/SHA256SUMS'
 cleanup_linked=0
 ! linked "$dir" "v$version" || cleanup_linked=1
@@ -3906,13 +4135,16 @@ check cleanup-rm-fails "failed (exit $rc): the extracted file rm left is named, 
     sh -c "[ '$rc' = 1 ] && grep -q '^  $ldir/\.install\.[0-9]*/x0ne-engine-$target/NOTICE\$' '$tmp/cleanup-rm-fails.log' && grep -q '^  $ldir/\.install\.[0-9]*/x0ne-engine-$target (.*rmdir: ' '$tmp/cleanup-rm-fails.log' && grep -q '^  $ldir/\.install\.[0-9]* (.*rmdir: ' '$tmp/cleanup-rm-fails.log' && [ ! -e '$home/.local/$lockname' ]"
 rm -f "$ldir"/.install.*/"x0ne-engine-$target"/NOTICE
 rmdir "$ldir"/.install.*/"x0ne-engine-$target" "$ldir"/.install.* 2>/dev/null || true
-run cleanup-rm-fails "$url/good2" PATH="$tmp/fakemv:$tmp/fakerm:$tmp/nogh" FAKE_MV=term FAKE_RM_FAIL='*/.x0ne-new.*'
-check cleanup-rm-fails "stopped by SIGTERM at a rename, the link not yet renamed left by rm: named, and the exit status is the signal's ($rc); the lock removed" \
-    sh -c "[ '$rc' = 130 ] && grep -qF 'error: the clean-up could not remove:' '$tmp/cleanup-rm-fails.log' && grep -q '^  $ldir/v$version/\.x0ne-new\.[0-9]*\$' '$tmp/cleanup-rm-fails.log' && [ ! -e '$home/.local/$lockname' ]"
+SH="$tmp/sigsh/sh"
+run cleanup-rm-fails "$url/good2" PATH="$tmp/fakemv:$tmp/fakerm:$tmp/nogh" FAKE_MV=term FAKE_RM_FAIL='*/.x0ne-new.*' FAKE_SIG="${sig_forced:+TERM}" FAKE_SIG_STATE=default
+SH='sh'
+expect_signal term "${sig_forced:+default}"
+check cleanup-rm-fails "SIGTERM sent at a rename, the link not yet renamed left by rm: named, the lock removed; the exit status ($rc) is $e_why" \
+    sh -c "[ '$rc' = '$e_rc' ] && grep -qF 'error: the clean-up could not remove:' '$tmp/cleanup-rm-fails.log' && grep -q '^  $ldir/v$version/\.x0ne-new\.[0-9]*\$' '$tmp/cleanup-rm-fails.log' && [ ! -e '$home/.local/$lockname' ]"
 rm -f "$ldir/v$version"/.x0ne-new.*
 # A lock that rmdir leaves at the end (a fake rmdir): the run says so, names it, and fails,
 # an install whose commands are linked too (the next run would be refused); the status of
-# an error that came first is kept (130, a SIGTERM during a rename). An uninstall does not
+# an error that came first is kept (130, a SIGTERM during a rename, as above). An uninstall does not
 # take it for a file of the user's: ~/.local/lib/x0ne is removed, and the lock named, exit 1.
 run unlock-fails "$url/good" PATH="$tmp/fakerm:$tmp/nogh" FAKE_RMDIR_FAIL='*.lock'
 lk="$home/.local/$lockname"
@@ -3924,9 +4156,12 @@ check unlock-fails "failed (exit $rc), the commands linked ($unlock_installed): 
 run unlock-fails "$url/good2" PATH="$tmp/fakemv:$tmp/fakerm:$tmp/nogh" FAKE_MV=term FAKE_RMDIR_FAIL='*.lock'
 check unlock-fails "refused as before by the lock it left (exit $rc)" sh -c "[ '$rc' = 1 ] && grep -qF '$lk is there' '$tmp/unlock-fails.log'"
 rmdir "$lk" 2>/dev/null || true
-run unlock-fails "$url/good" PATH="$tmp/fakemv:$tmp/fakerm:$tmp/nogh" FAKE_MV=term FAKE_RMDIR_FAIL='*.lock'
-check unlock-fails "stopped by SIGTERM, the lock left by rmdir: named, and the exit status is the signal's ($rc)" \
-    sh -c "[ '$rc' = 130 ] && grep -qF '  $lk (rmdir: TEST: cannot remove' '$tmp/unlock-fails.log' && [ -d '$lk' ]"
+SH="$tmp/sigsh/sh"
+run unlock-fails "$url/good" PATH="$tmp/fakemv:$tmp/fakerm:$tmp/nogh" FAKE_MV=term FAKE_RMDIR_FAIL='*.lock' FAKE_SIG="${sig_forced:+TERM}" FAKE_SIG_STATE=default
+SH='sh'
+expect_signal term "${sig_forced:+default}"
+check unlock-fails "SIGTERM sent at a rename, the lock left by rmdir: named; the exit status ($rc) is $e_why" \
+    sh -c "[ '$rc' = '$e_rc' ] && grep -qF '  $lk (rmdir: TEST: cannot remove' '$tmp/unlock-fails.log' && [ -d '$lk' ]"
 rmdir "$lk" 2>/dev/null || true
 uninstall_run unlock-fails PATH="$tmp/fakerm:$tmp/nogh" FAKE_RMDIR_FAIL='*.lock'
 check unlock-fails "--uninstall failed (exit $rc), the lock named; the commands, v$version and ~/.local/lib/x0ne removed, not kept for the lock" \
