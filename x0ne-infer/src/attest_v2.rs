@@ -1126,6 +1126,28 @@ pub(crate) mod fixtures {
         params.not_after = date_time_ymd(4096, 1, 1);
     }
 
+    /// One certificate of [`FakeIntel`]'s, for [`FakeIntel::expiring`].
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(crate) enum IntelCert {
+        Root,
+        PckCa,
+        Pck,
+        TcbSigning,
+    }
+
+    /// The window of `which`: [`wide_window`], its notAfter at `expiry`'s
+    /// second when `expiry` names it.
+    fn window_of(
+        params: &mut CertificateParams,
+        which: IntelCert,
+        expiry: Option<(IntelCert, u64)>,
+    ) {
+        wide_window(params);
+        if let Some((_, at)) = expiry.filter(|(cert, _)| *cert == which) {
+            params.not_after = date_time_ymd(1970, 1, 1) + std::time::Duration::from_secs(at);
+        }
+    }
+
     /// Our Intel: one root, a PCK Platform CA under it, a PCK leaf with the
     /// SGX extension, a TCB signing leaf, and the collateral they vouch for.
     pub(crate) struct FakeIntel {
@@ -1156,8 +1178,18 @@ pub(crate) mod fixtures {
             Self::two_platforms().0
         }
 
+        /// [`Self::new`], the certificate `which` valid through `not_after`
+        /// (unix seconds) only.
+        pub(crate) fn expiring(which: IntelCert, not_after: u64) -> Self {
+            Self::platforms(Some((which, not_after))).0
+        }
+
         /// Two platforms under one root: a PCK each, the same collateral.
         pub(crate) fn two_platforms() -> (Self, Self) {
+            Self::platforms(None)
+        }
+
+        fn platforms(expiry: Option<(IntelCert, u64)>) -> (Self, Self) {
             let root_kp = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).unwrap();
             let root_key_der = root_kp.serialize_der();
             let mut root_params = CertificateParams::new(vec![]).unwrap();
@@ -1165,7 +1197,7 @@ pub(crate) mod fixtures {
             root_params
                 .distinguished_name
                 .push(DnType::CommonName, "Test SGX Root CA");
-            wide_window(&mut root_params);
+            window_of(&mut root_params, IntelCert::Root, expiry);
             let root_cert = root_params.clone().self_signed(&root_kp).unwrap();
             let root_issuer = Issuer::new(root_params.clone(), root_kp);
 
@@ -1177,7 +1209,7 @@ pub(crate) mod fixtures {
                 .distinguished_name
                 .push(DnType::CommonName, "Intel SGX PCK Platform CA");
             ca_params.serial_number = Some(SerialNumber::from_slice(&PCK_CA_SERIAL));
-            wide_window(&mut ca_params);
+            window_of(&mut ca_params, IntelCert::PckCa, expiry);
             let ca_cert = ca_params.clone().signed_by(&ca_kp, &root_issuer).unwrap();
             let ca_key_der = ca_kp.serialize_der();
             let ca_issuer = Issuer::new(ca_params.clone(), ca_kp);
@@ -1189,7 +1221,7 @@ pub(crate) mod fixtures {
                     .distinguished_name
                     .push(DnType::CommonName, "Test PCK Certificate");
                 pck_params.serial_number = Some(SerialNumber::from_slice(&serial));
-                wide_window(&mut pck_params);
+                window_of(&mut pck_params, IntelCert::Pck, expiry);
                 let fmspc = crate::cloud_config::unhex::<6>(FMSPC_HEX).unwrap();
                 pck_params
                     .custom_extensions
@@ -1215,7 +1247,7 @@ pub(crate) mod fixtures {
                 .push(DnType::CommonName, "Intel SGX TCB Signing");
             tcb_params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
             tcb_params.serial_number = Some(SerialNumber::from_slice(&TCB_SIGNING_SERIAL));
-            wide_window(&mut tcb_params);
+            window_of(&mut tcb_params, IntelCert::TcbSigning, expiry);
             let tcb_cert = tcb_params.signed_by(&tcb_kp, &root_issuer).unwrap();
 
             type Pck = (String, SigningKey, Vec<u8>, CertificateParams, Vec<u8>);
@@ -1245,6 +1277,28 @@ pub(crate) mod fixtures {
         /// The issuer chain PCS puts in its response header.
         pub(crate) fn collateral_chain_pem(&self) -> String {
             format!("{}{}", self.tcb_signing_pem, self.root_pem)
+        }
+
+        /// A second TCB signing certificate of this root, valid through
+        /// `not_after` (unix seconds), then the root: the chain of a
+        /// collateral whose signer ends then.
+        pub(crate) fn signer_chain_until(&self, not_after: u64) -> String {
+            let kp = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).unwrap();
+            let mut params = CertificateParams::new(vec![]).unwrap();
+            params
+                .distinguished_name
+                .push(DnType::CommonName, "Intel SGX TCB Signing");
+            params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
+            params.serial_number = Some(SerialNumber::from_slice(&[0x7d; 16]));
+            params.not_before = date_time_ymd(1970, 1, 1);
+            params.not_after =
+                date_time_ymd(1970, 1, 1) + std::time::Duration::from_secs(not_after);
+            let root = Issuer::new(
+                self.root_params.clone(),
+                KeyPair::try_from(self.root_key_der.as_slice()).unwrap(),
+            );
+            let cert = params.signed_by(&kp, &root).unwrap();
+            format!("{}{}", cert.pem(), self.root_pem)
         }
 
         /// The serial number of this platform's PCK certificate.
@@ -1379,8 +1433,19 @@ pub(crate) mod fixtures {
         /// A tcbInfo of evaluation `evaluation` whose one level rates this
         /// platform `status`, valid 30 days from `issued`.
         pub(crate) fn tcb_info_with(&self, issued: u64, evaluation: u64, status: &str) -> String {
+            self.tcb_info_window(issued, issued + 30 * 86400, evaluation, status)
+        }
+
+        /// [`Self::tcb_info_with`], its nextUpdate at `next`.
+        pub(crate) fn tcb_info_window(
+            &self,
+            issued: u64,
+            next: u64,
+            evaluation: u64,
+            status: &str,
+        ) -> String {
             let comps = (0..16).map(|_| "{\"svn\":0}").collect::<Vec<_>>().join(",");
-            let (issue, next) = (pcs_date(issued), pcs_date(issued + 30 * 86400));
+            let (issue, next) = (pcs_date(issued), pcs_date(next));
             let value = format!(
                 "{{\"id\":\"TDX\",\"version\":3,\"issueDate\":\"{issue}\",\"nextUpdate\":\"{next}\",\
                  \"fmspc\":\"{FMSPC_HEX}\",\"pceId\":\"0000\",\"tcbType\":0,\"tcbEvaluationDataNumber\":{evaluation},\
@@ -1487,7 +1552,12 @@ pub(crate) mod fixtures {
 
         /// The QE identity of evaluation `evaluation`, valid 30 days from `issued`.
         pub(crate) fn qe_identity_with(&self, issued: u64, evaluation: u64) -> String {
-            let (issue, next) = (pcs_date(issued), pcs_date(issued + 30 * 86400));
+            self.qe_identity_window(issued, issued + 30 * 86400, evaluation)
+        }
+
+        /// [`Self::qe_identity_with`], its nextUpdate at `next`.
+        pub(crate) fn qe_identity_window(&self, issued: u64, next: u64, evaluation: u64) -> String {
+            let (issue, next) = (pcs_date(issued), pcs_date(next));
             let value = format!(
                 "{{\"id\":\"TD_QE\",\"version\":2,\"issueDate\":\"{issue}\",\"nextUpdate\":\"{next}\",\
                  \"tcbEvaluationDataNumber\":{evaluation},\"miscselect\":\"00000000\",\"miscselectMask\":\"FFFFFFFF\",\

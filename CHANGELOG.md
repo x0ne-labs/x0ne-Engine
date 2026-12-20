@@ -5,6 +5,769 @@ the first non-beta tag will freeze the receipt protocol below.
 
 ## Unreleased
 
+## 0.2.0-beta.9 — 2026-12-18
+
+### Security
+
+- **install.sh, where another account of the machine could choose what it
+  ran or wrote** (2026-12-11 to 2026-12-13). The install.sh of 0.2.0-beta.8
+  trusted the paths it was given past the moment it checked them. It checked
+  that the binaries' directory was the user's, but looked at no directory
+  above it, and named it by its path again at each later copy, run
+  (`--version`, `--help`) and rename: an account that can write a directory
+  above it that is not sticky could rename the directory away between the
+  checks and the run, plant a tree of the same names, and have its own
+  `x0ne-engine` run with the installing user's rights, though the release
+  had passed its signature and checksum. It extracted the verified archive
+  in the directory `mktemp` made in `TMPDIR`, which it never checked, and
+  copied the binaries from there: with `TMPDIR` under a directory another
+  account can write, or reached through a link such an account can make
+  lead elsewhere, that account could have its own archive extracted, or its
+  own programs copied and run. It read where `X0NE_ENGINE_INSTALL_DIR` led to
+  compute the commands' links, then named the directory again when it
+  renamed each link into it: through a link another account can redirect,
+  that account could make it lead to the binaries' directory in between,
+  and the installer replaced the verified binaries by its own links, which
+  lead out of the user's tree, and ran one (replayed against 0.2.0-beta.8's
+  script: the other account's program runs when the commands go three
+  directories below the one that holds the binaries' directory; from two,
+  GNU mv stops the rename and the install only fails). And it ran `curl`,
+  `tar`, `cp`, `mv` and the rest from the `PATH` it was given, a relative
+  directory in which names another directory once the script has changed
+  directory, and its curl read `~/.curlrc`. Each needed such a
+  `X0NE_ENGINE_BINARIES_DIR`, `X0NE_ENGINE_INSTALL_DIR`, `HOME`, `TMPDIR` or
+  `PATH`, an account of the same machine, not the network; the defaults are
+  not exposed on a standard system. Four rounds of fixes closed each case
+  found, and each audit that followed found new ones in the code that
+  followed directories and links of the user's choosing; two more found
+  others in the code that tried to prove safe a directory its group can
+  write, and in what removed a directory with all it holds. So install.sh
+  is minimal now
+  (decided on 2026-12-12 and 2026-12-13): it installs to
+  `~/.local/lib/x0ne/v<version>` and `~/.local/bin` only, and reads no
+  variable that names a directory (`X0NE_ENGINE_INSTALL_DIR`,
+  `X0NE_ENGINE_BINARIES_DIR` and `TMPDIR` are ignored). Before any request it
+  has the system resolve `HOME` (`cd -P`, `pwd -P`) and names every
+  directory by that path from then on. Each directory from `/` down to it
+  must be root's or the user's, searchable, with no write permission for
+  its group or for others unless it is root's and sticky; `HOME` the
+  user's, with none; `~/.local`, `~/.local/lib`, `~/.local/lib/x0ne` and
+  `~/.local/bin` the user's, and directories, not links: one of those four
+  that its group or others can write is given `chmod go-w` (under an ACL,
+  that takes the `w` from its mask too), which the script says in one
+  line, and read again. No group's members are counted and no ACL is read:
+  an account taken out of a group keeps it in the sessions it has open,
+  and an `ls` built without ACL support marks none. `~/.local/bin` one
+  directory with `~/.local/lib/x0ne` or a directory in it is refused. No
+  other account can then change what those paths name between a check and
+  a use, and `--uninstall` uses no directory that was missing when it
+  checked. What is missing is made with `mkdir -m 0755` (no write for group
+  or others, whatever the umask or a default ACL), and checked before
+  anything is made in it. The script works in `.install.<pid>`, made 0700
+  by `mkdir` without `-p` in `~/.local/lib/x0ne`, under umask 077, that
+  directory and each file it writes there (0600) checked to be the user's
+  alone as `ls` shows them (a mount that keeps no mode is refused); its
+  clean-up knows that directory only once it is seen private, removes from
+  it what the run made, each file by its name, and moves nothing: what
+  another account put in a work directory that is not private is never
+  installed. No directory is removed with what it holds: there is no
+  `rm -r`, in the install or in `--uninstall`. It runs no `mktemp`. Line 2
+  sets `PATH` to `/usr/sbin:/usr/bin:/sbin:/bin`, and
+  the `PATH` given is never read; line 4 unsets `TMPDIR`, `CDPATH`, and
+  `TAR_OPTIONS`, `GZIP` and `POSIXLY_CORRECT`, which would change what tar,
+  gzip and the GNU tools do with what it checks; every program whose output
+  decides a check has its exit status checked, none in a pipeline that
+  would lose it; curl runs with `-q` (no configuration file), every option
+  given, `--globoff` and `--retry 0`. `ci/tests/installer.sh` holds the structure
+  (no variable read but `HOME`, `X0NE_ENGINE_VERSION` and
+  `X0NE_ENGINE_RELEASES_URL`; the work directory set only once made and
+  seen private; no `rm -r`, no `getent`, no `getfacl`), and
+  runs the script with those variables set to a directory it must not
+  touch, a `PATH` whose every program is a fake that leaves a trace, a
+  `.curlrc` that would write one, and each kind of directory.
+- **install.sh takes from the archive its regular files alone** (2026-12-13).
+  The install.sh of 0.2.0-beta.8 extracted the verified archive and copied
+  each binary by name with `cp`, which follows a link: a signed archive that
+  held by mistake a link, a hard link, a device or a pipe under a binary's
+  name would have installed whatever that led to. Now the script lists the
+  archive (`tar -t`, `tar -tv`, each listing's status checked) before it
+  extracts anything, and refuses it unless its entries are
+  `x0ne-engine-x86_64-unknown-linux-gnu/`, a directory, and, in it, the
+  eight regular files the release workflow packs, each once, none missing
+  (a directory entry under the name of a program is refused as a link
+  is); the files it extracts are the user's (`--no-same-owner`), their
+  modes set by the script, 0755 for the four binaries, 0644 for the
+  license files (no setuid bit, no write but the owner's, no binary without
+  `x`); `TAR_OPTIONS` is not passed on; the new `x0ne --version` runs
+  before anything is replaced; then each file is renamed onto its name in
+  the release's directory, and one rename each puts a command's link onto
+  its name. `ci/tests/installer.sh` signs archives that hold each of these
+  entries, one that lacks license files or holds a name twice, and one
+  with a setuid, a group-writable, a foreign owner's and a non-executable
+  binary.
+- **install.sh: a download cannot last for ever** (2026-12-12). No download
+  had a time limit: a mirror or a release host that answers, then sends
+  nothing more, held the install for as long as it kept the connection
+  open, past the cap too, where the pipe is closed and curl, with nothing
+  to write, never learns it. curl now gives up on a connection not made
+  within 60 seconds, on a transfer under 1000 bytes a second for 60
+  seconds, and after 120 seconds for `SHA256SUMS` or `SHA256SUMS.sig`, 3600
+  for the archive (said in one sentence): the 9,606,440 bytes of
+  0.2.0-beta.8's archive take 23 minutes at 7000 bytes a second, a 56
+  kbit/s line; `timeout` stops curl 10 seconds later if it has not stopped
+  by itself, and kills it 10 seconds after that. `ci/tests/installer.sh`
+  plays a server that goes silent before any answer, in the middle of the
+  archive and past the cap, one that keeps sending slowly, a curl that
+  keeps no limit, and one that ignores SIGTERM.
+- **x0ne-sdk: a policy kept past its reference's log proof** (2026-12-11).
+  `AdmittedReference` kept the transparency proof it admitted, with the
+  last second its quorum of cosignatures counts (`expires_at`), but
+  `verify_key` and `verify_quote` never compared it with the caller's
+  clock: a `Policy` kept beyond that second (604800 s after the quorum's
+  cosignature for x0ne's log) still accepted new VMs, where a new
+  admission of the same proof is refused as stale. It needed an
+  application that keeps its `Policy` between verifications; it lets a
+  quorum no longer fresh stand, it forges no quote. Both functions now
+  refuse first, at the step `log-expired` (100), saying the proof expired
+  and the reference must be admitted again on a fresh checkpoint;
+  `AdmittedReference::log_proof_expires_at` tells when. The C ABI and
+  `js/x0ne-sdk.mjs` admit the reference at each call and are unchanged. The
+  relay had the same gap, between its start and its TD's document: that
+  document, come after the date, is refused with 100
+  (`remote_verify::verify_document`, `verify_snp_document`). One function
+  for both, `transparency::Logged::fresh_at`.
+- **install.sh caps its downloads** (2026-12-11). It downloaded
+  `SHA256SUMS`, its signature and the archive whatever their size: a
+  mirror (`X0NE_ENGINE_RELEASES_URL`) or whoever controls the release
+  hosting could fill the disk before the signature refused a list of
+  256 MiB, or the checksum an archive, whose size the signed list does not
+  pin. Nothing was read or run before verification. Now 64 KiB for the
+  list and for its signature, 128 MiB for the archive (14 times the
+  9,606,440 bytes of 0.2.0-beta.8's), refused past the cap before anything
+  reads the file. curl's `--max-filesize` refuses a larger size announced,
+  and from curl 8.4.0 stops a transfer of no announced size at the cap;
+  before 8.4.0 it does not (measured with curl 7.88.1: 64 MiB written
+  under a cap of 64 KiB). So whatever its version curl writes to no file:
+  what it receives passes through `head -c`, which writes one byte past
+  the cap at most, then closes, and that byte refuses the download.
+- **The README installs from the release** (2026-12-11). Its one-liner
+  piped the `install.sh` of the `main` branch into `sh`: what `main` served
+  ran, outside the release key, and the pipe exited 0 when curl was missing
+  or the download failed. It now downloads the `install.sh` of the
+  documented tag, the asset the signed `SHA256SUMS` lists and the release
+  workflow attests, to a new file of its own that `mktemp` makes from a
+  name under `/tmp` (0600, never in the current directory, which may be
+  shared), with a curl that reads no configuration file (`-q`: a `.curlrc`
+  could turn the certificate check off), and runs it by that name only
+  when the download succeeded. The
+  manual blocks of docs/install.md make their directory the same way, and
+  the Debian package is installed by its name in that directory. That
+  command still ran the script before anything had verified it: the README
+  and docs/install.md now lead with the block that verifies it first
+  (2026-12-13). It downloads the signed list and its signature, verifies
+  them against the release key, checks the script's SHA-256 against the
+  list, and only then runs the script; each download is held to https, a
+  size and a time (`--max-filesize`, `--max-time`, and `head -c`, which
+  holds the size with any curl), and one whose curl or `head` ends in
+  error stops the block, with a status that is not 0, whatever bytes had
+  come: curl's exit status is read on a descriptor of its own, since a
+  signature and a checksum that verify say what the bytes are, not that
+  curl ended well. The one-line command comes after it and
+  says what it trusts, GitHub's HTTPS and not the release key; it now
+  stops on a script that comes empty too, where `sh` exited 0 with nothing
+  installed, and its size is held as the block's is: what curl receives
+  goes through `head -c`, and curl's exit status reaches the command on a
+  descriptor of its own, apart from the bytes downloaded, so that nothing
+  a server sends can pass for it: the script runs only when curl and
+  `head` ended well and the file is smaller than the size; otherwise the
+  command ends with a status that is not 0, and nothing has run.
+  `ci/tests/installer.sh` replays both. Who can
+  push to `main` no longer changes what either runs; the release key
+  decides for the block, the account that publishes releases for the
+  one-line command.
+- **docs/install.md: its two other blocks stop on a download that failed**
+  (2026-12-18). The block that installs the Debian package and the one that
+  verifies a release by hand send what curl receives through `head -c`
+  since 2026-12-13, and a pipe keeps the status of `head` alone: a download
+  whose curl ended in error once every byte had come (a larger size
+  announced, the connection closed, curl exit 18) went on, the signature
+  and the SHA-256 verifying, where the page says the block stops at the
+  first command that fails. No byte was used unverified, and no release
+  carried the blocks in that form. Each of their downloads now reads
+  curl's exit status apart from the bytes (`rc`), as the block at the top
+  of the page does, and stops the block unless it is 0;
+  `ci/tests/installer.sh` replays the case at each download of both.
+- **The documented blocks refuse a file that reaches its size**
+  (2026-12-18). The block that verifies `install.sh` (README.md,
+  docs/install.md), the one that installs the Debian package and the one
+  that verifies a release by hand keep of each download no more than its
+  size (`head -c`), and docs/install.md said that a download cut at the
+  size leaves a file that the signature or the checksum refuses. That holds
+  for the list and for the script, not for `SHA256SUMS.sig`: `ssh-keygen -Y
+  verify` reads the signature and not what follows it, so a signature file
+  of 65,536 bytes, a valid signature then other bytes, verified, and the
+  block went on (measured with OpenSSH 10.0 on 2026-12-18; the list it
+  then verified was the authentic one). Each block now stops, after the
+  line that reads curl's status, unless the file is smaller than its size
+  (`wc -c`), as the one-line command already did for the script;
+  `ci/tests/installer.sh` serves such a signature to the three blocks.
+- **The one-line command reads the status of its last `head`**
+  (2026-12-18). `[ "$(head -n 1 "$f")" = '#!/bin/sh' ]` compared what the
+  `head` that reads the script's first line printed, and lost its status:
+  a `head` that printed the line and then failed let the script run, where
+  the README says the file is run only when curl and `head` ended well.
+  The line is now read by an assignment, whose status stops the command,
+  as curl's status and that of the download's `head -c` already did;
+  `ci/tests/installer.sh` runs the command with such a `head`.
+- **SECURITY.md records CVE-2026-85670 in `tokenizers` 0.23.2**
+  (2026-12-18): a crafted `tokenizer.json` makes the crate panic while the
+  file loads, which stops the process. The lock holds the affected
+  version, no 0.23 release fixed it on that day, and the RustSec database
+  had no entry for it, so `cargo audit` and `cargo deny` report nothing.
+  No client request supplies that file: it is read where a model loads,
+  and SECURITY.md, "Known advisories", says for each way a model is
+  loaded which pin its bytes meet before they are parsed, and the two
+  reads that meet none (the second read of a sealed model's store, Ministral
+  3's tokenizer aside, and `--model-dir` without a digest).
+- **The relay's local endpoint refuses web pages** (2026-12-11). It pinned
+  `Host` to the loopback and compared the bearer in constant time, but read
+  no `Origin`. A browser sends `Origin` on every cross-origin request and
+  on a POST; the CLI, x0ne-sdk run in Node, curl and server-side clients
+  send none. Every request that carries one is now refused with 403 before
+  the bearer is read, whatever the origin (`null` and the endpoint's own
+  included), a CORS preflight too: a page the user opens cannot drive the
+  session with a bearer it was given, nor probe one. No origin is allowed
+  for now (`local_api::guard`;
+  `cloud_e2e_tests::a_request_that_carries_an_origin_is_refused_before_its_bearer`).
+- The SDK seals nothing past the evidence its key was verified on
+  (2026-12-13). A verified key carries `evidence_until_unix`, the first
+  second at which one of the SDK's own checks would refuse the same bytes:
+  the session's end less a minute, a certificate past its notAfter, Intel's
+  TCB info, QE identity or CRLs past their nextUpdate or age limit, an NRAS
+  token at its `exp`, a GPU certificate chain past the date NRAS signed for
+  it (a chain without a date, or with one the calendar does not have,
+  refuses the GPU), a stapled OCSP `good` under `required` (its nextUpdate, its age, its
+  responder's and its issuer's certificates), the reference's log admission
+  (`log.admitted_until_unix` in its provenance) and its signature (every
+  OpenPGP expiration time read, the archive key's self-signature's and the
+  subkey's back-signature's among them). No clock skew extends an end:
+  until now an NRAS token was taken at its `exp` and an OCSP response 300 s
+  past its nextUpdate, by the relay and the TD as by the SDK.
+  `seal_chat` and `seal_chat_stream` refuse from that
+  second (`E2eError::KeyExpired`); before, they refused only at the
+  session's end. The C ABI's summary carries the field, and its seal ops
+  refuse with code 110, step `key-expired`, which a page matches instead
+  of the text. `model_key::release` refuses from the same second. In Rust
+  the deadline is `VerifiedKey::evidence_until_unix()`, a method over a
+  private field, so no caller moves it;
+  `VerifiedKey::evidence_deadline` reads one deadline by its name
+  (`attest::deadline`). The JS loader refuses a module whose verified key
+  carries no `evidence_until_unix`.
+- The SDK holds Intel's documents to the caller's memory of the newest it
+  saw (`collateral_memory`, `verify_key_remembered`; in the C ABI,
+  `collateral_memory` in and out): a TCB info or QE identity of a lower
+  evaluation or an older issueDate, a CRL of a lower number or an older
+  thisUpdate, is refused under `strict` and named under `transparent`
+  (`collateral_rollback`); a CRL without a number is not taken where one
+  is known. A fresh memory starts at a floor compiled from
+  Intel's documents in the repository. A memory that cannot be read, an
+  entry that is not its document's and an explicit `null` included, or too
+  full (256 documents)
+  to keep the documents of a key, refuses the key with code 76 at
+  `collateral-memory`: nothing is accepted and then forgotten. The JS
+  loader keeps the memory in `localStorage` and, between `connect()` calls,
+  in the page, where it never goes back: a call reads it after its last
+  network wait and stores at once, so two calls made together cannot undo
+  each other; it goes on when `localStorage` refuses access, a read or
+  a write, naming which memory was refused (`persistence`), refuses a
+  stored memory it cannot parse, or the JSON `null` (76), without clearing
+  it, and closes the key before any error after its verification leaves.
+  Dates written `YYYY-MM-DDThh:mm:ssZ` (Intel's documents, the GPU chains')
+  are read only when the calendar has them: 31 February was carried over
+  to March, by the relay and the TD as by the SDK.
+- Under `strict`, a receipt whose view of Intel's latest collateral is dated
+  more than 300 s after the checking clock is refused, by the SDK and the
+  relay (`tcb_disclosure::strict_receipt_check`); before, its age read 0.
+  The crate's skews are one constant, `nras::CLOCK_SKEW_SECS`.
+
+- Hybrid post-quantum key exchange (X25519MLKEM768, RFC 10024) on the attested
+  TLS channel, between a relay and a TD of this version (2026-12-11). The
+  host and the network can keep the bytes of that channel today and read
+  them once X25519 can be broken; with the hybrid group a session's keys
+  come from two secrets, X25519's and the group's other one. `tls::provider`
+  moves from rustls' ring provider, which has no such group, to its
+  aws-lc-rs provider, with the two AES-GCM suites and the nine signature
+  schemes of before, and two groups where there were three: the hybrid
+  group, then X25519 (`tls::KeyExchange`). P-256 and P-384 get no session
+  any more, at either end.
+- The two versions meet. The relay sends a key share for each of its two
+  groups in its first ClientHello, so a TD built before still serves it,
+  with X25519 and no second round trip; and the TD still serves a relay
+  built before, which lists X25519 first, with X25519. rustls' server takes
+  the first group of its client's list that it has: only
+  `x0ne-infer --tls-key-exchange hybrid-only`, off by default, makes the TD
+  refuse at the handshake a relay that does not offer the hybrid group
+  (`handshake_failure`, no ServerHello). A machine on the path that takes
+  the hybrid group out of the relay's ClientHello gets no session either.
+- Each end says which group it computed a connection's keys with: the
+  relay in its `verifying` line, the TD at start-up for the groups its
+  listener takes, then in its journal for a connection made without the
+  hybrid group (the 1st, the 2nd, the 4th, the 8th...) and in two counters
+  (`Stats::hybrid_handshakes`, `classical_handshakes`).
+- What it does not cover (`x0ne-infer/THREAT_MODEL.md`): authentication is
+  unchanged and classical, the two P-256 certificates and the ECDSA
+  signatures of the handshake, Intel's quote, the Ed25519 receipts; the
+  model key's HPKE and the SDK's caller-sealed path wrap to X25519 alone;
+  no run on real hardware has used this channel yet.
+- The build gains C. rustls' aws-lc-rs provider links AWS-LC, which
+  aws-lc-sys 0.47.0 (under aws-lc-rs 1.19.0) compiles from the source the
+  crate carries, with the C compiler the CI image already had: no CMake, no
+  bindgen, no Go. `.cargo/config.toml` sets `AWS_LC_SYS_USE_SYSTEM` to 0
+  for every build of this tree: left unset, that build script links an
+  AWS-LC installed on the build machine when it finds one. ring stays in
+  the build, for reqwest's own HTTPS and for rcgen; no code of
+  `x0ne-infer` names it but tests, which build the relay and the TD of
+  before on it. `THIRD_PARTY_LICENSES.html` carries AWS-LC's own license
+  file (`about.toml`).
+- The claim guard holds 170 phrases, 5 more: the names of the hybrid groups
+  in their other spellings (`x0ne-infer/tests/public_claims/rules.tsv`). The
+  wording of the first entry above passes in three files, this one,
+  `docs/attested-channel.md` and `x0ne-infer/THREAT_MODEL.md`
+  (`allowed.tsv`); any other phrasing of it, and those names anywhere else,
+  fail `tests/public_claims.rs`. Since this section is released
+  (2026-12-18) the guard, which reads this file down to its first released
+  section, reads the entry no more, and `allowed.tsv` lists the two other
+  files.
+- The session's stop holds for every request,
+  whatever stopped it: the check of a connection's session quote, a receipt
+  or a stream the relay refuses, the relay's own stop, and the loss of the
+  TD for what has not been sent. One value says whether the session may
+  still send (`remote_verify::Halt`); the one call that hands a request to
+  a connection, and every hand-out of a connection to a request, read it
+  and hand out under that read, and every wait of a request ends when it
+  changes, the wait for its body included, but for one: a connection that
+  a request is opening when the TD is lost is left to its own outcome,
+  80 s at most. At a stop every connection is
+  closed, those in use too: a request handed over just before it is cut
+  with its connection, and a write already in that connection's hands may
+  still complete; no request is handed to a connection once the stop is
+  recorded. Until 2026-12-12 the stop was looked at once, when a request
+  asked for a connection; until 2026-12-13 only a refused session quote
+  was looked at where a request is handed over: a request that waited
+  went out after a receipt failed (2026-12-13).
+
+### Fixed
+
+- The relay's lanes and its line:
+  defects of availability, older than the batch of one client and made
+  wider by its lanes. A caller that stops reading its answer no longer
+  keeps its lane: its connection is closed once it has taken no byte of
+  the answer for 30 s (`server::StalledWrites`; hyper times no write).
+  A chat request takes a place at its head, before its body is read, four
+  places a lane and 64 at least beside the lanes, and holds it to the end
+  of its answer; one more is told busy at once
+  (`local_api::waiters_at_most`); until then each waited with its body for
+  up to 120 s, however many came, and from 2026-12-11 to 2026-12-13 a body
+  waited for its check outside the line. Every wait of a request ends at
+  its own deadline, the instant its caller hangs up, or the instant the
+  session stops (`remote_verify::TdClient::awaits`). The relay opens its
+  connections to the TD one at a time and waits out a session quote the
+  TD's limits turn away, whenever it comes and within the request's own
+  wait: of the first 16 requests of a TD of 16 lanes, sent at once, six met
+  those limits and got a 503 (lab). The requests that wait for a
+  connection get one in the order they came, and a new connection that
+  fails fails the requests then waiting, in the same step
+  (`remote_verify::Pool`). A body not whole 30 s after its head is cut,
+  408 (`local_api::BODY_WITHIN`). The relay gives a TD 32 lanes at most,
+  whatever its `/v2/ready` names, and says so once
+  (`local_api::MAX_TD_LANES`): its places, and what they hold, stay those
+  of 32 lanes. A chat body is decoded once, one at a
+  time, what its decoded form takes counted before it is built and 64 MiB
+  at most (`local_api::ChatBody`, `local_api::DECODED_AT_MOST`); until
+  2026-12-13 it was decoded whole before it was judged, and again in its
+  turn. docs/api.md says these, docs/limitations.md what a local caller
+  can still hold (2026-12-13).
+- Three defects that an audit found on 2026-12-13 in the relay's line as
+  it was rebuilt that day. A body is read part by part into
+  one buffer that never takes more than its route's largest
+  (`local_api::whole`): until then each part was kept until the body
+  ended, so that 1 MiB in HTTP chunks of one byte held
+  38.5 MiB of a place stated to hold its body; it now holds
+  1.5 MiB, its connection's buffers counted
+  (`x0ne-infer/tests/relay_body_intake.rs`); the post of a model owner's
+  wrapped key is read the same way. A request whose new
+  connection the TD's quote limits turn away is back in the line, at its
+  place, in the step that records it: a connection given back at that
+  instant no longer goes past it to a later request
+  (`remote_verify::Opening`). A request that has its connection, not yet
+  ready, ends at the loss of the TD as at a stop, where it held its lane
+  and its place until its own wait ran out and was then told busy
+  (`remote_verify::TdClient`) (2026-12-13).
+- What a second audit of that line found the same day. When
+  the wait that the TD's quote limits impose ends, the relay wakes the line
+  itself: a request that had waited from before it no longer sleeps until
+  its own deadline once the one that met it has gone on another connection
+  (`remote_verify::Pool`). A body still coming ends when the session stops
+  or loses its TD, with the session's answer, where it kept its buffer and
+  its place for up to 30 s (`local_api::Received`). The post of a model
+  owner's key is received in a place of the relay and within 30 s, and a
+  session that takes no such key answers it 404 with its body unread. A
+  request whose wait runs out on a session that lost its TD is told of the
+  loss, not busy. What the relay writes for the TD from a body is held to
+  the body's bytes and 16 448 more before the rules judge it
+  (`local_api::FOR_TD_BEYOND`). A body cut at its 30 s keeps its place
+  until its 408 is out (2026-12-13).
+- The line for a connection to the TD follows one rule:
+  every usable connection, and the turn to open one, is at the request
+  that waited longest, by one function under the line's lock
+  (`remote_verify::Pool::hand_out`). A connection that an opening yields
+  goes to that request, not to its opener when that is another; a
+  connection the TD closed is dropped before any is assigned; what was
+  handed and not taken yet is handed again from the oldest request on.
+  Until then a request whose connection the TD closed in its hands could
+  lose its rank to a later one and wait to its deadline behind it. The
+  TD's lanes are the relay's from the instant the TD is ready, for the
+  requests that already wait too. A stream's 15 minutes count from the
+  instant its request has its connection, not from its wait for one: the
+  relay no longer cuts, and loses the session on, a stream that the TD
+  sends in its time. The model owner's routes wait for their connection
+  as a chat request does, in a place, within 120 s, a stop or their
+  caller's leaving ending the wait, a lost session never telling them to
+  come back. A body at the route's largest that the relay's stream fields
+  would take past what the TD takes is answered 413 by the relay, and a
+  whole sealed request past the largest of its kind at the part that
+  passes it (2026-12-13). A request that waits for one of the TD's lanes
+  is told that the session expires the instant it comes within 60 s of
+  its expiry, as before 2026-12-13, and no longer waits on to be told
+  busy; a session that stopped, lost its TD or comes near its expiry
+  never answers busy. The SDK's requests for the TD's key document and
+  for the session's collateral (`/v2/e2e/key`, `/v2/e2e/collateral`) end
+  what they wait for at the session's stop or loss, when their caller
+  hangs up, and 120 s after they came (2026-12-14). The wait for a lane
+  follows the session's clock: it reads that clock again twice a second,
+  so one set forward or back meanwhile is followed within the second,
+  where the instant of the expiry's 60 s had been read once as the wait
+  began (after a clock set back, the wait ended early, on the busy 503 of
+  a session that still served); the request keeps its rank for a lane,
+  and its own 120 s do not move. Collateral the relay kept, less than ten
+  minutes old, is answered at once whatever the session's state and
+  whatever another request is doing: it had been read under the lock that
+  puts the fetches one after the other, so that while a request held that
+  lock a session that had stopped or lost its TD answered for itself with
+  a collateral in hand, and one that served made the request wait behind
+  the fetch (2026-12-15).
+
+### Added
+
+- Qwen3's thinking mode, per request (2026-12-18):
+  `chat_template_kwargs: {"enable_thinking": true}` turns it on for one
+  request; absent, `false` or `null`, it is off, as before. On, the block
+  that opens the text leaves apart from the answer: `reasoning_content` on
+  a whole answer's message and on a stream's deltas, with `reasoning`
+  beside it, the same text. `max_completion_tokens` bounds reasoning and
+  answer together. The receipt commits to each apart
+  (`reasoning_commitment_hex`, absent when thinking was not asked: such a
+  receipt's signed bytes are unchanged), and x0ne-sdk refuses a reasoning
+  text that opens no commitment, a commitment whose text is not shown, and
+  the two fields shown as different texts. Refused with a 400 that names
+  the field: on a model without the switch (any family but Qwen3), with a
+  `response_format` schema, on the relay's `/v1` route, on the
+  caller-sealed stream and on the blind batch. Tested on simulated TDs,
+  not run on a GPU nor in a TD (docs/api.md, "Qwen3's thinking mode").
+- gpt-oss's prompt format, not served (2026-12-18):
+  `x0ne-infer/src/harmony.rs` writes gpt-oss's prompt as its template does
+  and splits an answer by channel (`analysis` the reasoning, `final` the
+  answer), held to five prompts of `openai/gpt-oss-20b`
+  (`x0ne-infer/tests/arch/gpt_oss/harmony_golden.json`). No engine of this
+  tree runs gpt-oss and the catalog has no entry for it. For that model a
+  receipt would sign the effort applied, `reasoning_effort` (`low`,
+  `medium` or `high`), only beside a reasoning commitment; the field is
+  absent on every other model, whose signed bytes are unchanged
+  (docs/api.md, "gpt-oss's reasoning effort").
+- A batch of one client: a session config's `batch` names
+  `scope: "client"` (the one value before `"sealed_caller"`, below), and the TD serves the
+  requests of its one pinned client in steps together, one batch key per
+  step (a caller-sealed request is a key of its own), the batch drained
+  before another key's request takes a slot. Receipts sign
+  `isolation.requests_batched_within_client: true` there and leave it out
+  elsewhere, keeping their bytes; the relay and x0ne-sdk refuse a receipt
+  that signs `requests_batched_across_clients: true`. The TD's `/v2/ready`
+  names its `lanes`, the relay sends that many requests at once (32 at
+  most; one to a TD that names none). The engine stepped is x0ne Core's
+  blind batch;
+  docs/limitations.md says what the host can learn of the batch
+  (2026-12-11).
+- The session batch behind a flag of the relay, off on every node this
+  version serves (2026-12-18): `x0ne-engine-proxy --session-batch
+  LANES,MAX_CTX,CHUNK[,PAGES]` writes the scope `"sealed_caller"` and that
+  shape into the session config, for a Qwen3 dense model only (any other
+  stops with 96 before the config). No caller of this version passes the
+  flag: `x0ne-engine cloud` starts its relay without it, so no session
+  config it writes names a batch. A cloud TD whose config does name the
+  session batch serves it on TLS connections whose write delay is the
+  batch's reader bound (30 s), where it stopped at the load (72) before;
+  tested on simulated TDs, never run on hardware. A step that fails costs
+  the requests it held an error and
+  every other request a 503 with the code `out_of_service` (in clear with
+  `Retry-After`, or sealed for a sealed request that waited in the batch's
+  line); the TD's `/v2/ready` says `out_of_service`, and the relay holds
+  its TD lost and gives the same 503 to every request it has not handed
+  over.
+- The scope `"sealed_caller"` of a session config's `batch`,
+  not served in this version: x0ne Core's session batch and its
+  shape (`lanes`, `max_ctx`, `chunk`, `pages`), whose steps would hold the
+  caller-sealed requests of one batch secret, `/v1` a key per request.
+  x0ne-sdk takes it and no other batch, and seals a client session's secret
+  in its requests to such a TD alone (`Client::with_batch_secret`; the C
+  ABI's `batch_secret_hex`, drawn once per key by `js/x0ne-sdk.mjs`). On
+  2026-12-17 no relay wrote the scope, and the cloud TD stopped at the load
+  of the session batch (72); the entry above says what changed the day
+  after.
+
+### Changed
+
+- `cargo audit` and `cargo deny` were run again on 2026-12-18, against the
+  RustSec database at its commit f609dda of that day (`SECURITY.md`, Known
+  advisories). `cargo audit` (0.22.2, 1659 advisories, no network during
+  the run) finds no vulnerability in the root's lock (388 crates), x0ne
+  Core's (46) or the fuzz targets' (336), and one warning, `paste`,
+  unmaintained, in the root's and the fuzz targets'. `cargo deny check`
+  (0.20.2), online, passes on the root's workspace: advisories, bans,
+  licenses and sources ok, no yanked crate. No dependency of the locks
+  changes for it.
+- The copy of x0ne Core changes by its comments alone (2026-12-18,
+  fingerprint e35ef86e581f, `x0ne-core/PROVENANCE.md`): six files reworded,
+  no code. `x0ne-infer` prints the new fingerprint when it loads a model.
+- install.sh says how a download failed: the HTTP status, the cap, the
+  connection broken during the transfer (curl 56), the transfer ended
+  before the size announced (curl 18), or a URL or redirect that is not
+  https (curl 1). A download cut short was reported as "HTTP status 200"
+  (2026-12-11).
+- docs/install.md: Debian and Ubuntu run `apt-get update` before
+  `apt-get install curl openssh-client` (a fresh slim image knows no
+  package before it); already root, as in a container, which often has no
+  `sudo`, drop `sudo` from the .deb block's last line; `--version` and
+  `--uninstall` run the saved installer, `sh "$f" --uninstall` (2026-12-11).
+- docs/verification.md said the measurements published for a release were
+  built into server and clients and that a client takes
+  `--expect-measurement`. No binary of the release archive does: the relay,
+  `x0ne-engine-proxy`, pins the image through the signed reference;
+  `measurements/<version>.json` is `x0ne-infer`'s, in the VM image.
+  `tests/doc_claims_follow_code.rs` holds the text to the code (2026-12-11).
+- The .deb no longer suggests `x0ne-gcloud-repo`, a package that exists on
+  x0ne OS alone; the package made for x0ne OS by `make deb`, from the same
+  control file, loses the field too (2026-12-11).
+- `THIRD_PARTY_LICENSES.html` carries Oniguruma's BSD-2-Clause notice
+  (compiled by `onig_sys`) and the MIT notices of esaxx and sais-lite
+  (compiled by `esaxx-rs`), which the crates' own license files did not
+  hold (`about.toml`, 2026-12-11).
+- SECURITY.md, "What the SBOMs list": the CycloneDX files and the lists
+  `cargo auditable` embeds come from `cargo metadata`, which counts the
+  features dev-dependencies turn on; from the crates of the release
+  binaries they name 49 crates no binary is built with (candle, gemm,
+  quinn, zip among them), which a scanner will report against those
+  binaries, and the command that lists what they are built from
+  (2026-12-11).
+- install.sh is minimal (2026-12-13), and installs to `~/.local` only: the
+  binaries in `~/.local/lib/x0ne/v<version>/` (with the four license files of
+  the archive), the commands in `~/.local/bin`, links to them. Each install
+  puts its version in a directory of its own, each file by a hard link
+  and one rename there, never by a copy, then switches each command's
+  link to it by one rename; a version
+  installed before stays until `--uninstall`. Removed, and why:
+  `X0NE_ENGINE_INSTALL_DIR` and `X0NE_ENGINE_BINARIES_DIR`, and with them
+  the following of system links (`/bin -> usr/bin`) on their way: four
+  audits in a row found holes in that code, and the default layout needs
+  none of it (the system resolves `HOME`); elsewhere, install the Debian
+  package as root (docs/install.md gives no steps to copy the programs by
+  hand: two audits found holes in those too). The count of a group's
+  members (`getent`) and the reading of ACLs (`getfacl`), by which a
+  directory its group can write passed: one of the four directories of the
+  install is given `chmod go-w` instead, which the script says, and `HOME`
+  or a directory above it is refused, the `chmod` named. Every `rm -r`: an
+  install renames each file onto its name (the same version again is never
+  away, and a file of the user's in its directory stays), and
+  `--uninstall` goes by the receipt each install leaves in its release's
+  directory (`.x0ne-receipt`: the SHA-256 and the name of each of the
+  eight files, the text of the three links). It removes a file only when
+  its name and its SHA-256 are a line of the receipt, a command only when
+  it is a link whose text is one and its program is not kept, then the
+  receipt and the directory if
+  it holds nothing else, and nothing else; what no receipt lists is kept
+  and named: a file changed since, a release's directory without a
+  receipt (or with one that is not a regular file of the user's that no
+  other account can write) and the commands that lead into it. Each
+  release's directory is held as the four directories are before
+  anything in it is removed, and everything is examined before anything
+  is removed. An install made by 0.2.0-beta.8 (`~/.local/lib/x0ne/bin` and
+  the commands that are links into it) left no receipt, and is removed by
+  what stands for one in the script: the SHA-256 of that release's four
+  binaries, from its signed archive, and the text of its three links; what
+  does not match is kept and named (docs/install.md gives the `rm` lines).
+  Every command `--uninstall` keeps is named, with the reason. The record `.x0ne-installed`, one file in the
+  binaries' directory for the whole install: the receipt of each release's
+  directory, above, replaces it. A version that is
+  not the name of a release is refused: `<number>.<number>.<number>`, each
+  of digits alone, then nothing, or `-` or `+` and what follows (`latest`
+  and `1.2-rc.3` are refused); so is an empty one (`--version=`,
+  `X0NE_ENGINE_VERSION` set to nothing), which no longer installs the
+  default release. The `gh attestation verify` the script ran when gh 2.102.0 or later
+  was installed and logged in: a check on top of the signature, which most
+  machines skipped; docs/install.md gives the command to run by hand.
+  Releases without `x0ne` (0.2.0-beta.7 and before), which the script now
+  refuses, and the clean-up of their copies: `x0ne-engine-cloud`, which
+  0.2.0-beta.7 copied into `~/.local/bin`, stays there, and the binaries of
+  0.2.0-beta.8 in `~/.local/lib/x0ne/bin` stay too when a later version is
+  installed (the script says so; `--uninstall` removes them). The checks of `head -c`, `/dev/fd`,
+  `timeout --foreground` and `mv -T` before any request: without them a
+  download, or the install, fails and nothing is installed. What the script
+  refuses: a `~/.local`, `~/.local/lib/x0ne` or `~/.local/bin` that is a
+  link (to a dotfiles directory, say) or not the user's, and `HOME`, or a
+  directory above it, that its group or others can write. The line for a shell startup file is given
+  only when no directory above `HOME` is root's, sticky and writable by
+  others (as `/tmp`), and for a path a `PATH` entry reads as it is.
+  One install or uninstall works at a time, under one lock: each makes
+  the directory `~/.local/.x0ne-install.lock` once `HOME` and `~/.local`
+  passed their checks, before it looks at `~/.local/lib/x0ne` and
+  `~/.local/bin`, and removes it when it ends; a run that finds it stops
+  (two installs at once could leave the three commands on two versions,
+  and an uninstall could remove the commands of an install beside it); a
+  run that was killed leaves it, and the message gives the `rmdir`; what
+  the clean-up cannot remove, its lock or a file of its work directory,
+  is named and makes the run fail, and no signal is taken while the
+  lock, the work directory or a link is made and noted, nor during the
+  clean-up. The script expands no file name pattern (`set -f`): what
+  `~/.local/lib/x0ne` holds is listed by `ls`, and a listing that fails
+  stops an install before any request, an uninstall before it removes
+  anything (a directory the script made before, or its `chmod go-w`,
+  stays). A name that `ls -ldn` cannot examine (a path too long, a read
+  error) is never taken for one that is not there: it stops the run, an
+  uninstall with nothing removed. `~/.local/bin` is compared with each
+  directory of `~/.local/lib/x0ne` by its own name, a line feed in it too
+  (`find`, run from `/`). A release's directory
+  that is a mount point is refused, whatever is mounted there, and so is
+  a filesystem without hard links (`ln`: a hard link crosses no mount
+  point, where `mv` would copy, not rename), and the `x0ne` renamed into
+  the release's directory is run from there before any command's link
+  moves: one that does not run there stops the install, and the commands
+  stay on the version they led to. A command's link must lead to that
+  program before it takes the command's name: under a mount that follows
+  no link (`nosymfollow`) the install stops at the first command. A link or a rename that fails says
+  which file it stopped at, that those before it are renamed, and that
+  no link was changed, with `ln`'s or `mv`'s own error to resolve; the
+  `chmod` a refusal gives has its path quoted for a shell. `--uninstall` takes no version (with `--version`
+  it stops before it removes anything; `X0NE_ENGINE_VERSION` is not read
+  for it, as in 0.2.0-beta.8), and
+  exits 1, and names them, when a file of a release, a release's
+  directory that is empty, a command or its lock could not be removed; it
+  exited 0 before, whatever `rm` had left. It removes a command only after
+  the program it leads to: a program that `rm` leaves keeps its command,
+  which is named, and the receipt stays for the next run, so that no
+  program is left without its command.
+### Models
+
+- `ministral3:14b` is in the catalog again, served by x0ne Core
+  (2026-12-12): Mistral AI's Ministral 3 14B Instruct 2512, Apache-2.0, its
+  text model, in BF16. The entry pins
+  `mistralai/Ministral-3-14B-Instruct-2512-BF16` at its commit of 2026-11-24
+  (`e4cc0348`): nine files, 27,907,278,830 bytes, which are byte for byte
+  those of the entry that left the catalog on 2026-11-04, so its served
+  digest is the same, `ba565c1c…`. The repository without `-BF16` holds FP8
+  weights, a format x0ne Core does not load. `registry::catalog::ARCHITECTURES`
+  takes `ministral3` beside `qwen3`.
+- x0ne Core runs the family on the GPU (`x0ne-core/PROVENANCE.md`, a new
+  copy): no q/k norm, YaRN frequencies, Llama 4's scale on q past 16,384
+  positions; the checkpoint's vision tower is named and never read.
+  `core_backend::core_config` hands Core a Ministral 3 `config.json` as
+  written, after this engine's own parser read it; the backend asks the
+  tokenizer for the family's markers and ends an answer on `</s>`, where it
+  asked every tokenizer for ChatML's. The blind batch does not take the
+  family: a session config that names a batch for it is refused.
+- The context served is 16,384 tokens of the model's 262,144
+  (`core_backend::core_context`): the positions before the scale on q
+  changes. x0ne Core's reference of the whole model reaches 17,408
+  positions since 2026-12-13 and its gate covers the 1,024 past 16,384; the
+  context served has not changed with it. A prompt of 16,384 tokens or more
+  gets the 413 of any prompt past its model's context.
+- A chat is prompted with the release's template and the messages it holds
+  (`core_backend::core_chat_prompt`): no default system message is added.
+  The release's template opens a chat that has none with its own, which
+  states the day's date; the engine before x0ne Core added it with the date
+  left as a placeholder. A caller's `system` message is written as the
+  template writes one; a `developer` message is a user's turn, as every
+  role the API does not define (the release's template reads it as
+  `system`); no tool. Held to transformers 5.27.0 on the release's files,
+  text and ids, on 16 conversations (`tests/arch/ministral3_core_template.json`);
+  one rendering changed for it, in every build: an empty message among
+  several of one role in a row adds nothing, where it added a blank line.
+- Measured on an RTX 5090 on 2026-12-12 and 2026-12-13, not on an H100 and in
+  no TD (`docs/models.md`, Ministral 3 14B): x0ne Core's quality gate compares
+  each route of its engine with the same model in F32 (transformers 5.27.0 on
+  a CPU) over a corpus of 24,735 positions, below 16,384 positions and past
+  them, by the KL mean, median and 99th percentile, the share of the same top
+  token and the perplexity, with a ceiling on any position; each gate is what
+  transformers in BF16 shows against F32 on the same positions, at the upper
+  edge of its sampling uncertainty (written before the engine ran against
+  them). Every route passes every gate (below 16,384: KL median 1.2e-5 on the
+  prefill and 1.3e-5 on the decode and the session, against 1.7e-4; the same
+  top token at 99.7% and 99.6%). Of seven defects made on purpose six are
+  caught; q and k stored by truncation instead of rounding are not: F32 shows
+  the defect (KL median 1.3e-5 to 1.8e-5 on the decode) but the gates, set at
+  what transformers in BF16 costs, sit five to nine times above it. Two checks
+  added to x0ne Core later that day catch it (measured 2026-12-14): a kernel
+  test that holds every BF16 value that kernel stores to the nearest BF16,
+  ties to even, with no tolerance, and a regression gate that holds each
+  route's KL median to a recorded run of the engine within 7.8% (the
+  truncation is at 1.40 to 1.80 times it); the second shows sameness with
+  that run, not correctness. Until
+  2026-12-13 the gate compared two sequences with x0ne Core's F32 reference by
+  the largest KL of a position, which the prefill missed at one position where
+  correct computations differ by more than the gate; then, for some hours,
+  each route with transformers in BF16 at three times what it shows against
+  F32, a reference as far from F32 as the defects to catch. Through this
+  engine, the corpus fed as a server feeds it below the 16,384 positions
+  served passes the gates of those positions (KL median 1.3e-5), and the
+  reference's question is answered with x0ne Core's 32 tokens, their ids
+  compared. The arena is 28.02 GiB at the 16,384 tokens served.
+- What Ministral 3's own template refuses is refused (2026-12-13, after a
+  review of the branch): `arch::ministral3_refusal` mirrors the checks of
+  the release's `chat_template.jinja`, in its order and in its words, and
+  `LoadedModel::try_chat_prompt`, which both servers now call, makes it a
+  `backend::ChatRefused`, a 400 before the model runs. x0ne Core refuses
+  for Ministral 3 an assistant turn with no text, a single message that is
+  not a user's or a system's, a conversation that opens on a tool message or
+  on a role the template does not know, and a role its predecessor does not
+  allow. Held to transformers 5.27.0 on 1,965 conversations
+  (`tests/arch/ministral3_template_table.json`, made by
+  `x0ne-infer/scripts/make-ministral3-template-table.py`): 1,518 refused in
+  the template's words, 447 written as it writes them (a developer or tool
+  message as a user's). A conversation that opens on an assistant message
+  followed by a user's is written: the template writes it.
+- x0ne Core serves Ministral 3 with the release's tokenizer.json alone
+  (2026-12-13): its SHA-256, the catalog's, is checked when the backend
+  opens and when it loads, before the file is parsed
+  (`core_backend::core_tokenizer_check`). That no message can type a marker
+  was shown for that file; another tokenizer whose markers are declared
+  special could read a typed `[/INST]` as the control token.
+- With the new copy of x0ne Core comes what it merged since 2026-12-09, on
+  the Qwen3 path too: the attention kernels outside the blind batch
+  normalize by the fast path of the division alone, the tensor-core prefill
+  kernels flush their exponentials to zero below 2^-126, and a Qwen3-MoE
+  engine prefills through every expert (no entry of the catalog is one). The
+  kernel set printed at load changes with them.
+- `ministral3:14b` is `open-weights` in the openness table
+  (`x0ne-infer/src/openness.rs`, 2026-12-15), found by its served digest
+  `ba565c1c…`, which read `unknown` until now. Read that day at the
+  catalog's commit: the model card states Apache-2.0 for the weights, in its
+  metadata and its text, and the repository holds no licence file; the
+  repository is public and not gated, and its six shards have the catalog's
+  sha256; the card names no training set and no training code, so the level
+  is not `fully-open`. A model in shards has no file key in the table:
+  `openness::lookup` finds it by no shard and no index, and `lookup_served`
+  answers without `weights_sha256` for it. The tests hold each served entry
+  of the table to the catalog: its served digest, its repository, its
+  licence and the commit its source names.
+
 ## 0.2.0-beta.8 — 2026-12-10
 
 - docs/limitations.md names a known weakness, left open: the prompt's

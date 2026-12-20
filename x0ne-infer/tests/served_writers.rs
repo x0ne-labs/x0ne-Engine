@@ -89,6 +89,11 @@ const ALLOWED: &[(&str, &str, &str)] = &[
         CORE_UNZEROED,
     ),
     (
+        "x0ne-core/runtime/src/session.rs",
+        r#"eprintln!("x0ne-core: client data not zeroed when the session engine was dropped: {e}")"#,
+        CORE_UNZEROED,
+    ),
+    (
         "x0ne-core/runtime/src/gpu.rs",
         r#"eprintln!("x0ne-core: {} page-locked host bytes are kept, not freed: the stream could not be drained to zero them", words * 4)"#,
         CORE_KEPT,
@@ -215,6 +220,11 @@ const ALLOWED: &[(&str, &str, &str)] = &[
     ),
     (
         "x0ne-infer/src/cloud_serve.rs",
+        r#"count_and_log(&stats_state.stats.classical_handshakes, |n| { format!("TLS handshake from {source} with key exchange {group:?}, not {:?} ({n} so far)", crate::tls::HYBRID_GROUP) })"#,
+        KEY_EXCHANGE,
+    ),
+    (
+        "x0ne-infer/src/cloud_serve.rs",
         r#"count_and_log(&stats_state.stats.head_timeouts, |n| { format!("no whole request head from {source} in {:?}, slow or idle: closed ({n} so far)", limits.head_timeout) })"#,
         PEER,
     ),
@@ -241,6 +251,11 @@ const ALLOWED: &[(&str, &str, &str)] = &[
     (
         "x0ne-infer/src/core_backend.rs",
         r#"eprintln!("x0ne-infer: core: copy {}, kernels {}, {}; {}", &facts.core_copy_sha256[..12], &facts.kernel_set_sha256[..12.min(facts.kernel_set_sha256.len())], facts.nvcc_release, facts.decode)"#,
+        CORE_LOAD,
+    ),
+    (
+        "x0ne-infer/src/core_backend.rs",
+        r#"eprintln!("x0ne-infer: core: copy {}, kernels {}, {}; {}", &CORE_COPY_SHA256[..12], &kernel_set_sha256[..12.min(kernel_set_sha256.len())], nvcc_release, engine.describe())"#,
         CORE_LOAD,
     ),
     (
@@ -394,6 +409,12 @@ const ALLOWED: &[(&str, &str, &str)] = &[
         "x0ne-infer/src/main.rs",
         r#"println!("sealed_size {}", sealed.len())"#,
         CLI,
+    ),
+    // `served_by_this_build`'s refusal: a fixed sentence.
+    (
+        "x0ne-infer/src/main.rs",
+        r#"eprintln!("x0ne-infer: {msg}")"#,
+        STARTUP,
     ),
     (
         "x0ne-infer/src/main.rs",
@@ -562,7 +583,7 @@ const ALLOWED: &[(&str, &str, &str)] = &[
     ),
     (
         "x0ne-infer/src/main.rs",
-        r#"eprintln!("x0ne-infer: attested, cloud mode: TLS on {} for client SPKI {} (model {}, digest {})", listener.local_addr().map(|a| a.to_string()).unwrap_or_default(), loaded.config.client_spki_sha256, model.name, model.digest_hex)"#,
+        r#"eprintln!("x0ne-infer: attested, cloud mode: TLS on {} for client SPKI {}, key exchange {} (model {}, digest {})", listener.local_addr().map(|a| a.to_string()).unwrap_or_default(), loaded.config.client_spki_sha256, args.tls_key_exchange.group_names(), model.name, model.digest_hex)"#,
         STARTUP,
     ),
     (
@@ -617,6 +638,26 @@ const ALLOWED: &[(&str, &str, &str)] = &[
         IO,
     ),
     (
+        "x0ne-infer/src/session_batch.rs",
+        r#"eprintln!("x0ne-infer: {STOPPED}: {why}")"#,
+        SESSION_STOP,
+    ),
+    (
+        "x0ne-infer/src/session_batch.rs",
+        r#"eprintln!("x0ne-infer: {STOPPED}: its step thread panicked")"#,
+        SESSION_STOP,
+    ),
+    (
+        "x0ne-infer/src/session_batch.rs",
+        r#"eprintln!("x0ne-infer: the session engine's lanes were not cleared: {e:#}")"#,
+        SESSION_STOP,
+    ),
+    (
+        "x0ne-infer/src/session_batch.rs",
+        r#"eprintln!("x0ne-infer: the session engine panicked clearing its lanes")"#,
+        SESSION_STOP,
+    ),
+    (
         "x0ne-infer/src/startup.rs",
         r#"Some(boot) => writeln!(std::io::stderr(), "x0ne-infer: start-up: {} +{:.3} s ({:.3} s since the process began, {:.3} s since boot)", stage.name(), took.as_secs_f64(), at.process.as_secs_f64(), boot.as_secs_f64()), None => writeln!(std::io::stderr(), "x0ne-infer: start-up: {} +{:.3} s ({:.3} s since the process began, boot clock unreadable)", stage.name(), took.as_secs_f64(), at.process.as_secs_f64()),"#,
         TIMELINE,
@@ -651,6 +692,9 @@ const ATTESTATION: &str = "a session's or a key's attestation: what failed in th
 const COUNTED: &str = "count_and_log prints the line its callers build, each listed (PEER)";
 const PEER: &str = "a connection dropped or late before its request head: the peer's address, \
     the limit, a count";
+const KEY_EXCHANGE: &str = "a handshake that finished without the hybrid group, before its \
+    request head: the peer's address, the group this end computed its keys with, the hybrid \
+    group's name, a count";
 const IO: &str = "an accept or server error below HTTP: an I/O error";
 const PANIC: &str = "the panic hook: the location only, the payload withheld";
 const TIMELINE: &str = "the start-up timeline, both formats: a stage's name of a closed list \
@@ -658,7 +702,8 @@ const TIMELINE: &str = "the start-up timeline, both formats: a stage's name of a
 const STANDING: &str = "the platform's TCB standing, re-read from Intel PCS: verdicts and reasons";
 const CORE_LOAD: &str = "Core at load (at start, or once the owner's key opens the sealed \
     weights), before any chat request: copy and kernel digests, nvcc release, decode settings, \
-    or the blind batch's public shape and its layout in the arena";
+    or the blind batch's public shape and its layout in the arena, or the session batch's shape \
+    (lanes, context, pages, chunk, buckets, graph nodes) and its arena's size";
 const CORE_KEPT: &str = "Core keeps memory whose zeroing failed: its size, and that of its \
     client regions; the engine's arena and page-locked buffers are laid out at load from the \
     config, and the per-call arenas of Kernels serve no request (x0ne-infer calls Engine only)";
@@ -668,6 +713,10 @@ const CORE_UNZEROED: &str = "Core's error of a failed zeroing: a region's label,
 const BATCH_STOP: &str = "the batch's step thread stopped or ended: a fixed text, a slot's \
     index, or the error of the engine's step or clear, which by the contract of \
     core_batch::BatchStep names no value of a request; the panic's payload withheld";
+const SESSION_STOP: &str = "the session batch's step thread stopped or ended: a fixed text, a \
+    lane's index, or the error of the engine's open, step or clear, which by the contract of \
+    session_batch::SessionStep names no value of a request (x0ne Core's errors reach it through \
+    core_backend's step_error); the panic's payload withheld";
 const CANDLE: &str = "candle-reference at load: the tests' CPU reference, in no served build \
     (tests/served_build.rs)";
 const GATE: &str = "a tracing event, and no subscriber is installed (none in Cargo.lock): the \
@@ -1221,10 +1270,11 @@ fn every_writer_of_the_served_code_is_listed_with_its_text() {
 }
 
 /// SECURITY: the Core backend, which serves in the TD, writes only while it
-/// loads (`CoreModel::load`, or `load_batch` for the blind batch: the copy,
-/// its kernels and the device, before any chat request): a session's step,
-/// a batch's step, their decisions and their errors write nothing. A failure
-/// names the site outside both.
+/// loads (`CoreModel::load`, `load_batch` for the blind batch or
+/// `load_session` for the session batch: the copy, its kernels and the
+/// device, before any chat request): a session's step, a batch's step, their
+/// decisions and their errors write nothing. A failure names the site outside
+/// the three.
 #[test]
 fn the_core_backend_writes_only_in_load() {
     let (found, sources) = all_sites();
@@ -1259,7 +1309,17 @@ fn the_core_backend_writes_only_in_load() {
         1,
         "core_backend.rs: one fn load_batch, found {batch:?}"
     );
-    let bodies = [body_of(load, "load"), body_of(batch[0], "load_batch")];
+    let session = code_at("fn load_session(");
+    assert_eq!(
+        session.len(),
+        1,
+        "core_backend.rs: one fn load_session, found {session:?}"
+    );
+    let bodies = [
+        body_of(load, "load"),
+        body_of(batch[0], "load_batch"),
+        body_of(session[0], "load_session"),
+    ];
     let outside: Vec<String> = found
         .iter()
         .filter(|site| site.file == file && !bodies.iter().any(|body| body.contains(&site.start)))

@@ -117,8 +117,21 @@ pub struct VerifiedTdx {
     /// not the caller's challenge proves a genuine platform SOMEWHERE, not
     /// this process — see the security note there.
     pub report_data: [u8; 64],
+    /// The first second at which this chain is refused: the earliest
+    /// notAfter of the PCK, its CA and the root, plus one
+    /// (`valid_until`). Nothing else of this verdict depends on the clock.
+    pub valid_until_unix: u64,
     /// True limitations of this verdict, for the caller to surface.
     pub limitations: &'static [&'static str],
+}
+
+/// The first second at which `cert`'s validity window no longer contains the
+/// clock: its notAfter plus one (RFC 5280, section 4.1.2.5: the window is
+/// inclusive), 0 for a notAfter before 1970. What every window check of the
+/// crate refuses from ([`verify_cert_signed_by`]), returned so a verdict can
+/// say until when it holds.
+pub(crate) fn valid_until(cert: &X509Certificate<'_>) -> u64 {
+    u64::try_from(cert.validity().not_after.timestamp()).map_or(0, |t| t.saturating_add(1))
 }
 
 /// What this module DOES check, said once so a reader need not infer it from
@@ -212,12 +225,14 @@ pub(crate) fn p256_key_from_cert(cert: &X509Certificate<'_>) -> Result<Verifying
         .map_err(|e| PcsRejected::Chain(format!("certificate key not P-256: {e}")))
 }
 
+/// `cert` inside its window at `now_unix` and signed by `issuer`. Returns the
+/// first second at which the window check refuses it ([`valid_until`]).
 pub(crate) fn verify_cert_signed_by(
     cert: &X509Certificate<'_>,
     issuer: &VerifyingKey,
     what: &str,
     now_unix: u64,
-) -> Result<(), PcsRejected> {
+) -> Result<u64, PcsRejected> {
     // SECURITY: a certificate's validity window is part of its
     // signature's meaning. Checking only that the maths works accepts a
     // certificate its issuer has already retired — an NRAS signing leaf
@@ -247,7 +262,8 @@ pub(crate) fn verify_cert_signed_by(
         .map_err(|e| PcsRejected::Chain(format!("{what}: signature not DER ECDSA: {e}")))?;
     issuer
         .verify(cert.tbs_certificate.as_ref(), &sig)
-        .map_err(|_| PcsRejected::Chain(format!("{what}: signature does not verify")))
+        .map_err(|_| PcsRejected::Chain(format!("{what}: signature does not verify")))?;
+    Ok(valid_until(cert))
 }
 
 /// One DER element at the start of `der`: the whole of it, its content, and
@@ -333,12 +349,13 @@ pub(crate) fn root_matches(root: &X509Certificate<'_>, anchor: &TrustAnchor) -> 
 
 /// The quote's PCK chain (leaf first), every link verified and the root
 /// pinned: what [`verify_tdx_chain`] walks, and what the PCK CRL check
-/// (`tcb::verify_pck_crl`) needs the leaf's issuer from.
+/// (`tcb::verify_pck_crl`) needs the leaf's issuer from. With it, the first
+/// second at which one of its certificates leaves its window.
 pub(crate) fn verified_pck_chain(
     pck_chain_pem: &[u8],
     anchor: &TrustAnchor,
     now_unix: u64,
-) -> Result<Vec<Vec<u8>>, PcsRejected> {
+) -> Result<(Vec<Vec<u8>>, u64), PcsRejected> {
     let mut certs_der: Vec<Vec<u8>> = Vec::new();
     for pem in Pem::iter_from_buffer(pck_chain_pem) {
         let pem = pem.map_err(|e| PcsRejected::Chain(format!("PEM: {e}")))?;
@@ -353,6 +370,7 @@ pub(crate) fn verified_pck_chain(
             certs_der.len()
         )));
     }
+    let mut until;
     {
         let certs: Vec<X509Certificate<'_>> = certs_der
             .iter()
@@ -385,15 +403,20 @@ pub(crate) fn verified_pck_chain(
         // Root is self-signed; verify it against its own key (integrity of the
         // pinned object), then each cert against its issuer, leaf-ward.
         let root_key = p256_key_from_cert(root)?;
-        verify_cert_signed_by(root, &root_key, "root (self-signature)", now_unix)?;
+        until = verify_cert_signed_by(root, &root_key, "root (self-signature)", now_unix)?;
         for i in (0..certs.len() - 1).rev() {
             let issuer_key = p256_key_from_cert(&certs[i + 1])?;
-            verify_cert_signed_by(&certs[i], &issuer_key, &format!("chain link {i}"), now_unix)?;
+            until = until.min(verify_cert_signed_by(
+                &certs[i],
+                &issuer_key,
+                &format!("chain link {i}"),
+                now_unix,
+            )?);
         }
         intel_shape(&certs, &["the PCK", "the PCK's issuer", "the root"])
             .map_err(PcsRejected::Chain)?;
     }
-    Ok(certs_der)
+    Ok((certs_der, until))
 }
 
 /// The PCK, its CA, the root: Intel's PCK chain in a TD Quote v4 (the 18/10
@@ -451,7 +474,7 @@ pub fn verify_tdx_chain(
     let sig = parse_sig_section(quote)?;
 
     // ── The PCK chain: leaf → … → root, root pinned ─────────────────────
-    let certs_der = verified_pck_chain(sig.pck_chain_pem, anchor, now_unix)?;
+    let (certs_der, valid_until_unix) = verified_pck_chain(sig.pck_chain_pem, anchor, now_unix)?;
     let (_, leaf) = X509Certificate::from_der(&certs_der[0])
         .map_err(|e| PcsRejected::Chain(format!("X.509: {e}")))?;
     let pck_key = p256_key_from_cert(&leaf)?;
@@ -509,6 +532,7 @@ pub fn verify_tdx_chain(
     Ok(VerifiedTdx {
         pck_sha256_hex,
         report_data,
+        valid_until_unix,
         limitations: LIMITATIONS,
     })
 }

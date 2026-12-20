@@ -146,7 +146,9 @@ fn every_live_tcb_path_reads_the_pck_crl() {
 }
 
 /// The SDK reads what the relay reads, in its order; its caller fetches the
-/// CRLs, so no URL is built there. Its `pck_crl_ca` is held by behaviour:
+/// CRLs, so no URL is built there. It calls the CRL checks' `_facts` forms,
+/// the same checks returning what each CRL establishes (its number, its
+/// thisUpdate, until when it holds), which the relay's wrappers drop. Its `pck_crl_ca` is held by behaviour:
 /// `e2e_sdk_tests::a_pck_under_another_ca_of_the_root_is_refused_at_revocation`.
 #[test]
 fn the_sdk_reads_the_crls_the_relay_reads_in_its_order() {
@@ -156,8 +158,8 @@ fn the_sdk_reads_the_crls_the_relay_reads_in_its_order() {
     for call in [
         "verify_tdx_chain(",
         "judge_live(",
-        "verify_pck_crl(",
-        "verify_root_crl(",
+        "verify_pck_crl_facts(",
+        "verify_root_crl_facts(",
     ] {
         let at = body
             .find(call)

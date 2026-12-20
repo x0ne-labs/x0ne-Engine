@@ -146,6 +146,11 @@ post-quantum	quantum secure
 post-quantum	pqc
 post-quantum	ml kem
 post-quantum	kyber
+post-quantum	mlkem*
+post-quantum	x25519mlkem*
+post-quantum	x wing
+post-quantum	xwing
+post-quantum	quantum ready
 
 sovereign	sovereign*
 sovereign	souverain*

@@ -147,6 +147,11 @@ pub const LIMITATIONS: &[&str] = &[
 /// How far behind NVIDIA's `iat` the local clock may read before it counts
 /// as moved rather than drifting. Five minutes: what JWT libraries allow by
 /// convention, and far below the day-scale rollback that revives collateral.
+/// The crate's one clock skew: every date a signer wrote ahead of this
+/// clock is held to it (`transparency::FUTURE_SKEW_S`,
+/// `openpgp::CLOCK_SKEW_SECS`, `tcb_disclosure::strict_receipt_check`,
+/// `nras_ocsp`), and the relay's own comparison with Intel's and AMD's
+/// clocks (`remote_verify::CLOCK_SKEW_SECS`).
 pub const CLOCK_SKEW_SECS: u64 = 300;
 
 /// Per-GPU claims that must be literally `true`.
@@ -215,6 +220,48 @@ pub fn gpu_policy(claims: &serde_json::Value) -> Result<(), String> {
     Ok(())
 }
 
+/// The claim in which NRAS dates the end of a certificate chain it judged
+/// (`2028-07-28T01:52:47Z`; read on the production tokens of 2026-10-17 and
+/// 2026-10-18, one per chain of [`CERT_CHAINS_PER_GPU`]).
+pub const CERT_CHAIN_EXPIRATION: &str = "x-nvidia-cert-expiration-date";
+
+/// The first second at which a certificate chain NRAS judged `valid` for
+/// this GPU has ended, by the dates NRAS signed in the GPU's token: the
+/// earliest [`CERT_CHAIN_EXPIRATION`] of its chains, plus one. A chain is
+/// taken through that date, as a certificate through its notAfter (RFC 5280,
+/// section 4.1.2.5), and refused after it: `now > date`. Every chain must be
+/// dated: a date that is absent, that cannot be read, or that the calendar
+/// does not have (31 February: `tcb::date_unix` carries nothing over)
+/// refuses the GPU, since a chain taken as `valid` with no end is a proof
+/// with no end.
+pub fn gpu_chains_until(claims: &serde_json::Value, now_unix: u64) -> Result<u64, String> {
+    let mut until = u64::MAX;
+    for chain in CERT_CHAINS_PER_GPU {
+        let date = &claims[*chain][CERT_CHAIN_EXPIRATION];
+        if date.is_null() {
+            return Err(format!(
+                "{chain}: no {CERT_CHAIN_EXPIRATION}: a chain NRAS does not date has no end to hold it to"
+            ));
+        }
+        let not_after = date
+            .as_str()
+            .and_then(crate::tcb::date_unix)
+            .ok_or_else(|| {
+                format!(
+                    "{chain}: {CERT_CHAIN_EXPIRATION} is {date}, not a date of the calendar \
+                     written YYYY-MM-DDThh:mm:ssZ"
+                )
+            })?;
+        if now_unix > not_after {
+            return Err(format!(
+                "{chain}: expired at {not_after} ({date}), now {now_unix}"
+            ));
+        }
+        until = until.min(not_after.saturating_add(1));
+    }
+    Ok(until)
+}
+
 /// Why the token did not verify — one variant per arrow.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum NrasRejected {
@@ -267,6 +314,16 @@ pub struct VerifiedGpu {
     /// by certificate, under the `nras_ocsp` policy given: what every verdict
     /// names. Empty from [`verify_nras_token`] alone.
     pub revocation: Vec<OcspStanding>,
+    /// The first second at which this verdict is refused on the same bytes:
+    /// the earliest `exp` of its tokens (a token is refused at its `exp`,
+    /// RFC 7519, section 4.1.4), the earliest notAfter of their `x5c` leaf
+    /// and intermediate plus one (a certificate is valid through its
+    /// notAfter, RFC 5280, section 4.1.2.5), the earliest expiration date
+    /// NRAS signed for a GPU's certificate chains plus one (the same
+    /// reading), and under a `required` OCSP policy the first second a
+    /// stapled `good` stops counting
+    /// ([`crate::nras_ocsp::OcspStanding::until_unix`]).
+    pub until_unix: u64,
     pub limitations: &'static [&'static str],
 }
 
@@ -300,7 +357,7 @@ fn verified_overall(
     now_unix: u64,
     pins: &[NrasIntermediatePin],
 ) -> Result<(VerifiedGpu, String), NrasRejected> {
-    let (claims, kid) = verified_claims(token, jwks_json, now_unix, pins)?;
+    let (claims, kid, until_unix) = verified_claims(token, jwks_json, now_unix, pins)?;
     check_nonce(&claims, expected_nonce_hex)?;
     let overall = claims["x-nvidia-overall-att-result"] == true
         || claims["x-nvidia-overall-att-result"] == "true";
@@ -315,6 +372,7 @@ fn verified_overall(
             claims,
             gpu_ueids: Vec::new(),
             revocation: Vec::new(),
+            until_unix,
             limitations: LIMITATIONS,
         },
         kid,
@@ -342,12 +400,16 @@ fn check_nonce(claims: &serde_json::Value, expected_nonce_hex: &str) -> Result<(
 /// it is known to be NVIDIA's and current. Shared by the overall token and
 /// every per-GPU token — they are signed by the same key, and a per-GPU
 /// token checked any less than the overall one is a claim nobody signed.
+/// With the claims, the `kid` and the first second at which the same token
+/// is refused: its `exp` (RFC 7519, section 4.1.4: the current time must be
+/// before it, so `exp` itself is refused, with no clock skew past it) or the
+/// second after its signing chain's earliest notAfter, whichever comes first.
 fn verified_claims(
     token: &str,
     jwks_json: &serde_json::Value,
     now_unix: u64,
     pins: &[NrasIntermediatePin],
-) -> Result<(serde_json::Value, String), NrasRejected> {
+) -> Result<(serde_json::Value, String, u64), NrasRejected> {
     // ── Split and parse ──────────────────────────────────────────────────
     let mut parts = token.split('.');
     let (h64, p64, s64) = match (parts.next(), parts.next(), parts.next(), parts.next()) {
@@ -387,7 +449,7 @@ fn verified_claims(
         .ok_or_else(|| NrasRejected::BadJwksKey(kid.into(), "no x5c".into()))?;
 
     // ── Arrow 2: the leaf is signed by a pinned intermediate ─────────────
-    let leaf_key = pinned_leaf_key(kid, x5c, pins, now_unix)?;
+    let (leaf_key, chain_until) = pinned_leaf_key_until(kid, x5c, pins, now_unix)?;
 
     // ── Arrow 1: the JWT under the leaf's ES384 key ──────────────────────
     let sig_bytes = b64url(s64)?;
@@ -405,14 +467,15 @@ fn verified_claims(
     if !is_nras_issuer(iss) {
         return Err(NrasRejected::Claims(format!("issuer {iss:?}")));
     }
-    if let Some(exp) = claims["exp"].as_u64() {
-        if now_unix > exp {
-            return Err(NrasRejected::Claims(format!(
-                "expired at {exp}, now {now_unix}"
-            )));
-        }
-    } else {
-        return Err(NrasRejected::Claims("no exp".into()));
+    let exp = claims["exp"]
+        .as_u64()
+        .ok_or_else(|| NrasRejected::Claims("no exp".into()))?;
+    // RFC 7519, section 4.1.4: "the current date/time MUST be before the
+    // expiration date/time": `exp` is the first second refused.
+    if now_unix >= exp {
+        return Err(NrasRejected::Claims(format!(
+            "expired at {exp}, now {now_unix}"
+        )));
     }
     // SECURITY (2026-09-18): the clock is the host's, and every
     // freshness window in this crate — Intel's collateral above all — is
@@ -442,7 +505,8 @@ fn verified_claims(
             )));
         }
     }
-    Ok((claims, kid.to_string()))
+    let until = chain_until.min(exp);
+    Ok((claims, kid.to_string(), until))
 }
 
 /// NRAS's origin, as production tokens name it (2026-10-17, 2026-10-18).
@@ -468,18 +532,31 @@ fn spki_sha256_hex(cert: &X509Certificate<'_>) -> String {
     sha256_hex(cert.public_key().raw)
 }
 
-/// Arrow 2 for one JWKS entry: `x5c[1]` is a pinned certificate, its key verifies
-/// `x5c[0]` with the one algorithm that pin allows, and both validity windows
-/// contain `now_unix`. Returns the leaf's P-384 key, the only key a token may
-/// be verified with. The leaf's key usage, extended key usage and subject are
-/// not checked: NVIDIA publishes no profile for the NRAS signing leaf
-/// (searched 2026-10-27), and a guessed one could refuse genuine tokens.
+/// [`pinned_leaf_key_until`] without its end: the tests' reading.
+#[cfg(all(test, not(x0ne_sdk)))]
 fn pinned_leaf_key(
     kid: &str,
     x5c: &[serde_json::Value],
     pins: &[NrasIntermediatePin],
     now_unix: u64,
 ) -> Result<p384::ecdsa::VerifyingKey, NrasRejected> {
+    pinned_leaf_key_until(kid, x5c, pins, now_unix).map(|(key, _)| key)
+}
+
+/// Arrow 2 for one JWKS entry: `x5c[1]` is a pinned certificate, its key verifies
+/// `x5c[0]` with the one algorithm that pin allows, and both validity windows
+/// contain `now_unix`. Returns the leaf's P-384 key, the only key a token may
+/// be verified with, and the first second at which the leaf or the
+/// intermediate leaves its window (the earlier notAfter plus one). The leaf's
+/// key usage, extended key usage and subject are not checked: NVIDIA
+/// publishes no profile for the NRAS signing leaf (searched 2026-10-27), and
+/// a guessed one could refuse genuine tokens.
+fn pinned_leaf_key_until(
+    kid: &str,
+    x5c: &[serde_json::Value],
+    pins: &[NrasIntermediatePin],
+    now_unix: u64,
+) -> Result<(p384::ecdsa::VerifyingKey, u64), NrasRejected> {
     let leaf_der = base64::engine::general_purpose::STANDARD
         .decode(x5c[0].as_str().unwrap_or_default())
         .map_err(|e| NrasRejected::BadJwksKey(kid.into(), format!("x5c[0] base64: {e}")))?;
@@ -533,9 +610,11 @@ fn pinned_leaf_key(
 
     // id-ecPublicKey on secp384r1, read from the whole SPKI: the key the JWT
     // is verified with is P-384 and declared so, whatever signed the leaf.
+    let until = crate::pcs::valid_until(&leaf).min(crate::pcs::valid_until(&inter));
     <p384::ecdsa::VerifyingKey as p384::pkcs8::DecodePublicKey>::from_public_key_der(
         leaf.public_key().raw,
     )
+    .map(|key| (key, until))
     .map_err(|e| NrasRejected::BadJwksKey(kid.into(), format!("leaf key not P-384: {e}")))
 }
 
@@ -685,8 +764,9 @@ pub fn verify_nras_attestation(
     let mut ueids = Vec::with_capacity(per_gpu.len());
     for (name, token) in per_gpu {
         let reject = |why: String| NrasRejected::PerGpu(name.clone(), why);
-        let (claims, kid) =
+        let (claims, kid, until) =
             verified_claims(token, jwks_json, now_unix, pins).map_err(|e| reject(e.to_string()))?;
+        verified.until_unix = verified.until_unix.min(until);
         kids.push(kid);
         check_nonce(&claims, expected_nonce_hex).map_err(|e| reject(e.to_string()))?;
         if claims["measres"] != "success" {
@@ -696,6 +776,10 @@ pub fn verify_nras_attestation(
             return Err(reject(format!("{claim} is {}", claims[*claim])));
         }
         gpu_policy(&claims).map_err(reject)?;
+        // The chains that policy read as `valid`, through the date NRAS
+        // signed for each.
+        let chains_until = gpu_chains_until(&claims, now_unix).map_err(reject)?;
+        verified.until_unix = verified.until_unix.min(chains_until);
         let ueid = claims["ueid"]
             .as_str()
             .ok_or_else(|| reject(format!("ueid is {}, not a string", claims["ueid"])))?;
@@ -716,12 +800,19 @@ pub fn verify_nras_attestation(
     check_submods(&verified.claims, per_gpu)?;
     verified.revocation =
         signing_chain_revocation(jwks_json, &kids, ocsp_responses, now_unix, ocsp)?;
+    // Under `required`, a `good` that stops counting refuses the verdict;
+    // under `transparent` it is only said, so it sets no end.
+    if ocsp.mode == crate::nras_ocsp::NrasOcspMode::Required {
+        for standing in &verified.revocation {
+            verified.until_unix = verified.until_unix.min(standing.until_unix);
+        }
+    }
     verified.gpu_ueids = ueids;
     Ok(verified)
 }
 
 /// The signing chain's revocation from the stapled OCSP responses: each
-/// distinct `kid`'s x5c, already verified under a pin by `pinned_leaf_key`,
+/// distinct `kid`'s x5c, already verified under a pin by `pinned_leaf_key_until`,
 /// judged once under `ocsp`.
 fn signing_chain_revocation(
     jwks_json: &serde_json::Value,
@@ -919,11 +1010,13 @@ pub(crate) mod tests {
             claims[*c] = serde_json::json!(true);
         }
         for chain in CERT_CHAINS_PER_GPU {
+            // The date of the production tokens' attestation report chain.
             claims[*chain] = serde_json::json!({
                 "x-nvidia-cert-status": "valid",
                 "x-nvidia-cert-ocsp-status": "good",
                 "x-nvidia-cert-ocsp-nonce-matches": true,
                 "x-nvidia-cert-ocsp-response-valid": true,
+                "x-nvidia-cert-expiration-date": "9999-12-31T23:59:59Z",
                 "x-nvidia-cert-revocation-reason": null,
             });
         }
@@ -1023,12 +1116,15 @@ pub(crate) mod tests {
 
     /// A throwaway intermediate CA of `kind`: its DER, the issuer that signs
     /// leaves under it, and the pin that accepts it.
-    fn intermediate(kind: Inter) -> (Vec<u8>, Issuer<'static, KeyPair>, NrasIntermediatePin) {
+    fn intermediate(
+        kind: Inter,
+        not_after_year: i32,
+    ) -> (Vec<u8>, Issuer<'static, KeyPair>, NrasIntermediatePin) {
         let (kp, leaf_signature) = intermediate_key(kind);
         let mut params = CertificateParams::new(vec![]).unwrap();
         params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
         params.not_before = rcgen::date_time_ymd(1970, 1, 1);
-        params.not_after = rcgen::date_time_ymd(4096, 1, 1);
+        params.not_after = rcgen::date_time_ymd(not_after_year, 1, 1);
         let der = params.clone().self_signed(&kp).unwrap().der().to_vec();
         let pin = NrasIntermediatePin {
             cert_sha256_hex: sha256_hex(&der).into(),
@@ -1049,7 +1145,20 @@ pub(crate) mod tests {
         exp: u64,
         leaf_window: (i32, i32),
     ) -> Fixture {
-        let (inter_der, inter_issuer, pin) = intermediate(kind);
+        build_fixture_ending(kind, overall, nonce_hex, exp, leaf_window, 4096)
+    }
+
+    /// [`build_fixture_under`], the pinned intermediate valid through
+    /// 1 January of `inter_not_after`.
+    fn build_fixture_ending(
+        kind: Inter,
+        overall: bool,
+        nonce_hex: &str,
+        exp: u64,
+        leaf_window: (i32, i32),
+        inter_not_after: i32,
+    ) -> Fixture {
+        let (inter_der, inter_issuer, pin) = intermediate(kind, inter_not_after);
 
         // ES384 leaf, signed by the intermediate.
         let leaf_kp = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P384_SHA384).unwrap();
@@ -1986,7 +2095,7 @@ pub(crate) mod tests {
         )
         .unwrap();
         for kind in [Inter::P384, Inter::Rsa] {
-            let (inter_der, issuer, pin) = intermediate(kind);
+            let (inter_der, issuer, pin) = intermediate(kind, 4096);
             let mut params = CertificateParams::new(vec![]).unwrap();
             params.not_before = rcgen::date_time_ymd(1970, 1, 1);
             params.not_after = rcgen::date_time_ymd(4096, 1, 1);
@@ -2227,7 +2336,7 @@ pub(crate) mod tests {
     #[test]
     fn a_leaf_naming_rsa_with_a_garbage_signature_is_refused_under_the_real_004() {
         use x509_parser::oid_registry::OID_PKCS1_SHA256WITHRSA;
-        let (_, not_nvidia, _) = intermediate(Inter::Rsa);
+        let (_, not_nvidia, _) = intermediate(Inter::Rsa, 4096);
         let leaf_kp = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P384_SHA384).unwrap();
         let mut params = CertificateParams::new(vec![]).unwrap();
         params.not_before = rcgen::date_time_ymd(1970, 1, 1);
@@ -2296,7 +2405,7 @@ pub(crate) mod tests {
             (Inter::P384, I005, L005, "005"),
         ] {
             // A CA certificate of our own making (1970 to 4096), NVIDIA's SPKI spliced in.
-            let (mut forged, _, _) = intermediate(kind);
+            let (mut forged, _, _) = intermediate(kind, 4096);
             let ours = cert(&forged).public_key().raw.to_vec();
             let theirs = cert(inter).public_key().raw.to_vec();
             assert_eq!(
@@ -2366,6 +2475,258 @@ pub(crate) mod tests {
             v.revocation
         );
         assert_eq!(v.revocation[1].status, OcspStatus::IssuerNotPublished);
+    }
+
+    /// SECURITY: a verdict says until when the same
+    /// bytes verify: the earliest `exp` of its tokens, the overall one or a
+    /// GPU's (RFC 7519, section 4.1.4: a token is used before its `exp`, not
+    /// at it), or the second after its signing leaf's notAfter (RFC 5280,
+    /// section 4.1.2.5: a certificate is valid through its notAfter). It
+    /// verifies a second before that end and is refused at it.
+    #[test]
+    fn a_verdict_holds_until_its_first_token_or_its_signing_leaf_ends() {
+        let at = |fx: &Fixture, overall: &str, per_gpu: &[(String, String)], now: u64| {
+            verify_nras_attestation(
+                overall,
+                per_gpu,
+                &fx.gpu_serials,
+                &fx.jwks,
+                &fx.nonce_hex,
+                now,
+                &fx.pins,
+                &[],
+                &NrasOcspPolicy::production(),
+            )
+        };
+        let fx = build_fixture(true, NONCE, 2_000);
+        assert_eq!(
+            at(&fx, &fx.token, &fx.per_gpu, 1_500).unwrap().until_unix,
+            2_000
+        );
+        at(&fx, &fx.token, &fx.per_gpu, 1_999).expect("its last second");
+        assert!(at(&fx, &fx.token, &fx.per_gpu, 2_000).is_err());
+        // The GPU's token ends first.
+        let per_gpu = vec![(
+            "GPU-0".to_string(),
+            (fx.sign)(&gpu_claims(NONCE, 1_800, GPU_SERIAL_DECIMAL)),
+        )];
+        let overall = overall_with_submods(&fx, Some(submods_of(&per_gpu)));
+        assert_eq!(
+            at(&fx, &overall, &per_gpu, 1_500).unwrap().until_unix,
+            1_800
+        );
+        at(&fx, &overall, &per_gpu, 1_799).expect("its last second");
+        assert!(at(&fx, &overall, &per_gpu, 1_800).is_err());
+        // The overall token ends first.
+        let payload = fx.token.split('.').nth(1).unwrap();
+        let mut claims: serde_json::Value =
+            serde_json::from_slice(&b64url(payload).unwrap()).unwrap();
+        claims["exp"] = 1_700.into();
+        let early = (fx.sign)(&claims);
+        assert_eq!(
+            at(&fx, &early, &fx.per_gpu, 1_500).unwrap().until_unix,
+            1_700
+        );
+        at(&fx, &early, &fx.per_gpu, 1_699).expect("its last second");
+        assert!(at(&fx, &early, &fx.per_gpu, 1_700).is_err());
+        // The signing leaf ends first: valid through 1971-01-01T00:00:00Z.
+        let jan_1971 = 31_536_000;
+        let fx = build_fixture_with_leaf_window(true, NONCE, jan_1971 + 1_000, (1970, 1971));
+        assert_eq!(
+            at(&fx, &fx.token, &fx.per_gpu, jan_1971 - 1_000)
+                .unwrap()
+                .until_unix,
+            jan_1971 + 1
+        );
+        at(&fx, &fx.token, &fx.per_gpu, jan_1971).expect("its last second");
+        assert!(at(&fx, &fx.token, &fx.per_gpu, jan_1971 + 1).is_err());
+        // The pinned intermediate ends first: the leaf is valid long after.
+        let fx = build_fixture_ending(
+            Inter::P384,
+            true,
+            NONCE,
+            jan_1971 + 1_000,
+            (1970, 4096),
+            1971,
+        );
+        assert_eq!(
+            at(&fx, &fx.token, &fx.per_gpu, jan_1971 - 1_000)
+                .unwrap()
+                .until_unix,
+            jan_1971 + 1
+        );
+        at(&fx, &fx.token, &fx.per_gpu, jan_1971).expect("its last second");
+        let e = at(&fx, &fx.token, &fx.per_gpu, jan_1971 + 1).unwrap_err();
+        assert!(e.to_string().contains("x5c intermediate"), "{e}");
+    }
+
+    /// One clock skew in the crate: every other name of it is
+    /// defined as this one, and each file that judges a date ahead of the
+    /// clock takes it from here.
+    #[test]
+    fn the_crate_has_one_clock_skew() {
+        assert_eq!(CLOCK_SKEW_SECS, 300);
+        assert_eq!(crate::transparency::FUTURE_SKEW_S, CLOCK_SKEW_SECS);
+        assert_eq!(crate::openpgp::CLOCK_SKEW_SECS, CLOCK_SKEW_SECS);
+        assert_eq!(crate::remote_verify::CLOCK_SKEW_SECS, CLOCK_SKEW_SECS);
+        for (file, src) in [
+            ("transparency.rs", include_str!("transparency.rs")),
+            ("openpgp.rs", include_str!("openpgp.rs")),
+            ("remote_verify.rs", include_str!("remote_verify.rs")),
+            ("tcb_disclosure.rs", include_str!("tcb_disclosure.rs")),
+            ("nras_ocsp.rs", include_str!("nras_ocsp.rs")),
+        ] {
+            assert!(
+                src.contains("crate::nras::CLOCK_SKEW_SECS"),
+                "{file} does not take the crate's one clock skew"
+            );
+        }
+    }
+
+    /// SECURITY: NRAS judges each GPU's certificate chains
+    /// (its attestation report's, its driver and VBIOS RIM signers') and
+    /// signs, beside `valid`, the date each expires. The verdict stands on
+    /// that `valid`: it ends with the earliest of those dates, taken through
+    /// it as a certificate through its notAfter and refused the second
+    /// after. A chain NRAS did not date, a date that cannot be read and a
+    /// date the calendar does not have each refuse the GPU: none is skipped
+    /// and none is carried over to a day that exists.
+    #[test]
+    fn a_verdict_ends_with_the_first_gpu_certificate_chain_nras_dated() {
+        let fx = build_fixture(true, NONCE, 5_000);
+        let with = |edit: &dyn Fn(&mut serde_json::Value)| {
+            let mut claims = gpu_claims(NONCE, 5_000, GPU_SERIAL_DECIMAL);
+            edit(&mut claims);
+            let per_gpu = vec![("GPU-0".to_string(), (fx.sign)(&claims))];
+            let overall = overall_with_submods(&fx, Some(submods_of(&per_gpu)));
+            (overall, per_gpu)
+        };
+        let at = |tokens: &(String, Vec<(String, String)>), now: u64| {
+            verify_nras_attestation(
+                &tokens.0,
+                &tokens.1,
+                &fx.gpu_serials,
+                &fx.jwks,
+                &fx.nonce_hex,
+                now,
+                &fx.pins,
+                &[],
+                &NrasOcspPolicy::production(),
+            )
+        };
+        // 1970-01-01T00:30:00Z is 1800; the other chains end far later.
+        let dated = with(&|c| {
+            c["x-nvidia-gpu-attestation-report-cert-chain"][CERT_CHAIN_EXPIRATION] =
+                "9999-12-31T23:59:59Z".into();
+            c["x-nvidia-gpu-driver-rim-cert-chain"][CERT_CHAIN_EXPIRATION] =
+                "1970-01-01T00:30:00Z".into();
+            c["x-nvidia-gpu-vbios-rim-cert-chain"][CERT_CHAIN_EXPIRATION] =
+                "1970-01-01T01:00:00Z".into();
+        });
+        assert_eq!(at(&dated, 1_500).unwrap().until_unix, 1_801);
+        at(&dated, 1_800).expect("the chain's last second");
+        let e = at(&dated, 1_801).unwrap_err().to_string();
+        assert!(
+            e.contains("x-nvidia-gpu-driver-rim-cert-chain: expired at 1800"),
+            "{e}"
+        );
+        // Every chain dated far ahead: the token's `exp` alone.
+        assert_eq!(at(&with(&|_| {}), 1_500).unwrap().until_unix, 5_000);
+        // A chain NRAS did not date is not a chain without an end.
+        for chain in CERT_CHAINS_PER_GPU {
+            let undated = with(&|c| {
+                c[*chain]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove(CERT_CHAIN_EXPIRATION);
+            });
+            let e = at(&undated, 1_500).unwrap_err().to_string();
+            assert!(
+                e.contains(chain) && e.contains(&format!("no {CERT_CHAIN_EXPIRATION}")),
+                "{chain}: {e}"
+            );
+        }
+        // A date that cannot be read, or that the calendar does not have, is
+        // not skipped and not carried over: 31 February is not 3 March.
+        for odd in [
+            serde_json::json!("1970-01-01 00:30:00"),
+            serde_json::json!("1970-01-01T00:30:00+00:00"),
+            serde_json::json!(1_800),
+            serde_json::json!("2027-02-31T12:00:00Z"),
+            serde_json::json!("2027-02-29T12:00:00Z"),
+            serde_json::json!("2027-04-31T12:00:00Z"),
+            serde_json::json!("2027-01-01T00-00-00Z"),
+        ] {
+            let tokens = with(&|c| {
+                c["x-nvidia-gpu-vbios-rim-cert-chain"][CERT_CHAIN_EXPIRATION] = odd.clone();
+            });
+            let e = at(&tokens, 1_500).unwrap_err().to_string();
+            assert!(e.contains(CERT_CHAIN_EXPIRATION), "{odd}: {e}");
+        }
+        // 29 February of a leap year is a date: read, not refused.
+        let leap = with(&|c| {
+            c["x-nvidia-gpu-vbios-rim-cert-chain"][CERT_CHAIN_EXPIRATION] =
+                "2028-02-29T12:00:00Z".into();
+        });
+        assert_eq!(at(&leap, 1_500).unwrap().until_unix, 5_000);
+    }
+
+    /// SECURITY: under `required`, a stapled `good`
+    /// ends the verdict when it stops verifying, the second after its
+    /// nextUpdate (no clock skew past its own end) or after its thisUpdate
+    /// plus the age limit, whichever comes first. Under `transparent` it
+    /// ends nothing: the tokens' `exp` does.
+    #[test]
+    fn under_required_the_verdict_ends_with_its_stapled_good() {
+        use crate::nras_ocsp::tests::{respond_with, Response};
+        let fx = build_fixture(true, NONCE, 5_000);
+        let staple = |r: Response| respond_with(&r, &fx.leaf_der, &fx.inter_der, &fx.inter_signer);
+        let at = |responses: &[Vec<u8>], policy: &NrasOcspPolicy, now: u64| {
+            verify_nras_attestation(
+                &fx.token,
+                &fx.per_gpu,
+                &fx.gpu_serials,
+                &fx.jwks,
+                &fx.nonce_hex,
+                now,
+                &fx.pins,
+                responses,
+                policy,
+            )
+        };
+        let required = NrasOcspPolicy {
+            max_age_secs: 1_000,
+            ..NrasOcspPolicy::required()
+        };
+        // nextUpdate first.
+        let soon = staple(Response {
+            this_update: 1_400,
+            next_update: Some(2_000),
+            produced_at: 1_400,
+            ..Response::good_at(1_500)
+        });
+        let v = at(std::slice::from_ref(&soon), &required, 1_500).unwrap();
+        assert_eq!(v.until_unix, 2_001);
+        assert_eq!(v.revocation[0].until_unix, v.until_unix);
+        at(std::slice::from_ref(&soon), &required, 2_000).expect("its last second");
+        assert!(at(std::slice::from_ref(&soon), &required, 2_001).is_err());
+        // The age limit first.
+        let aged = staple(Response {
+            this_update: 1_000,
+            next_update: Some(1_000 + 7 * 86_400),
+            produced_at: 1_000,
+            ..Response::good_at(1_500)
+        });
+        let v = at(std::slice::from_ref(&aged), &required, 1_500).unwrap();
+        assert_eq!(v.until_unix, 2_001);
+        at(std::slice::from_ref(&aged), &required, 2_000).expect("its last second");
+        assert!(at(&[aged], &required, 2_001).is_err());
+        // Under `transparent` the staple ends nothing.
+        let transparent = NrasOcspPolicy {
+            max_age_secs: 1_000,
+            ..NrasOcspPolicy::production()
+        };
+        assert_eq!(at(&[soon], &transparent, 1_500).unwrap().until_unix, 5_000);
     }
 
     /// SECURITY: a revoked signing leaf is a key NVIDIA no longer stands

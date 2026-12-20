@@ -20,8 +20,8 @@ rustup toolchain install installs the compiler rust-toolchain.toml pins (1.98.1,
 -- none key key+log: x0ne-infer/src/measurements.rs refuses test provenance in a release build (87); this version's measurements files carry test provenance and the pins write none; no pin changes it: the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log; a release relay or build here: one built without debug assertions and without test-archive-key (Anchor::production needs both to pin the TEST key)
 What to expect: - x0ne-infer refuses to start outside a verified TEE and exits 87: this version's measurements file has TEST provenance, which a release build refuses first (Running).
 
--- none key key+log: x0ne-infer/catalog/models.toml lists those five Qwen3 models, as x0ne-engine catalog prints them; no pin changes it: the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
-What to expect: - x0ne-engine catalog lists the five models the catalog pins, all Qwen3: qwen3:0.6b, qwen3:1.7b, qwen3:8b, qwen3:14b and qwen3:32b. On hardware, this Engine on x0ne Core has served qwen3:8b only, in one TEST run on 2026-11-04 (hardware runs).
+-- none key key+log: x0ne-infer/catalog/models.toml lists those six models, five Qwen3 and ministral3:14b, as x0ne-engine catalog prints them; no pin changes it: the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+What to expect: - x0ne-engine catalog lists the six models the catalog pins: five Qwen3, qwen3:0.6b, qwen3:1.7b, qwen3:8b, qwen3:14b and qwen3:32b, and ministral3:14b (models). On hardware, this Engine on x0ne Core has served qwen3:8b only, in one TEST run on 2026-11-04 (hardware runs).
 
 == docs/running.md
 -- none key key+log: the code it describes (x0ne-infer, digest::sha, scripts/pin-archive-key.sh, scripts/pin-transparency-log.sh); the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log

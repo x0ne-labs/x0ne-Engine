@@ -2,20 +2,26 @@
 //! arena for its inputs and outputs, freezes it (the one allocation), uploads, runs one
 //! kernel on GPU 0, reads the result back, and zeroes the client regions of the arena before
 //! its memory is freed (`Kernels::scratch`; tests/kernels_scrub.rs).
-//! Every size and position a kernel takes as a u32 is converted, and refused if it does not
-//! fit, before the arena is planned: nothing is allocated and no byte of the caller reaches
-//! the device for a call that is refused for its sizes.
+//! Every size and position a kernel takes as a u32, every launch grid (within the device's
+//! limits), every host buffer a caller sizes and every compatibility of a launch with its plan is
+//! checked, and refused if it does not fit, before the arena is planned and, but for the plan
+//! queries that the checks of P need, before the driver is entered: nothing is allocated and no
+//! byte of the caller reaches the device for a call that is refused
+//! (tests/e0_sizes.rs reads the entry points so).
 
 use crate::arena::{Arena, Backing, Class, Frozen, Slice};
+use crate::config::Yarn;
 use crate::error::{format_err, Error, Result};
 pub use crate::gpu::SplitPlan;
 use crate::gpu::{DeviceBacking, Gpu, Out};
 use crate::launch;
+use crate::sizes::{self, Grid, Strided, GRID_Y};
 use crate::wipe::{Plain, Wipe, Wiped};
 use half::bf16;
 
 pub use x0ne_core_kernels::{
-    BLIND_SPARE, HEAD_DIM, MOE_MAX_EXPERTS, MOE_NO_EXPERT, SPLIT_BLOCK, SPLIT_STATE, SPLIT_TILE,
+    BLIND_SPARE, HEAD_DIM, MOE_MAX_EXPERTS, MOE_NO_EXPERT, SESSION_NO_LANE, SESSION_NO_PAGE,
+    SESSION_PAGE, SPLIT_BLOCK, SPLIT_STATE, SPLIT_TILE,
 };
 
 /// Attention geometry shared by the attention and RoPE entry points.
@@ -60,6 +66,26 @@ impl Heads {
         if !fits(self.q_heads) || !fits(self.kv_heads) {
             return format_err(format!(
                 "{} q heads and {} kv heads of {} values: a row exceeds the u32 the kernels take",
+                self.q_heads, self.kv_heads, self.head_dim
+            ));
+        }
+        Ok(())
+    }
+
+    /// `check`, and a row of [q; k; v] (q_dim + 2 kv_dim values) fits a u32 too: the K/V write
+    /// kernels read k at `q_dim + kv_head x head_dim` and v past it in u32, so a q_dim and a
+    /// kv_dim that each fit can still wrap there. The entry points of those kernels call this.
+    pub fn check_packed(&self) -> Result<()> {
+        self.check()?;
+        let row = self
+            .kv_heads
+            .checked_mul(2)
+            .and_then(|kv2| kv2.checked_add(self.q_heads))
+            .and_then(|heads| heads.checked_mul(self.head_dim))
+            .filter(|&w| u32::try_from(w).is_ok());
+        if row.is_none() {
+            return format_err(format!(
+                "{} q heads and {} kv heads of {} values: a row of [q; k; v] exceeds the u32 the kernels take",
                 self.q_heads, self.kv_heads, self.head_dim
             ));
         }
@@ -176,45 +202,123 @@ pub(crate) unsafe fn launch_split(
         (false, SplitMerge::Kernel) => unsafe {
             launch!(g, plan.kernel, (plan.grid_x, p), SPLIT_BLOCK; q, k, v, state, pos, qh, kvh, max_ctx, p, scale)
         }?,
-        (false, SplitMerge::LastBlock) => {
-            return Err(Error::Gpu(
-                "the last-block merge needs a grouped split-K kernel".into(),
-            ))
-        }
+        (false, SplitMerge::LastBlock) => return Err(Error::Gpu(LAST_BLOCK.into())),
     }
     // SAFETY: the states written above, merged into `out`; sizes by the caller's contract.
     unsafe { launch!(g, g.f.attention_merge, (qh, 1), SPLIT_BLOCK; state, out, pos, max_ctx, p) }
 }
 
-/// The blind decode attention of `slots` slots, each over the `class` keys of its context
-/// class, then its merge: two launches whose grids, loop bounds and loads follow from `plan`,
-/// `slots` and `class` only, never from a position or a value. Slot s has its q at
-/// `q + 2 * s * q_dim` bytes, its K `[class][kv_dim]` at `kv + 2 * s * slot_stride` bytes and its
-/// V the `class` rows after; a layer of a cache holding several is reached by the caller's
-/// `kv`. The kv heads and the GQA group come from `plan` (`Gpu::blind_plan` for these slots),
-/// the scale is Qwen3's. A position at or past `class` is read as `class - 1`. Refused before
-/// any launch: a plan of another kernel or another slot count, a class that is not a positive
-/// whole number of tiles, a slot stride shorter than K and V of one slot, a size beyond u32.
+/// The refusal of a last-block merge on a plan whose kernel is not grouped.
+pub(crate) const LAST_BLOCK: &str = "the last-block merge needs a grouped split-K kernel";
+
+/// The arguments of `launch_split` for the entry points of `Kernels`, built by `split_args` before
+/// anything is allocated: the plan at its P, the merge, the sizes the kernels take
+/// as u32. What the shapes check before the plan holds for these: a P the caller sets is 1 to
+/// 65 535 (`shapes::override_p`), a last-block merge has a grouped kernel (`shapes::last_block`);
+/// the plan's own blocks along x are heads (at most 2^25, `Heads::check`) and its P one wave of
+/// the GPU. The engines launch `launch_split` on their own checked configs.
+#[derive(Clone, Copy)]
+pub(crate) struct SplitArgs {
+    plan: SplitPlan,
+    merge: SplitMerge,
+    qh: u32,
+    kvh: u32,
+    ctx: u32,
+}
+
+impl SplitArgs {
+    /// P, the plan's slices.
+    pub(crate) fn splits(&self) -> u32 {
+        self.plan.splits
+    }
+}
+
+/// The arguments of `launch_split` for `plan` (at its P), `merge`, the heads `h` and a context of
+/// `ctx` positions, before anything is allocated. Refused: a size beyond u32.
+pub(crate) fn split_args(
+    plan: SplitPlan,
+    merge: SplitMerge,
+    h: Heads,
+    ctx: usize,
+) -> Result<SplitArgs> {
+    Ok(SplitArgs {
+        plan,
+        merge,
+        qh: sizes::to_u32("q_heads", h.q_heads)?,
+        kvh: sizes::to_u32("kv_heads", h.kv_heads)?,
+        ctx: sizes::to_u32("ctx", ctx)?,
+    })
+}
+
+/// `launch_split` with the arguments `split_args` checked, Qwen3's scale.
 ///
 /// # Safety
 ///
-/// Device addresses of `g`'s context, allocated until the launches are done on the stream:
-/// `q` and `out` hold `slots * q_heads * HEAD_DIM` bf16, `kv` `slots` slots of `slot_stride`
-/// bf16 (the last one at least `2 * class * kv_heads * HEAD_DIM`), `state`
-/// `split_state_bytes(slots * q_heads, plan.splits)` bytes, `pos` `slots` u32.
+/// As `launch_split`, for the plan, heads and context of `a`.
 #[allow(clippy::too_many_arguments)]
-pub(crate) unsafe fn launch_decode_blind(
+pub(crate) unsafe fn launch_split_checked(
     g: &Gpu,
+    a: &SplitArgs,
     q: u64,
-    kv: u64,
-    slot_stride: usize,
+    k: u64,
+    v: u64,
     state: u64,
+    counter: u64,
     out: u64,
     pos: u64,
+) -> Result<()> {
+    // SAFETY: the caller's contract; the plan, merge, heads and context are those `a` checked.
+    unsafe {
+        launch_split(
+            g,
+            &a.plan,
+            a.merge,
+            q,
+            k,
+            v,
+            state,
+            counter,
+            out,
+            pos,
+            a.qh,
+            a.kvh,
+            a.ctx,
+            attn_scale(HEAD_DIM),
+        )
+    }
+}
+
+/// The decode launches of `Kernels::attention_decode_batch_timed`, checked at its plan: the blind
+/// kernel's for every slot, or the split-K kernel's for one slot at a time.
+enum BatchLaunch {
+    Blind(DecodeBlindArgs),
+    Split(SplitArgs),
+}
+
+/// The arguments of `launch_decode_blind`, checked by `decode_blind_args` before anything is
+/// allocated: the plan's kernel, grid and P, and every size the kernels take as a u32.
+#[derive(Clone, Copy)]
+pub(crate) struct DecodeBlindArgs {
+    plan: SplitPlan,
+    kvh: u32,
+    cls: u32,
+    stride: u32,
+    grid: Grid,
+    merge: Grid,
+}
+
+/// The checks of `launch_decode_blind` for `slots` slots of a context class of `class` keys,
+/// `slot_stride` bf16 apart, at `plan`; all of them before anything is allocated. Refused: a plan
+/// of another kernel or another slot count, a class that is not a positive whole number of tiles,
+/// a slot stride shorter than K and V of one slot, a size beyond u32, a grid past the device's
+/// limits (the plan's, slots x kv heads by P; the merge's, slots x q heads by 1).
+pub(crate) fn decode_blind_args(
+    g: &Gpu,
+    plan: SplitPlan,
     slots: usize,
     class: usize,
-    plan: SplitPlan,
-) -> Result<()> {
+    slot_stride: usize,
+) -> Result<DecodeBlindArgs> {
     let ours =
         g.f.attention_decode_blind_group
             .iter()
@@ -225,7 +329,7 @@ pub(crate) unsafe fn launch_decode_blind(
             plan.kernel.name()
         )));
     }
-    let blocks = plan.grid_x as usize;
+    let blocks = sizes::widen(plan.grid_x);
     if slots == 0 || blocks == 0 || !blocks.is_multiple_of(slots) {
         return Err(Error::Gpu(format!(
             "blind decode: a plan of {} blocks for {slots} slots",
@@ -233,31 +337,81 @@ pub(crate) unsafe fn launch_decode_blind(
         )));
     }
     let kvh = blocks / slots;
-    let qh = kvh * plan.group as usize;
+    let qh = sizes::product(
+        "blind decode",
+        "q_heads",
+        &[("kv_heads", kvh), ("group", sizes::widen(plan.group))],
+    )?;
     if class == 0 || !class.is_multiple_of(SPLIT_TILE) {
         return Err(Error::Gpu(format!(
             "blind decode: class {class} is not a whole number of {SPLIT_TILE}-key tiles"
         )));
     }
-    let one = size("blind decode", &[2, class, kvh, HEAD_DIM])?;
+    let one = sizes::product(
+        "blind decode",
+        "one slot",
+        &[
+            ("2", 2),
+            ("class", class),
+            ("kv_heads", kvh),
+            ("HEAD_DIM", HEAD_DIM),
+        ],
+    )?;
     if slot_stride < one {
         return Err(Error::Gpu(format!(
             "blind decode: slot stride {slot_stride} shorter than one slot's {one}"
         )));
     }
-    let (kvh32, cls, stride, merge_x) = (
-        u32_of(kvh, "kv_heads")?,
-        u32_of(class, "class")?,
-        u32_of(slot_stride, "slot_stride")?,
-        u32_of(size("blind decode", &[slots, qh])?, "merge grid")?,
-    );
-    let (p, scale) = (plan.splits, attn_scale(HEAD_DIM));
-    // SAFETY: the blind kernel's arguments, sized by the caller's contract; the grid is the plan's.
+    Ok(DecodeBlindArgs {
+        plan,
+        kvh: sizes::to_u32("kv_heads", kvh)?,
+        cls: sizes::to_u32("class", class)?,
+        stride: sizes::to_u32("slot_stride", slot_stride)?,
+        grid: sizes::grid(
+            "blind decode",
+            &[("slots", slots), ("kv_heads", kvh)],
+            &[("P", sizes::widen(plan.splits))],
+        )?,
+        merge: sizes::grid(
+            "blind decode",
+            &[("slots", slots), ("q_heads", qh)],
+            &[("1", 1)],
+        )?,
+    })
+}
+
+/// The blind decode attention of the slots of `a` (`decode_blind_args`), each over the keys of
+/// its context class, then its merge: two launches whose grids, loop bounds and loads follow
+/// from the plan, the slots and the class only, never from a position or a value. Slot s has
+/// its q at `q + 2 * s * q_dim` bytes, its K `[class][kv_dim]` at `kv + 2 * s * slot_stride`
+/// bytes and its V the `class` rows after; a layer of a cache holding several is reached by the
+/// caller's `kv`. The kv heads and the GQA group come from the plan (`Gpu::blind_plan` for these
+/// slots), the scale is Qwen3's. A position at or past `class` is read as `class - 1`.
+///
+/// # Safety
+///
+/// Device addresses of `g`'s context, allocated until the launches are done on the stream:
+/// `q` and `out` hold `slots * q_heads * HEAD_DIM` bf16, `kv` `slots` slots of `slot_stride`
+/// bf16 (the last one at least `2 * class * kv_heads * HEAD_DIM`), `state`
+/// `split_state_bytes(slots * q_heads, plan.splits)` bytes, `pos` `slots` u32; `a` is
+/// `decode_blind_args` of `g`, those slots, that class and that stride.
+pub(crate) unsafe fn launch_decode_blind(
+    g: &Gpu,
+    q: u64,
+    kv: u64,
+    state: u64,
+    out: u64,
+    pos: u64,
+    a: &DecodeBlindArgs,
+) -> Result<()> {
+    let (p, scale) = (a.plan.splits, attn_scale(HEAD_DIM));
+    // SAFETY: the blind kernel's arguments, sized by the caller's contract; the grid is the plan's
+    // (slots x kv heads by P), checked by `decode_blind_args`.
     unsafe {
-        launch!(g, plan.kernel, (plan.grid_x, p), SPLIT_BLOCK; q, kv, state, pos, kvh32, cls, stride, p, scale)
+        launch!(g, a.plan.kernel, a.grid.dims(), SPLIT_BLOCK; q, kv, state, pos, a.kvh, a.cls, a.stride, p, scale)
     }?;
     // SAFETY: the states written above, merged into `out`; sizes by the caller's contract.
-    unsafe { launch!(g, g.f.attention_merge_blind, (merge_x, 1), SPLIT_BLOCK; state, out, p) }
+    unsafe { launch!(g, g.f.attention_merge_blind, a.merge.dims(), SPLIT_BLOCK; state, out, p) }
 }
 
 /// The prefill attention kernel. `Scalar` is E1's: one query row per warp, q.k and p.v in f32
@@ -321,16 +475,100 @@ pub(crate) unsafe fn launch_prefill(
     max_ctx: u32,
     scale: f32,
 ) -> Result<()> {
+    let blocks = rows.div_ceil(prefill_block_rows(kind));
     match kind {
         // SAFETY: the scalar kernel's arguments, sized by the caller's contract; grid
         // (q heads, ceil(rows / 8)), one row per warp.
         PrefillAttention::Scalar => unsafe {
-            launch!(g, g.f.attention_prefill, (qh, rows.div_ceil(8)), 256; q, k, v, out, pos, rows, qh, kvh, max_ctx, scale)
+            launch!(g, g.f.attention_prefill, (qh, blocks), 256; q, k, v, out, pos, rows, qh, kvh, max_ctx, scale)
         },
         // SAFETY: the same arguments; grid (q heads, ceil(rows / 64)), 4 warps of 16 rows.
         PrefillAttention::Mma => unsafe {
-            launch!(g, g.f.attention_prefill_mma, (qh, rows.div_ceil(64)), 128; q, k, v, out, pos, rows, qh, kvh, max_ctx, scale)
+            launch!(g, g.f.attention_prefill_mma, (qh, blocks), 128; q, k, v, out, pos, rows, qh, kvh, max_ctx, scale)
         },
+    }
+}
+
+/// Query rows per block of a prefill kernel: a row per warp of 8 for the scalar kernel, 64 for
+/// the tensor-core kernel.
+fn prefill_block_rows(kind: PrefillAttention) -> u32 {
+    match kind {
+        PrefillAttention::Scalar => 8,
+        PrefillAttention::Mma => 64,
+    }
+}
+
+/// The arguments of `launch_prefill` for the entry points of `Kernels`, checked by
+/// `prefill_args` before anything is allocated: the kernel, its rows, the sizes it
+/// takes as u32. The engines launch `launch_prefill` on their own checked configs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct PrefillArgs {
+    kind: PrefillAttention,
+    rows: u32,
+    qh: u32,
+    kvh: u32,
+    max_ctx: u32,
+}
+
+/// The checks of `launch_prefill` for `rows` query rows of `h` over a cache of `max_ctx`
+/// positions with the kernel `kind`, all before anything is allocated. Refused: a grid (q heads
+/// by the rows' blocks) past the device's limits, a size beyond u32.
+pub(crate) fn prefill_args(
+    what: &str,
+    kind: PrefillAttention,
+    h: Heads,
+    rows: usize,
+    max_ctx: usize,
+) -> Result<PrefillArgs> {
+    let per = sizes::widen(prefill_block_rows(kind));
+    let name = match kind {
+        PrefillAttention::Scalar => "ceil(rows / 8)",
+        PrefillAttention::Mma => "ceil(rows / 64)",
+    };
+    sizes::grid(
+        what,
+        &[("q_heads", h.q_heads)],
+        &[(name, rows.div_ceil(per))],
+    )?;
+    Ok(PrefillArgs {
+        kind,
+        rows: sizes::to_u32("rows", rows)?,
+        qh: sizes::to_u32("q_heads", h.q_heads)?,
+        kvh: sizes::to_u32("kv_heads", h.kv_heads)?,
+        max_ctx: sizes::to_u32("max_ctx", max_ctx)?,
+    })
+}
+
+/// `launch_prefill` with the arguments `prefill_args` checked, Qwen3's scale.
+///
+/// # Safety
+///
+/// As `launch_prefill`, for the kernel, rows, heads and cache of `a`.
+pub(crate) unsafe fn launch_prefill_checked(
+    g: &Gpu,
+    a: &PrefillArgs,
+    q: u64,
+    k: u64,
+    v: u64,
+    out: u64,
+    pos: u64,
+) -> Result<()> {
+    // SAFETY: the caller's contract; the kernel, rows, heads and cache are those `a` checked.
+    unsafe {
+        launch_prefill(
+            g,
+            a.kind,
+            q,
+            k,
+            v,
+            out,
+            pos,
+            a.rows,
+            a.qh,
+            a.kvh,
+            a.max_ctx,
+            attn_scale(HEAD_DIM),
+        )
     }
 }
 
@@ -339,77 +577,31 @@ pub(crate) unsafe fn launch_prefill(
 const MMA_ROWS: usize = 64;
 const MMA_KEYS: usize = 64;
 
-/// The blind prefill attention of one chunk of the batch: `chunk` (P) rows of q at `q`, the
-/// chunk's slot, offset and real rows read by the kernel from `desc` (three u32 in the order of
-/// `ChunkDesc`; the kernel clamps them into the cache: the slot to `slots`, which names the spare
-/// region, the offset to the class, the rows to 1..P), over every 64-key tile of the slot's
-/// `class` keys whatever the descriptor: one launch whose grid, loop bounds and loads follow from
-/// `chunk`, the heads and `class` only. Slot s has its K `[class][kv_dim]` at
-/// `kv + 2 * s * slot_stride` bytes and its V the `class` rows after; a layer of a cache holding
-/// several is reached by the caller's `kv`. A real row gets the bits of today's tensor-core
-/// kernel on the chunk's real rows alone (`launch_prefill`, `PrefillAttention::Mma`, at the
-/// chunk's offset); the padding rows are computed with the last real row's limit and stored
-/// too. The scale is Qwen3's. Refused before any launch: a chunk that is not a positive whole
-/// number of 64-row blocks, a class that is not a positive whole number of 64-key tiles, a slot
-/// stride shorter than one slot's K and V, a size beyond u32 (the class plus the chunk
-/// included).
-///
-/// # Safety
-///
-/// Device addresses of `g`'s context, allocated until the launch is done on the stream: `q`
-/// and `out` hold `chunk * q_heads * HEAD_DIM` bf16, `kv` `slots + 1` regions of `slot_stride`
-/// bf16 (the last at least `2 * class * kv_heads * HEAD_DIM`), `desc` three u32.
-#[allow(clippy::too_many_arguments)]
-pub(crate) unsafe fn launch_prefill_blind(
-    g: &Gpu,
-    q: u64,
-    kv: u64,
-    slot_stride: usize,
-    out: u64,
-    desc: u64,
-    chunk: usize,
-    h: Heads,
-    slots: usize,
-    class: usize,
-) -> Result<()> {
-    // SAFETY: the caller's contract, with the blind kernel.
-    unsafe {
-        launch_prefill_blind_with(
-            g,
-            g.f.attention_prefill_blind_mma,
-            q,
-            kv,
-            slot_stride,
-            out,
-            desc,
-            chunk,
-            h,
-            slots,
-            class,
-        )
-    }
+/// The arguments of `launch_prefill_blind`, checked by `prefill_blind_args` before anything is
+/// allocated: every size the kernel takes as a u32.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct PrefillBlindArgs {
+    qh: u32,
+    kvh: u32,
+    cls: u32,
+    stride: u32,
+    slots: u32,
+    grid: Grid,
 }
 
-/// `launch_prefill_blind` with `kernel`: the blind kernel, or its twin that writes the f32
-/// states (`out` then holds `chunk * q_heads * SPLIT_STATE` f32).
-///
-/// # Safety
-///
-/// As `launch_prefill_blind`.
-#[allow(clippy::too_many_arguments)]
-unsafe fn launch_prefill_blind_with(
-    g: &Gpu,
-    kernel: crate::gpu::Kernel,
-    q: u64,
-    kv: u64,
-    slot_stride: usize,
-    out: u64,
-    desc: u64,
+/// The checks of `launch_prefill_blind` for chunks of `chunk` rows of `h` over `slots` slots and
+/// the spare, of a context class of `class` keys, `slot_stride` bf16 apart; all of them before
+/// anything is allocated. Refused: a chunk that is not a positive whole number of 64-row blocks,
+/// a class that is not a positive whole number of 64-key tiles, a slot stride shorter than one
+/// slot's K and V, a size beyond u32 (the class plus the chunk included), a grid (q heads by the
+/// chunk's 64-row blocks) past the device's limits.
+pub(crate) fn prefill_blind_args(
     chunk: usize,
     h: Heads,
     slots: usize,
     class: usize,
-) -> Result<()> {
+    slot_stride: usize,
+) -> Result<PrefillBlindArgs> {
     h.check()
         .map_err(|e| Error::Gpu(format!("blind prefill: {e}")))?;
     if chunk == 0 || !chunk.is_multiple_of(MMA_ROWS) {
@@ -422,47 +614,169 @@ unsafe fn launch_prefill_blind_with(
             "blind prefill: class {class} is not a whole number of {MMA_KEYS}-key tiles"
         )));
     }
-    let one = size("blind prefill", &[2, class, h.kv_dim()])?;
+    let one = sizes::product(
+        "blind prefill",
+        "one slot",
+        &[("2", 2), ("class", class), ("kv_dim", h.kv_dim())],
+    )?;
     if slot_stride < one {
         return Err(Error::Gpu(format!(
             "blind prefill: slot stride {slot_stride} shorter than one slot's {one}"
         )));
     }
-    let (qh, kvh, cls, stride, slots32, blocks) = (
-        u32_of(h.q_heads, "q_heads")?,
-        u32_of(h.kv_heads, "kv_heads")?,
-        u32_of(class, "class")?,
-        u32_of(slot_stride, "slot_stride")?,
-        u32_of(slots, "slots")?,
-        u32_of(chunk / MMA_ROWS, "chunk blocks")?,
-    );
+    let args = PrefillBlindArgs {
+        qh: sizes::to_u32("q_heads", h.q_heads)?,
+        kvh: sizes::to_u32("kv_heads", h.kv_heads)?,
+        cls: sizes::to_u32("class", class)?,
+        stride: sizes::to_u32("slot_stride", slot_stride)?,
+        slots: sizes::to_u32("slots", slots)?,
+        grid: sizes::grid(
+            "blind prefill",
+            &[("q_heads", h.q_heads)],
+            &[("chunk / 64", chunk / MMA_ROWS)],
+        )?,
+    };
     // The kernel adds the offset (at most the class) and a row of the chunk.
-    u32_of(class.saturating_add(chunk), "class + chunk")?;
+    sizes::to_u32("class + chunk", class.saturating_add(chunk))?;
+    Ok(args)
+}
+
+/// The blind prefill attention of one chunk of the batch (`prefill_blind_args`): the chunk's P
+/// rows of q at `q`, the chunk's slot, offset and real rows read by the kernel from `desc` (three
+/// u32 in the order of `ChunkDesc`; the kernel clamps them into the cache: the slot to `slots`,
+/// which names the spare region, the offset to the class, the rows to 1..P), over every 64-key
+/// tile of the slot's `class` keys whatever the descriptor: one launch whose grid, loop bounds and
+/// loads follow from the chunk, the heads and the class only. Slot s has its K `[class][kv_dim]`
+/// at `kv + 2 * s * slot_stride` bytes and its V the `class` rows after; a layer of a cache
+/// holding several is reached by the caller's `kv`. A real row gets the bits of today's
+/// tensor-core kernel on the chunk's real rows alone (`launch_prefill`, `PrefillAttention::Mma`,
+/// at the chunk's offset); the padding rows are computed with the last real row's limit and
+/// stored too. The scale is Qwen3's.
+///
+/// # Safety
+///
+/// Device addresses of `g`'s context, allocated until the launch is done on the stream: `q`
+/// and `out` hold `chunk * q_heads * HEAD_DIM` bf16, `kv` `slots + 1` regions of `slot_stride`
+/// bf16 (the last at least `2 * class * kv_heads * HEAD_DIM`), `desc` three u32; `a` is
+/// `prefill_blind_args` of that chunk, those heads, slots, class and stride.
+pub(crate) unsafe fn launch_prefill_blind(
+    g: &Gpu,
+    q: u64,
+    kv: u64,
+    out: u64,
+    desc: u64,
+    a: &PrefillBlindArgs,
+) -> Result<()> {
+    // SAFETY: the caller's contract, with the blind kernel.
+    unsafe { launch_prefill_blind_with(g, g.f.attention_prefill_blind_mma, q, kv, out, desc, a) }
+}
+
+/// `launch_prefill_blind` with `kernel`: the blind kernel, or its twin that writes the f32
+/// states (`out` then holds `chunk * q_heads * SPLIT_STATE` f32).
+///
+/// # Safety
+///
+/// As `launch_prefill_blind`.
+unsafe fn launch_prefill_blind_with(
+    g: &Gpu,
+    kernel: crate::gpu::Kernel,
+    q: u64,
+    kv: u64,
+    out: u64,
+    desc: u64,
+    a: &PrefillBlindArgs,
+) -> Result<()> {
     // SAFETY: the blind kernel's arguments, sized by the caller's contract; grid (q heads,
-    // chunk / 64), 4 warps of 16 rows.
+    // chunk / 64), 4 warps of 16 rows, checked by `prefill_blind_args`.
     unsafe {
-        launch!(g, kernel, (qh, blocks), 128; q, kv, out, desc, qh, kvh, cls, stride, slots32, attn_scale(HEAD_DIM))
+        launch!(g, kernel, a.grid.dims(), 128; q, kv, out, desc, a.qh, a.kvh, a.cls, a.stride, a.slots, attn_scale(HEAD_DIM))
     }
 }
 
+/// The arguments of `launch_kv_write_rows`, checked by `kv_rows_args` before anything is
+/// allocated: every size the kernel takes as a u32.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct KvRowsArgs {
+    qh: u32,
+    kvh: u32,
+    cls: u32,
+    stride: u32,
+    slots: u32,
+    base: u32,
+    grid: Grid,
+}
+
+/// The checks of `launch_kv_write_rows` for `rows` rows of `h` into a cache of `slots` slots and
+/// the spare, of a context class of `class` positions, `slot_stride` bf16 apart, dummy rows from
+/// `spare_base`; all of them before anything is allocated. Refused: a [q; k; v] row past the u32
+/// the kernel indexes it with (`Heads::check_packed`, as every K/V write), no row, dummy positions
+/// past the class, a slot stride shorter than one slot's K and V, a size beyond u32, a grid (the
+/// heads by the rows) past the device's limits.
+pub(crate) fn kv_rows_args(
+    rows: usize,
+    h: Heads,
+    slots: usize,
+    class: usize,
+    slot_stride: usize,
+    spare_base: usize,
+) -> Result<KvRowsArgs> {
+    h.check_packed()
+        .map_err(|e| Error::Gpu(format!("K/V write rows: {e}")))?;
+    if rows == 0 || spare_base.checked_add(rows).is_none_or(|end| end > class) {
+        return Err(Error::Gpu(format!(
+            "K/V write rows: {rows} rows of dummy positions from {spare_base} in the spare of a class of {class}"
+        )));
+    }
+    let one = sizes::product(
+        "K/V write rows",
+        "one slot",
+        &[("2", 2), ("class", class), ("kv_dim", h.kv_dim())],
+    )?;
+    if slot_stride < one {
+        return Err(Error::Gpu(format!(
+            "K/V write rows: slot stride {slot_stride} shorter than one slot's {one}"
+        )));
+    }
+    Ok(KvRowsArgs {
+        qh: sizes::to_u32("q_heads", h.q_heads)?,
+        kvh: sizes::to_u32("kv_heads", h.kv_heads)?,
+        cls: sizes::to_u32("class", class)?,
+        stride: sizes::to_u32("slot_stride", slot_stride)?,
+        slots: sizes::to_u32("slots", slots)?,
+        base: sizes::to_u32("spare_base", spare_base)?,
+        grid: sizes::grid(
+            "K/V write rows",
+            &[(
+                "q_heads + kv_heads",
+                sizes::sum(
+                    "K/V write rows",
+                    "heads",
+                    &[("q_heads", h.q_heads), ("kv_heads", h.kv_heads)],
+                )?,
+            )],
+            &[("rows", rows)],
+        )?,
+    })
+}
+
 /// The per-row K/V write of the blind batch: per-head RMSNorm of q and k and RoPE as
-/// `Kernels::qk_norm_rope_kv_write`, for `rows` rows of the packed [q; k; v] at `qkv`, row r at
-/// its own slot `row_slot[r]` and position `row_pos[r]` (both read by the kernel), its q at
-/// `q_out + 2 * r * q_dim` bytes, its K and V in the cache of `slots` slots then the spare
-/// region, `slot_stride` bf16 apart, each with its K `[class][kv_dim]` at the layer the
-/// caller's `kv` points to and its V the `class` rows after. A row whose slot is not below
-/// `slots` (`BLIND_SPARE` among them) or whose position is not below the class is a dummy row:
-/// it goes to the spare at position `spare_base + r` (a chunk's rows from 0, a decode step's
-/// from P), which its RoPE uses too. One launch whose grid follows from `rows` and the heads;
-/// every row writes its q, one K and one V row. Refused before any launch: no row, dummy
-/// positions past the class, a slot stride shorter than one slot's K and V, a size beyond u32.
+/// `Kernels::qk_norm_rope_kv_write`, for the rows of `a` (`kv_rows_args`) of the packed
+/// [q; k; v] at `qkv`, row r at its own slot `row_slot[r]` and position `row_pos[r]` (both read
+/// by the kernel), its q at `q_out + 2 * r * q_dim` bytes, its K and V in the cache of `slots`
+/// slots then the spare region, `slot_stride` bf16 apart, each with its K `[class][kv_dim]` at
+/// the layer the caller's `kv` points to and its V the `class` rows after. A row whose slot is not
+/// below `slots` (`BLIND_SPARE` among them) or whose position is not below the class is a dummy
+/// row: it goes to the spare at position `spare_base + r` (a chunk's rows from 0, a decode step's
+/// from P), which its RoPE uses too. One launch whose grid follows from the rows and the heads;
+/// every row writes its q, one K and one V row.
 ///
 /// # Safety
 ///
 /// Device addresses of `g`'s context, allocated until the launch is done on the stream: `qkv`
 /// holds `rows * (q_dim + 2 * kv_dim)` bf16, `q_norm` and `k_norm` `HEAD_DIM` bf16, `inv_freq`
 /// `HEAD_DIM / 2` f32, `q_out` `rows * q_dim` bf16, `kv` `slots + 1` regions of `slot_stride`
-/// bf16 (the last at least `2 * class * kv_dim`), `row_slot` and `row_pos` `rows` u32 each.
+/// bf16 (the last at least `2 * class * kv_dim`), `row_slot` and `row_pos` `rows` u32 each; `a`
+/// is `kv_rows_args` of those rows, heads, slots, class, stride and spare base.
 #[allow(clippy::too_many_arguments)]
 pub(crate) unsafe fn launch_kv_write_rows(
     g: &Gpu,
@@ -474,41 +788,14 @@ pub(crate) unsafe fn launch_kv_write_rows(
     kv: u64,
     row_slot: u64,
     row_pos: u64,
-    rows: usize,
-    h: Heads,
-    slots: usize,
-    class: usize,
-    slot_stride: usize,
-    spare_base: usize,
+    a: &KvRowsArgs,
     eps: f32,
 ) -> Result<()> {
-    h.check()
-        .map_err(|e| Error::Gpu(format!("K/V write rows: {e}")))?;
-    if rows == 0 || spare_base.checked_add(rows).is_none_or(|end| end > class) {
-        return Err(Error::Gpu(format!(
-            "K/V write rows: {rows} rows of dummy positions from {spare_base} in the spare of a class of {class}"
-        )));
-    }
-    let one = size("K/V write rows", &[2, class, h.kv_dim()])?;
-    if slot_stride < one {
-        return Err(Error::Gpu(format!(
-            "K/V write rows: slot stride {slot_stride} shorter than one slot's {one}"
-        )));
-    }
-    let (qh, kvh, cls, stride, slots32, base, rows32, blocks) = (
-        u32_of(h.q_heads, "q_heads")?,
-        u32_of(h.kv_heads, "kv_heads")?,
-        u32_of(class, "class")?,
-        u32_of(slot_stride, "slot_stride")?,
-        u32_of(slots, "slots")?,
-        u32_of(spare_base, "spare_base")?,
-        u32_of(rows, "rows")?,
-        u32_of(h.q_heads + h.kv_heads, "heads")?,
-    );
-    // SAFETY: the kernel's arguments, sized by the caller's contract; grid (heads, rows).
+    // SAFETY: the kernel's arguments, sized by the caller's contract; grid (heads, rows), checked by
+    // `kv_rows_args`.
     unsafe {
-        launch!(g, g.f.qk_norm_rope_kv_write_rows, (blocks, rows32), 64;
-            qkv, q_norm, k_norm, inv_freq, q_out, kv, row_slot, row_pos, qh, kvh, cls, stride, slots32, base, eps)
+        launch!(g, g.f.qk_norm_rope_kv_write_rows, a.grid.dims(), 64;
+            qkv, q_norm, k_norm, inv_freq, q_out, kv, row_slot, row_pos, a.qh, a.kvh, a.cls, a.stride, a.slots, a.base, eps)
     }
 }
 
@@ -516,12 +803,13 @@ pub(crate) unsafe fn launch_kv_write_rows(
 pub type PrefillChunk = (usize, usize);
 
 /// The chunks of a whole prefill of `ctx` tokens, as the engine runs it: `chunk` rows each, the
-/// last one shorter.
-pub fn prefill_chunks(ctx: usize, chunk: usize) -> Vec<PrefillChunk> {
-    (0..ctx)
-        .step_by(chunk.max(1))
-        .map(|p| (p, chunk.min(ctx - p)))
-        .collect()
+/// last one shorter. Refused, before anything is taken, when their count does not fit the host
+/// (2^59 chunks of one token panicked on the vector's capacity).
+pub fn prefill_chunks(ctx: usize, chunk: usize) -> Result<Vec<PrefillChunk>> {
+    let step = chunk.max(1);
+    let mut v = sizes::host_vec("prefill_chunks", "ceil(ctx / chunk)", ctx.div_ceil(step))?;
+    v.extend((0..ctx).step_by(step).map(|p| (p, chunk.min(ctx - p))));
+    Ok(v)
 }
 
 /// Causal attention FLOPs of one launch over every q head of one layer: q.k and p.v,
@@ -619,14 +907,20 @@ pub fn as_bytes_mut<T: Pod>(v: &mut [T]) -> &mut [u8] {
 }
 
 /// `n` values read from device memory into a host buffer that is zeroed when it is dropped:
-/// what a caller holds while it can still fail. A read that fails leaves no copy behind.
+/// what a caller holds while it can still fail. A read that fails leaves no copy behind. A read
+/// whose bytes do not fit, or end past the slice, is refused before the buffer is taken
+/// (it was taken first, and 2^61 values panicked on its capacity).
 pub fn read_wiped<T: Pod + Plain>(
     a: &Arena<Frozen<impl Backing>>,
     s: Slice,
     at: u64,
     n: usize,
 ) -> Result<Wiped<T>> {
-    let mut v = Wiped::new(vec![T::default(); n]);
+    let len = sizes::bytes("read", "n", &[("n", n)], std::mem::size_of::<T>())?;
+    sizes::within(at, len, s.len())?;
+    let mut v = sizes::host_vec::<T>("read", "n", n)?;
+    v.resize(n, T::default());
+    let mut v = Wiped::new(v);
     a.read(s, at, as_bytes_mut(&mut v[..]))?;
     Ok(v)
 }
@@ -654,19 +948,22 @@ fn read_both<T: Pod + Plain, U: Pod + Plain>(
     Ok((x.into_vec(), y.into_vec()))
 }
 
-/// Rows of `width` values of `out`, each read at its index. A read that fails zeroes the
-/// rows already on the host.
+/// Rows of `width` values of `out`, each read at its index, row r from byte `at.at(r)`. A read
+/// that fails zeroes the rows already on the host.
 fn read_rows(
     a: &Arena<Frozen<DeviceBacking>>,
     out: Slice,
     rows: &[usize],
+    at: Strided,
     width: usize,
 ) -> Result<Vec<Vec<bf16>>> {
-    let mut got = Vec::with_capacity(rows.len());
+    let mut got = sizes::host_vec::<Wiped<bf16>>("read_rows", "rows", rows.len())?;
+    let mut all = sizes::host_vec::<Vec<bf16>>("read_rows", "rows", rows.len())?;
     for &r in rows {
-        got.push(read_wiped::<bf16>(a, out, (r * width * 2) as u64, width)?);
+        got.push(read_wiped::<bf16>(a, out, at.at(r)?, width)?);
     }
-    Ok(got.into_iter().map(Wiped::into_vec).collect())
+    all.extend(got.into_iter().map(Wiped::into_vec));
+    Ok(all)
 }
 
 impl Wipe for QkvOut {
@@ -677,11 +974,82 @@ impl Wipe for QkvOut {
     }
 }
 
-/// 1 / theta^(2i / d) in f32, the formula of transformers and of the oracle.
-pub fn inv_freq(head_dim: usize, theta: f32) -> Vec<f32> {
-    (0..head_dim / 2)
-        .map(|i| 1.0 / theta.powf((2 * i) as f32 / head_dim as f32))
-        .collect()
+/// 1 / theta^(2i / d) in f32, the formula of transformers and of the oracle. Refused, before
+/// anything is taken, when the `head_dim / 2` values do not fit the host (2^61
+/// values panicked on the vector's capacity).
+pub fn inv_freq(head_dim: usize, theta: f32) -> Result<Vec<f32>> {
+    let half = head_dim / 2;
+    let mut v = sizes::host_vec("inv_freq", "head_dim / 2", half)?;
+    v.extend((0..half).map(|i| 1.0 / theta.powf((2 * i) as f32 / head_dim as f32)));
+    Ok(v)
+}
+
+/// YaRN's inverse frequencies in f32, the formula of transformers 5 (`_compute_yarn_parameters`
+/// with `truncate` true) and of the oracle, each operation rounded as torch rounds it:
+/// pos_freqs = theta^(2i/d), extra = 1 / pos_freqs, inter = 1 / (factor * pos_freqs),
+/// ramp = clamp((i - low) / (high - low), 0, 1), e = 1 - ramp, inter * (1 - e) + extra * e.
+/// (low, high) is transformers' correction range, computed in f64 from `theta` as the config
+/// writes it (Python floats there), floored and ceiled; the powers take `theta` rounded to f32.
+/// Refused, before anything is taken, when the `head_dim / 2` values do not fit the host, as
+/// `inv_freq` is.
+pub fn yarn_inv_freq(head_dim: usize, theta: f64, y: &Yarn) -> Result<Vec<f32>> {
+    let half = head_dim / 2;
+    let mut v = sizes::host_vec("yarn_inv_freq", "head_dim / 2", half)?;
+    let dim = head_dim as f64;
+    let at = |rot: f64| {
+        dim * (y.original_max_position_embeddings as f64 / (rot * 2.0 * std::f64::consts::PI)).ln()
+            / (2.0 * theta.ln())
+    };
+    let low = at(y.beta_fast).floor().max(0.0);
+    let high = at(y.beta_slow).ceil().min(dim - 1.0);
+    // transformers' linear_ramp_factor: `if min == max: max += 0.001`.
+    let high = if low == high { high + 0.001 } else { high };
+    let span = (high - low) as f32;
+    let factor = y.factor as f32;
+    let base = theta as f32;
+    v.extend((0..half).map(|i| {
+        let pos_freq = base.powf((2 * i) as f32 / head_dim as f32);
+        let extra = 1.0 / pos_freq;
+        let inter = 1.0 / (factor * pos_freq);
+        let ramp = ((i as f32 - low as f32) / span).clamp(0.0, 1.0);
+        let e = 1.0 - ramp;
+        inter * (1.0 - e) + extra * e
+    }));
+    Ok(v)
+}
+
+/// Llama 4's query scale as the table the RoPE kernel of Ministral 3 reads: entry j is the
+/// scale of the positions j * original .. (j + 1) * original, 1 + beta * ln(1 + j) in f32, one
+/// entry per block that holds a position below `max_ctx`. transformers 5 and the oracle take
+/// the block of a position as floor(position / original) in f32, the kernel as an integer
+/// quotient: a table is refused when the two differ at the first or the last position of a
+/// block (the f32 quotient does not decrease in between), so every position below `max_ctx`
+/// reads the scale the oracle computes for it. Refused too: no position, `original` 0, and,
+/// before anything is taken, a table that does not fit the host (`sizes::host_vec`).
+pub fn query_scales(beta: f64, original: usize, max_ctx: usize) -> Result<Vec<f32>> {
+    // No block for no position or for blocks of none: refused once the count is checked.
+    let blocks = match (original, max_ctx) {
+        (0, _) | (_, 0) => 0,
+        _ => (max_ctx - 1) / original + 1,
+    };
+    let mut table = sizes::host_vec("query_scales", "blocks", blocks)?;
+    if blocks == 0 {
+        return format_err(format!(
+            "query scale: blocks of {original} positions for {max_ctx} positions"
+        ));
+    }
+    let f32_block = |pos: usize| (pos as f32 / original as f32).floor();
+    for j in 0..blocks {
+        let first = j * original;
+        let last = (first.saturating_add(original) - 1).min(max_ctx - 1);
+        if f32_block(first) != j as f32 || f32_block(last) != j as f32 {
+            return format_err(format!(
+                "query scale: positions {first} to {last} are not block {j} of {original} in f32"
+            ));
+        }
+        table.push(1.0 + beta as f32 * (1.0 + j as f32).ln());
+    }
+    Ok(table)
 }
 
 /// Softmax scale of Qwen3 attention, head_dim^-1/2.
@@ -692,17 +1060,112 @@ pub fn attn_scale(head_dim: usize) -> f32 {
 /// cuBLAS workspace given to every handle (cuBLAS documents 32 MiB for Hopper and later).
 pub const CUBLAS_WORKSPACE: u64 = 32 << 20;
 
-/// The product of `factors`, the size of a buffer in values or in bytes, refused when it does
-/// not fit a usize: a size that wrapped would compare equal to a short input and be allocated.
-fn size(what: &str, factors: &[usize]) -> Result<usize> {
-    factors
-        .iter()
-        .try_fold(1usize, |n, &f| n.checked_mul(f))
-        .ok_or_else(|| Error::Format(format!("{what}: a size of {factors:?} exceeds usize")))
+/// A lane's capacity, `table_stride` pages of `SESSION_PAGE` positions, fits the u32 in which the
+/// kernels count positions: the check of the session entry points, before any allocation or
+/// launch. Taken modulo 2^32, the capacity of a longer row of the table is a shorter context (none
+/// at all for 2^32 / `SESSION_PAGE` words) and the rows' outputs are wrong with no error. The
+/// error names `table_stride`.
+fn check_capacity(what: &str, table_stride: usize) -> Result<()> {
+    let capacity = [
+        ("table_stride", table_stride),
+        ("SESSION_PAGE", SESSION_PAGE),
+    ];
+    if sizes::product_u32(what, "lane capacity", &capacity).is_err() {
+        return format_err(format!(
+            "{what}: table_stride {table_stride}: a lane of {table_stride} pages of {SESSION_PAGE} positions exceeds u32"
+        ));
+    }
+    Ok(())
 }
 
-fn u32_of(v: usize, what: &str) -> Result<u32> {
-    u32::try_from(v).map_err(|_| Error::Format(format!("{what} {v} exceeds u32")))
+/// Every page word of `table` is `SESSION_NO_PAGE` or below `npages`: the check of the session
+/// entry points, before any allocation or launch. The error names the count, not the word.
+fn check_pages(what: &str, table: &[u32], npages: usize) -> Result<()> {
+    if table
+        .iter()
+        .any(|&p| p != SESSION_NO_PAGE && sizes::widen(p) >= npages)
+    {
+        return format_err(format!(
+            "{what}: a page word of the table is not a page of the pool of {npages} pages"
+        ));
+    }
+    Ok(())
+}
+
+/// Every row of a request (its lane below `lanes`; `SESSION_NO_LANE` and any lane past them are
+/// no request) has its position below its lane's capacity, `table_stride` x `SESSION_PAGE`: the
+/// check of `session_decode`, before any allocation or launch. The kernel reads a
+/// row at or past it as a row at the capacity's last position, so a K/V write its caller missed
+/// would go unseen. The error names `row_pos` and the capacity, not a position.
+fn check_positions(
+    what: &str,
+    row_lane: &[u32],
+    row_pos: &[u32],
+    lanes: usize,
+    table_stride: usize,
+) -> Result<()> {
+    let cap = sizes::product(
+        what,
+        "lane capacity",
+        &[
+            ("table_stride", table_stride),
+            ("SESSION_PAGE", SESSION_PAGE),
+        ],
+    )?;
+    if row_lane
+        .iter()
+        .zip(row_pos)
+        .any(|(&l, &p)| sizes::widen(l) < lanes && sizes::widen(p) >= cap)
+    {
+        return format_err(format!(
+            "{what}: row_pos: a row of a request is at or past its lane's capacity of {cap} positions"
+        ));
+    }
+    Ok(())
+}
+
+/// The chunk of `desc` = {lane, offset, rows, last}, when it is one (a lane below `lanes` and at
+/// least one row), holds at most the `rows_cap` rows of q and ends at or before its lane's
+/// capacity, `table_stride` x `SESSION_PAGE`: the check of `session_prefill`, before any
+/// allocation or launch. The kernel reads a row past the capacity as the
+/// capacity's last and computes no row past `rows_cap`, so a K/V write or a row its caller missed
+/// would go unseen. The error names `desc` and the size it exceeds, not the descriptor's words.
+fn check_chunk(
+    what: &str,
+    desc: [u32; 4],
+    lanes: usize,
+    table_stride: usize,
+    rows_cap: usize,
+) -> Result<()> {
+    let [lane, offset, rows, _] = desc.map(sizes::widen);
+    if lane >= lanes || rows == 0 {
+        return Ok(());
+    }
+    if rows > rows_cap {
+        return format_err(format!(
+            "{what}: desc: the chunk holds more rows than the {rows_cap} rows of q"
+        ));
+    }
+    let cap = sizes::product(
+        what,
+        "lane capacity",
+        &[
+            ("table_stride", table_stride),
+            ("SESSION_PAGE", SESSION_PAGE),
+        ],
+    )?;
+    if offset.checked_add(rows).is_none_or(|end| end > cap) {
+        return format_err(format!(
+            "{what}: desc: the chunk ends past its lane's capacity of {cap} positions"
+        ));
+    }
+    Ok(())
+}
+
+/// Token rows of one SwiGLU launch of the dense MoE block: each launch puts tokens x `experts`
+/// blocks along y, at most 256 tokens and at most `GRID_Y` blocks.
+pub(crate) fn dense_swiglu_tokens(experts: usize) -> usize {
+    256.min(GRID_Y / experts.max(1)).max(1)
 }
 
 /// The frozen arena of one `Kernels` call. Its `ClientData` regions are zeroed before the
@@ -779,29 +1242,21 @@ impl Kernels {
 
     /// Row `token` of a [vocab, hidden] table; the token id is read from device memory.
     pub fn embedding(&self, table: &[bf16], hidden: usize, token: u32) -> Result<Vec<bf16>> {
-        if hidden == 0 || !hidden.is_multiple_of(8) || !table.len().is_multiple_of(hidden) {
-            return format_err(format!(
-                "embedding: hidden {hidden}, table of {}",
-                table.len()
-            ));
-        }
-        let vocab = table.len() / hidden;
-        size("embedding", &[hidden, 2])?;
-        let (hidden32, vocab32) = (u32_of(hidden, "hidden")?, u32_of(vocab, "vocab")?);
+        let s = shapes::embedding(table.len(), hidden)?;
         let mut a = Arena::new();
-        let t = a.alloc("table", (table.len() * 2) as u64, Class::Weights)?;
+        let t = a.alloc("table", s.table_bytes, Class::Weights)?;
         let tok = a.alloc("token", 4, Class::ClientData)?;
-        let out = a.alloc("out", (hidden * 2) as u64, Class::ClientData)?;
+        let out = a.alloc("out", s.out_bytes, Class::ClientData)?;
         self.scratch(a, |f| {
         f.write(t, 0, as_bytes(table))?;
         f.write(tok, 0, &token.to_le_bytes())?;
         let g = &self.gpu;
         // SAFETY: slices of `f`, sized above: a [vocab][hidden] table, one token, one row out.
         unsafe {
-            launch!(g, g.f.embedding, (1, 1), 128; f.ptr(t)?, f.ptr(tok)?, f.ptr(out)?, hidden32, vocab32)
+            launch!(g, g.f.embedding, (1, 1), 128; f.ptr(t)?, f.ptr(tok)?, f.ptr(out)?, s.hidden32, s.vocab32)
         }?;
         g.sync()?;
-        read_vec(f, out, 0, hidden)
+        read_vec(f, out, 0, s.hidden)
         })
     }
 
@@ -813,16 +1268,12 @@ impl Kernels {
         w: &[bf16],
         eps: f32,
     ) -> Result<(Vec<f32>, Vec<bf16>)> {
-        let h = residual.len();
-        if h == 0 || x.len() != h || w.len() != h {
-            return format_err("add_rmsnorm: lengths differ");
-        }
-        let h32 = u32_of(h, "hidden")?;
+        let s = shapes::add_rmsnorm(residual.len(), x.len(), w.len())?;
         let mut a = Arena::new();
-        let r = a.alloc("residual", (h * 4) as u64, Class::ClientData)?;
-        let xs = a.alloc("x", (h * 2) as u64, Class::ClientData)?;
-        let ws = a.alloc("w", (h * 2) as u64, Class::Weights)?;
-        let out = a.alloc("out", (h * 2) as u64, Class::ClientData)?;
+        let r = a.alloc("residual", s.f32_bytes, Class::ClientData)?;
+        let xs = a.alloc("x", s.bf16_bytes, Class::ClientData)?;
+        let ws = a.alloc("w", s.bf16_bytes, Class::Weights)?;
+        let out = a.alloc("out", s.bf16_bytes, Class::ClientData)?;
         self.scratch(a, |f| {
         f.write(r, 0, as_bytes(residual))?;
         f.write(xs, 0, as_bytes(x))?;
@@ -830,10 +1281,10 @@ impl Kernels {
         let g = &self.gpu;
         // SAFETY: slices of `f`, sized above for one row of `h` values.
         unsafe {
-            launch!(g, g.f.add_rmsnorm, (1, 1), 256; f.ptr(r)?, f.ptr(xs)?, f.ptr(ws)?, f.ptr(out)?, h32, eps)
+            launch!(g, g.f.add_rmsnorm, (1, 1), 256; f.ptr(r)?, f.ptr(xs)?, f.ptr(ws)?, f.ptr(out)?, s.h32, eps)
         }?;
         g.sync()?;
-        let (res, normed) = (read_wiped(f, r, 0, h)?, read_wiped(f, out, 0, h)?);
+        let (res, normed) = (read_wiped(f, r, 0, s.h)?, read_wiped(f, out, 0, s.h)?);
         Ok((res.into_vec(), normed.into_vec()))
         })
     }
@@ -843,8 +1294,11 @@ impl Kernels {
     /// cache of `at.slots` slots then the spare, each `[layer][k|v][class][kv_dim]`, at layer
     /// `at.layer`, zeros before the write; a dummy row r (a slot from `at.slots` on, or a
     /// position past the class) at position `at.spare_base + r` of the spare. Returns the
-    /// rotated q of every row and the whole cache. Refused: no row, dummy positions past the
-    /// class, a layer past the layers, inputs of other lengths than the rows.
+    /// rotated q of every row and the whole cache. Refused, before anything is allocated: no row,
+    /// dummy positions past the class, a layer past the layers, inputs of other lengths than the
+    /// rows, a cache whose size or bytes overflow, a slot stride (`at.layers` x 2 x class x kv_dim)
+    /// past the u32 the kernel takes (it was refused only after the cache was
+    /// allocated and zeroed).
     #[allow(clippy::too_many_arguments)]
     pub fn qk_norm_rope_kv_write_rows(
         &self,
@@ -858,55 +1312,38 @@ impl Kernels {
         row_pos: &[u32],
         at: RowsAt,
     ) -> Result<(Vec<bf16>, Vec<bf16>)> {
-        let what = "qk_norm_rope_kv_write_rows";
-        heads.check()?;
-        let (hd, qd, kvd) = (heads.head_dim, heads.q_dim(), heads.kv_dim());
-        let rows = row_slot.len();
-        let width = qd + 2 * kvd;
-        if rows == 0
-            || row_pos.len() != rows
-            || qkv.len() != size(what, &[rows, width])?
-            || q_norm.len() != hd
-            || k_norm.len() != hd
-        {
-            return format_err(format!("{what}: lengths"));
-        }
-        if at.layer >= at.layers {
-            return format_err(format!(
-                "{what}: layer {} of {} layers",
-                at.layer, at.layers
-            ));
-        }
-        if at.spare_base.saturating_add(rows) > at.class {
-            return format_err(format!(
-                "{what}: {rows} dummy positions from {} past the spare's class of {}",
-                at.spare_base, at.class
-            ));
-        }
-        let plane = size(what, &[at.class, kvd])?;
-        let stride = size(what, &[at.layers, 2, plane])?;
-        let cache_n = size(what, &[at.slots.saturating_add(1), stride])?;
+        let s = shapes::qk_norm_rope_kv_write_rows(
+            qkv.len(),
+            q_norm.len(),
+            k_norm.len(),
+            row_slot.len(),
+            row_pos.len(),
+            heads,
+            theta,
+            at,
+        )?;
         let mut a = Arena::new();
-        let x = a.alloc("qkv", (qkv.len() * 2) as u64, Class::ClientData)?;
-        let qn = a.alloc("q_norm", (hd * 2) as u64, Class::Weights)?;
-        let kn = a.alloc("k_norm", (hd * 2) as u64, Class::Weights)?;
-        let inv = a.alloc("inv_freq", (hd / 2 * 4) as u64, Class::Weights)?;
-        let q = a.alloc("q", (rows * qd * 2) as u64, Class::ClientData)?;
-        let cache = a.alloc("cache", (cache_n * 2) as u64, Class::ClientData)?;
-        let rs = a.alloc("row_slot", (rows * 4) as u64, Class::ClientData)?;
-        let rp = a.alloc("row_pos", (rows * 4) as u64, Class::ClientData)?;
+        let x = a.alloc("qkv", s.qkv_bytes, Class::ClientData)?;
+        let qn = a.alloc("q_norm", s.norms.norm_bytes, Class::Weights)?;
+        let kn = a.alloc("k_norm", s.norms.norm_bytes, Class::Weights)?;
+        let inv = a.alloc("inv_freq", s.norms.inv_bytes, Class::Weights)?;
+        let q = a.alloc("q", s.q.bytes, Class::ClientData)?;
+        let cache = a.alloc("cache", s.cache.bytes, Class::ClientData)?;
+        let rs = a.alloc("row_slot", s.words_bytes, Class::ClientData)?;
+        let rp = a.alloc("row_pos", s.words_bytes, Class::ClientData)?;
         self.scratch(a, |f| {
             f.scrub_client_data()?;
             f.write(x, 0, as_bytes(qkv))?;
             f.write(qn, 0, as_bytes(q_norm))?;
             f.write(kn, 0, as_bytes(k_norm))?;
-            f.write(inv, 0, as_bytes(&inv_freq(hd, theta)))?;
+            f.write(inv, 0, as_bytes(&s.inv))?;
             f.write(rs, 0, as_bytes(row_slot))?;
             f.write(rp, 0, as_bytes(row_pos))?;
             let g = &self.gpu;
             // SAFETY: slices of `f`, sized above: `rows` rows of qkv and q, the norms and the
             // frequencies of these heads, `slots + 1` regions of `stride` bf16 from layer
-            // `at.layer` < layers on, `rows` slots and positions.
+            // `at.layer` < layers on, `rows` slots and positions; `s.args` is `kv_rows_args` of
+            // those rows, heads, slots, class and stride.
             unsafe {
                 launch_kv_write_rows(
                     g,
@@ -915,20 +1352,15 @@ impl Kernels {
                     f.ptr(kn)?,
                     f.ptr(inv)?,
                     f.ptr(q)?,
-                    f.addr(cache, (at.layer * 2 * plane * 2) as u64)?,
+                    f.addr(cache, s.layer_at)?,
                     f.ptr(rs)?,
                     f.ptr(rp)?,
-                    rows,
-                    heads,
-                    at.slots,
-                    at.class,
-                    stride,
-                    at.spare_base,
+                    &s.args,
                     eps,
                 )
             }?;
             g.sync()?;
-            read_both(f, (q, rows * qd), (cache, cache_n))
+            read_both(f, (q, s.q.n), (cache, s.cache.n))
         })
     }
 
@@ -945,79 +1377,133 @@ impl Kernels {
         eps: f32,
         at: CacheAt,
     ) -> Result<QkvOut> {
-        heads.check()?;
-        let (hd, qd, kvd) = (heads.head_dim, heads.q_dim(), heads.kv_dim());
-        if qkv.len() != qd + 2 * kvd || q_norm.len() != hd || k_norm.len() != hd {
-            return format_err("qk_norm_rope_kv_write: lengths");
-        }
-        if at.layer >= at.layers || at.pos >= at.max_ctx {
-            return format_err(format!("qk_norm_rope_kv_write: {at:?} out of range"));
-        }
         const SENTINEL: u8 = 0xA5;
-        let what = "qk_norm_rope_kv_write";
-        let plane = size(what, &[at.max_ctx, kvd, 2])?; // bytes of one K or V plane of one layer
-        let cache_bytes = size(what, &[at.layers, 2, plane])?;
-        let (qh, kvh) = (
-            u32_of(heads.q_heads, "q_heads")?,
-            u32_of(heads.kv_heads, "kv_heads")?,
-        );
-        let blocks = u32_of(heads.q_heads + heads.kv_heads, "heads")?;
-        let (pos32, max_ctx32) = (u32_of(at.pos, "pos")?, u32_of(at.max_ctx, "max_ctx")?);
+        let s =
+            shapes::qk_norm_rope_kv_write(qkv.len(), q_norm.len(), k_norm.len(), heads, theta, at)?;
         let mut a = Arena::new();
-        let x = a.alloc("qkv", (qkv.len() * 2) as u64, Class::ClientData)?;
-        let qn = a.alloc("q_norm", (hd * 2) as u64, Class::Weights)?;
-        let kn = a.alloc("k_norm", (hd * 2) as u64, Class::Weights)?;
-        let inv = a.alloc("inv_freq", (hd / 2 * 4) as u64, Class::Weights)?;
-        let q = a.alloc("q", (qd * 2) as u64, Class::ClientData)?;
-        let cache = a.alloc("cache", cache_bytes as u64, Class::ClientData)?;
+        let x = a.alloc("qkv", s.qkv_bytes, Class::ClientData)?;
+        let qn = a.alloc("q_norm", s.norms.norm_bytes, Class::Weights)?;
+        let kn = a.alloc("k_norm", s.norms.norm_bytes, Class::Weights)?;
+        let inv = a.alloc("inv_freq", s.norms.inv_bytes, Class::Weights)?;
+        let q = a.alloc("q", s.q.bytes, Class::ClientData)?;
+        let cache = a.alloc("cache", s.cache.bytes, Class::ClientData)?;
         let pos = a.alloc("pos", 4, Class::ClientData)?;
         self.scratch(a, |f| {
         f.write(x, 0, as_bytes(qkv))?;
         f.write(qn, 0, as_bytes(q_norm))?;
         f.write(kn, 0, as_bytes(k_norm))?;
-        f.write(inv, 0, as_bytes(&inv_freq(hd, theta)))?;
-        f.write(cache, 0, &vec![SENTINEL; cache_bytes])?;
-        f.write(pos, 0, &pos32.to_le_bytes())?;
-        let k_off = (at.layer * 2 * plane) as u64;
-        let v_off = k_off + plane as u64;
+        f.write(inv, 0, as_bytes(&s.inv))?;
+        f.write(cache, 0, &vec![SENTINEL; s.cache.len])?;
+        f.write(pos, 0, &s.pos32.to_le_bytes())?;
         let g = &self.gpu;
         // SAFETY: slices of `f`, sized above for these heads; the K and V planes of layer
         // `at.layer` hold `max_ctx` rows and `at.pos < max_ctx`, checked above.
         unsafe {
-            launch!(g, g.f.qk_norm_rope_kv_write, (blocks, 1), 64;
-                f.ptr(x)?, f.ptr(qn)?, f.ptr(kn)?, f.ptr(inv)?, f.ptr(q)?, f.addr(cache, k_off)?, f.addr(cache, v_off)?,
-                f.ptr(pos)?, qh, kvh, max_ctx32, eps)
+            launch!(g, g.f.qk_norm_rope_kv_write, s.grid.dims(), 64;
+                f.ptr(x)?, f.ptr(qn)?, f.ptr(kn)?, f.ptr(inv)?, f.ptr(q)?, f.addr(cache, s.k_off)?, f.addr(cache, s.v_off)?,
+                f.ptr(pos)?, s.qh, s.kvh, s.max_ctx32, eps)
         }?;
         g.sync()?;
-        let q_out = read_wiped::<bf16>(f, q, 0, qd)?;
+        let q_out = read_wiped::<bf16>(f, q, 0, s.q.n)?;
         // The whole cache, k and v rows of the request among the sentinels.
-        let mut all = Wiped::<u8>::zeroed(cache_bytes);
+        let mut all = Wiped::<u8>::zeroed(s.cache.len);
         f.read(cache, 0, &mut all)?;
-        let row = |off: usize| -> Vec<bf16> {
-            all[off..off + kvd * 2]
+        let row = |r: std::ops::Range<usize>| -> Vec<bf16> {
+            all[r]
                 .as_chunks::<2>()
                 .0
                 .iter()
                 .map(|&b| bf16::from_bits(u16::from_le_bytes(b)))
                 .collect()
         };
-        let (k_at, v_at) = (
-            k_off as usize + at.pos * kvd * 2,
-            v_off as usize + at.pos * kvd * 2,
-        );
-        let k_row = row(k_at);
-        let v_row = row(v_at);
-        let rest_untouched = all.iter().enumerate().all(|(i, &b)| {
-            (k_at..k_at + kvd * 2).contains(&i)
-                || (v_at..v_at + kvd * 2).contains(&i)
-                || b == SENTINEL
-        });
+        let k_row = row(s.k_row.clone());
+        let v_row = row(s.v_row.clone());
+        let rest_untouched = all
+            .iter()
+            .enumerate()
+            .all(|(i, &b)| s.k_row.contains(&i) || s.v_row.contains(&i) || b == SENTINEL);
         Ok(QkvOut {
             q: q_out.into_vec(),
             k_row,
             v_row,
             rest_untouched,
         })
+        })
+    }
+
+    /// Ministral 3's K/V write (`x0ne_rope_kv_write_bf16`): no norm, RoPE of q and k on the
+    /// frequencies `inv_freq` with cos and sin times `attention_factor`, q times
+    /// `q_scale[min(pos / scale_period, q_scale.len() - 1)]`, then k and v written into the
+    /// cache at `at`. `qkv` is one row of the packed [q; k; v] output. Refused, by its shape before
+    /// anything is allocated: a packed row past u32 (`Heads::check_packed`), other lengths, an
+    /// empty table, a period of 0, a position or a layer out of range, a size past its type.
+    #[allow(clippy::too_many_arguments)]
+    pub fn rope_kv_write(
+        &self,
+        qkv: &[bf16],
+        heads: Heads,
+        inv_freq: &[f32],
+        attention_factor: f32,
+        q_scale: &[f32],
+        scale_period: usize,
+        at: CacheAt,
+    ) -> Result<QkvOut> {
+        const SENTINEL: u8 = 0xA5;
+        let s = shapes::rope_kv_write(
+            qkv.len(),
+            heads,
+            inv_freq.len(),
+            q_scale.len(),
+            scale_period,
+            at,
+        )?;
+        let mut a = Arena::new();
+        let x = a.alloc("qkv", s.qkv_bytes, Class::ClientData)?;
+        let inv = a.alloc("inv_freq", s.inv_bytes, Class::Weights)?;
+        let qs = a.alloc("q_scale", s.scale_bytes, Class::Weights)?;
+        let q = a.alloc("q", s.q.bytes, Class::ClientData)?;
+        let cache = a.alloc("cache", s.cache.bytes, Class::ClientData)?;
+        let pos = a.alloc("pos", 4, Class::ClientData)?;
+        self.scratch(a, |f| {
+            f.write(x, 0, as_bytes(qkv))?;
+            f.write(inv, 0, as_bytes(inv_freq))?;
+            f.write(qs, 0, as_bytes(q_scale))?;
+            f.write(cache, 0, &vec![SENTINEL; s.cache.len])?;
+            f.write(pos, 0, &s.pos32.to_le_bytes())?;
+            let g = &self.gpu;
+            // SAFETY: slices of `f`, sized by the shape for these heads; the K and V planes of
+            // layer `at.layer` hold `max_ctx` rows and `at.pos < max_ctx`; the table holds
+            // `s.scales32` entries, at least one, and the period is not 0: checked by the shape.
+            unsafe {
+                launch!(g, g.f.rope_kv_write, s.grid.dims(), 64;
+                    f.ptr(x)?, f.ptr(inv)?, f.ptr(qs)?, f.ptr(q)?, f.addr(cache, s.k_off)?, f.addr(cache, s.v_off)?,
+                    f.ptr(pos)?, s.qh, s.kvh, s.max_ctx32, s.period32, s.scales32, attention_factor)
+            }?;
+            g.sync()?;
+            let q_out = read_wiped::<bf16>(f, q, 0, s.q.n)?;
+            // The whole cache, k and v rows of the request among the sentinels.
+            let mut all = Wiped::<u8>::zeroed(s.cache.len);
+            f.read(cache, 0, &mut all)?;
+            let row = |r: std::ops::Range<usize>| -> Vec<bf16> {
+                all[r]
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|&b| bf16::from_bits(u16::from_le_bytes(b)))
+                    .collect()
+            };
+            let k_row = row(s.k_row.clone());
+            let v_row = row(s.v_row.clone());
+            let rest_untouched = all
+                .iter()
+                .enumerate()
+                .all(|(i, &b)| s.k_row.contains(&i) || s.v_row.contains(&i) || b == SENTINEL);
+            Ok(QkvOut {
+                q: q_out.into_vec(),
+                k_row,
+                v_row,
+                rest_untouched,
+            })
         })
     }
 
@@ -1036,31 +1522,11 @@ impl Kernels {
         n: usize,
         out: Out,
     ) -> Result<Vec<u8>> {
-        let cells = size("gemm", &[rows, cols])?;
-        let inputs = size("gemm", &[n, cols])?;
-        let outputs = size("gemm", &[n, rows])?;
-        size("gemm", &[outputs, 4])?;
-        if rows == 0 || cols == 0 || n == 0 || w.len() != cells || x.len() != inputs {
-            return format_err(format!(
-                "gemm: W {} for {rows}x{cols}, x {} for {n} rows",
-                w.len(),
-                x.len()
-            ));
-        }
-        // cuBLAS takes its dimensions as i32 (`Gpu::gemm` refuses the others, after the upload).
-        if [rows, cols, n].iter().any(|&v| i32::try_from(v).is_err()) {
-            return format_err(format!(
-                "gemm: {rows}x{cols} on {n} rows exceeds the i32 cuBLAS takes"
-            ));
-        }
-        let ob = match out {
-            Out::Bf16 => 2,
-            Out::F32 => 4,
-        };
+        let s = shapes::gemm(w.len(), rows, cols, x.len(), n, out)?;
         let mut a = Arena::new();
-        let ws = a.alloc("w", (w.len() * 2) as u64, Class::Weights)?;
-        let xs = a.alloc("x", (inputs * 2) as u64, Class::ClientData)?;
-        let ys = a.alloc("y", (outputs * ob) as u64, Class::ClientData)?;
+        let ws = a.alloc("w", s.w_bytes, Class::Weights)?;
+        let xs = a.alloc("x", s.x_bytes, Class::ClientData)?;
+        let ys = a.alloc("y", s.y.bytes, Class::ClientData)?;
         let work = a.alloc("cublas_workspace", CUBLAS_WORKSPACE, Class::ClientData)?;
         self.scratch(a, |f| {
             f.write(ws, 0, as_bytes(w))?;
@@ -1073,7 +1539,7 @@ impl Kernels {
                 g.gemm(f.ptr(ws)?, rows, cols, f.ptr(xs)?, n, f.ptr(ys)?, out)?;
             }
             g.sync()?;
-            let mut y = Wiped::<u8>::zeroed(outputs * ob);
+            let mut y = Wiped::<u8>::zeroed(s.y.len);
             f.read(ys, 0, &mut y)?;
             Ok(y.into_vec())
         })
@@ -1087,8 +1553,9 @@ impl Kernels {
         cols: usize,
         x: &[bf16],
     ) -> Result<Vec<f32>> {
+        let y = self.gemv(w, rows, cols, x, Out::F32)?;
         // The bytes of the result: zeroed once converted.
-        let y = Wiped::new(self.gemv(w, rows, cols, x, Out::F32)?);
+        let y = Wiped::new(y);
         Ok(y.as_chunks::<4>()
             .0
             .iter()
@@ -1104,8 +1571,9 @@ impl Kernels {
         cols: usize,
         x: &[bf16],
     ) -> Result<Vec<bf16>> {
+        let y = self.gemv(w, rows, cols, x, Out::Bf16)?;
         // The bytes of the result: zeroed once converted.
-        let y = Wiped::new(self.gemv(w, rows, cols, x, Out::Bf16)?);
+        let y = Wiped::new(y);
         Ok(y.as_chunks::<2>()
             .0
             .iter()
@@ -1124,8 +1592,9 @@ impl Kernels {
         x: &[bf16],
         n: usize,
     ) -> Result<Vec<bf16>> {
+        let y = self.gemm(w, rows, cols, x, n, Out::Bf16)?;
         // The bytes of the result: zeroed once converted.
-        let y = Wiped::new(self.gemm(w, rows, cols, x, n, Out::Bf16)?);
+        let y = Wiped::new(y);
         Ok(y.as_chunks::<2>()
             .0
             .iter()
@@ -1143,37 +1612,27 @@ impl Kernels {
         ctx: usize,
         h: Heads,
     ) -> Result<Vec<bf16>> {
-        h.check()?;
-        let (qd, kvd) = (h.q_dim(), h.kv_dim());
-        let kv = size("attention_decode", &[ctx, kvd])?;
-        if ctx == 0 || q.len() != qd || k.len() < kv || v.len() < kv {
-            return format_err("attention_decode: lengths");
-        }
-        let (qh, kvh, ctx32) = (
-            u32_of(h.q_heads, "q_heads")?,
-            u32_of(h.kv_heads, "kv_heads")?,
-            u32_of(ctx, "ctx")?,
-        );
+        let s = shapes::decode("attention_decode", q.len(), k.len(), v.len(), ctx, h)?;
         let mut a = Arena::new();
-        let qs = a.alloc("q", (qd * 2) as u64, Class::ClientData)?;
-        let ks = a.alloc("k", (ctx * kvd * 2) as u64, Class::ClientData)?;
-        let vs = a.alloc("v", (ctx * kvd * 2) as u64, Class::ClientData)?;
-        let out = a.alloc("out", (qd * 2) as u64, Class::ClientData)?;
+        let qs = a.alloc("q", s.q.bytes, Class::ClientData)?;
+        let ks = a.alloc("k", s.kv.bytes, Class::ClientData)?;
+        let vs = a.alloc("v", s.kv.bytes, Class::ClientData)?;
+        let out = a.alloc("out", s.q.bytes, Class::ClientData)?;
         let pos = a.alloc("pos", 4, Class::ClientData)?;
         self.scratch(a, |f| {
             f.write(qs, 0, as_bytes(q))?;
-            f.write(ks, 0, as_bytes(&k[..ctx * kvd]))?;
-            f.write(vs, 0, as_bytes(&v[..ctx * kvd]))?;
-            f.write(pos, 0, &(ctx32 - 1).to_le_bytes())?;
+            f.write(ks, 0, as_bytes(&k[..s.kv.n]))?;
+            f.write(vs, 0, as_bytes(&v[..s.kv.n]))?;
+            f.write(pos, 0, &s.last.to_le_bytes())?;
             let g = &self.gpu;
             // SAFETY: slices of `f`, sized above for `ctx` positions of these heads; pos = ctx - 1.
             unsafe {
-                launch!(g, g.f.attention_decode, (qh, 1), 256;
+                launch!(g, g.f.attention_decode, s.grid.dims(), 256;
                 f.ptr(qs)?, f.ptr(ks)?, f.ptr(vs)?, f.ptr(out)?, f.ptr(pos)?,
-                qh, kvh, ctx32, attn_scale(h.head_dim))
+                s.qh, s.kvh, s.ctx32, attn_scale(h.head_dim))
             }?;
             g.sync()?;
-            read_vec(f, out, 0, qd)
+            read_vec(f, out, 0, s.q.n)
         })
     }
 
@@ -1212,65 +1671,7 @@ impl Kernels {
         h: Heads,
         merge: SplitMerge,
     ) -> Result<Vec<bf16>> {
-        h.check()?;
-        let (qd, kvd) = (h.q_dim(), h.kv_dim());
-        let kv = size("attention_decode_split", &[ctx, kvd])?;
-        if ctx == 0 || q.len() != qd || k.len() < kv || v.len() < kv {
-            return format_err("attention_decode_split: lengths");
-        }
-        let plan = self.split_plan(h)?;
-        let (qh, kvh, max_ctx) = (
-            u32_of(h.q_heads, "q_heads")?,
-            u32_of(h.kv_heads, "kv_heads")?,
-            u32_of(ctx, "ctx")?,
-        );
-        let mut a = Arena::new();
-        let qs = a.alloc("q", (qd * 2) as u64, Class::ClientData)?;
-        let ks = a.alloc("k", (ctx * kvd * 2) as u64, Class::ClientData)?;
-        let vs = a.alloc("v", (ctx * kvd * 2) as u64, Class::ClientData)?;
-        let out = a.alloc("out", (qd * 2) as u64, Class::ClientData)?;
-        let pos = a.alloc("pos", 4, Class::ClientData)?;
-        let state = a.alloc(
-            "split_state",
-            split_state_bytes(h.q_heads, plan.splits),
-            Class::ClientData,
-        )?;
-        let counter = a.alloc("split_counter", (h.kv_heads * 4) as u64, Class::ClientData)?;
-        self.scratch(a, |f| {
-            f.scrub_client_data()?;
-            f.write(qs, 0, as_bytes(q))?;
-            f.write(ks, 0, as_bytes(&k[..ctx * kvd]))?;
-            f.write(vs, 0, as_bytes(&v[..ctx * kvd]))?;
-            f.write(pos, 0, &(max_ctx - 1).to_le_bytes())?;
-            let g = &self.gpu;
-            // SAFETY: slices of `f`, sized above for `ctx` positions of these heads and the plan's
-            // P; the counters were zeroed by the scrub; pos = ctx - 1.
-            unsafe {
-                launch_split(
-                    g,
-                    &plan,
-                    merge,
-                    f.ptr(qs)?,
-                    f.ptr(ks)?,
-                    f.ptr(vs)?,
-                    f.ptr(state)?,
-                    f.ptr(counter)?,
-                    f.ptr(out)?,
-                    f.ptr(pos)?,
-                    qh,
-                    kvh,
-                    max_ctx,
-                    attn_scale(h.head_dim),
-                )
-            }?;
-            g.sync()?;
-            let counts = read_wiped::<u32>(f, counter, 0, h.kv_heads)?;
-            if counts.iter().any(|&c| c != 0) {
-                // Without the counts: they are read from the device like the output.
-                return Err(Error::Gpu("split-K counters not reset".into()));
-            }
-            read_vec(f, out, 0, qd)
-        })
+        self.attention_decode_split_at(q, k, v, ctx, h, merge, None)
     }
 
     /// `attention_decode_split_merge` with P set to `splits` (`None`: the plan's), as
@@ -1286,48 +1687,41 @@ impl Kernels {
         merge: SplitMerge,
         splits: Option<u32>,
     ) -> Result<Vec<bf16>> {
-        h.check()?;
-        let (qd, kvd) = (h.q_dim(), h.kv_dim());
-        let kv = size("attention_decode_split", &[ctx, kvd])?;
-        if ctx == 0 || q.len() != qd || k.len() < kv || v.len() < kv {
-            return format_err("attention_decode_split: lengths");
-        }
-        if splits == Some(0) {
-            return format_err("attention_decode_split: splits must be positive");
-        }
-        let mut plan = self.split_plan(h)?;
-        plan.splits = splits.unwrap_or(plan.splits);
-        let (qh, kvh, max_ctx) = (
-            u32_of(h.q_heads, "q_heads")?,
-            u32_of(h.kv_heads, "kv_heads")?,
-            u32_of(ctx, "ctx")?,
-        );
-        let mut a = Arena::new();
-        let qs = a.alloc("q", (qd * 2) as u64, Class::ClientData)?;
-        let ks = a.alloc("k", (ctx * kvd * 2) as u64, Class::ClientData)?;
-        let vs = a.alloc("v", (ctx * kvd * 2) as u64, Class::ClientData)?;
-        let out = a.alloc("out", (qd * 2) as u64, Class::ClientData)?;
-        let pos = a.alloc("pos", 4, Class::ClientData)?;
-        let state = a.alloc(
-            "split_state",
-            split_state_bytes(h.q_heads, plan.splits),
-            Class::ClientData,
+        let what = "attention_decode_split";
+        let s = shapes::decode_split(
+            what,
+            q.len(),
+            k.len(),
+            v.len(),
+            ctx,
+            h,
+            (merge, splits),
+            &self.gpu.f.attention_decode_split_group,
         )?;
-        let counter = a.alloc("split_counter", (h.kv_heads * 4) as u64, Class::ClientData)?;
+        let plan = self.split_plan(h)?;
+        let (args, state_bytes) = s.at_plan(what, plan, merge, h)?;
+        let mut a = Arena::new();
+        let qs = a.alloc("q", s.q.bytes, Class::ClientData)?;
+        let ks = a.alloc("k", s.kv.bytes, Class::ClientData)?;
+        let vs = a.alloc("v", s.kv.bytes, Class::ClientData)?;
+        let out = a.alloc("out", s.q.bytes, Class::ClientData)?;
+        let pos = a.alloc("pos", 4, Class::ClientData)?;
+        let state = a.alloc("split_state", state_bytes, Class::ClientData)?;
+        let counter = a.alloc("split_counter", s.counter_bytes, Class::ClientData)?;
         self.scratch(a, |f| {
             f.scrub_client_data()?;
             f.write(qs, 0, as_bytes(q))?;
-            f.write(ks, 0, as_bytes(&k[..ctx * kvd]))?;
-            f.write(vs, 0, as_bytes(&v[..ctx * kvd]))?;
-            f.write(pos, 0, &(max_ctx - 1).to_le_bytes())?;
+            f.write(ks, 0, as_bytes(&k[..s.kv.n]))?;
+            f.write(vs, 0, as_bytes(&v[..s.kv.n]))?;
+            f.write(pos, 0, &s.last.to_le_bytes())?;
             let g = &self.gpu;
             // SAFETY: slices of `f`, sized above for `ctx` positions of these heads and the plan's
-            // P; the counters were zeroed by the scrub; pos = ctx - 1.
+            // P; the counters were zeroed by the scrub; pos = ctx - 1; `args` is `split_args` of
+            // that plan, merge, heads and context.
             unsafe {
-                launch_split(
+                launch_split_checked(
                     g,
-                    &plan,
-                    merge,
+                    &args,
                     f.ptr(qs)?,
                     f.ptr(ks)?,
                     f.ptr(vs)?,
@@ -1335,19 +1729,15 @@ impl Kernels {
                     f.ptr(counter)?,
                     f.ptr(out)?,
                     f.ptr(pos)?,
-                    qh,
-                    kvh,
-                    max_ctx,
-                    attn_scale(h.head_dim),
                 )
             }?;
             g.sync()?;
-            let counts = read_wiped::<u32>(f, counter, 0, h.kv_heads)?;
+            let counts = read_wiped::<u32>(f, counter, 0, s.kv_heads)?;
             if counts.iter().any(|&c| c != 0) {
                 // Without the counts: they are read from the device like the output.
                 return Err(Error::Gpu("split-K counters not reset".into()));
             }
-            read_vec(f, out, 0, qd)
+            read_vec(f, out, 0, s.q.n)
         })
     }
 
@@ -1367,63 +1757,50 @@ impl Kernels {
         rounds: usize,
         splits: Option<u32>,
     ) -> Result<(f64, u64, u32)> {
-        h.check()?;
-        let (qd, kvd) = (h.q_dim(), h.kv_dim());
-        if ctx == 0 || layers == 0 || rounds == 0 || splits == Some(0) {
-            return format_err(
-                "attention_decode_timed: ctx, layers, rounds and splits must be positive",
-            );
-        }
-        let mut plan = self.split_plan(h)?;
-        plan.splits = splits.unwrap_or(plan.splits);
-        let p = plan.splits;
-        let plane = size("attention_decode_timed", &[ctx, kvd, 2])? as u64;
-        let kv_bytes = size("attention_decode_timed", &[layers, 2, plane as usize])? as u64;
-        let (qh, kvh, max_ctx, scale) = (
-            u32_of(h.q_heads, "q_heads")?,
-            u32_of(h.kv_heads, "kv_heads")?,
-            u32_of(ctx, "ctx")?,
-            attn_scale(h.head_dim),
-        );
-        let mut a = Arena::new();
-        let qs = a.alloc("q", (qd * 2) as u64, Class::ClientData)?;
-        let kv = a.alloc("kv", kv_bytes, Class::ClientData)?;
-        let out = a.alloc("out", (qd * 2) as u64, Class::ClientData)?;
-        let pos = a.alloc("pos", 4, Class::ClientData)?;
-        let state = a.alloc(
-            "split_state",
-            split_state_bytes(h.q_heads, p),
-            Class::ClientData,
+        let s = shapes::decode_timed(
+            h,
+            (ctx, layers, rounds),
+            (kind, merge, splits),
+            &self.gpu.f.attention_decode_split_group,
         )?;
-        let counter = a.alloc("split_counter", (h.kv_heads * 4) as u64, Class::ClientData)?;
+        let plan = self.split_plan(h)?;
+        let (args, state_bytes) = s.at_plan(plan, merge, h)?;
+        let mut a = Arena::new();
+        let qs = a.alloc("q", s.q.bytes, Class::ClientData)?;
+        let kv = a.alloc("kv", s.kv_bytes, Class::ClientData)?;
+        let out = a.alloc("out", s.q.bytes, Class::ClientData)?;
+        let pos = a.alloc("pos", 4, Class::ClientData)?;
+        let state = a.alloc("split_state", state_bytes, Class::ClientData)?;
+        let counter = a.alloc("split_counter", s.counter_bytes, Class::ClientData)?;
         self.scratch(a, |f| {
         f.scrub_client_data()?;
         let g = &self.gpu;
+        let scale = attn_scale(HEAD_DIM);
         // bf16 0x3C00 = 2^-7, two per word.
         // SAFETY: `qs` holds qd bf16 (qd / 2 words), `kv` 2 * layers planes (plane / 4 words each).
         unsafe {
-            g.memset_u32(f.ptr(qs)?, 0x3C00_3C00, qd / 2)?;
-            g.memset_u32(f.ptr(kv)?, 0x3C00_3C00, (kv_bytes / 4) as usize)?;
+            g.memset_u32(f.ptr(qs)?, 0x3C00_3C00, s.q_words)?;
+            g.memset_u32(f.ptr(kv)?, 0x3C00_3C00, s.kv_words)?;
         }
-        f.write(pos, 0, &(max_ctx - 1).to_le_bytes())?;
+        f.write(pos, 0, &s.last.to_le_bytes())?;
         let round = || -> Result<()> {
-            for l in 0..layers {
+            for l in 0..s.layers {
                 let (kc, vc) = (
-                    f.addr(kv, 2 * l as u64 * plane)?,
-                    f.addr(kv, (2 * l as u64 + 1) * plane)?,
+                    f.addr(kv, s.k_planes.at(l)?)?,
+                    f.addr(kv, s.v_planes.at(l)?)?,
                 );
                 match kind {
                     // SAFETY: slices of `f`, sized above: layer l's K and V planes of `ctx` rows.
                     DecodeAttention::PerHead => unsafe {
-                        launch!(g, g.f.attention_decode, (qh, 1), 256; f.ptr(qs)?, kc, vc, f.ptr(out)?, f.ptr(pos)?, qh, kvh, max_ctx, scale)
+                        launch!(g, g.f.attention_decode, s.grid.dims(), 256; f.ptr(qs)?, kc, vc, f.ptr(out)?, f.ptr(pos)?, s.qh, s.kvh, s.ctx32, scale)
                     }?,
-                    // SAFETY: as above, with the states for P = `p` (the plan's or the override)
-                    // and the counters zeroed by the scrub.
+                    // SAFETY: as above, with the states for the P of `args` (the plan's or the
+                    // override) and the counters zeroed by the scrub; `args` is `split_args` of
+                    // that plan, merge, heads and context.
                     DecodeAttention::SplitK => unsafe {
-                        launch_split(
+                        launch_split_checked(
                             g,
-                            &plan,
-                            merge,
+                            &args,
                             f.ptr(qs)?,
                             kc,
                             vc,
@@ -1431,10 +1808,6 @@ impl Kernels {
                             f.ptr(counter)?,
                             f.ptr(out)?,
                             f.ptr(pos)?,
-                            qh,
-                            kvh,
-                            max_ctx,
-                            scale,
                         )
                     }?,
                 }
@@ -1444,12 +1817,12 @@ impl Kernels {
         round()?;
         g.sync()?;
         let t0 = std::time::Instant::now();
-        for _ in 0..rounds {
+        for _ in 0..s.rounds {
             round()?;
         }
         g.sync()?;
         let secs = t0.elapsed().as_secs_f64();
-        Ok((secs, (rounds as u64).saturating_mul(kv_bytes), p))
+        Ok((secs, s.read, args.splits()))
         })
     }
 
@@ -1474,38 +1847,15 @@ impl Kernels {
         h: Heads,
         splits: Option<u32>,
     ) -> Result<Vec<bf16>> {
-        h.check()?;
-        let slots = pos.len();
-        if slots == 0 {
-            return format_err("attention_decode_blind: no slot");
-        }
-        if class == 0 || !class.is_multiple_of(SPLIT_TILE) {
-            return format_err(format!(
-                "attention_decode_blind: class {class} is not a whole number of {SPLIT_TILE}-key tiles"
-            ));
-        }
-        if splits == Some(0) {
-            return format_err("attention_decode_blind: splits must be positive");
-        }
-        let (qd, kvd) = (h.q_dim(), h.kv_dim());
-        let stride = size("attention_decode_blind", &[2, class, kvd])?;
-        let qn = size("attention_decode_blind", &[slots, qd])?;
-        let kvn = size("attention_decode_blind", &[slots, stride])?;
-        if q.len() != qn || kv.len() != kvn {
-            return format_err("attention_decode_blind: lengths");
-        }
-        let mut plan = self.blind_plan(h, slots)?;
-        plan.splits = splits.unwrap_or(plan.splits);
+        let s = shapes::decode_blind(q.len(), kv.len(), pos.len(), class, h, splits)?;
+        let plan = self.blind_plan(h, pos.len())?;
+        let (args, state_bytes) = s.at_plan(&self.gpu, plan)?;
         let mut a = Arena::new();
-        let qs = a.alloc("q", (qn * 2) as u64, Class::ClientData)?;
-        let kvs = a.alloc("kv", (kvn * 2) as u64, Class::ClientData)?;
-        let out = a.alloc("out", (qn * 2) as u64, Class::ClientData)?;
-        let ps = a.alloc("pos", (slots * 4) as u64, Class::ClientData)?;
-        let state = a.alloc(
-            "blind_state",
-            split_state_bytes(slots.saturating_mul(h.q_heads), plan.splits),
-            Class::ClientData,
-        )?;
+        let qs = a.alloc("q", s.q.bytes, Class::ClientData)?;
+        let kvs = a.alloc("kv", s.kv_bytes, Class::ClientData)?;
+        let out = a.alloc("out", s.q.bytes, Class::ClientData)?;
+        let ps = a.alloc("pos", s.pos_bytes, Class::ClientData)?;
+        let state = a.alloc("blind_state", state_bytes, Class::ClientData)?;
         self.scratch(a, |f| {
             f.scrub_client_data()?;
             f.write(qs, 0, as_bytes(q))?;
@@ -1513,23 +1863,257 @@ impl Kernels {
             f.write(ps, 0, as_bytes(pos))?;
             let g = &self.gpu;
             // SAFETY: slices of `f`, sized above for `slots` slots of `stride` bf16 of these heads
-            // and the plan's P; the plan is the blind plan for `slots`.
+            // and the plan's P; `args` is `decode_blind_args` of the blind plan for `slots`.
             unsafe {
                 launch_decode_blind(
                     g,
                     f.ptr(qs)?,
                     f.ptr(kvs)?,
-                    stride,
                     f.ptr(state)?,
                     f.ptr(out)?,
                     f.ptr(ps)?,
-                    slots,
-                    class,
-                    plan,
+                    &args,
                 )
             }?;
             g.sync()?;
-            read_vec(f, out, 0, qn)
+            read_vec(f, out, 0, s.q.n)
+        })
+    }
+
+    /// P of the session batch's decode attention for a geometry (`Gpu::session_plan`).
+    pub fn session_plan(&self, h: Heads) -> Result<SplitPlan> {
+        h.check()?;
+        self.gpu.session_plan(h.q_heads, h.kv_heads)
+    }
+
+    /// The session batch's decode attention (`x0ne_session_decode_g*`) of `row_lane.len()` rows
+    /// over one layer's pages: `pages` holds the page pool `[page][k|v][SESSION_PAGE][kv_dim]`,
+    /// `table` `lanes` rows of `table_stride` page words; row r has its q at `q[r * q_dim..]`, its
+    /// lane `row_lane[r]` (`SESSION_NO_LANE`, or any lane past `lanes`: no request, its output left
+    /// as it was: zero) and its position `row_pos[r]`; its output at `[r * q_dim..]`. `splits` sets
+    /// P (`None`: the plan's). Refused, before anything is allocated or launched: no row, inputs of
+    /// other lengths, a `table_stride` whose lane capacity `table_stride * SESSION_PAGE` does not
+    /// fit a u32, a table entry that is neither `SESSION_NO_PAGE` nor a page of the pool, a row of
+    /// a request whose position is at or past its lane's capacity (a K/V write its caller missed:
+    /// an error), P = 0, a group without a session kernel. (The kernel refuses such
+    /// an entry too: it reads nothing through it and writes NaN for the row; it counts the capacity
+    /// without a 32-bit wrap, and reads a position past it as the capacity's last.)
+    #[allow(clippy::too_many_arguments)]
+    pub fn session_decode(
+        &self,
+        q: &[bf16],
+        pages: &[bf16],
+        table: &[u32],
+        lanes: usize,
+        table_stride: usize,
+        row_lane: &[u32],
+        row_pos: &[u32],
+        h: Heads,
+        splits: Option<u32>,
+    ) -> Result<Vec<bf16>> {
+        self.session_decode_inner(
+            (q, pages, table, lanes, table_stride, row_lane, row_pos),
+            h,
+            splits,
+            true,
+        )
+    }
+
+    /// `session_decode` without the checks of the table's capacity and entries and of the rows'
+    /// positions, so that the kernel's own handling of each can be tested; only with the
+    /// `fault-hooks` feature.
+    #[cfg(feature = "fault-hooks")]
+    #[doc(hidden)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn session_decode_unchecked(
+        &self,
+        q: &[bf16],
+        pages: &[bf16],
+        table: &[u32],
+        lanes: usize,
+        table_stride: usize,
+        row_lane: &[u32],
+        row_pos: &[u32],
+        h: Heads,
+        splits: Option<u32>,
+    ) -> Result<Vec<bf16>> {
+        self.session_decode_inner(
+            (q, pages, table, lanes, table_stride, row_lane, row_pos),
+            h,
+            splits,
+            false,
+        )
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn session_decode_inner(
+        &self,
+        (q, pages, table, lanes, table_stride, row_lane, row_pos): (
+            &[bf16],
+            &[bf16],
+            &[u32],
+            usize,
+            usize,
+            &[u32],
+            &[u32],
+        ),
+        h: Heads,
+        splits: Option<u32>,
+        check: bool,
+    ) -> Result<Vec<bf16>> {
+        let s = shapes::session_decode(
+            q.len(),
+            pages.len(),
+            table.len(),
+            lanes,
+            table_stride,
+            row_lane.len(),
+            row_pos.len(),
+            h,
+            splits,
+        )?;
+        if check {
+            check_capacity("session_decode", table_stride)?;
+            check_pages("session_decode", table, s.npages)?;
+            check_positions("session_decode", row_lane, row_pos, lanes, table_stride)?;
+        }
+        let plan = self.session_plan(h)?;
+        let l = s.at_plan(plan, h)?;
+        let mut a = Arena::new();
+        let qs = a.alloc("q", s.q.bytes, Class::ClientData)?;
+        let ks = a.alloc("pages", s.pages_bytes, Class::ClientData)?;
+        let ts = a.alloc("table", s.table_bytes, Class::ClientData)?;
+        let ls = a.alloc("row_lane", s.words_bytes, Class::ClientData)?;
+        let ps = a.alloc("row_pos", s.words_bytes, Class::ClientData)?;
+        let out = a.alloc("out", s.q.bytes, Class::ClientData)?;
+        let state = a.alloc("session_state", l.states, Class::ClientData)?;
+        let counter = a.alloc("session_counter", s.counter_bytes, Class::ClientData)?;
+        self.scratch(a, |f| {
+            f.scrub_client_data()?;
+            f.write(qs, 0, as_bytes(q))?;
+            f.write(ks, 0, as_bytes(pages))?;
+            f.write(ts, 0, as_bytes(table))?;
+            f.write(ls, 0, as_bytes(row_lane))?;
+            f.write(ps, 0, as_bytes(row_pos))?;
+            let g = &self.gpu;
+            // SAFETY: slices of `f` sized above: `rows` rows of q and output, the pool of whole
+            // pages, `lanes` x `table_stride` page words, the states of `rows` rows at the plan's
+            // P and their counters (zero); the grid (rows x kv heads by P) checked by the shape.
+            unsafe {
+                launch!(g, l.kernel, l.grid.dims(), SPLIT_BLOCK;
+                    f.ptr(qs)?, f.ptr(ks)?, f.ptr(ts)?, f.ptr(ls)?, f.ptr(ps)?, f.ptr(state)?,
+                    f.ptr(counter)?, f.ptr(out)?, s.kvh, s.lanes32, s.ts32, s.ps32, s.np32, l.splits,
+                    attn_scale(h.head_dim))
+            }?;
+            g.sync()?;
+            read_vec(f, out, 0, s.q.n)
+        })
+    }
+
+    /// The session batch's prefill attention (`x0ne_session_prefill_bf16`) of one chunk over one
+    /// layer's pages: q of `rows_cap` rows (64 times a whole number), the pool and table as in
+    /// `session_decode`, `desc` = {lane, offset, rows, last}; returns `rows_cap` rows of output,
+    /// the rows at or past `desc[2]` left as they were (zero). A descriptor with no lane (any lane
+    /// past `lanes`) or no row is no chunk: nothing is written. Refused, before anything is
+    /// allocated or launched: inputs of other lengths, `rows_cap` not a positive multiple of 64, a
+    /// `table_stride` whose lane capacity `table_stride * SESSION_PAGE` does not fit a u32, a
+    /// table entry that is neither `SESSION_NO_PAGE` nor a page of the pool (the kernel refuses
+    /// it too: it reads nothing through it and writes NaN for the rows of its blocks), a chunk of
+    /// more rows than `rows_cap` or one that ends past its lane's capacity (the
+    /// kernel counts the capacity without a 32-bit wrap and reads a row past it as the
+    /// capacity's last).
+    #[allow(clippy::too_many_arguments)]
+    pub fn session_prefill(
+        &self,
+        q: &[bf16],
+        pages: &[bf16],
+        table: &[u32],
+        lanes: usize,
+        table_stride: usize,
+        desc: [u32; 4],
+        rows_cap: usize,
+        h: Heads,
+    ) -> Result<Vec<bf16>> {
+        self.session_prefill_inner(
+            (q, pages, table, lanes, table_stride),
+            desc,
+            rows_cap,
+            h,
+            true,
+        )
+    }
+
+    /// `session_prefill` without the checks of the table's capacity and entries and of the
+    /// chunk's rows and end, so that the kernel's own handling of each can be tested; only with
+    /// the `fault-hooks` feature.
+    #[cfg(feature = "fault-hooks")]
+    #[doc(hidden)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn session_prefill_unchecked(
+        &self,
+        q: &[bf16],
+        pages: &[bf16],
+        table: &[u32],
+        lanes: usize,
+        table_stride: usize,
+        desc: [u32; 4],
+        rows_cap: usize,
+        h: Heads,
+    ) -> Result<Vec<bf16>> {
+        self.session_prefill_inner(
+            (q, pages, table, lanes, table_stride),
+            desc,
+            rows_cap,
+            h,
+            false,
+        )
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn session_prefill_inner(
+        &self,
+        (q, pages, table, lanes, table_stride): (&[bf16], &[bf16], &[u32], usize, usize),
+        desc: [u32; 4],
+        rows_cap: usize,
+        h: Heads,
+        check: bool,
+    ) -> Result<Vec<bf16>> {
+        let s = shapes::session_prefill(
+            q.len(),
+            pages.len(),
+            table.len(),
+            lanes,
+            table_stride,
+            rows_cap,
+            h,
+        )?;
+        if check {
+            check_capacity("session_prefill", table_stride)?;
+            check_pages("session_prefill", table, s.npages)?;
+            check_chunk("session_prefill", desc, lanes, table_stride, rows_cap)?;
+        }
+        let mut a = Arena::new();
+        let qs = a.alloc("q", s.q.bytes, Class::ClientData)?;
+        let ks = a.alloc("pages", s.pages_bytes, Class::ClientData)?;
+        let ts = a.alloc("table", s.table_bytes, Class::ClientData)?;
+        let ds = a.alloc("desc", 16, Class::ClientData)?;
+        let out = a.alloc("out", s.q.bytes, Class::ClientData)?;
+        self.scratch(a, |f| {
+            f.scrub_client_data()?;
+            f.write(qs, 0, as_bytes(q))?;
+            f.write(ks, 0, as_bytes(pages))?;
+            f.write(ts, 0, as_bytes(table))?;
+            f.write(ds, 0, as_bytes(&desc))?;
+            let g = &self.gpu;
+            // SAFETY: slices of `f` sized above: `rows_cap` rows of q and output, the pool of
+            // whole pages, the table, the 4-word descriptor.
+            unsafe {
+                launch!(g, g.f.session_prefill, s.grid.dims(), 128;
+                    f.ptr(qs)?, f.ptr(ks)?, f.ptr(ts)?, f.ptr(ds)?, f.ptr(out)?, s.qh, s.kvh, s.lanes32,
+                    s.ts32, s.ps32, s.np32, attn_scale(h.head_dim))
+            }?;
+            g.sync()?;
+            read_vec(f, out, 0, s.q.n)
         })
     }
 
@@ -1541,9 +2125,11 @@ impl Kernels {
     /// `Blind`: `launch_decode_blind` per layer at the blind plan's P, every slot over the whole
     /// class. `SplitPerSlot`: per layer, today's split-K kernel and its merge kernel once per
     /// slot, over that slot's `pos[s] + 1` keys, at the split plan's P. Returns the seconds of
-    /// each run's `rounds`, in the order of `runs`. Refused: no run, slot, layer or round, runs
-    /// of different slot counts, a class that is not a positive whole number of 128-key tiles, a
-    /// position at or past the class.
+    /// each run's `rounds`, in the order of `runs`. Refused, before anything is allocated: no run,
+    /// slot, layer or round, runs of different slot counts, a class that is not a positive whole
+    /// number of 128-key tiles, a position at or past the class, sizes that overflow, and for
+    /// `Blind` a slot stride (`layers` x 2 x class x kv_dim) past the u32 the kernel takes
+    /// (it was refused only after the cache was allocated and filled).
     pub fn attention_decode_batch_timed(
         &self,
         kind: BatchDecode,
@@ -1553,105 +2139,66 @@ impl Kernels {
         layers: usize,
         rounds: usize,
     ) -> Result<Vec<f64>> {
-        h.check()?;
-        let slots = runs.first().map_or(0, |r| r.len());
-        if slots == 0 || layers == 0 || rounds == 0 {
-            return format_err(
-                "attention_decode_batch_timed: runs, slots, layers and rounds must be positive",
-            );
-        }
-        if runs.iter().any(|r| r.len() != slots) {
-            return format_err("attention_decode_batch_timed: runs of different slot counts");
-        }
-        if class == 0 || !class.is_multiple_of(SPLIT_TILE) {
-            return format_err(format!(
-                "attention_decode_batch_timed: class {class} is not a whole number of {SPLIT_TILE}-key tiles"
-            ));
-        }
-        if runs
-            .iter()
-            .flat_map(|r| r.iter())
-            .any(|&p| p as usize >= class)
-        {
-            return format_err("attention_decode_batch_timed: a position at or past the class");
-        }
-        let (qd, kvd) = (h.q_dim(), h.kv_dim());
-        let plane = size("attention_decode_batch_timed", &[class, kvd])?;
-        let stride = size("attention_decode_batch_timed", &[layers, 2, plane])?;
-        let kv_bytes = size("attention_decode_batch_timed", &[slots, stride, 2])? as u64;
-        let qn = size("attention_decode_batch_timed", &[slots, qd])?;
-        let (qh, kvh, max_ctx, scale) = (
-            u32_of(h.q_heads, "q_heads")?,
-            u32_of(h.kv_heads, "kv_heads")?,
-            u32_of(class, "class")?,
-            attn_scale(h.head_dim),
-        );
-        let blind = self.blind_plan(h, slots)?;
-        let split = self.split_plan(h)?;
-        let states = match kind {
-            BatchDecode::Blind => split_state_bytes(slots.saturating_mul(h.q_heads), blind.splits),
-            BatchDecode::SplitPerSlot => split_state_bytes(h.q_heads, split.splits),
+        let s = shapes::decode_batch_timed(kind, h, class, runs, (layers, rounds))?;
+        // Only the plan of the kernel the batch runs: the split-per-slot decode has no use of a
+        // blind plan, which a geometry without a blind kernel does not have.
+        let (launch, states) = match kind {
+            BatchDecode::Blind => s.blind(&self.gpu, self.blind_plan(h, s.slots)?)?,
+            BatchDecode::SplitPerSlot => s.split(self.split_plan(h)?, h)?,
         };
         let mut a = Arena::new();
-        let qs = a.alloc("q", (qn * 2) as u64, Class::ClientData)?;
-        let kv = a.alloc("kv", kv_bytes, Class::ClientData)?;
-        let out = a.alloc("out", (qn * 2) as u64, Class::ClientData)?;
-        let ps = a.alloc("pos", (slots * 4) as u64, Class::ClientData)?;
+        let qs = a.alloc("q", s.q.bytes, Class::ClientData)?;
+        let kv = a.alloc("kv", s.kv_bytes, Class::ClientData)?;
+        let out = a.alloc("out", s.q.bytes, Class::ClientData)?;
+        let ps = a.alloc("pos", s.pos_bytes, Class::ClientData)?;
         let state = a.alloc("split_state", states, Class::ClientData)?;
-        let counter = a.alloc("split_counter", (h.kv_heads * 4) as u64, Class::ClientData)?;
+        let counter = a.alloc("split_counter", s.counter_bytes, Class::ClientData)?;
         self.scratch(a, |f| {
             f.scrub_client_data()?;
             let g = &self.gpu;
             // bf16 0x3C00 = 2^-7, two per word.
             // SAFETY: `qs` holds qn bf16 (qn / 2 words), `kv` kv_bytes / 4 words.
             unsafe {
-                g.memset_u32(f.ptr(qs)?, 0x3C00_3C00, qn / 2)?;
-                g.memset_u32(f.ptr(kv)?, 0x3C00_3C00, (kv_bytes / 4) as usize)?;
+                g.memset_u32(f.ptr(qs)?, 0x3C00_3C00, s.q_words)?;
+                g.memset_u32(f.ptr(kv)?, 0x3C00_3C00, s.kv_words)?;
             }
             let round = |f: &Arena<Frozen<DeviceBacking>>| -> Result<()> {
-                for l in 0..layers {
-                    let at = (l * 2 * plane) as u64;
-                    match kind {
+                for l in 0..s.layers {
+                    match &launch {
                         // SAFETY: slices of `f`, sized above: layer l of every slot, `stride`
-                        // bf16 apart, the states of the blind plan's P for `slots` slots.
-                        BatchDecode::Blind => unsafe {
+                        // bf16 apart, the states of the blind plan's P for `slots` slots; `args`
+                        // is `decode_blind_args` of that plan, these slots, class and stride.
+                        BatchLaunch::Blind(args) => unsafe {
                             launch_decode_blind(
                                 g,
                                 f.ptr(qs)?,
-                                f.addr(kv, 2 * at)?,
-                                stride,
+                                f.addr(kv, s.layer_k.at(l)?)?,
                                 f.ptr(state)?,
                                 f.ptr(out)?,
                                 f.ptr(ps)?,
-                                slots,
-                                class,
-                                blind,
+                                args,
                             )
                         }?,
-                        BatchDecode::SplitPerSlot => {
-                            for s in 0..slots {
-                                let k = (s * stride) as u64 + at;
-                                // SAFETY: slices of `f`, sized above: slot s's q, output and
-                                // position, layer l's K and V planes of `class` rows of slot s,
+                        BatchLaunch::Split(args) => {
+                            for sl in 0..s.slots {
+                                let at = s.slot_kv.at(sl)?;
+                                // SAFETY: slices of `f`, sized above: slot sl's q, output and
+                                // position, layer l's K and V planes of `class` rows of slot sl,
                                 // the states of the split plan's P (the launches of one stream
-                                // run in order: the merge of slot s reads them before slot
-                                // s + 1 writes them).
+                                // run in order: the merge of slot sl reads them before slot
+                                // sl + 1 writes them); `args` is `split_args` of that plan, the
+                                // merge kernel, these heads and the class.
                                 unsafe {
-                                    launch_split(
+                                    launch_split_checked(
                                         g,
-                                        &split,
-                                        SplitMerge::Kernel,
-                                        f.addr(qs, (2 * s * qd) as u64)?,
-                                        f.addr(kv, 2 * k)?,
-                                        f.addr(kv, 2 * (k + plane as u64))?,
+                                        args,
+                                        f.addr(qs, s.slot_q.at(sl)?)?,
+                                        f.addr(kv, s.layer_k.at_from(at, l)?)?,
+                                        f.addr(kv, s.layer_v.at_from(at, l)?)?,
                                         f.ptr(state)?,
                                         f.ptr(counter)?,
-                                        f.addr(out, (2 * s * qd) as u64)?,
-                                        f.addr(ps, 4 * s as u64)?,
-                                        qh,
-                                        kvh,
-                                        max_ctx,
-                                        scale,
+                                        f.addr(out, s.slot_q.at(sl)?)?,
+                                        f.addr(ps, s.slot_pos.at(sl)?)?,
                                     )
                                 }?;
                             }
@@ -1667,7 +2214,7 @@ impl Kernels {
                 round(f)?;
                 g.sync()?;
                 let t0 = std::time::Instant::now();
-                for _ in 0..rounds {
+                for _ in 0..s.rounds {
                     round(f)?;
                 }
                 g.sync()?;
@@ -1692,43 +2239,18 @@ impl Kernels {
         h: Heads,
         splits: u32,
     ) -> Result<(Vec<f32>, Vec<f32>)> {
-        h.check()?;
-        if class == 0 || !class.is_multiple_of(SPLIT_TILE) {
-            return format_err(format!(
-                "attention_decode_states: class {class} is not a whole number of {SPLIT_TILE}-key tiles"
-            ));
-        }
-        if splits == 0 || pos as usize >= class {
-            return format_err(
-                "attention_decode_states: splits must be positive and the position below the class",
-            );
-        }
-        let (qd, kvd) = (h.q_dim(), h.kv_dim());
-        let stride = size("attention_decode_states", &[2, class, kvd])?;
-        if q.len() != qd || kv.len() != stride {
-            return format_err("attention_decode_states: lengths");
-        }
-        let mut blind = self.blind_plan(h, 1)?;
-        blind.splits = splits;
-        let mut split = self.split_plan(h)?;
-        split.splits = splits;
-        let n = size(
-            "attention_decode_states",
-            &[h.q_heads, splits as usize, SPLIT_STATE],
-        )?;
-        let (qh, kvh, max_ctx) = (
-            u32_of(h.q_heads, "q_heads")?,
-            u32_of(h.kv_heads, "kv_heads")?,
-            u32_of(class, "class")?,
-        );
+        let s = shapes::decode_states(q.len(), kv.len(), pos, class, h, splits)?;
+        let blind = self.blind_plan(h, 1)?;
+        let split = self.split_plan(h)?;
+        let (args, split_at) = s.at_plans(&self.gpu, blind, split, h)?;
         let mut a = Arena::new();
-        let qs = a.alloc("q", (qd * 2) as u64, Class::ClientData)?;
-        let kvs = a.alloc("kv", (stride * 2) as u64, Class::ClientData)?;
-        let out = a.alloc("out", (2 * qd * 2) as u64, Class::ClientData)?;
+        let qs = a.alloc("q", s.q.bytes, Class::ClientData)?;
+        let kvs = a.alloc("kv", s.kv.bytes, Class::ClientData)?;
+        let out = a.alloc("out", s.out_bytes, Class::ClientData)?;
         let ps = a.alloc("pos", 4, Class::ClientData)?;
-        let bs = a.alloc("blind_state", (n * 4) as u64, Class::ClientData)?;
-        let ss = a.alloc("split_state", (n * 4) as u64, Class::ClientData)?;
-        let counter = a.alloc("split_counter", (h.kv_heads * 4) as u64, Class::ClientData)?;
+        let bs = a.alloc("blind_state", s.states.bytes, Class::ClientData)?;
+        let ss = a.alloc("split_state", s.states.bytes, Class::ClientData)?;
+        let counter = a.alloc("split_counter", s.counter_bytes, Class::ClientData)?;
         self.scratch(a, |f| {
             f.scrub_client_data()?;
             f.write(qs, 0, as_bytes(q))?;
@@ -1736,39 +2258,32 @@ impl Kernels {
             f.write(ps, 0, &pos.to_le_bytes())?;
             let g = &self.gpu;
             // SAFETY: slices of `f`, sized above: one slot of `stride` bf16 of these heads, the
-            // states of P = `splits` of both kernels, an output of q_dim for each; pos < class.
+            // states of P = `splits` of both kernels, an output of q_dim for each; pos < class;
+            // `args` is `decode_blind_args` of the blind plan for one slot.
             unsafe {
                 launch_decode_blind(
                     g,
                     f.ptr(qs)?,
                     f.ptr(kvs)?,
-                    stride,
                     f.ptr(bs)?,
                     f.ptr(out)?,
                     f.ptr(ps)?,
-                    1,
-                    class,
-                    blind,
+                    &args,
                 )?;
-                launch_split(
+                launch_split_checked(
                     g,
-                    &split,
-                    SplitMerge::Kernel,
+                    &split_at,
                     f.ptr(qs)?,
                     f.ptr(kvs)?,
-                    f.addr(kvs, (class * kvd * 2) as u64)?,
+                    f.addr(kvs, s.v_at)?,
                     f.ptr(ss)?,
                     f.ptr(counter)?,
-                    f.addr(out, (qd * 2) as u64)?,
+                    f.addr(out, s.out_at)?,
                     f.ptr(ps)?,
-                    qh,
-                    kvh,
-                    max_ctx,
-                    attn_scale(h.head_dim),
                 )?;
             }
             g.sync()?;
-            read_both(f, (bs, n), (ss, n))
+            read_both(f, (bs, s.states.n), (ss, s.states.n))
         })
     }
 
@@ -1783,42 +2298,7 @@ impl Kernels {
         h: Heads,
         rows: &[usize],
     ) -> Result<Vec<Vec<bf16>>> {
-        h.check()?;
-        let (qd, kvd) = (h.q_dim(), h.kv_dim());
-        let (qn, kn) = (
-            size("attention_prefill_rows", &[t, qd, 2])? / 2,
-            size("attention_prefill_rows", &[t, kvd, 2])? / 2,
-        );
-        if t == 0 || q.len() != qn || k.len() != kn || v.len() != kn || rows.iter().any(|&r| r >= t)
-        {
-            return format_err("attention_prefill_rows: lengths");
-        }
-        let (qh, kvh, t32) = (
-            u32_of(h.q_heads, "q_heads")?,
-            u32_of(h.kv_heads, "kv_heads")?,
-            u32_of(t, "rows")?,
-        );
-        let mut a = Arena::new();
-        let qs = a.alloc("q", (t * qd * 2) as u64, Class::ClientData)?;
-        let ks = a.alloc("k", (t * kvd * 2) as u64, Class::ClientData)?;
-        let vs = a.alloc("v", (t * kvd * 2) as u64, Class::ClientData)?;
-        let out = a.alloc("out", (t * qd * 2) as u64, Class::ClientData)?;
-        let pos = a.alloc("pos0", 4, Class::ClientData)?;
-        self.scratch(a, |f| {
-            f.write(qs, 0, as_bytes(q))?;
-            f.write(ks, 0, as_bytes(k))?;
-            f.write(vs, 0, as_bytes(v))?;
-            f.write(pos, 0, &0u32.to_le_bytes())?;
-            let g = &self.gpu;
-            // SAFETY: slices of `f`, sized above for `t` rows and positions of these heads.
-            unsafe {
-                launch!(g, g.f.attention_prefill, (qh, t32.div_ceil(8)), 256;
-                f.ptr(qs)?, f.ptr(ks)?, f.ptr(vs)?, f.ptr(out)?, f.ptr(pos)?, t32,
-                qh, kvh, t32, attn_scale(h.head_dim))
-            }?;
-            g.sync()?;
-            read_rows(f, out, rows, qd)
-        })
+        self.prefill_rows("attention_prefill_rows", (q, k, v), t, 0, h, rows)
     }
 
     /// Causal attention for positions pos0..t of a t-position cache, in one launch at pos0:
@@ -1835,46 +2315,40 @@ impl Kernels {
         h: Heads,
         rows: &[usize],
     ) -> Result<Vec<Vec<bf16>>> {
-        h.check()?;
-        let (qd, kvd) = (h.q_dim(), h.kv_dim());
-        let m = t.saturating_sub(pos0);
-        let (qn, kn) = (
-            size("attention_prefill_at", &[m, qd, 2])? / 2,
-            size("attention_prefill_at", &[t, kvd, 2])? / 2,
-        );
-        if m == 0 || q.len() != qn || k.len() != kn || v.len() != kn || rows.iter().any(|&r| r >= m)
-        {
-            return format_err("attention_prefill_at: lengths");
-        }
-        let (qh, kvh) = (
-            u32_of(h.q_heads, "q_heads")?,
-            u32_of(h.kv_heads, "kv_heads")?,
-        );
-        let (m32, t32, pos32) = (
-            u32_of(m, "rows")?,
-            u32_of(t, "max_ctx")?,
-            u32_of(pos0, "pos0")?,
-        );
+        self.prefill_rows("attention_prefill_at", (q, k, v), t, pos0, h, rows)
+    }
+
+    /// `attention_prefill_rows` and `attention_prefill_at`: rows pos0..t of a t-position cache.
+    fn prefill_rows(
+        &self,
+        what: &str,
+        (q, k, v): (&[bf16], &[bf16], &[bf16]),
+        t: usize,
+        pos0: usize,
+        h: Heads,
+        rows: &[usize],
+    ) -> Result<Vec<Vec<bf16>>> {
+        let s = shapes::prefill_rows(what, q.len(), k.len(), v.len(), t, pos0, h, rows)?;
         let mut a = Arena::new();
-        let qs = a.alloc("q", (m * qd * 2) as u64, Class::ClientData)?;
-        let ks = a.alloc("k", (t * kvd * 2) as u64, Class::ClientData)?;
-        let vs = a.alloc("v", (t * kvd * 2) as u64, Class::ClientData)?;
-        let out = a.alloc("out", (m * qd * 2) as u64, Class::ClientData)?;
+        let qs = a.alloc("q", s.q.bytes, Class::ClientData)?;
+        let ks = a.alloc("k", s.kv.bytes, Class::ClientData)?;
+        let vs = a.alloc("v", s.kv.bytes, Class::ClientData)?;
+        let out = a.alloc("out", s.q.bytes, Class::ClientData)?;
         let pos = a.alloc("pos0", 4, Class::ClientData)?;
         self.scratch(a, |f| {
             f.write(qs, 0, as_bytes(q))?;
             f.write(ks, 0, as_bytes(k))?;
             f.write(vs, 0, as_bytes(v))?;
-            f.write(pos, 0, &pos32.to_le_bytes())?;
+            f.write(pos, 0, &s.pos32.to_le_bytes())?;
             let g = &self.gpu;
             // SAFETY: slices of `f`, sized above: `m` query and output rows, `t` cache positions.
             unsafe {
-                launch!(g, g.f.attention_prefill, (qh, m32.div_ceil(8)), 256;
-                f.ptr(qs)?, f.ptr(ks)?, f.ptr(vs)?, f.ptr(out)?, f.ptr(pos)?, m32,
-                qh, kvh, t32, attn_scale(h.head_dim))
+                launch!(g, g.f.attention_prefill, s.grid.dims(), 256;
+                f.ptr(qs)?, f.ptr(ks)?, f.ptr(vs)?, f.ptr(out)?, f.ptr(pos)?, s.m32,
+                s.qh, s.kvh, s.t32, attn_scale(h.head_dim))
             }?;
             g.sync()?;
-            read_rows(f, out, rows, qd)
+            read_rows(f, out, rows, s.rows_at, s.qd)
         })
     }
 
@@ -1915,75 +2389,51 @@ impl Kernels {
         pos0: usize,
         h: Heads,
     ) -> Result<Vec<bf16>> {
-        h.check()?;
-        let (qd, kvd) = (h.q_dim(), h.kv_dim());
-        let rows = q.len() / qd;
-        let kn = size("attention_prefill_chunk", &[max_ctx, kvd, 2])? / 2;
-        size(
-            "attention_prefill_chunk",
-            &[rows + PREFILL_GUARD_ROWS, qd, 2],
-        )?;
-        if rows == 0 || q.len() != rows * qd || k.len() != kn || v.len() != kn || pos0 >= max_ctx {
-            return format_err("attention_prefill_chunk: lengths");
-        }
-        let seen = rows.saturating_add(pos0).min(max_ctx) * kvd;
+        let s = shapes::prefill_chunk(kind, q.len(), k.len(), v.len(), max_ctx, pos0, h)?;
         check_prefill_domain("q", q)?;
-        check_prefill_domain("k", &k[..seen])?;
-        check_prefill_domain("v", &v[..seen])?;
-        let (qh, kvh) = (
-            u32_of(h.q_heads, "q_heads")?,
-            u32_of(h.kv_heads, "kv_heads")?,
-        );
-        let (rows32, max_ctx32, pos32) = (
-            u32_of(rows, "rows")?,
-            u32_of(max_ctx, "max_ctx")?,
-            u32_of(pos0, "pos0")?,
-        );
+        check_prefill_domain("k", &k[..s.seen])?;
+        check_prefill_domain("v", &v[..s.seen])?;
         let mut a = Arena::new();
-        let qs = a.alloc("q", (rows * qd * 2) as u64, Class::ClientData)?;
-        let ks = a.alloc("k", (max_ctx * kvd * 2) as u64, Class::ClientData)?;
-        let vs = a.alloc("v", (max_ctx * kvd * 2) as u64, Class::ClientData)?;
-        let guarded = (rows + PREFILL_GUARD_ROWS) * qd;
-        let out = a.alloc("out", (guarded * 2) as u64, Class::ClientData)?;
+        let qs = a.alloc("q", s.q.bytes, Class::ClientData)?;
+        let ks = a.alloc("k", s.kv.bytes, Class::ClientData)?;
+        let vs = a.alloc("v", s.kv.bytes, Class::ClientData)?;
+        let out = a.alloc("out", s.out.bytes, Class::ClientData)?;
         let pos = a.alloc("pos0", 4, Class::ClientData)?;
         self.scratch(a, |f| {
             f.write(qs, 0, as_bytes(q))?;
             f.write(ks, 0, as_bytes(k))?;
             f.write(vs, 0, as_bytes(v))?;
-            let guard = vec![bf16::from_bits(PREFILL_GUARD_BITS); PREFILL_GUARD_ROWS * qd];
-            f.write(out, (rows * qd * 2) as u64, as_bytes(&guard))?;
-            f.write(pos, 0, &pos32.to_le_bytes())?;
+            let guard = vec![bf16::from_bits(PREFILL_GUARD_BITS); s.guard_n];
+            f.write(out, s.guard_at, as_bytes(&guard))?;
+            f.write(pos, 0, &s.pos32.to_le_bytes())?;
             let g = &self.gpu;
             // SAFETY: slices of `f`, sized above: `rows` query and output rows, `max_ctx` cache
-            // positions of these heads.
+            // positions of these heads; `s.args` is `prefill_args` of that kernel, those rows,
+            // heads and cache.
             unsafe {
-                launch_prefill(
+                launch_prefill_checked(
                     g,
-                    kind,
+                    &s.args,
                     f.ptr(qs)?,
                     f.ptr(ks)?,
                     f.ptr(vs)?,
                     f.ptr(out)?,
                     f.ptr(pos)?,
-                    rows32,
-                    qh,
-                    kvh,
-                    max_ctx32,
-                    attn_scale(h.head_dim),
                 )
             }?;
             g.sync()?;
-            let mut all = read_wiped::<bf16>(f, out, 0, guarded)?;
-            if let Some(i) = all[rows * qd..]
+            let mut all = read_wiped::<bf16>(f, out, 0, s.out.n)?;
+            if let Some(i) = all[s.q.n..]
                 .iter()
                 .position(|x| x.to_bits() != PREFILL_GUARD_BITS)
             {
                 return format_err(format!(
-                "attention_prefill_chunk: a store past the last row ({rows} rows): guard row {}",
-                i / qd
-            ));
+                    "attention_prefill_chunk: a store past the last row ({} rows): guard row {}",
+                    s.rows32,
+                    i / s.qd
+                ));
             }
-            all.truncate(rows * qd);
+            all.truncate(s.q.n);
             Ok(all.into_vec())
         })
     }
@@ -2002,39 +2452,11 @@ impl Kernels {
         layers: usize,
         rounds: usize,
     ) -> Result<Vec<f64>> {
-        h.check()?;
-        let (qd, kvd) = (h.q_dim(), h.kv_dim());
-        let most = crate::engine::PREFILL_CHUNK;
-        if ctx == 0 || layers == 0 || rounds == 0 || chunks.is_empty() {
-            return format_err(
-                "attention_prefill_timed: ctx, layers, rounds and chunks must be positive",
-            );
-        }
-        if let Some(c) = chunks
-            .iter()
-            .find(|&&(p, r)| r == 0 || r > most || p.checked_add(r).is_none_or(|end| end > ctx))
-        {
-            return format_err(format!(
-                "attention_prefill_timed: chunk {c:?} outside a cache of {ctx} (at most {most} rows)"
-            ));
-        }
-        let plane = size("attention_prefill_timed", &[ctx, kvd, 2])? as u64;
-        let kv_bytes = size("attention_prefill_timed", &[layers, 2, plane as usize])? as u64;
-        let (qh, kvh, max_ctx, scale) = (
-            u32_of(h.q_heads, "q_heads")?,
-            u32_of(h.kv_heads, "kv_heads")?,
-            u32_of(ctx, "ctx")?,
-            attn_scale(h.head_dim),
-        );
-        // Every chunk lies in the cache (checked above), so its position and rows fit as well.
-        let launches = chunks
-            .iter()
-            .map(|&(pos0, rows)| Ok((u32_of(pos0, "pos0")?, u32_of(rows, "rows")?)))
-            .collect::<Result<Vec<(u32, u32)>>>()?;
+        let s = shapes::prefill_timed(kind, h, ctx, chunks, (layers, rounds))?;
         let mut a = Arena::new();
-        let qs = a.alloc("q", (most * qd * 2) as u64, Class::ClientData)?;
-        let kv = a.alloc("kv", kv_bytes, Class::ClientData)?;
-        let out = a.alloc("out", (most * qd * 2) as u64, Class::ClientData)?;
+        let qs = a.alloc("q", s.q.bytes, Class::ClientData)?;
+        let kv = a.alloc("kv", s.kv_bytes, Class::ClientData)?;
+        let out = a.alloc("out", s.q.bytes, Class::ClientData)?;
         let pos = a.alloc("pos0", 4, Class::ClientData)?;
         self.scratch(a, |f| {
             f.scrub_client_data()?;
@@ -2043,34 +2465,31 @@ impl Kernels {
             // SAFETY: `qs` holds most * qd bf16 (half as many words), `kv` 2 * layers planes
             // (plane / 4 words each).
             unsafe {
-                g.memset_u32(f.ptr(qs)?, 0x3C00_3C00, most * qd / 2)?;
-                g.memset_u32(f.ptr(kv)?, 0x3C00_3C00, (kv_bytes / 4) as usize)?;
+                g.memset_u32(f.ptr(qs)?, 0x3C00_3C00, s.q_words)?;
+                g.memset_u32(f.ptr(kv)?, 0x3C00_3C00, s.kv_words)?;
             }
-            let mut secs = Vec::with_capacity(launches.len());
-            for &(pos0, rows) in &launches {
+            let mut secs = Vec::with_capacity(s.launches.len());
+            for (pos0, args) in &s.launches {
                 f.write(pos, 0, &pos0.to_le_bytes())?;
                 let round = || -> Result<()> {
-                    for l in 0..layers {
+                    for l in 0..s.layers {
                         let (kc, vc) = (
-                            f.addr(kv, 2 * l as u64 * plane)?,
-                            f.addr(kv, (2 * l as u64 + 1) * plane)?,
+                            f.addr(kv, s.k_planes.at(l)?)?,
+                            f.addr(kv, s.v_planes.at(l)?)?,
                         );
-                        // SAFETY: slices of `f`, sized above: `rows` <= PREFILL_CHUNK query and
-                        // output rows, layer l's K and V planes of `ctx` positions.
+                        // SAFETY: slices of `f`, sized above: the chunk's rows (at most
+                        // PREFILL_CHUNK) of q and of the output, layer l's K and V planes of `ctx`
+                        // positions; `args` is `prefill_args` of that kernel, those rows, heads
+                        // and cache.
                         unsafe {
-                            launch_prefill(
+                            launch_prefill_checked(
                                 g,
-                                kind,
+                                args,
                                 f.ptr(qs)?,
                                 kc,
                                 vc,
                                 f.ptr(out)?,
                                 f.ptr(pos)?,
-                                rows,
-                                qh,
-                                kvh,
-                                max_ctx,
-                                scale,
                             )
                         }?;
                     }
@@ -2079,7 +2498,7 @@ impl Kernels {
                 round()?;
                 g.sync()?;
                 let t0 = std::time::Instant::now();
-                for _ in 0..rounds {
+                for _ in 0..s.rounds {
                     round()?;
                 }
                 g.sync()?;
@@ -2087,45 +2506,6 @@ impl Kernels {
             }
             Ok(secs)
         })
-    }
-
-    /// The checks of the blind prefill entry points: the chunk's P (q rows), the descriptor
-    /// inside the cache, the lengths; returns (P, the slot stride in bf16).
-    #[allow(clippy::too_many_arguments)]
-    fn blind_chunk(
-        what: &str,
-        q: &[bf16],
-        kv: &[bf16],
-        desc: ChunkDesc,
-        slots: usize,
-        class: usize,
-        h: Heads,
-    ) -> Result<(usize, usize)> {
-        h.check()?;
-        let (qd, kvd) = (h.q_dim(), h.kv_dim());
-        let chunk = q.len() / qd;
-        if chunk == 0 || !chunk.is_multiple_of(MMA_ROWS) {
-            return format_err(format!(
-                "{what}: a chunk of {chunk} rows is not a whole number of {MMA_ROWS}-row blocks"
-            ));
-        }
-        if class == 0 || !class.is_multiple_of(MMA_KEYS) {
-            return format_err(format!(
-                "{what}: class {class} is not a whole number of {MMA_KEYS}-key tiles"
-            ));
-        }
-        let (slot, offset, rows) = (desc.slot as usize, desc.offset as usize, desc.rows as usize);
-        if slot > slots || rows == 0 || rows > chunk || offset.saturating_add(rows) > class {
-            return format_err(format!(
-                "{what}: descriptor {desc:?} outside {slots} slots and the spare, chunks of {chunk} rows, class {class}"
-            ));
-        }
-        let stride = size(what, &[2, class, kvd])?;
-        let regions = size(what, &[slots.saturating_add(1), stride])?;
-        if q.len() != chunk * qd || kv.len() != regions {
-            return format_err(format!("{what}: lengths"));
-        }
-        Ok((chunk, stride))
     }
 
     /// The blind prefill attention of one chunk (`launch_prefill_blind`), one layer: `q` holds
@@ -2148,11 +2528,11 @@ impl Kernels {
         h: Heads,
     ) -> Result<Vec<bf16>> {
         let what = "attention_prefill_blind";
-        let (chunk, stride) = Self::blind_chunk(what, q, kv, desc, slots, class, h)?;
+        let s = shapes::blind_chunk(what, q.len(), kv.len(), desc, slots, class, h)?;
         let mut a = Arena::new();
-        let qs = a.alloc("q", (q.len() * 2) as u64, Class::ClientData)?;
-        let kvs = a.alloc("kv", (kv.len() * 2) as u64, Class::ClientData)?;
-        let out = a.alloc("out", (q.len() * 2) as u64, Class::ClientData)?;
+        let qs = a.alloc("q", s.q.bytes, Class::ClientData)?;
+        let kvs = a.alloc("kv", s.kv_bytes, Class::ClientData)?;
+        let out = a.alloc("out", s.q.bytes, Class::ClientData)?;
         let ds = a.alloc("desc", 12, Class::ClientData)?;
         self.scratch(a, |f| {
             f.write(qs, 0, as_bytes(q))?;
@@ -2160,23 +2540,13 @@ impl Kernels {
             f.write(ds, 0, as_bytes(&[desc.slot, desc.offset, desc.rows]))?;
             let g = &self.gpu;
             // SAFETY: slices of `f`, sized above: P rows of q and of the output, `slots + 1`
-            // regions of `stride` bf16 of these heads, the three words of the descriptor.
+            // regions of `stride` bf16 of these heads, the three words of the descriptor;
+            // `s.args` is `prefill_blind_args` of that chunk, heads, slots, class and stride.
             unsafe {
-                launch_prefill_blind(
-                    g,
-                    f.ptr(qs)?,
-                    f.ptr(kvs)?,
-                    stride,
-                    f.ptr(out)?,
-                    f.ptr(ds)?,
-                    chunk,
-                    h,
-                    slots,
-                    class,
-                )
+                launch_prefill_blind(g, f.ptr(qs)?, f.ptr(kvs)?, f.ptr(out)?, f.ptr(ds)?, &s.args)
             }?;
             g.sync()?;
-            read_vec(f, out, 0, q.len())
+            read_vec(f, out, 0, s.q.n)
         })
     }
 
@@ -2196,26 +2566,15 @@ impl Kernels {
         h: Heads,
     ) -> Result<(Vec<f32>, Vec<f32>)> {
         let what = "attention_prefill_states";
-        let (chunk, stride) = Self::blind_chunk(what, q, kv, desc, slots, class, h)?;
-        let rows = desc.rows as usize;
-        let (blind_n, mma_n) = (
-            size(what, &[chunk, h.q_heads, SPLIT_STATE])?,
-            size(what, &[rows, h.q_heads, SPLIT_STATE])?,
-        );
-        let (qh, kvh, cls) = (
-            u32_of(h.q_heads, "q_heads")?,
-            u32_of(h.kv_heads, "kv_heads")?,
-            u32_of(class, "class")?,
-        );
-        let k_at = (desc.slot as usize * stride * 2) as u64;
-        let v_at = k_at + (class * h.kv_dim() * 2) as u64;
+        let c = shapes::blind_chunk(what, q.len(), kv.len(), desc, slots, class, h)?;
+        let s = shapes::prefill_states(&c, desc, class, h)?;
         let mut a = Arena::new();
-        let qs = a.alloc("q", (q.len() * 2) as u64, Class::ClientData)?;
-        let kvs = a.alloc("kv", (kv.len() * 2) as u64, Class::ClientData)?;
+        let qs = a.alloc("q", c.q.bytes, Class::ClientData)?;
+        let kvs = a.alloc("kv", c.kv_bytes, Class::ClientData)?;
         let ds = a.alloc("desc", 12, Class::ClientData)?;
         let pos = a.alloc("pos0", 4, Class::ClientData)?;
-        let bs = a.alloc("blind_state", (blind_n * 4) as u64, Class::ClientData)?;
-        let ms = a.alloc("mma_state", (mma_n * 4) as u64, Class::ClientData)?;
+        let bs = a.alloc("blind_state", s.blind.bytes, Class::ClientData)?;
+        let ms = a.alloc("mma_state", s.mma.bytes, Class::ClientData)?;
         self.scratch(a, |f| {
             f.scrub_client_data()?;
             f.write(qs, 0, as_bytes(q))?;
@@ -2226,27 +2585,24 @@ impl Kernels {
             // SAFETY: slices of `f`, sized above: P rows of q, `slots + 1` regions of `stride`
             // bf16, P states per q head for the blind twin; for today's twin, `rows` rows of q
             // and of states and the K and V planes of `class` positions of the descriptor's
-            // slot (at most `slots`, a region of the cache), offset + rows <= class.
+            // slot (at most `slots`, a region of the cache), offset + rows <= class; `c.args` is
+            // `prefill_blind_args` of that chunk, heads, slots, class and stride.
             unsafe {
                 launch_prefill_blind_with(
                     g,
                     g.f.attention_prefill_blind_mma_states,
                     f.ptr(qs)?,
                     f.ptr(kvs)?,
-                    stride,
                     f.ptr(bs)?,
                     f.ptr(ds)?,
-                    chunk,
-                    h,
-                    slots,
-                    class,
+                    &c.args,
                 )?;
-                launch!(g, g.f.attention_prefill_mma_states, (qh, desc.rows.div_ceil(MMA_ROWS as u32)), 128;
-                    f.ptr(qs)?, f.addr(kvs, k_at)?, f.addr(kvs, v_at)?, f.ptr(ms)?, f.ptr(pos)?, desc.rows, qh, kvh, cls,
+                launch!(g, g.f.attention_prefill_mma_states, s.mma_grid.dims(), 128;
+                    f.ptr(qs)?, f.addr(kvs, s.k_at)?, f.addr(kvs, s.v_at)?, f.ptr(ms)?, f.ptr(pos)?, desc.rows, s.qh, s.kvh, s.class32,
                     attn_scale(h.head_dim))?;
             }
             g.sync()?;
-            read_both(f, (bs, blind_n), (ms, mma_n))
+            read_both(f, (bs, s.blind.n), (ms, s.mma.n))
         })
     }
 
@@ -2257,8 +2613,11 @@ impl Kernels {
     /// rounds by the wall clock. `Blind`: `launch_prefill_blind` per layer, P = `chunk` rows,
     /// the descriptor read on the GPU. `Mma`: today's tensor-core kernel per layer on the
     /// descriptor's slot, its real rows at its offset (`launch_prefill`). Returns the seconds
-    /// of each run's `rounds`, in the order of `runs`. Refused: no run, layer or round, a chunk
-    /// or a class that is not a whole number of blocks or tiles, a descriptor outside the cache.
+    /// of each run's `rounds`, in the order of `runs`. Refused, before anything is allocated: no
+    /// run, layer or round, a chunk or a class that is not a whole number of blocks or tiles, a
+    /// descriptor outside the cache, sizes that overflow (q of `chunk` rows among them), and for
+    /// `Blind` a slot stride (`layers` x 2 x class x kv_dim) past the u32 the kernel takes
+    /// (both were found only after the cache was allocated and zeroed, or wrapped).
     #[allow(clippy::too_many_arguments)]
     pub fn attention_prefill_batch_timed(
         &self,
@@ -2271,45 +2630,12 @@ impl Kernels {
         layers: usize,
         rounds: usize,
     ) -> Result<Vec<f64>> {
-        let what = "attention_prefill_batch_timed";
-        h.check()?;
-        if runs.is_empty() || layers == 0 || rounds == 0 {
-            return format_err(format!("{what}: runs, layers and rounds must be positive"));
-        }
-        if chunk == 0
-            || !chunk.is_multiple_of(MMA_ROWS)
-            || class == 0
-            || !class.is_multiple_of(MMA_KEYS)
-        {
-            return format_err(format!(
-                "{what}: a chunk of {chunk} rows and a class of {class} are not whole numbers of {MMA_ROWS}-row blocks and {MMA_KEYS}-key tiles"
-            ));
-        }
-        if let Some(d) = runs.iter().find(|d| {
-            d.slot as usize > slots
-                || d.rows == 0
-                || d.rows as usize > chunk
-                || (d.offset as usize).saturating_add(d.rows as usize) > class
-        }) {
-            return format_err(format!(
-                "{what}: descriptor {d:?} outside {slots} slots and the spare, chunks of {chunk} rows, class {class}"
-            ));
-        }
-        let (qd, kvd) = (h.q_dim(), h.kv_dim());
-        let plane = size(what, &[class, kvd])?;
-        let stride = size(what, &[layers, 2, plane])?;
-        let kv_bytes = size(what, &[slots.saturating_add(1), stride, 2])? as u64;
-        let qn = size(what, &[chunk, qd])?;
-        let (qh, kvh, max_ctx, scale) = (
-            u32_of(h.q_heads, "q_heads")?,
-            u32_of(h.kv_heads, "kv_heads")?,
-            u32_of(class, "class")?,
-            attn_scale(h.head_dim),
-        );
+        let s =
+            shapes::prefill_batch_timed(kind, h, (class, slots, chunk), runs, (layers, rounds))?;
         let mut a = Arena::new();
-        let qs = a.alloc("q", (qn * 2) as u64, Class::ClientData)?;
-        let kv = a.alloc("kv", kv_bytes, Class::ClientData)?;
-        let out = a.alloc("out", (qn * 2) as u64, Class::ClientData)?;
+        let qs = a.alloc("q", s.q.bytes, Class::ClientData)?;
+        let kv = a.alloc("kv", s.kv_bytes, Class::ClientData)?;
+        let out = a.alloc("out", s.q.bytes, Class::ClientData)?;
         let ds = a.alloc("desc", 12, Class::ClientData)?;
         let pos = a.alloc("pos0", 4, Class::ClientData)?;
         self.scratch(a, |f| {
@@ -2320,49 +2646,44 @@ impl Kernels {
             // row's sum over its visible keys grows with their count, and on the RTX 5090 the
             // blind kernel's time followed that count; zeros removed it.
             let mut secs = Vec::with_capacity(runs.len());
-            for d in runs {
+            for (d, mma) in runs.iter().zip(&s.mma) {
                 f.write(ds, 0, as_bytes(&[d.slot, d.offset, d.rows]))?;
                 f.write(pos, 0, &d.offset.to_le_bytes())?;
                 let round = |f: &Arena<Frozen<DeviceBacking>>| -> Result<()> {
-                    for l in 0..layers {
-                        let at = (l * 2 * plane) as u64;
-                        match kind {
+                    for l in 0..s.layers {
+                        match (kind, &s.blind) {
                             // SAFETY: slices of `f`, sized above: layer l of every region,
-                            // `stride` bf16 apart, P rows of q and of the output.
-                            BatchPrefill::Blind => unsafe {
+                            // `stride` bf16 apart, P rows of q and of the output; `args` is
+                            // `prefill_blind_args` of that chunk, heads, slots, class and stride.
+                            (BatchPrefill::Blind, Some(args)) => unsafe {
                                 launch_prefill_blind(
                                     g,
                                     f.ptr(qs)?,
-                                    f.addr(kv, 2 * at)?,
-                                    stride,
+                                    f.addr(kv, s.layer_k.at(l)?)?,
                                     f.ptr(out)?,
                                     f.ptr(ds)?,
-                                    chunk,
-                                    h,
-                                    slots,
-                                    class,
+                                    args,
                                 )
                             }?,
-                            BatchPrefill::Mma => {
-                                let k = (d.slot as usize * stride) as u64 + at;
+                            (BatchPrefill::Blind, None) => {
+                                return Err(Error::Gpu("blind prefill: no arguments".into()))
+                            }
+                            (BatchPrefill::Mma, _) => {
+                                let at = s.slot_kv.at(sizes::widen(d.slot))?;
                                 // SAFETY: slices of `f`, sized above: the run's real rows
                                 // (at most P) of q and of the output, layer l's K and V planes
                                 // of `class` positions of the run's slot (a region of the
-                                // cache), offset + rows <= class.
+                                // cache), offset + rows <= class; `mma` is `prefill_args` of the
+                                // tensor-core kernel, those rows, heads and class.
                                 unsafe {
-                                    launch_prefill(
+                                    launch_prefill_checked(
                                         g,
-                                        PrefillAttention::Mma,
+                                        mma,
                                         f.ptr(qs)?,
-                                        f.addr(kv, 2 * k)?,
-                                        f.addr(kv, 2 * (k + plane as u64))?,
+                                        f.addr(kv, s.layer_k.at_from(at, l)?)?,
+                                        f.addr(kv, s.layer_v.at_from(at, l)?)?,
                                         f.ptr(out)?,
                                         f.ptr(pos)?,
-                                        d.rows,
-                                        qh,
-                                        kvh,
-                                        max_ctx,
-                                        scale,
                                     )
                                 }?
                             }
@@ -2373,7 +2694,7 @@ impl Kernels {
                 round(f)?;
                 g.sync()?;
                 let t0 = std::time::Instant::now();
-                for _ in 0..rounds {
+                for _ in 0..s.rounds {
                     round(f)?;
                 }
                 g.sync()?;
@@ -2385,24 +2706,7 @@ impl Kernels {
 
     /// silu(gate) * up on one row of the packed [gate; up] output.
     pub fn swiglu(&self, gate_up: &[bf16]) -> Result<Vec<bf16>> {
-        if gate_up.is_empty() || !gate_up.len().is_multiple_of(2) {
-            return format_err("swiglu: odd length");
-        }
-        let inter = gate_up.len() / 2;
-        let inter32 = u32_of(inter, "inter")?;
-        let mut a = Arena::new();
-        let gu = a.alloc("gate_up", (gate_up.len() * 2) as u64, Class::ClientData)?;
-        let out = a.alloc("out", (inter * 2) as u64, Class::ClientData)?;
-        self.scratch(a, |f| {
-        f.write(gu, 0, as_bytes(gate_up))?;
-        let g = &self.gpu;
-        // SAFETY: slices of `f`, sized above: 2 * inter values in, inter out.
-        unsafe {
-            launch!(g, g.f.swiglu, (inter32.div_ceil(256), 1), 256; f.ptr(gu)?, f.ptr(out)?, inter32)
-        }?;
-        g.sync()?;
-        read_vec(f, out, 0, inter)
-        })
+        self.swiglu_of("swiglu", gate_up, 1)
     }
 
     /// GM1 routing of `logits.len() / experts` rows of f32 router logits: the `top_k` chosen
@@ -2414,41 +2718,23 @@ impl Kernels {
         experts: usize,
         top_k: usize,
     ) -> Result<(Vec<u32>, Vec<f32>)> {
-        if experts == 0
-            || experts > MOE_MAX_EXPERTS
-            || top_k == 0
-            || top_k > 32
-            || top_k > experts
-            || logits.is_empty()
-            || !logits.len().is_multiple_of(experts)
-        {
-            return format_err(format!(
-                "moe_route: {} logits, {experts} experts, top {top_k}",
-                logits.len()
-            ));
-        }
-        let rows = logits.len() / experts;
-        let (rows32, experts32, top_k32) = (
-            u32_of(rows, "rows")?,
-            u32_of(experts, "experts")?,
-            u32_of(top_k, "top_k")?,
-        );
+        let s = shapes::moe_route(logits.len(), experts, top_k)?;
         let mut a = Arena::new();
-        let l = a.alloc("logits", (logits.len() * 4) as u64, Class::ClientData)?;
-        let ids = a.alloc("ids", (rows * top_k * 4) as u64, Class::ClientData)?;
-        let w = a.alloc("weights", (rows * top_k * 4) as u64, Class::ClientData)?;
+        let l = a.alloc("logits", s.logits_bytes, Class::ClientData)?;
+        let ids = a.alloc("ids", s.out.bytes, Class::ClientData)?;
+        let w = a.alloc("weights", s.out.bytes, Class::ClientData)?;
         self.scratch(a, |f| {
             f.write(l, 0, as_bytes(logits))?;
             let g = &self.gpu;
             // SAFETY: slices of `f`, sized above: rows x experts logits, rows x top_k ids and weights;
             // experts <= MOE_MAX_EXPERTS and top_k <= 32 <= the 128 threads (checked above).
             unsafe {
-                launch!(g, g.f.moe_route, (rows32, 1), 128;
-                f.ptr(l)?, experts32, top_k32, f.ptr(ids)?, f.ptr(w)?)
+                launch!(g, g.f.moe_route, s.grid.dims(), 128;
+                f.ptr(l)?, s.experts32, s.top_k32, f.ptr(ids)?, f.ptr(w)?)
             }?;
             g.sync()?;
-            let chosen = read_wiped(f, ids, 0, rows * top_k)?;
-            let weights = read_wiped(f, w, 0, rows * top_k)?;
+            let chosen = read_wiped(f, ids, 0, s.out.n)?;
+            let weights = read_wiped(f, w, 0, s.out.n)?;
             Ok((chosen.into_vec(), weights.into_vec()))
         })
     }
@@ -2468,38 +2754,19 @@ impl Kernels {
         x_group: usize,
         f32_out: bool,
     ) -> Result<Vec<f32>> {
-        let slots = ids.len();
-        let cells = size("moe_gemv", &[experts, rows, cols])?;
-        let inputs = size("moe_gemv", &[slots, cols])? / x_group.max(1);
-        size("moe_gemv", &[slots, rows, 4])?;
-        if experts == 0
-            || rows == 0
-            || cols == 0
-            || !cols.is_multiple_of(8)
-            || w.len() != cells
-            || slots == 0
-            || x_group == 0
-            || !slots.is_multiple_of(x_group)
-            || x.len() != inputs
-        {
-            return format_err(format!(
-                "moe_gemv: W {} for {experts}x{rows}x{cols}, {slots} slots, x {} in groups of {x_group}",
-                w.len(),
-                x.len()
-            ));
-        }
-        let ob = if f32_out { 4 } else { 2 };
-        let (rows32, cols32, slots32) = (
-            u32_of(rows, "rows")?,
-            u32_of(cols, "cols")?,
-            u32_of(slots, "slots")?,
-        );
-        let (experts32, group32) = (u32_of(experts, "experts")?, u32_of(x_group, "x_group")?);
+        let s = shapes::moe_gemv(
+            w.len(),
+            (experts, rows, cols),
+            ids.len(),
+            x.len(),
+            x_group,
+            f32_out,
+        )?;
         let mut a = Arena::new();
-        let ws = a.alloc("w", (w.len() * 2) as u64, Class::Weights)?;
-        let is = a.alloc("ids", (slots * 4) as u64, Class::ClientData)?;
-        let xs = a.alloc("x", (x.len() * 2) as u64, Class::ClientData)?;
-        let ys = a.alloc("y", (slots * rows * ob) as u64, Class::ClientData)?;
+        let ws = a.alloc("w", s.w_bytes, Class::Weights)?;
+        let is = a.alloc("ids", s.ids_bytes, Class::ClientData)?;
+        let xs = a.alloc("x", s.x_bytes, Class::ClientData)?;
+        let ys = a.alloc("y", s.y.bytes, Class::ClientData)?;
         self.scratch(a, |f| {
             f.write(ws, 0, as_bytes(w))?;
             f.write(is, 0, as_bytes(ids))?;
@@ -2514,15 +2781,15 @@ impl Kernels {
             // input rows of cols (a multiple of 8, 16-byte loads from 256-byte aligned slices),
             // slots x rows outputs. An id >= experts makes the kernel write NaN, not read.
             unsafe {
-                launch!(g, k, (rows32.div_ceil(8), slots32), 256;
-                f.ptr(ws)?, f.ptr(is)?, f.ptr(xs)?, f.ptr(ys)?, rows32, cols32,
-                experts32, group32, cols32)
+                launch!(g, k, s.grid.dims(), 256;
+                f.ptr(ws)?, f.ptr(is)?, f.ptr(xs)?, f.ptr(ys)?, s.rows32, s.cols32,
+                s.experts32, s.group32, s.cols32)
             }?;
             g.sync()?;
             if f32_out {
-                read_vec(f, ys, 0, slots * rows)
+                read_vec(f, ys, 0, s.y.n)
             } else {
-                let y = read_wiped::<bf16>(f, ys, 0, slots * rows)?;
+                let y = read_wiped::<bf16>(f, ys, 0, s.y.n)?;
                 Ok(y.iter().map(|v| v.to_f32()).collect())
             }
         })
@@ -2537,28 +2804,11 @@ impl Kernels {
         hidden: usize,
         top_k: usize,
     ) -> Result<Vec<bf16>> {
-        if hidden == 0
-            || top_k == 0
-            || weights.is_empty()
-            || !weights.len().is_multiple_of(top_k)
-            || y.len() != size("moe_combine", &[weights.len(), hidden])?
-        {
-            return format_err(format!(
-                "moe_combine: y {}, weights {}, hidden {hidden}, top {top_k}",
-                y.len(),
-                weights.len()
-            ));
-        }
-        let rows = weights.len() / top_k;
-        let (rows32, hidden32, top_k32) = (
-            u32_of(rows, "rows")?,
-            u32_of(hidden, "hidden")?,
-            u32_of(top_k, "top_k")?,
-        );
+        let s = shapes::moe_combine(y.len(), weights.len(), hidden, top_k)?;
         let mut a = Arena::new();
-        let ys = a.alloc("y", (y.len() * 4) as u64, Class::ClientData)?;
-        let ws = a.alloc("weights", (weights.len() * 4) as u64, Class::ClientData)?;
-        let out = a.alloc("out", (rows * hidden * 2) as u64, Class::ClientData)?;
+        let ys = a.alloc("y", s.y_bytes, Class::ClientData)?;
+        let ws = a.alloc("weights", s.w_bytes, Class::ClientData)?;
+        let out = a.alloc("out", s.out.bytes, Class::ClientData)?;
         self.scratch(a, |f| {
             f.write(ys, 0, as_bytes(y))?;
             f.write(ws, 0, as_bytes(weights))?;
@@ -2566,34 +2816,169 @@ impl Kernels {
             // SAFETY: slices of `f`, sized above: rows x top_k x hidden f32, rows x top_k weights,
             // rows x hidden bf16 out.
             unsafe {
-                launch!(g, g.f.moe_combine, (hidden32.div_ceil(256), rows32), 256;
-                f.ptr(ys)?, f.ptr(ws)?, f.ptr(out)?, hidden32, top_k32)
+                launch!(g, g.f.moe_combine, s.grid.dims(), 256;
+                f.ptr(ys)?, f.ptr(ws)?, f.ptr(out)?, s.hidden32, s.top_k32)
             }?;
             g.sync()?;
-            read_vec(f, out, 0, rows * hidden)
+            read_vec(f, out, 0, s.out.n)
+        })
+    }
+
+    /// GM1 combination of the dense path, where every expert has run on every row:
+    /// `out[r] = bf16(sum_s weights[r][s] y[r][ids[r][s]])` for y `[rows][experts][hidden]` f32,
+    /// ids and weights `[rows][top_k]`. Each slot takes its expert's value by selection, so an
+    /// unchosen expert's value, finite or not, does not reach the output; a slot that names no
+    /// expert (`MOE_NO_EXPERT`, or an index past the last) makes its row NaN. The bits of
+    /// `moe_combine` on the chosen rows.
+    pub fn moe_combine_dense(
+        &self,
+        y: &[f32],
+        ids: &[u32],
+        weights: &[f32],
+        hidden: usize,
+        experts: usize,
+        top_k: usize,
+    ) -> Result<Vec<bf16>> {
+        let s =
+            shapes::moe_combine_dense(y.len(), ids.len(), weights.len(), hidden, experts, top_k)?;
+        let mut a = Arena::new();
+        let ys = a.alloc("y", s.y_bytes, Class::ClientData)?;
+        let is = a.alloc("ids", s.ids_bytes, Class::ClientData)?;
+        let ws = a.alloc("weights", s.w_bytes, Class::ClientData)?;
+        let out = a.alloc("out", s.out.bytes, Class::ClientData)?;
+        self.scratch(a, |f| {
+            f.write(ys, 0, as_bytes(y))?;
+            f.write(is, 0, as_bytes(ids))?;
+            f.write(ws, 0, as_bytes(weights))?;
+            let g = &self.gpu;
+            // SAFETY: slices of `f`, sized above: rows x experts x hidden f32, rows x top_k ids
+            // and weights, rows x hidden bf16 out; top_k <= 32 and rows <= GRID_Y (checked above).
+            unsafe {
+                launch!(g, g.f.moe_combine_dense, s.grid.dims(), 256;
+                f.ptr(ys)?, f.ptr(is)?, f.ptr(ws)?, f.ptr(out)?, s.hidden32, s.experts32, s.top_k32)
+            }?;
+            g.sync()?;
+            read_vec(f, out, 0, s.out.n)
+        })
+    }
+
+    /// The dense feed-forward of an MoE layer on `rows` rows of `x` (`[rows][hidden]` bf16), after
+    /// the routing: every expert runs on every row and the routing's choice (ids and weights
+    /// `[rows][top_k]`, as `moe_route` gives them) is kept by selection in the combination
+    /// (`moe_combine_dense`). gate_up_w `[experts][2 inter][hidden]` (an expert's gate rows, then
+    /// its up rows) is one GEMM of `experts x 2 inter` rows; SwiGLU runs in launches of at most
+    /// 256 rows of tokens, so that a launch stays within the grid's blocks along y; down_w
+    /// `[experts][hidden][inter]` is one batched GEMM of `experts` batches, f32 out. No address,
+    /// no size and no launch count depends on the routing: they depend on `rows`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn moe_ffn_dense(
+        &self,
+        gate_up_w: &[bf16],
+        down_w: &[bf16],
+        x: &[bf16],
+        ids: &[u32],
+        weights: &[f32],
+        rows: usize,
+        hidden: usize,
+        experts: usize,
+        inter: usize,
+        top_k: usize,
+    ) -> Result<Vec<bf16>> {
+        let s = shapes::moe_ffn_dense(
+            gate_up_w.len(),
+            down_w.len(),
+            x.len(),
+            ids.len(),
+            weights.len(),
+            rows,
+            hidden,
+            experts,
+            inter,
+            top_k,
+        )?;
+        let mut a = Arena::new();
+        let gw = a.alloc("gate_up_w", s.gw_bytes, Class::Weights)?;
+        let dw = a.alloc("down_w", s.dw_bytes, Class::Weights)?;
+        let xs = a.alloc("x", s.x_bytes, Class::ClientData)?;
+        let is = a.alloc("ids", s.words_bytes, Class::ClientData)?;
+        let ws = a.alloc("weights", s.words_bytes, Class::ClientData)?;
+        let gu = a.alloc("gate_up", s.gu_bytes, Class::ClientData)?;
+        let act = a.alloc("act", s.act_bytes, Class::ClientData)?;
+        let ys = a.alloc("y", s.y_bytes, Class::ClientData)?;
+        let out = a.alloc("out", s.out.bytes, Class::ClientData)?;
+        let work = a.alloc("cublas_workspace", CUBLAS_WORKSPACE, Class::ClientData)?;
+        self.scratch(a, |f| {
+            f.write(gw, 0, as_bytes(gate_up_w))?;
+            f.write(dw, 0, as_bytes(down_w))?;
+            f.write(xs, 0, as_bytes(x))?;
+            f.write(is, 0, as_bytes(ids))?;
+            f.write(ws, 0, as_bytes(weights))?;
+            let g = &self.gpu;
+            // SAFETY: `work` is a CUBLAS_WORKSPACE-byte slice of `f`, which outlives the GEMMs
+            // (synchronized before return). Slices of `f`, sized above: [gate; up] W of gu_rows x
+            // hidden, x of rows x hidden, gate_up of rows x gu_rows; SwiGLU from token t0, n pairs
+            // of 2 inter values in, n x inter out, t0 + n / experts <= rows; down batch e: W at
+            // e x hidden x inter, its inputs at e x inter + t x act_ld of act, its outputs at
+            // e x hidden + t x y_ld of y, disjoint; rows x experts x hidden f32 into the
+            // combination, rows x top_k ids and weights, top_k <= 32, rows <= GRID_Y.
+            unsafe {
+                g.set_cublas_workspace(f.ptr(work)?, CUBLAS_WORKSPACE)?;
+                g.gemm(
+                    f.ptr(gw)?,
+                    s.gu_rows,
+                    hidden,
+                    f.ptr(xs)?,
+                    rows,
+                    f.ptr(gu)?,
+                    Out::Bf16,
+                )?;
+                for &(src, dst, grid) in &s.launches {
+                    let (src, dst) = (f.addr(gu, src)?, f.addr(act, dst)?);
+                    launch!(g, g.f.swiglu, grid.dims(), 256; src, dst, s.inter32)?;
+                }
+                g.gemm_strided_batched(
+                    f.ptr(dw)?,
+                    hidden,
+                    inter,
+                    s.w_stride,
+                    f.ptr(act)?,
+                    s.act_ld,
+                    inter,
+                    rows,
+                    f.ptr(ys)?,
+                    s.y_ld,
+                    hidden,
+                    experts,
+                    Out::F32,
+                )?;
+                launch!(g, g.f.moe_combine_dense, s.combine_grid.dims(), 256;
+                f.ptr(ys)?, f.ptr(is)?, f.ptr(ws)?, f.ptr(out)?, s.hidden32, s.experts32, s.top_k32)?;
+            }
+            g.sync()?;
+            read_vec(f, out, 0, s.out.n)
         })
     }
 
     /// silu(gate) * up on `rows` packed [gate; up] rows, as the MoE block launches it.
     pub fn swiglu_rows(&self, gate_up: &[bf16], rows: usize) -> Result<Vec<bf16>> {
-        let pair = size("swiglu_rows", &[2, rows])?;
-        if rows == 0 || gate_up.is_empty() || !gate_up.len().is_multiple_of(pair) {
-            return format_err("swiglu_rows: length is not rows x 2 x inter");
-        }
-        let inter = gate_up.len() / rows / 2;
-        let (rows32, inter32) = (u32_of(rows, "rows")?, u32_of(inter, "inter")?);
+        self.swiglu_of("swiglu_rows", gate_up, rows)
+    }
+
+    /// `swiglu` and `swiglu_rows`: one block row per row of tokens.
+    fn swiglu_of(&self, what: &str, gate_up: &[bf16], rows: usize) -> Result<Vec<bf16>> {
+        let s = shapes::swiglu(what, gate_up.len(), rows)?;
         let mut a = Arena::new();
-        let gu = a.alloc("gate_up", (gate_up.len() * 2) as u64, Class::ClientData)?;
-        let out = a.alloc("out", (rows * inter * 2) as u64, Class::ClientData)?;
+        let gu = a.alloc("gate_up", s.in_bytes, Class::ClientData)?;
+        let out = a.alloc("out", s.out.bytes, Class::ClientData)?;
         self.scratch(a, |f| {
-        f.write(gu, 0, as_bytes(gate_up))?;
-        let g = &self.gpu;
-        // SAFETY: slices of `f`, sized above: rows x 2 x inter values in, rows x inter out.
-        unsafe {
-            launch!(g, g.f.swiglu, (inter32.div_ceil(256), rows32), 256; f.ptr(gu)?, f.ptr(out)?, inter32)
-        }?;
-        g.sync()?;
-        read_vec(f, out, 0, rows * inter)
+            f.write(gu, 0, as_bytes(gate_up))?;
+            let g = &self.gpu;
+            // SAFETY: slices of `f`, sized above: rows x 2 x inter values in, rows x inter out.
+            unsafe {
+                launch!(g, g.f.swiglu, s.grid.dims(), 256; f.ptr(gu)?, f.ptr(out)?, s.inter32)
+            }?;
+            g.sync()?;
+            read_vec(f, out, 0, s.out.n)
         })
     }
 
@@ -2615,24 +3000,1967 @@ impl Kernels {
     /// Index of the largest logit; ties go to the lowest index (torch.argmax). The
     /// result is written to device memory, then read back here.
     pub fn argmax(&self, logits: &[f32]) -> Result<u32> {
-        if logits.is_empty() {
-            return format_err("argmax: empty");
-        }
-        let vocab32 = u32_of(logits.len(), "vocab")?;
+        let s = shapes::argmax(logits.len())?;
         let mut a = Arena::new();
-        let l = a.alloc("logits", (logits.len() * 4) as u64, Class::ClientData)?;
+        let l = a.alloc("logits", s.logits_bytes, Class::ClientData)?;
         let out = a.alloc("out", 4, Class::ClientData)?;
         self.scratch(a, |f| {
             f.write(l, 0, as_bytes(logits))?;
             let g = &self.gpu;
             // SAFETY: slices of `f`, sized above: one row of logits.len() f32, one u32 out.
-            unsafe { launch!(g, g.f.argmax, (1, 1), 1024; f.ptr(l)?, vocab32, f.ptr(out)?) }?;
+            unsafe { launch!(g, g.f.argmax, (1, 1), 1024; f.ptr(l)?, s.vocab32, f.ptr(out)?) }?;
             g.sync()?;
             let v = read_wiped::<u32>(f, out, 0, 1)?;
-            if v[0] as usize >= logits.len() {
+            if sizes::widen(v[0]) >= logits.len() {
                 return Err(Error::Gpu("argmax: no finite maximum (NaN row)".into()));
             }
             Ok(v[0])
+        })
+    }
+}
+
+/// The shapes of the entry points of `Kernels`, each from the lengths of
+/// the inputs and the caller's sizes, by the checked functions of `crate::sizes`: every check of
+/// the call (heads, lengths, positions, the caller's P, the merge against the kernels of its
+/// geometry), every product of sizes, every count of values in bytes, every u32 a kernel takes and
+/// every i32 cuBLAS takes, every launch grid within the device's limits, every byte offset into
+/// the arena, before anything is allocated, cleared, copied, launched or asked of the driver. An
+/// entry point calls its shape first and takes from it every size it uses after; what needs the
+/// plan's P (its states, the grids along P) is a method of the shape, called with the plan and
+/// before the arena (tests/e0_sizes.rs reads them so). The shapes need no GPU: their unit tests
+/// give them sizes that overflow.
+mod shapes {
+    use super::{
+        format_err, BatchDecode, BatchLaunch, BatchPrefill, CacheAt, ChunkDesc, DecodeAttention,
+        DecodeBlindArgs, Heads, KvRowsArgs, PrefillArgs, PrefillAttention, PrefillBlindArgs,
+        Result, RowsAt, SplitArgs, SplitMerge, SplitPlan, GRID_Y, MMA_KEYS, MMA_ROWS,
+        MOE_MAX_EXPERTS, SESSION_PAGE, SPLIT_STATE, SPLIT_TILE,
+    };
+    use crate::error::Error;
+    use crate::gpu::{Gpu, Kernel, Out};
+    use crate::sizes::{
+        buf, bytes, grid, product, product_u32, sum, to_i32, to_u32, widen, Buf, Grid, Strided,
+    };
+    use std::ops::Range;
+
+    const BF16: usize = 2;
+    const F32: usize = 4;
+    const WORD: usize = 4;
+
+    /// q_dim + 2 kv_dim: a row of the packed [q; k; v].
+    fn qkv_width(w: &str, h: Heads) -> Result<usize> {
+        let kv2 = product(w, "2 kv_dim", &[("2", 2), ("kv_dim", h.kv_dim())])?;
+        sum(
+            w,
+            "q_dim + 2 kv_dim",
+            &[("q_dim", h.q_dim()), ("2 kv_dim", kv2)],
+        )
+    }
+
+    /// Bytes of `n` u32 words.
+    fn words(w: &str, name: &str, n: usize) -> Result<u64> {
+        bytes(w, name, &[(name, n)], WORD)
+    }
+
+    /// The split-K states of `rows` rows of `q_heads` q heads at P = `splits`, in bytes.
+    fn states(w: &str, rows: usize, q_heads: usize, splits: u32) -> Result<u64> {
+        bytes(
+            w,
+            "split states",
+            &[
+                ("rows", rows),
+                ("q_heads", q_heads),
+                ("P", widen(splits)),
+                ("SPLIT_STATE", SPLIT_STATE),
+            ],
+            F32,
+        )
+    }
+
+    /// A P the caller sets: positive, and no more blocks than a grid holds along y.
+    fn override_p(w: &str, splits: Option<u32>) -> Result<()> {
+        match splits {
+            Some(0) => format_err(format!("{w}: splits must be positive")),
+            Some(p) => grid(w, &[("1", 1)], &[("splits", widen(p))]).map(|_| ()),
+            None => Ok(()),
+        }
+    }
+
+    /// A last-block merge needs a grouped split-K kernel for the GQA group of `h`: one in `groups`,
+    /// the table `Gpu::split_plan` picks its kernel from, so that the merge is refused before the
+    /// plan queries the driver (it was refused by the launch, after a cache of 16 GiB
+    /// was allocated, cleared and filled).
+    fn last_block(w: &str, h: Heads, merge: SplitMerge, groups: &[(u32, Kernel)]) -> Result<()> {
+        let group = h.q_heads / h.kv_heads;
+        if merge == SplitMerge::LastBlock && !groups.iter().any(|&(g, _)| widen(g) == group) {
+            return Err(Error::Gpu(format!("{w}: {}", super::LAST_BLOCK)));
+        }
+        Ok(())
+    }
+
+    pub(super) struct Embedding {
+        pub hidden: usize,
+        pub hidden32: u32,
+        pub vocab32: u32,
+        pub table_bytes: u64,
+        pub out_bytes: u64,
+    }
+
+    pub(super) fn embedding(table: usize, hidden: usize) -> Result<Embedding> {
+        const W: &str = "embedding";
+        if hidden == 0 || !hidden.is_multiple_of(8) || !table.is_multiple_of(hidden) {
+            return format_err(format!("embedding: hidden {hidden}, table of {table}"));
+        }
+        let out_bytes = bytes(W, "out", &[("hidden", hidden)], BF16)?;
+        Ok(Embedding {
+            hidden,
+            hidden32: to_u32("hidden", hidden)?,
+            vocab32: to_u32("vocab", table / hidden)?,
+            table_bytes: bytes(W, "table", &[("table", table)], BF16)?,
+            out_bytes,
+        })
+    }
+
+    pub(super) struct Rmsnorm {
+        pub h: usize,
+        pub h32: u32,
+        pub f32_bytes: u64,
+        pub bf16_bytes: u64,
+    }
+
+    pub(super) fn add_rmsnorm(residual: usize, x: usize, w: usize) -> Result<Rmsnorm> {
+        const W: &str = "add_rmsnorm";
+        let h = residual;
+        if h == 0 || x != h || w != h {
+            return format_err("add_rmsnorm: lengths differ");
+        }
+        Ok(Rmsnorm {
+            h,
+            h32: to_u32("hidden", h)?,
+            f32_bytes: bytes(W, "residual", &[("hidden", h)], F32)?,
+            bf16_bytes: bytes(W, "x", &[("hidden", h)], BF16)?,
+        })
+    }
+
+    /// The norms and frequencies of one head: `HEAD_DIM` bf16 and `HEAD_DIM / 2` f32.
+    pub(super) struct Norms {
+        pub norm_bytes: u64,
+        pub inv_bytes: u64,
+    }
+
+    fn norms(w: &str, h: Heads) -> Result<Norms> {
+        Ok(Norms {
+            norm_bytes: bytes(w, "norm", &[("head_dim", h.head_dim)], BF16)?,
+            inv_bytes: bytes(w, "inv_freq", &[("head_dim / 2", h.head_dim / 2)], F32)?,
+        })
+    }
+
+    pub(super) struct KvWriteRows {
+        pub qkv_bytes: u64,
+        pub norms: Norms,
+        pub inv: Vec<f32>,
+        pub q: Buf,
+        pub cache: Buf,
+        pub layer_at: u64,
+        pub words_bytes: u64,
+        pub args: KvRowsArgs,
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn qk_norm_rope_kv_write_rows(
+        qkv: usize,
+        q_norm: usize,
+        k_norm: usize,
+        rows: usize,
+        row_pos: usize,
+        heads: Heads,
+        theta: f32,
+        at: RowsAt,
+    ) -> Result<KvWriteRows> {
+        const W: &str = "qk_norm_rope_kv_write_rows";
+        heads.check_packed()?;
+        let (hd, qd, kvd) = (heads.head_dim, heads.q_dim(), heads.kv_dim());
+        let width = qkv_width(W, heads)?;
+        if rows == 0
+            || row_pos != rows
+            || qkv != product(W, "qkv", &[("rows", rows), ("q_dim + 2 kv_dim", width)])?
+            || q_norm != hd
+            || k_norm != hd
+        {
+            return format_err(format!("{W}: lengths"));
+        }
+        if at.layer >= at.layers {
+            return format_err(format!("{W}: layer {} of {} layers", at.layer, at.layers));
+        }
+        if at.spare_base.saturating_add(rows) > at.class {
+            return format_err(format!(
+                "{W}: {rows} dummy positions from {} past the spare's class of {}",
+                at.spare_base, at.class
+            ));
+        }
+        let stride = [
+            ("layers", at.layers),
+            ("2", 2),
+            ("class", at.class),
+            ("kv_dim", kvd),
+        ];
+        // The kernel takes the slot stride as a u32: named here with its factors.
+        product_u32(W, "slot_stride", &stride)?;
+        let slot_stride = product(W, "slot_stride", &stride)?;
+        let slots = sum(W, "slots + 1", &[("slots", at.slots), ("1", 1)])?;
+        let cache = buf(
+            W,
+            "cache",
+            &[
+                ("slots + 1", slots),
+                ("layers", at.layers),
+                ("2", 2),
+                ("class", at.class),
+                ("kv_dim", kvd),
+            ],
+            BF16,
+        )?;
+        let layer_at = bytes(
+            W,
+            "layer offset",
+            &[
+                ("layer", at.layer),
+                ("2", 2),
+                ("class", at.class),
+                ("kv_dim", kvd),
+            ],
+            BF16,
+        )?;
+        Ok(KvWriteRows {
+            qkv_bytes: bytes(W, "qkv", &[("qkv", qkv)], BF16)?,
+            norms: norms(W, heads)?,
+            inv: super::inv_freq(hd, theta)?,
+            q: buf(W, "q", &[("rows", rows), ("q_dim", qd)], BF16)?,
+            cache,
+            layer_at,
+            words_bytes: words(W, "rows", rows)?,
+            args: super::kv_rows_args(rows, heads, at.slots, at.class, slot_stride, at.spare_base)?,
+        })
+    }
+
+    pub(super) struct KvWrite {
+        pub qkv_bytes: u64,
+        pub norms: Norms,
+        pub inv: Vec<f32>,
+        pub q: Buf,
+        pub cache: Buf,
+        pub k_off: u64,
+        pub v_off: u64,
+        pub k_row: Range<usize>,
+        pub v_row: Range<usize>,
+        pub qh: u32,
+        pub kvh: u32,
+        pub grid: Grid,
+        pub pos32: u32,
+        pub max_ctx32: u32,
+    }
+
+    pub(super) fn qk_norm_rope_kv_write(
+        qkv: usize,
+        q_norm: usize,
+        k_norm: usize,
+        heads: Heads,
+        theta: f32,
+        at: CacheAt,
+    ) -> Result<KvWrite> {
+        const W: &str = "qk_norm_rope_kv_write";
+        heads.check_packed()?;
+        let (hd, qd, kvd) = (heads.head_dim, heads.q_dim(), heads.kv_dim());
+        if qkv != qkv_width(W, heads)? || q_norm != hd || k_norm != hd {
+            return format_err("qk_norm_rope_kv_write: lengths");
+        }
+        if at.layer >= at.layers || at.pos >= at.max_ctx {
+            return format_err(format!("qk_norm_rope_kv_write: {at:?} out of range"));
+        }
+        // Bytes of one K or V plane of one layer, of one row, the cache's, then the offsets.
+        let plane = product(
+            W,
+            "plane",
+            &[("max_ctx", at.max_ctx), ("kv_dim", kvd), ("2", 2)],
+        )?;
+        let cache = buf(
+            W,
+            "cache",
+            &[("layers", at.layers), ("2", 2), ("plane bytes", plane)],
+            1,
+        )?;
+        let row = product(W, "row", &[("kv_dim", kvd), ("2", 2)])?;
+        let k_off = product(
+            W,
+            "K offset",
+            &[("layer", at.layer), ("2", 2), ("plane bytes", plane)],
+        )?;
+        let v_off = sum(
+            W,
+            "V offset",
+            &[("K offset", k_off), ("plane bytes", plane)],
+        )?;
+        let pos = product(W, "position", &[("pos", at.pos), ("row bytes", row)])?;
+        let (k_at, v_at) = (
+            sum(W, "K row", &[("K offset", k_off), ("position", pos)])?,
+            sum(W, "V row", &[("V offset", v_off), ("position", pos)])?,
+        );
+        let (k_end, v_end) = (
+            sum(W, "K row end", &[("K row", k_at), ("row bytes", row)])?,
+            sum(W, "V row end", &[("V row", v_at), ("row bytes", row)])?,
+        );
+        Ok(KvWrite {
+            qkv_bytes: bytes(W, "qkv", &[("qkv", qkv)], BF16)?,
+            norms: norms(W, heads)?,
+            inv: super::inv_freq(hd, theta)?,
+            q: buf(W, "q", &[("q_dim", qd)], BF16)?,
+            cache,
+            k_off: bytes(W, "K offset", &[("K offset", k_off)], 1)?,
+            v_off: bytes(W, "V offset", &[("V offset", v_off)], 1)?,
+            k_row: k_at..k_end,
+            v_row: v_at..v_end,
+            qh: to_u32("q_heads", heads.q_heads)?,
+            kvh: to_u32("kv_heads", heads.kv_heads)?,
+            grid: grid(
+                W,
+                &[(
+                    "q_heads + kv_heads",
+                    sum(
+                        W,
+                        "heads",
+                        &[("q_heads", heads.q_heads), ("kv_heads", heads.kv_heads)],
+                    )?,
+                )],
+                &[("1", 1)],
+            )?,
+            pos32: to_u32("pos", at.pos)?,
+            max_ctx32: to_u32("max_ctx", at.max_ctx)?,
+        })
+    }
+
+    pub(super) struct RopeKvWrite {
+        pub qkv_bytes: u64,
+        pub inv_bytes: u64,
+        pub scale_bytes: u64,
+        pub q: Buf,
+        pub cache: Buf,
+        pub k_off: u64,
+        pub v_off: u64,
+        pub k_row: Range<usize>,
+        pub v_row: Range<usize>,
+        pub qh: u32,
+        pub kvh: u32,
+        pub grid: Grid,
+        pub pos32: u32,
+        pub max_ctx32: u32,
+        pub period32: u32,
+        pub scales32: u32,
+    }
+
+    /// Ministral 3's K/V write: the cache of `qk_norm_rope_kv_write`, the
+    /// frequencies and the query scale table given by the caller, no norm.
+    pub(super) fn rope_kv_write(
+        qkv: usize,
+        heads: Heads,
+        inv_freq: usize,
+        q_scale: usize,
+        scale_period: usize,
+        at: CacheAt,
+    ) -> Result<RopeKvWrite> {
+        const W: &str = "rope_kv_write";
+        heads.check_packed()?;
+        let kvd = heads.kv_dim();
+        if qkv != qkv_width(W, heads)? || inv_freq != heads.head_dim / 2 {
+            return format_err("rope_kv_write: lengths");
+        }
+        if q_scale == 0 || scale_period == 0 {
+            return format_err("rope_kv_write: an empty query scale table or a period of 0");
+        }
+        if at.layer >= at.layers || at.pos >= at.max_ctx {
+            return format_err(format!("rope_kv_write: {at:?} out of range"));
+        }
+        // Bytes of one K or V plane of one layer, of one row, the cache's, then the offsets.
+        let plane = product(
+            W,
+            "plane",
+            &[("max_ctx", at.max_ctx), ("kv_dim", kvd), ("2", 2)],
+        )?;
+        let cache = buf(
+            W,
+            "cache",
+            &[("layers", at.layers), ("2", 2), ("plane bytes", plane)],
+            1,
+        )?;
+        let row = product(W, "row", &[("kv_dim", kvd), ("2", 2)])?;
+        let k_off = product(
+            W,
+            "K offset",
+            &[("layer", at.layer), ("2", 2), ("plane bytes", plane)],
+        )?;
+        let v_off = sum(
+            W,
+            "V offset",
+            &[("K offset", k_off), ("plane bytes", plane)],
+        )?;
+        let pos = product(W, "position", &[("pos", at.pos), ("row bytes", row)])?;
+        let (k_at, v_at) = (
+            sum(W, "K row", &[("K offset", k_off), ("position", pos)])?,
+            sum(W, "V row", &[("V offset", v_off), ("position", pos)])?,
+        );
+        let (k_end, v_end) = (
+            sum(W, "K row end", &[("K row", k_at), ("row bytes", row)])?,
+            sum(W, "V row end", &[("V row", v_at), ("row bytes", row)])?,
+        );
+        Ok(RopeKvWrite {
+            qkv_bytes: bytes(W, "qkv", &[("qkv", qkv)], BF16)?,
+            inv_bytes: bytes(W, "inv_freq", &[("inv_freq", inv_freq)], F32)?,
+            scale_bytes: bytes(W, "q_scale", &[("q_scale", q_scale)], F32)?,
+            q: buf(W, "q", &[("q_dim", heads.q_dim())], BF16)?,
+            cache,
+            k_off: bytes(W, "K offset", &[("K offset", k_off)], 1)?,
+            v_off: bytes(W, "V offset", &[("V offset", v_off)], 1)?,
+            k_row: k_at..k_end,
+            v_row: v_at..v_end,
+            qh: to_u32("q_heads", heads.q_heads)?,
+            kvh: to_u32("kv_heads", heads.kv_heads)?,
+            grid: grid(
+                W,
+                &[(
+                    "q_heads + kv_heads",
+                    sum(
+                        W,
+                        "heads",
+                        &[("q_heads", heads.q_heads), ("kv_heads", heads.kv_heads)],
+                    )?,
+                )],
+                &[("1", 1)],
+            )?,
+            pos32: to_u32("pos", at.pos)?,
+            max_ctx32: to_u32("max_ctx", at.max_ctx)?,
+            period32: to_u32("scale_period", scale_period)?,
+            scales32: to_u32("query scales", q_scale)?,
+        })
+    }
+
+    pub(super) struct Gemm {
+        pub w_bytes: u64,
+        pub x_bytes: u64,
+        pub y: Buf,
+    }
+
+    /// Y `[n][rows]` = X `[n][cols]` W^T, Y in `out`.
+    pub(super) fn gemm(
+        w: usize,
+        rows: usize,
+        cols: usize,
+        x: usize,
+        n: usize,
+        out: Out,
+    ) -> Result<Gemm> {
+        const W: &str = "gemm";
+        let ob = match out {
+            Out::Bf16 => BF16,
+            Out::F32 => F32,
+        };
+        let cells = product(W, "W", &[("rows", rows), ("cols", cols)])?;
+        let inputs = product(W, "x", &[("n", n), ("cols", cols)])?;
+        let y = buf(W, "y", &[("n", n), ("rows", rows)], ob)?;
+        if rows == 0 || cols == 0 || n == 0 || w != cells || x != inputs {
+            return format_err(format!("gemm: W {w} for {rows}x{cols}, x {x} for {n} rows"));
+        }
+        // cuBLAS takes its dimensions as i32 (`Gpu::gemm` refuses the others, after the upload).
+        for (name, v) in [("rows", rows), ("cols", cols), ("n", n)] {
+            to_i32(W, name, v)?;
+        }
+        Ok(Gemm {
+            w_bytes: bytes(W, "W", &[("rows", rows), ("cols", cols)], BF16)?,
+            x_bytes: bytes(W, "x", &[("n", n), ("cols", cols)], BF16)?,
+            y,
+        })
+    }
+
+    /// One query against `ctx` cached positions, E2's and E3's decode attention.
+    pub(super) struct Decode {
+        pub q: Buf,
+        pub kv: Buf,
+        pub qh: u32,
+        pub kvh: u32,
+        pub ctx32: u32,
+        pub last: u32,
+        pub kv_heads: usize,
+        pub counter_bytes: u64,
+        pub grid: Grid,
+        ctx: usize,
+        splits: Option<u32>,
+    }
+
+    impl Decode {
+        /// The plan at P = the caller's `splits` or its own, its launch and the bytes of its states.
+        pub(super) fn at_plan(
+            &self,
+            w: &str,
+            mut plan: SplitPlan,
+            merge: SplitMerge,
+            h: Heads,
+        ) -> Result<(SplitArgs, u64)> {
+            plan.splits = self.splits.unwrap_or(plan.splits);
+            let states = states(w, 1, h.q_heads, plan.splits)?;
+            Ok((super::split_args(plan, merge, h, self.ctx)?, states))
+        }
+    }
+
+    pub(super) fn decode(
+        w: &str,
+        q: usize,
+        k: usize,
+        v: usize,
+        ctx: usize,
+        h: Heads,
+    ) -> Result<Decode> {
+        h.check()?;
+        let (qd, kvd) = (h.q_dim(), h.kv_dim());
+        let kv = buf(w, "k", &[("ctx", ctx), ("kv_dim", kvd)], BF16)?;
+        if ctx == 0 || q != qd || k < kv.n || v < kv.n {
+            return format_err(format!("{w}: lengths"));
+        }
+        let ctx32 = to_u32("ctx", ctx)?;
+        Ok(Decode {
+            q: buf(w, "q", &[("q_dim", qd)], BF16)?,
+            kv,
+            qh: to_u32("q_heads", h.q_heads)?,
+            kvh: to_u32("kv_heads", h.kv_heads)?,
+            ctx32,
+            last: ctx32 - 1,
+            kv_heads: h.kv_heads,
+            counter_bytes: words(w, "kv_heads", h.kv_heads)?,
+            grid: grid(w, &[("q_heads", h.q_heads)], &[("1", 1)])?,
+            ctx,
+            splits: None,
+        })
+    }
+
+    /// `decode` for the split-K kernel, at P = `splits` (`None`: the plan's) with `merge`; refused
+    /// before the plan: a P of 0 or past a grid's 65 535 blocks along y, a last-block merge for a
+    /// group without a grouped kernel in `groups`.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn decode_split(
+        w: &str,
+        q: usize,
+        k: usize,
+        v: usize,
+        ctx: usize,
+        h: Heads,
+        (merge, splits): (SplitMerge, Option<u32>),
+        groups: &[(u32, Kernel)],
+    ) -> Result<Decode> {
+        let mut d = decode(w, q, k, v, ctx, h)?;
+        override_p(w, splits)?;
+        last_block(w, h, merge, groups)?;
+        d.splits = splits;
+        Ok(d)
+    }
+
+    pub(super) struct DecodeTimed {
+        pub q: Buf,
+        pub q_words: usize,
+        pub kv_bytes: u64,
+        pub kv_words: usize,
+        pub k_planes: Strided,
+        pub v_planes: Strided,
+        pub qh: u32,
+        pub kvh: u32,
+        pub ctx32: u32,
+        pub last: u32,
+        pub counter_bytes: u64,
+        pub read: u64,
+        pub grid: Grid,
+        pub layers: usize,
+        pub rounds: usize,
+        ctx: usize,
+        split_k: bool,
+        splits: Option<u32>,
+    }
+
+    impl DecodeTimed {
+        /// The plan at P = the caller's `splits` or its own, its launch and the bytes of its states.
+        /// The per-head kernel merges nothing: its launch takes the merge kernel.
+        pub(super) fn at_plan(
+            &self,
+            mut plan: SplitPlan,
+            merge: SplitMerge,
+            h: Heads,
+        ) -> Result<(SplitArgs, u64)> {
+            const W: &str = "attention_decode_timed";
+            plan.splits = self.splits.unwrap_or(plan.splits);
+            let merge = if self.split_k {
+                merge
+            } else {
+                SplitMerge::Kernel
+            };
+            let states = states(W, 1, h.q_heads, plan.splits)?;
+            Ok((super::split_args(plan, merge, h, self.ctx)?, states))
+        }
+    }
+
+    /// The KV of `layers` layers of `ctx` positions, its planes and what `rounds` rounds read;
+    /// refused before the plan: a size of 0, a P of 0 or past a grid's 65 535 blocks along y, a
+    /// last-block merge of the split-K kernel for a group without a grouped kernel in `groups`, a
+    /// count of bytes read past isize::MAX (it saturated at u64::MAX).
+    pub(super) fn decode_timed(
+        h: Heads,
+        (ctx, layers, rounds): (usize, usize, usize),
+        (kind, merge, splits): (DecodeAttention, SplitMerge, Option<u32>),
+        groups: &[(u32, Kernel)],
+    ) -> Result<DecodeTimed> {
+        const W: &str = "attention_decode_timed";
+        h.check()?;
+        if ctx == 0 || layers == 0 || rounds == 0 || splits == Some(0) {
+            return format_err(
+                "attention_decode_timed: ctx, layers, rounds and splits must be positive",
+            );
+        }
+        override_p(W, splits)?;
+        let split_k = kind == DecodeAttention::SplitK;
+        if split_k {
+            last_block(W, h, merge, groups)?;
+        }
+        let (qd, kvd) = (h.q_dim(), h.kv_dim());
+        let plane = bytes(W, "plane", &[("ctx", ctx), ("kv_dim", kvd)], BF16)?;
+        let kv = buf(
+            W,
+            "kv",
+            &[("layers", layers), ("2", 2), ("ctx", ctx), ("kv_dim", kvd)],
+            BF16,
+        )?;
+        let step = bytes(W, "layer", &[("2", 2), ("ctx", ctx), ("kv_dim", kvd)], BF16)?;
+        let q = buf(W, "q", &[("q_dim", qd)], BF16)?;
+        let ctx32 = to_u32("ctx", ctx)?;
+        let (qh, kvh) = (
+            to_u32("q_heads", h.q_heads)?,
+            to_u32("kv_heads", h.kv_heads)?,
+        );
+        Ok(DecodeTimed {
+            q,
+            q_words: qd / 2,
+            kv_bytes: kv.bytes,
+            kv_words: kv.len / WORD,
+            k_planes: Strided::new(W, 0, step, layers)?,
+            v_planes: Strided::new(W, plane, step, layers)?,
+            qh,
+            kvh,
+            ctx32,
+            last: ctx32 - 1,
+            counter_bytes: words(W, "kv_heads", h.kv_heads)?,
+            read: bytes(
+                W,
+                "bytes read",
+                &[("rounds", rounds), ("kv bytes", kv.len)],
+                1,
+            )?,
+            grid: grid(W, &[("q_heads", h.q_heads)], &[("1", 1)])?,
+            layers,
+            rounds,
+            ctx,
+            split_k,
+            splits,
+        })
+    }
+
+    pub(super) struct DecodeBlind {
+        pub q: Buf,
+        pub kv_bytes: u64,
+        pub pos_bytes: u64,
+        slots: usize,
+        class: usize,
+        q_heads: usize,
+        slot_stride: usize,
+        splits: Option<u32>,
+    }
+
+    impl DecodeBlind {
+        /// The plan at P = the caller's `splits` or its own, its checked launch and the bytes of its
+        /// states.
+        pub(super) fn at_plan(
+            &self,
+            g: &Gpu,
+            mut plan: SplitPlan,
+        ) -> Result<(DecodeBlindArgs, u64)> {
+            plan.splits = self.splits.unwrap_or(plan.splits);
+            let states = states(
+                "attention_decode_blind",
+                self.slots,
+                self.q_heads,
+                plan.splits,
+            )?;
+            let args = super::decode_blind_args(g, plan, self.slots, self.class, self.slot_stride)?;
+            Ok((args, states))
+        }
+    }
+
+    /// Refused before the plan: no slot, a class that is not a positive whole number of 128-key
+    /// tiles, a P of 0 or past a grid's 65 535 blocks along y, the blind kernel's or its merge's
+    /// grid past the device's limits along x.
+    pub(super) fn decode_blind(
+        q: usize,
+        kv: usize,
+        slots: usize,
+        class: usize,
+        h: Heads,
+        splits: Option<u32>,
+    ) -> Result<DecodeBlind> {
+        const W: &str = "attention_decode_blind";
+        h.check()?;
+        if slots == 0 {
+            return format_err("attention_decode_blind: no slot");
+        }
+        if class == 0 || !class.is_multiple_of(SPLIT_TILE) {
+            return format_err(format!(
+                "attention_decode_blind: class {class} is not a whole number of {SPLIT_TILE}-key tiles"
+            ));
+        }
+        override_p(W, splits)?;
+        let (qd, kvd) = (h.q_dim(), h.kv_dim());
+        let stride = product(
+            W,
+            "slot_stride",
+            &[("2", 2), ("class", class), ("kv_dim", kvd)],
+        )?;
+        let qb = buf(W, "q", &[("slots", slots), ("q_dim", qd)], BF16)?;
+        let kvb = buf(W, "kv", &[("slots", slots), ("slot_stride", stride)], BF16)?;
+        if q != qb.n || kv != kvb.n {
+            return format_err("attention_decode_blind: lengths");
+        }
+        grid(
+            W,
+            &[("slots", slots), ("kv_heads", h.kv_heads)],
+            &[("1", 1)],
+        )?;
+        grid(W, &[("slots", slots), ("q_heads", h.q_heads)], &[("1", 1)])?;
+        Ok(DecodeBlind {
+            q: qb,
+            kv_bytes: kvb.bytes,
+            pos_bytes: words(W, "slots", slots)?,
+            slots,
+            class,
+            q_heads: h.q_heads,
+            slot_stride: stride,
+            splits,
+        })
+    }
+
+    pub(super) struct SessionDecode {
+        pub q: Buf,
+        pub npages: usize,
+        pub pages_bytes: u64,
+        pub table_bytes: u64,
+        pub words_bytes: u64,
+        pub counter_bytes: u64,
+        pub lanes32: u32,
+        pub ts32: u32,
+        pub ps32: u32,
+        pub np32: u32,
+        pub kvh: u32,
+        rows: usize,
+        splits: Option<u32>,
+    }
+
+    /// The session decode's launch at its plan: the kernel, the grid (rows x kv heads by P), P,
+    /// the bytes of the states.
+    pub(super) struct SessionLaunch {
+        pub kernel: Kernel,
+        pub grid: Grid,
+        pub splits: u32,
+        pub states: u64,
+    }
+
+    impl SessionDecode {
+        /// The plan at P = the caller's `splits` or its own.
+        pub(super) fn at_plan(&self, mut plan: SplitPlan, h: Heads) -> Result<SessionLaunch> {
+            const W: &str = "session_decode";
+            plan.splits = self.splits.unwrap_or(plan.splits);
+            Ok(SessionLaunch {
+                kernel: plan.kernel,
+                grid: grid(
+                    W,
+                    &[("rows", self.rows), ("kv_heads", h.kv_heads)],
+                    &[("P", widen(plan.splits))],
+                )?,
+                splits: plan.splits,
+                states: states(W, self.rows, h.q_heads, plan.splits)?,
+            })
+        }
+    }
+
+    /// The page stride and the pool's pages, common to both session entry points.
+    fn pool(w: &str, pages: usize, h: Heads) -> Result<(usize, usize)> {
+        let page = product(
+            w,
+            "page_stride",
+            &[
+                ("2", 2),
+                ("SESSION_PAGE", SESSION_PAGE),
+                ("kv_dim", h.kv_dim()),
+            ],
+        )?;
+        if pages == 0 || !pages.is_multiple_of(page) {
+            return format_err(format!("{w}: lengths"));
+        }
+        Ok((page, pages / page))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn session_decode(
+        q: usize,
+        pages: usize,
+        table: usize,
+        lanes: usize,
+        table_stride: usize,
+        rows: usize,
+        row_pos: usize,
+        h: Heads,
+        splits: Option<u32>,
+    ) -> Result<SessionDecode> {
+        const W: &str = "session_decode";
+        h.check()?;
+        let qd = h.q_dim();
+        let qb = buf(W, "q", &[("rows", rows), ("q_dim", qd)], BF16)?;
+        if rows == 0
+            || row_pos != rows
+            || q != qb.n
+            || table
+                != product(
+                    W,
+                    "table",
+                    &[("lanes", lanes), ("table_stride", table_stride)],
+                )?
+        {
+            return format_err("session_decode: lengths");
+        }
+        let (page, npages) = pool(W, pages, h)?;
+        override_p(W, splits)?;
+        grid(W, &[("rows", rows), ("kv_heads", h.kv_heads)], &[("1", 1)])?;
+        Ok(SessionDecode {
+            q: qb,
+            npages,
+            pages_bytes: bytes(W, "pages", &[("pages", pages)], BF16)?,
+            table_bytes: words(W, "table", table.max(1))?,
+            words_bytes: words(W, "rows", rows)?,
+            counter_bytes: bytes(
+                W,
+                "counters",
+                &[("rows", rows), ("kv_heads", h.kv_heads)],
+                WORD,
+            )?,
+            lanes32: to_u32("lanes", lanes)?,
+            ts32: to_u32("table_stride", table_stride)?,
+            ps32: to_u32("page_stride", page)?,
+            np32: to_u32("pages", npages)?,
+            kvh: to_u32("kv_heads", h.kv_heads)?,
+            rows,
+            splits,
+        })
+    }
+
+    pub(super) struct SessionPrefill {
+        pub q: Buf,
+        pub npages: usize,
+        pub pages_bytes: u64,
+        pub table_bytes: u64,
+        pub lanes32: u32,
+        pub ts32: u32,
+        pub ps32: u32,
+        pub np32: u32,
+        pub qh: u32,
+        pub kvh: u32,
+        pub grid: Grid,
+    }
+
+    pub(super) fn session_prefill(
+        q: usize,
+        pages: usize,
+        table: usize,
+        lanes: usize,
+        table_stride: usize,
+        rows_cap: usize,
+        h: Heads,
+    ) -> Result<SessionPrefill> {
+        const W: &str = "session_prefill";
+        h.check()?;
+        let qd = h.q_dim();
+        let qb = buf(W, "q", &[("rows_cap", rows_cap), ("q_dim", qd)], BF16)?;
+        if rows_cap == 0
+            || !rows_cap.is_multiple_of(MMA_ROWS)
+            || q != qb.n
+            || table
+                != product(
+                    W,
+                    "table",
+                    &[("lanes", lanes), ("table_stride", table_stride)],
+                )?
+        {
+            return format_err("session_prefill: lengths");
+        }
+        let (page, npages) = pool(W, pages, h)?;
+        Ok(SessionPrefill {
+            q: qb,
+            npages,
+            pages_bytes: bytes(W, "pages", &[("pages", pages)], BF16)?,
+            table_bytes: words(W, "table", table.max(1))?,
+            np32: to_u32("pages", npages)?,
+            lanes32: to_u32("lanes", lanes)?,
+            ts32: to_u32("table_stride", table_stride)?,
+            ps32: to_u32("page_stride", page)?,
+            qh: to_u32("q_heads", h.q_heads)?,
+            kvh: to_u32("kv_heads", h.kv_heads)?,
+            grid: grid(
+                W,
+                &[("q_heads", h.q_heads)],
+                &[("rows_cap / 64", rows_cap / MMA_ROWS)],
+            )?,
+        })
+    }
+
+    pub(super) struct DecodeBatchTimed {
+        pub q: Buf,
+        pub q_words: usize,
+        pub kv_bytes: u64,
+        pub kv_words: usize,
+        pub pos_bytes: u64,
+        pub counter_bytes: u64,
+        pub slot_stride: usize,
+        /// Layer l of slot 0: its K, its V.
+        pub layer_k: Strided,
+        pub layer_v: Strided,
+        /// Slot s: its K/V region, its q and output row, its position.
+        pub slot_kv: Strided,
+        pub slot_q: Strided,
+        pub slot_pos: Strided,
+        pub slots: usize,
+        pub layers: usize,
+        pub rounds: usize,
+        class: usize,
+        q_heads: usize,
+    }
+
+    impl DecodeBatchTimed {
+        /// The blind batch's launch at the blind plan and the bytes of its states.
+        pub(super) fn blind(&self, g: &Gpu, plan: SplitPlan) -> Result<(BatchLaunch, u64)> {
+            const W: &str = "attention_decode_batch_timed";
+            let states = states(W, self.slots, self.q_heads, plan.splits)?;
+            let args = super::decode_blind_args(g, plan, self.slots, self.class, self.slot_stride)?;
+            Ok((BatchLaunch::Blind(args), states))
+        }
+
+        /// The split-per-slot launches at the split plan and the bytes of one slot's states.
+        pub(super) fn split(&self, plan: SplitPlan, h: Heads) -> Result<(BatchLaunch, u64)> {
+            const W: &str = "attention_decode_batch_timed";
+            let states = states(W, 1, self.q_heads, plan.splits)?;
+            let args = super::split_args(plan, SplitMerge::Kernel, h, self.class)?;
+            Ok((BatchLaunch::Split(args), states))
+        }
+    }
+
+    /// Refused before the plans: no run, slot, layer or round, runs of different slot counts, a
+    /// class that is not a positive whole number of 128-key tiles, a position at or past the
+    /// class, sizes that overflow; for `Blind`, a slot stride past the u32 the kernel takes, and
+    /// the blind kernel's or its merge's grid past the device's limits along x (the
+    /// merge grid was refused after the plans had queried the driver).
+    pub(super) fn decode_batch_timed(
+        kind: BatchDecode,
+        h: Heads,
+        class: usize,
+        runs: &[&[u32]],
+        (layers, rounds): (usize, usize),
+    ) -> Result<DecodeBatchTimed> {
+        const W: &str = "attention_decode_batch_timed";
+        h.check()?;
+        let slots = runs.first().map_or(0, |r| r.len());
+        if slots == 0 || layers == 0 || rounds == 0 {
+            return format_err(
+                "attention_decode_batch_timed: runs, slots, layers and rounds must be positive",
+            );
+        }
+        if runs.iter().any(|r| r.len() != slots) {
+            return format_err("attention_decode_batch_timed: runs of different slot counts");
+        }
+        if class == 0 || !class.is_multiple_of(SPLIT_TILE) {
+            return format_err(format!(
+                "attention_decode_batch_timed: class {class} is not a whole number of {SPLIT_TILE}-key tiles"
+            ));
+        }
+        if runs
+            .iter()
+            .flat_map(|r| r.iter())
+            .any(|&p| widen(p) >= class)
+        {
+            return format_err("attention_decode_batch_timed: a position at or past the class");
+        }
+        let blind = kind == BatchDecode::Blind;
+        let (qd, kvd) = (h.q_dim(), h.kv_dim());
+        let stride = [
+            ("layers", layers),
+            ("2", 2),
+            ("class", class),
+            ("kv_dim", kvd),
+        ];
+        let slot_stride = product(W, "slot_stride", &stride)?;
+        let kv = buf(
+            W,
+            "kv",
+            &[("slots", slots), ("slot_stride", slot_stride)],
+            BF16,
+        )?;
+        let q = buf(W, "q", &[("slots", slots), ("q_dim", qd)], BF16)?;
+        let plane = bytes(W, "plane", &[("class", class), ("kv_dim", kvd)], BF16)?;
+        let layer = bytes(
+            W,
+            "layer",
+            &[("2", 2), ("class", class), ("kv_dim", kvd)],
+            BF16,
+        )?;
+        to_u32("q_heads", h.q_heads)?;
+        to_u32("kv_heads", h.kv_heads)?;
+        to_u32("class", class)?;
+        if blind {
+            product_u32(W, "slot_stride", &stride)?;
+            // The grids of the blind kernel and of its merge, before the plan.
+            grid(
+                W,
+                &[("slots", slots), ("kv_heads", h.kv_heads)],
+                &[("1", 1)],
+            )?;
+            grid(W, &[("slots", slots), ("q_heads", h.q_heads)], &[("1", 1)])?;
+        }
+        Ok(DecodeBatchTimed {
+            q,
+            q_words: q.n / 2,
+            kv_bytes: kv.bytes,
+            kv_words: kv.len / WORD,
+            pos_bytes: words(W, "slots", slots)?,
+            counter_bytes: words(W, "kv_heads", h.kv_heads)?,
+            slot_stride,
+            layer_k: Strided::new(W, 0, layer, layers)?,
+            layer_v: Strided::new(W, plane, layer, layers)?,
+            slot_kv: Strided::new(
+                W,
+                0,
+                bytes(W, "slot", &[("slot_stride", slot_stride)], BF16)?,
+                slots,
+            )?,
+            slot_q: Strided::new(W, 0, bytes(W, "q row", &[("q_dim", qd)], BF16)?, slots)?,
+            slot_pos: Strided::new(W, 0, words(W, "position", 1)?, slots)?,
+            slots,
+            layers,
+            rounds,
+            class,
+            q_heads: h.q_heads,
+        })
+    }
+
+    pub(super) struct DecodeStates {
+        pub q: Buf,
+        pub kv: Buf,
+        pub out_bytes: u64,
+        pub states: Buf,
+        pub v_at: u64,
+        pub out_at: u64,
+        pub counter_bytes: u64,
+        class: usize,
+        slot_stride: usize,
+        splits: u32,
+    }
+
+    impl DecodeStates {
+        /// The blind decode's launch for one slot and the split-K kernel's, both at P = `splits`.
+        pub(super) fn at_plans(
+            &self,
+            g: &Gpu,
+            mut blind: SplitPlan,
+            mut split: SplitPlan,
+            h: Heads,
+        ) -> Result<(DecodeBlindArgs, SplitArgs)> {
+            blind.splits = self.splits;
+            split.splits = self.splits;
+            Ok((
+                super::decode_blind_args(g, blind, 1, self.class, self.slot_stride)?,
+                super::split_args(split, SplitMerge::Kernel, h, self.class)?,
+            ))
+        }
+    }
+
+    pub(super) fn decode_states(
+        q: usize,
+        kv: usize,
+        pos: u32,
+        class: usize,
+        h: Heads,
+        splits: u32,
+    ) -> Result<DecodeStates> {
+        const W: &str = "attention_decode_states";
+        h.check()?;
+        if class == 0 || !class.is_multiple_of(SPLIT_TILE) {
+            return format_err(format!(
+                "attention_decode_states: class {class} is not a whole number of {SPLIT_TILE}-key tiles"
+            ));
+        }
+        if splits == 0 || widen(pos) >= class {
+            return format_err(
+                "attention_decode_states: splits must be positive and the position below the class",
+            );
+        }
+        override_p(W, Some(splits))?;
+        let (qd, kvd) = (h.q_dim(), h.kv_dim());
+        let kvb = buf(
+            W,
+            "kv",
+            &[("2", 2), ("class", class), ("kv_dim", kvd)],
+            BF16,
+        )?;
+        if q != qd || kv != kvb.n {
+            return format_err("attention_decode_states: lengths");
+        }
+        let states = buf(
+            W,
+            "states",
+            &[
+                ("q_heads", h.q_heads),
+                ("splits", widen(splits)),
+                ("SPLIT_STATE", SPLIT_STATE),
+            ],
+            F32,
+        )?;
+        let q = buf(W, "q", &[("q_dim", qd)], BF16)?;
+        Ok(DecodeStates {
+            q,
+            kv: kvb,
+            out_bytes: bytes(W, "out", &[("2", 2), ("q_dim", qd)], BF16)?,
+            states,
+            v_at: bytes(W, "V", &[("class", class), ("kv_dim", kvd)], BF16)?,
+            out_at: q.bytes,
+            counter_bytes: words(W, "kv_heads", h.kv_heads)?,
+            class,
+            slot_stride: kvb.n,
+            splits,
+        })
+    }
+
+    /// Causal attention over `t` positions from `pos0`: `m` = t - pos0 query rows.
+    pub(super) struct PrefillRows {
+        pub q: Buf,
+        pub kv: Buf,
+        pub rows_at: Strided,
+        pub qd: usize,
+        pub qh: u32,
+        pub kvh: u32,
+        pub m32: u32,
+        pub t32: u32,
+        pub pos32: u32,
+        pub grid: Grid,
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn prefill_rows(
+        w: &str,
+        q: usize,
+        k: usize,
+        v: usize,
+        t: usize,
+        pos0: usize,
+        h: Heads,
+        rows: &[usize],
+    ) -> Result<PrefillRows> {
+        h.check()?;
+        let (qd, kvd) = (h.q_dim(), h.kv_dim());
+        let m = t.saturating_sub(pos0);
+        let qb = buf(w, "q", &[("t - pos0", m), ("q_dim", qd)], BF16)?;
+        let kvb = buf(w, "k", &[("t", t), ("kv_dim", kvd)], BF16)?;
+        if m == 0 || q != qb.n || k != kvb.n || v != kvb.n || rows.iter().any(|&r| r >= m) {
+            return format_err(format!("{w}: lengths"));
+        }
+        let (qh, kvh) = (
+            to_u32("q_heads", h.q_heads)?,
+            to_u32("kv_heads", h.kv_heads)?,
+        );
+        let m32 = to_u32("rows", m)?;
+        Ok(PrefillRows {
+            q: qb,
+            kv: kvb,
+            rows_at: Strided::new(w, 0, bytes(w, "row", &[("q_dim", qd)], BF16)?, m)?,
+            qd,
+            qh,
+            kvh,
+            m32,
+            t32: to_u32("max_ctx", t)?,
+            pos32: to_u32("pos0", pos0)?,
+            grid: grid(
+                w,
+                &[("q_heads", h.q_heads)],
+                &[("ceil((t - pos0) / 8)", m.div_ceil(8))],
+            )?,
+        })
+    }
+
+    pub(super) struct PrefillChunk {
+        pub q: Buf,
+        pub kv: Buf,
+        pub out: Buf,
+        pub seen: usize,
+        pub guard_n: usize,
+        pub guard_at: u64,
+        pub qd: usize,
+        pub rows32: u32,
+        pub pos32: u32,
+        pub args: PrefillArgs,
+    }
+
+    pub(super) fn prefill_chunk(
+        kind: PrefillAttention,
+        q: usize,
+        k: usize,
+        v: usize,
+        max_ctx: usize,
+        pos0: usize,
+        h: Heads,
+    ) -> Result<PrefillChunk> {
+        const W: &str = "attention_prefill_chunk";
+        h.check()?;
+        let (qd, kvd) = (h.q_dim(), h.kv_dim());
+        let rows = q / qd;
+        let kvb = buf(W, "k", &[("max_ctx", max_ctx), ("kv_dim", kvd)], BF16)?;
+        let guarded = sum(
+            W,
+            "rows + guard",
+            &[
+                ("rows", rows),
+                ("PREFILL_GUARD_ROWS", super::PREFILL_GUARD_ROWS),
+            ],
+        )?;
+        let out = buf(W, "out", &[("rows + guard", guarded), ("q_dim", qd)], BF16)?;
+        let qb = buf(W, "q", &[("rows", rows), ("q_dim", qd)], BF16)?;
+        if rows == 0 || q != qb.n || k != kvb.n || v != kvb.n || pos0 >= max_ctx {
+            return format_err("attention_prefill_chunk: lengths");
+        }
+        let seen = product(
+            W,
+            "seen",
+            &[
+                (
+                    "min(rows + pos0, max_ctx)",
+                    rows.saturating_add(pos0).min(max_ctx),
+                ),
+                ("kv_dim", kvd),
+            ],
+        )?;
+        Ok(PrefillChunk {
+            q: qb,
+            kv: kvb,
+            out,
+            seen,
+            guard_n: product(
+                W,
+                "guard",
+                &[
+                    ("PREFILL_GUARD_ROWS", super::PREFILL_GUARD_ROWS),
+                    ("q_dim", qd),
+                ],
+            )?,
+            guard_at: qb.bytes,
+            qd,
+            rows32: to_u32("rows", rows)?,
+            pos32: to_u32("pos0", pos0)?,
+            args: super::prefill_args(W, kind, h, rows, max_ctx)?,
+        })
+    }
+
+    pub(super) struct PrefillTimed {
+        pub q: Buf,
+        pub q_words: usize,
+        pub kv_bytes: u64,
+        pub kv_words: usize,
+        pub k_planes: Strided,
+        pub v_planes: Strided,
+        pub layers: usize,
+        pub rounds: usize,
+        /// The launches: each chunk's first position and its checked arguments.
+        pub launches: Vec<(u32, PrefillArgs)>,
+    }
+
+    /// Refused: a size of 0, a chunk outside the cache or of more rows than `PREFILL_CHUNK`, sizes
+    /// that overflow or do not fit the u32 of a kernel, a grid past the device's limits.
+    pub(super) fn prefill_timed(
+        kind: PrefillAttention,
+        h: Heads,
+        ctx: usize,
+        chunks: &[(usize, usize)],
+        (layers, rounds): (usize, usize),
+    ) -> Result<PrefillTimed> {
+        const W: &str = "attention_prefill_timed";
+        h.check()?;
+        let most = crate::engine::PREFILL_CHUNK;
+        if ctx == 0 || layers == 0 || rounds == 0 || chunks.is_empty() {
+            return format_err(
+                "attention_prefill_timed: ctx, layers, rounds and chunks must be positive",
+            );
+        }
+        if let Some(c) = chunks
+            .iter()
+            .find(|&&(p, r)| r == 0 || r > most || p.checked_add(r).is_none_or(|end| end > ctx))
+        {
+            return format_err(format!(
+                "attention_prefill_timed: chunk {c:?} outside a cache of {ctx} (at most {most} rows)"
+            ));
+        }
+        let (qd, kvd) = (h.q_dim(), h.kv_dim());
+        let plane = bytes(W, "plane", &[("ctx", ctx), ("kv_dim", kvd)], BF16)?;
+        let kv = buf(
+            W,
+            "kv",
+            &[("layers", layers), ("2", 2), ("ctx", ctx), ("kv_dim", kvd)],
+            BF16,
+        )?;
+        let step = bytes(W, "layer", &[("2", 2), ("ctx", ctx), ("kv_dim", kvd)], BF16)?;
+        let q = buf(W, "q", &[("PREFILL_CHUNK", most), ("q_dim", qd)], BF16)?;
+        to_u32("q_heads", h.q_heads)?;
+        to_u32("kv_heads", h.kv_heads)?;
+        to_u32("ctx", ctx)?;
+        // Every chunk lies in the cache (checked above), so its position and rows fit as well.
+        let launches = chunks
+            .iter()
+            .map(|&(pos0, rows)| {
+                Ok((
+                    to_u32("pos0", pos0)?,
+                    super::prefill_args(W, kind, h, rows, ctx)?,
+                ))
+            })
+            .collect::<Result<Vec<(u32, PrefillArgs)>>>()?;
+        Ok(PrefillTimed {
+            q,
+            q_words: q.n / 2,
+            kv_bytes: kv.bytes,
+            kv_words: kv.len / WORD,
+            k_planes: Strided::new(W, 0, step, layers)?,
+            v_planes: Strided::new(W, plane, step, layers)?,
+            layers,
+            rounds,
+            launches,
+        })
+    }
+
+    /// One chunk of the blind batch (`attention_prefill_blind`, `attention_prefill_states`).
+    pub(super) struct BlindChunk {
+        pub chunk: usize,
+        pub q: Buf,
+        pub kv_bytes: u64,
+        pub slot_stride: usize,
+        pub args: PrefillBlindArgs,
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn blind_chunk(
+        w: &str,
+        q: usize,
+        kv: usize,
+        desc: ChunkDesc,
+        slots: usize,
+        class: usize,
+        h: Heads,
+    ) -> Result<BlindChunk> {
+        h.check()?;
+        let (qd, kvd) = (h.q_dim(), h.kv_dim());
+        let chunk = q / qd;
+        if chunk == 0 || !chunk.is_multiple_of(MMA_ROWS) {
+            return format_err(format!(
+                "{w}: a chunk of {chunk} rows is not a whole number of {MMA_ROWS}-row blocks"
+            ));
+        }
+        if class == 0 || !class.is_multiple_of(MMA_KEYS) {
+            return format_err(format!(
+                "{w}: class {class} is not a whole number of {MMA_KEYS}-key tiles"
+            ));
+        }
+        let (slot, offset, rows) = (widen(desc.slot), widen(desc.offset), widen(desc.rows));
+        if slot > slots || rows == 0 || rows > chunk || offset.saturating_add(rows) > class {
+            return format_err(format!(
+                "{w}: descriptor {desc:?} outside {slots} slots and the spare, chunks of {chunk} rows, class {class}"
+            ));
+        }
+        let stride = product(
+            w,
+            "slot_stride",
+            &[("2", 2), ("class", class), ("kv_dim", kvd)],
+        )?;
+        let regions = sum(w, "slots + 1", &[("slots", slots), ("1", 1)])?;
+        let kvb = buf(
+            w,
+            "kv",
+            &[("slots + 1", regions), ("slot_stride", stride)],
+            BF16,
+        )?;
+        let qb = buf(w, "q", &[("chunk", chunk), ("q_dim", qd)], BF16)?;
+        if q != qb.n || kv != kvb.n {
+            return format_err(format!("{w}: lengths"));
+        }
+        Ok(BlindChunk {
+            chunk,
+            q: qb,
+            kv_bytes: kvb.bytes,
+            slot_stride: stride,
+            args: super::prefill_blind_args(chunk, h, slots, class, stride)?,
+        })
+    }
+
+    /// The states of `attention_prefill_states`, beside its `BlindChunk`.
+    pub(super) struct PrefillStates {
+        pub blind: Buf,
+        pub mma: Buf,
+        pub k_at: u64,
+        pub v_at: u64,
+        pub qh: u32,
+        pub kvh: u32,
+        pub class32: u32,
+        pub mma_grid: Grid,
+    }
+
+    pub(super) fn prefill_states(
+        c: &BlindChunk,
+        desc: ChunkDesc,
+        class: usize,
+        h: Heads,
+    ) -> Result<PrefillStates> {
+        const W: &str = "attention_prefill_states";
+        let rows = widen(desc.rows);
+        let k_at = bytes(
+            W,
+            "K of the slot",
+            &[("slot", widen(desc.slot)), ("slot_stride", c.slot_stride)],
+            BF16,
+        )?;
+        let v = bytes(
+            W,
+            "V of the slot",
+            &[("class", class), ("kv_dim", h.kv_dim())],
+            BF16,
+        )?;
+        Ok(PrefillStates {
+            blind: buf(
+                W,
+                "blind states",
+                &[
+                    ("chunk", c.chunk),
+                    ("q_heads", h.q_heads),
+                    ("SPLIT_STATE", SPLIT_STATE),
+                ],
+                F32,
+            )?,
+            mma: buf(
+                W,
+                "states",
+                &[
+                    ("rows", rows),
+                    ("q_heads", h.q_heads),
+                    ("SPLIT_STATE", SPLIT_STATE),
+                ],
+                F32,
+            )?,
+            k_at,
+            v_at: k_at
+                .checked_add(v)
+                .ok_or_else(|| Error::Format(format!("{W}: V of the slot exceeds u64")))?,
+            qh: to_u32("q_heads", h.q_heads)?,
+            kvh: to_u32("kv_heads", h.kv_heads)?,
+            class32: to_u32("class", class)?,
+            mma_grid: grid(
+                W,
+                &[("q_heads", h.q_heads)],
+                &[("ceil(rows / 64)", rows.div_ceil(MMA_ROWS))],
+            )?,
+        })
+    }
+
+    pub(super) struct PrefillBatchTimed {
+        pub q: Buf,
+        pub kv_bytes: u64,
+        pub layer_k: Strided,
+        pub layer_v: Strided,
+        pub slot_kv: Strided,
+        pub layers: usize,
+        pub rounds: usize,
+        /// The blind kernel's arguments, for `BatchPrefill::Blind` only.
+        pub blind: Option<PrefillBlindArgs>,
+        /// The tensor-core kernel's arguments for each run's real rows.
+        pub mma: Vec<PrefillArgs>,
+    }
+
+    /// Refused before anything is allocated: no run, layer or round, a chunk or a class that is
+    /// not a whole number of blocks or tiles, a descriptor outside the cache, sizes that overflow,
+    /// for `Blind` a slot stride past the u32 the kernel takes, a grid past the device's limits
+    /// (the blind kernel's grid of chunk / 64 blocks along y).
+    pub(super) fn prefill_batch_timed(
+        kind: BatchPrefill,
+        h: Heads,
+        (class, slots, chunk): (usize, usize, usize),
+        runs: &[ChunkDesc],
+        (layers, rounds): (usize, usize),
+    ) -> Result<PrefillBatchTimed> {
+        const W: &str = "attention_prefill_batch_timed";
+        h.check()?;
+        if runs.is_empty() || layers == 0 || rounds == 0 {
+            return format_err(format!("{W}: runs, layers and rounds must be positive"));
+        }
+        if chunk == 0
+            || !chunk.is_multiple_of(MMA_ROWS)
+            || class == 0
+            || !class.is_multiple_of(MMA_KEYS)
+        {
+            return format_err(format!(
+                "{W}: a chunk of {chunk} rows and a class of {class} are not whole numbers of {MMA_ROWS}-row blocks and {MMA_KEYS}-key tiles"
+            ));
+        }
+        if let Some(d) = runs.iter().find(|d| {
+            widen(d.slot) > slots
+                || d.rows == 0
+                || widen(d.rows) > chunk
+                || widen(d.offset).saturating_add(widen(d.rows)) > class
+        }) {
+            return format_err(format!(
+                "{W}: descriptor {d:?} outside {slots} slots and the spare, chunks of {chunk} rows, class {class}"
+            ));
+        }
+        let blind = kind == BatchPrefill::Blind;
+        let (qd, kvd) = (h.q_dim(), h.kv_dim());
+        let stride = [
+            ("layers", layers),
+            ("2", 2),
+            ("class", class),
+            ("kv_dim", kvd),
+        ];
+        let slot_stride = product(W, "slot_stride", &stride)?;
+        let regions = sum(W, "slots + 1", &[("slots", slots), ("1", 1)])?;
+        let kv = buf(
+            W,
+            "kv",
+            &[("slots + 1", regions), ("slot_stride", slot_stride)],
+            BF16,
+        )?;
+        let q = buf(W, "q", &[("chunk", chunk), ("q_dim", qd)], BF16)?;
+        let plane = bytes(W, "plane", &[("class", class), ("kv_dim", kvd)], BF16)?;
+        let layer = bytes(
+            W,
+            "layer",
+            &[("2", 2), ("class", class), ("kv_dim", kvd)],
+            BF16,
+        )?;
+        to_u32("q_heads", h.q_heads)?;
+        to_u32("kv_heads", h.kv_heads)?;
+        to_u32("class", class)?;
+        let blind = if blind {
+            product_u32(W, "slot_stride", &stride)?;
+            Some(super::prefill_blind_args(
+                chunk,
+                h,
+                slots,
+                class,
+                slot_stride,
+            )?)
+        } else {
+            None
+        };
+        let mma = runs
+            .iter()
+            .map(|d| super::prefill_args(W, PrefillAttention::Mma, h, widen(d.rows), class))
+            .collect::<Result<Vec<PrefillArgs>>>()?;
+        Ok(PrefillBatchTimed {
+            q,
+            kv_bytes: kv.bytes,
+            layer_k: Strided::new(W, 0, layer, layers)?,
+            layer_v: Strided::new(W, plane, layer, layers)?,
+            slot_kv: Strided::new(
+                W,
+                0,
+                bytes(W, "slot", &[("slot_stride", slot_stride)], BF16)?,
+                regions,
+            )?,
+            layers,
+            rounds,
+            blind,
+            mma,
+        })
+    }
+
+    pub(super) struct Swiglu {
+        pub in_bytes: u64,
+        pub out: Buf,
+        pub inter32: u32,
+        pub grid: Grid,
+    }
+
+    /// `rows` packed [gate; up] rows of `len` values in all.
+    pub(super) fn swiglu(w: &str, len: usize, rows: usize) -> Result<Swiglu> {
+        let pair = product(w, "rows x 2", &[("2", 2), ("rows", rows)])?;
+        if rows == 0 || len == 0 || !len.is_multiple_of(pair) {
+            return format_err(if w == "swiglu" {
+                "swiglu: odd length"
+            } else {
+                "swiglu_rows: length is not rows x 2 x inter"
+            });
+        }
+        let inter = len / pair;
+        let inter32 = to_u32("inter", inter)?;
+        Ok(Swiglu {
+            in_bytes: bytes(w, "gate_up", &[("gate_up", len)], BF16)?,
+            out: buf(w, "out", &[("rows", rows), ("inter", inter)], BF16)?,
+            inter32,
+            grid: grid(
+                w,
+                &[("ceil(inter / 256)", inter.div_ceil(256))],
+                &[("rows", rows)],
+            )?,
+        })
+    }
+
+    pub(super) struct MoeRoute {
+        pub logits_bytes: u64,
+        pub out: Buf,
+        pub experts32: u32,
+        pub top_k32: u32,
+        pub grid: Grid,
+    }
+
+    pub(super) fn moe_route(logits: usize, experts: usize, top_k: usize) -> Result<MoeRoute> {
+        const W: &str = "moe_route";
+        if experts == 0
+            || experts > MOE_MAX_EXPERTS
+            || top_k == 0
+            || top_k > 32
+            || top_k > experts
+            || logits == 0
+            || !logits.is_multiple_of(experts)
+        {
+            return format_err(format!(
+                "moe_route: {logits} logits, {experts} experts, top {top_k}"
+            ));
+        }
+        let rows = logits / experts;
+        Ok(MoeRoute {
+            logits_bytes: bytes(W, "logits", &[("logits", logits)], F32)?,
+            out: buf(W, "ids", &[("rows", rows), ("top_k", top_k)], WORD)?,
+            experts32: to_u32("experts", experts)?,
+            top_k32: to_u32("top_k", top_k)?,
+            grid: grid(W, &[("rows", rows)], &[("1", 1)])?,
+        })
+    }
+
+    pub(super) struct MoeGemv {
+        pub w_bytes: u64,
+        pub ids_bytes: u64,
+        pub x_bytes: u64,
+        pub y: Buf,
+        pub rows32: u32,
+        pub cols32: u32,
+        pub experts32: u32,
+        pub group32: u32,
+        pub grid: Grid,
+    }
+
+    /// W `[experts][rows][cols]`, `slots` ids, x of `x` values in groups of `x_group` slots, y in
+    /// f32 when `f32_out`, else bf16.
+    pub(super) fn moe_gemv(
+        w: usize,
+        (experts, rows, cols): (usize, usize, usize),
+        slots: usize,
+        x: usize,
+        x_group: usize,
+        f32_out: bool,
+    ) -> Result<MoeGemv> {
+        const W: &str = "moe_gemv";
+        let out = if f32_out { F32 } else { BF16 };
+        let cells = product(
+            W,
+            "W",
+            &[("experts", experts), ("rows", rows), ("cols", cols)],
+        )?;
+        let inputs = product(W, "x", &[("slots", slots), ("cols", cols)])? / x_group.max(1);
+        let y = buf(W, "y", &[("slots", slots), ("rows", rows)], out)?;
+        if experts == 0
+            || rows == 0
+            || cols == 0
+            || !cols.is_multiple_of(8)
+            || w != cells
+            || slots == 0
+            || x_group == 0
+            || !slots.is_multiple_of(x_group)
+            || x != inputs
+        {
+            return format_err(format!(
+                "moe_gemv: W {w} for {experts}x{rows}x{cols}, {slots} slots, x {x} in groups of {x_group}"
+            ));
+        }
+        Ok(MoeGemv {
+            w_bytes: bytes(W, "W", &[("W", w)], BF16)?,
+            ids_bytes: words(W, "slots", slots)?,
+            x_bytes: bytes(W, "x", &[("x", x)], BF16)?,
+            y,
+            rows32: to_u32("rows", rows)?,
+            cols32: to_u32("cols", cols)?,
+            experts32: to_u32("experts", experts)?,
+            group32: to_u32("x_group", x_group)?,
+            grid: grid(
+                W,
+                &[("ceil(rows / 8)", rows.div_ceil(8))],
+                &[("slots", slots)],
+            )?,
+        })
+    }
+
+    pub(super) struct MoeCombine {
+        pub y_bytes: u64,
+        pub w_bytes: u64,
+        pub ids_bytes: u64,
+        pub out: Buf,
+        pub hidden32: u32,
+        pub experts32: u32,
+        pub top_k32: u32,
+        pub grid: Grid,
+    }
+
+    pub(super) fn moe_combine(
+        y: usize,
+        weights: usize,
+        hidden: usize,
+        top_k: usize,
+    ) -> Result<MoeCombine> {
+        const W: &str = "moe_combine";
+        if hidden == 0
+            || top_k == 0
+            || weights == 0
+            || !weights.is_multiple_of(top_k)
+            || y != product(W, "y", &[("weights", weights), ("hidden", hidden)])?
+        {
+            return format_err(format!(
+                "moe_combine: y {y}, weights {weights}, hidden {hidden}, top {top_k}"
+            ));
+        }
+        let rows = weights / top_k;
+        Ok(MoeCombine {
+            y_bytes: bytes(W, "y", &[("y", y)], F32)?,
+            w_bytes: bytes(W, "weights", &[("weights", weights)], F32)?,
+            ids_bytes: 0,
+            out: buf(W, "out", &[("rows", rows), ("hidden", hidden)], BF16)?,
+            hidden32: to_u32("hidden", hidden)?,
+            experts32: 0,
+            top_k32: to_u32("top_k", top_k)?,
+            grid: grid(
+                W,
+                &[("ceil(hidden / 256)", hidden.div_ceil(256))],
+                &[("rows", rows)],
+            )?,
+        })
+    }
+
+    pub(super) fn moe_combine_dense(
+        y: usize,
+        slots: usize,
+        weights: usize,
+        hidden: usize,
+        experts: usize,
+        top_k: usize,
+    ) -> Result<MoeCombine> {
+        const W: &str = "moe_combine_dense";
+        if hidden == 0
+            || experts == 0
+            || experts > MOE_MAX_EXPERTS
+            || top_k == 0
+            || top_k > 32
+            || top_k > experts
+            || slots == 0
+            || !slots.is_multiple_of(top_k)
+            || weights != slots
+            || slots / top_k > GRID_Y
+            || y != product(
+                W,
+                "y",
+                &[
+                    ("rows", slots / top_k),
+                    ("experts", experts),
+                    ("hidden", hidden),
+                ],
+            )?
+        {
+            return format_err(format!(
+                "moe_combine_dense: y {y}, ids {slots}, weights {weights}, hidden {hidden}, {experts} experts, top {top_k}"
+            ));
+        }
+        let rows = slots / top_k;
+        let out = buf(W, "out", &[("rows", rows), ("hidden", hidden)], BF16)?;
+        let hidden32 = to_u32("hidden", hidden)?;
+        Ok(MoeCombine {
+            y_bytes: bytes(W, "y", &[("y", y)], F32)?,
+            w_bytes: words(W, "weights", slots)?,
+            ids_bytes: words(W, "ids", slots)?,
+            out,
+            hidden32,
+            experts32: to_u32("experts", experts)?,
+            top_k32: to_u32("top_k", top_k)?,
+            grid: grid(
+                W,
+                &[("ceil(hidden / 256)", hidden.div_ceil(256))],
+                &[("rows", rows)],
+            )?,
+        })
+    }
+
+    pub(super) struct MoeFfnDense {
+        pub gw_bytes: u64,
+        pub dw_bytes: u64,
+        pub x_bytes: u64,
+        pub words_bytes: u64,
+        pub gu_bytes: u64,
+        pub act_bytes: u64,
+        pub y_bytes: u64,
+        pub out: Buf,
+        pub gu_rows: usize,
+        pub act_ld: usize,
+        pub y_ld: usize,
+        pub w_stride: usize,
+        pub inter32: u32,
+        pub hidden32: u32,
+        pub experts32: u32,
+        pub top_k32: u32,
+        pub combine_grid: Grid,
+        /// The SwiGLU launches: the bytes of their first row in gate_up and in act, their grid.
+        pub launches: Vec<(u64, u64, Grid)>,
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn moe_ffn_dense(
+        gate_up_w: usize,
+        down_w: usize,
+        x: usize,
+        ids: usize,
+        weights: usize,
+        rows: usize,
+        hidden: usize,
+        experts: usize,
+        inter: usize,
+        top_k: usize,
+    ) -> Result<MoeFfnDense> {
+        const W: &str = "moe_ffn_dense";
+        let gu_rows = product(
+            W,
+            "gate_up rows",
+            &[("experts", experts), ("2", 2), ("inter", inter)],
+        )?;
+        let slots = product(W, "slots", &[("rows", rows), ("top_k", top_k)])?;
+        if rows == 0
+            || hidden == 0
+            || inter == 0
+            || experts == 0
+            || experts > MOE_MAX_EXPERTS
+            || top_k == 0
+            || top_k > 32
+            || top_k > experts
+            || rows > GRID_Y
+            || gate_up_w
+                != product(
+                    W,
+                    "gate_up_w",
+                    &[("gate_up rows", gu_rows), ("hidden", hidden)],
+                )?
+            || down_w
+                != product(
+                    W,
+                    "down_w",
+                    &[("experts", experts), ("hidden", hidden), ("inter", inter)],
+                )?
+            || x != product(W, "x", &[("rows", rows), ("hidden", hidden)])?
+            || ids != slots
+            || weights != slots
+        {
+            return format_err(format!(
+                "{W}: [gate; up] {gate_up_w}, down {down_w}, x {x}, ids {ids}, weights {weights} for {rows} rows, hidden {hidden}, \
+                 {experts} experts of {inter}, top {top_k}"
+            ));
+        }
+        let act_ld = product(W, "act row", &[("experts", experts), ("inter", inter)])?;
+        let y_ld = product(W, "y row", &[("experts", experts), ("hidden", hidden)])?;
+        // cuBLAS takes its dimensions as i32 (the GEMMs refuse the others, after the upload).
+        if [gu_rows, hidden, rows, inter, act_ld, y_ld, experts]
+            .iter()
+            .any(|&v| i32::try_from(v).is_err())
+        {
+            return format_err(format!(
+                "{W}: {experts} experts of {inter} on {rows} rows of {hidden} exceed the i32 cuBLAS takes"
+            ));
+        }
+        let gu_bytes = bytes(
+            W,
+            "gate_up",
+            &[("rows", rows), ("gate_up rows", gu_rows)],
+            BF16,
+        )?;
+        let act_bytes = bytes(W, "act", &[("rows", rows), ("act row", act_ld)], BF16)?;
+        let y_bytes = bytes(W, "y", &[("rows", rows), ("y row", y_ld)], F32)?;
+        let (inter32, hidden32) = (to_u32("inter", inter)?, to_u32("hidden", hidden)?);
+        let (experts32, top_k32) = (to_u32("experts", experts)?, to_u32("top_k", top_k)?);
+        // SwiGLU: launches of `per` rows of tokens, per x experts (row, expert) pairs along y.
+        let per = super::dense_swiglu_tokens(experts);
+        let launches = (0..rows)
+            .step_by(per)
+            .map(|t0| {
+                Ok((
+                    bytes(
+                        W,
+                        "gate_up from",
+                        &[("t0", t0), ("gate_up rows", gu_rows)],
+                        BF16,
+                    )?,
+                    bytes(W, "act from", &[("t0", t0), ("act row", act_ld)], BF16)?,
+                    grid(
+                        W,
+                        &[("ceil(inter / 256)", inter.div_ceil(256))],
+                        &[("swiglu rows", per.min(rows - t0)), ("experts", experts)],
+                    )?,
+                ))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        Ok(MoeFfnDense {
+            gw_bytes: bytes(W, "gate_up_w", &[("gate_up_w", gate_up_w)], BF16)?,
+            dw_bytes: bytes(W, "down_w", &[("down_w", down_w)], BF16)?,
+            x_bytes: bytes(W, "x", &[("x", x)], BF16)?,
+            words_bytes: words(W, "slots", slots)?,
+            gu_bytes,
+            act_bytes,
+            y_bytes,
+            out: buf(W, "out", &[("rows", rows), ("hidden", hidden)], BF16)?,
+            gu_rows,
+            act_ld,
+            y_ld,
+            w_stride: product(W, "down_w stride", &[("hidden", hidden), ("inter", inter)])?,
+            inter32,
+            hidden32,
+            experts32,
+            top_k32,
+            combine_grid: grid(
+                W,
+                &[("ceil(hidden / 256)", hidden.div_ceil(256))],
+                &[("rows", rows)],
+            )?,
+            launches,
+        })
+    }
+
+    pub(super) struct Argmax {
+        pub logits_bytes: u64,
+        pub vocab32: u32,
+    }
+
+    pub(super) fn argmax(logits: usize) -> Result<Argmax> {
+        if logits == 0 {
+            return format_err("argmax: empty");
+        }
+        Ok(Argmax {
+            logits_bytes: bytes("argmax", "logits", &[("logits", logits)], F32)?,
+            vocab32: to_u32("vocab", logits)?,
         })
     }
 }
@@ -2641,6 +4969,8 @@ impl Kernels {
 mod tests {
     use super::*;
     use crate::arena::HostBacking;
+
+    const PER_HEAD: DecodeAttention = DecodeAttention::PerHead;
     use crate::wipe::{DROPPED, LEFT};
 
     /// The bytes freed through `Wiped` on this thread, and of those the ones read back not zero
@@ -2662,13 +4992,14 @@ mod tests {
         f.write(y, 0, &[0x3C; 16]).unwrap();
 
         let (freed, left) = released();
-        // 5 u32 out of a 16-byte slice: the second read is refused.
+        // 5 u32 out of a 16-byte slice: the second read is refused, before it takes a buffer
+        // (it took its 20 bytes first).
         assert!(read_both::<f32, u32>(&f, (x, 16), (y, 5)).is_err());
         let (freed_now, left_now) = released();
         assert_eq!(
             freed_now - freed,
-            64 + 20,
-            "the first read's 64 bytes and the refused read's 20, zeroed before they are freed"
+            64,
+            "the first read's 64 bytes, zeroed before they are freed, and nothing of the refused read"
         );
         assert_eq!(left_now, left, "bytes left in a buffer freed");
 
@@ -2677,5 +5008,908 @@ mod tests {
         assert!(xs.iter().all(|&v| v == 0x5A5A_5A5A));
         assert_eq!(ys, [0x3C; 16]);
         assert_eq!(released().0, freed, "a result handed over is not zeroed");
+    }
+
+    /// The public helpers that size a host buffer from a caller's count refuse a count past the
+    /// host before they take anything, where they panicked on the capacity or took the buffer
+    /// first (the fourth audit's findings 3 and 7): a read of 2^61 u32 out of a
+    /// 16-byte slice, and one of 2^20 (4 MiB taken, then refused); the chunks of a prefill of 2^59
+    /// tokens one by one; the frequencies of a head of 2^62 dimensions.
+    #[test]
+    fn host_buffers_a_caller_sizes_are_refused_before_they_are_taken() {
+        use std::panic::AssertUnwindSafe;
+        let mut a = Arena::new();
+        let y = a.alloc("y", 16, Class::ClientData).unwrap();
+        let f = a.freeze(HostBacking::allocate).unwrap();
+        let quiet = |what: &str, r: std::thread::Result<bool>| match r {
+            Ok(true) => None,
+            Ok(false) => Some(format!("{what}: accepted")),
+            Err(_) => Some(format!("{what}: panicked")),
+        };
+        let mut faults = Vec::new();
+        let (freed, _) = released();
+        let r = std::panic::catch_unwind(AssertUnwindSafe(|| {
+            read_vec::<u32>(&f, y, 0, 1 << 61).is_err()
+        }));
+        faults.extend(quiet("read_vec of 2^61 u32", r));
+        let r = std::panic::catch_unwind(AssertUnwindSafe(|| {
+            read_vec::<u32>(&f, y, 0, 1 << 20).is_err()
+        }));
+        faults.extend(quiet("read_vec of 2^20 u32", r));
+        let taken = released().0 - freed;
+        if taken != 0 {
+            faults.push(format!("the refused reads took {taken} bytes first"));
+        }
+        let r = std::panic::catch_unwind(|| prefill_chunks(1 << 59, 1).is_err());
+        faults.extend(quiet("prefill_chunks of 2^59 tokens", r));
+        let r = std::panic::catch_unwind(|| inv_freq(1 << 62, 1e6).is_err());
+        faults.extend(quiet("inv_freq of 2^62 dimensions", r));
+        let yarn = Yarn {
+            factor: 16.0,
+            original_max_position_embeddings: 16_384,
+            beta_fast: 32.0,
+            beta_slow: 1.0,
+            attention_factor: 1.0,
+        };
+        let r = std::panic::catch_unwind(|| yarn_inv_freq(1 << 62, 1e9, &yarn).is_err());
+        faults.extend(quiet("yarn_inv_freq of 2^62 dimensions", r));
+        let r = std::panic::catch_unwind(|| query_scales(0.1, 1, usize::MAX).is_err());
+        faults.extend(quiet("query_scales of usize::MAX blocks", r));
+        assert!(faults.is_empty(), "{}", faults.join("\n"));
+        let named = [
+            (
+                read_vec::<u32>(&f, y, 0, 1 << 61).map(|_| ()),
+                "read: n: n = 2305843009213693952 values of 4 bytes",
+            ),
+            (
+                read_vec::<u32>(&f, y, 0, 5).map(|_| ()),
+                "20 bytes at 0 exceed a 16-byte slice",
+            ),
+            (
+                prefill_chunks(1 << 59, 1).map(|_| ()),
+                "ceil(ctx / chunk) = 576460752303423488 values of 16 bytes",
+            ),
+            (
+                inv_freq(1 << 62, 1e6).map(|_| ()),
+                "head_dim / 2 = 2305843009213693952 values of 4 bytes",
+            ),
+            (
+                yarn_inv_freq(1 << 62, 1e9, &yarn).map(|_| ()),
+                "yarn_inv_freq: head_dim / 2: head_dim / 2 = 2305843009213693952 values of 4 bytes",
+            ),
+            (
+                query_scales(0.1, 1, usize::MAX).map(|_| ()),
+                "query_scales: blocks: blocks = 18446744073709551615 values of 4 bytes",
+            ),
+        ];
+        for (r, text) in named {
+            let e = r.unwrap_err().to_string();
+            assert!(e.contains(text), "{e}");
+        }
+        // The counts that fit are served as before.
+        assert_eq!(prefill_chunks(1000, 512).unwrap(), [(0, 512), (512, 488)]);
+        assert_eq!(inv_freq(128, 1e6).unwrap().len(), 64);
+        assert_eq!(yarn_inv_freq(128, 1e9, &yarn).unwrap().len(), 64);
+        assert_eq!(query_scales(0.1, 16_384, 262_144).unwrap().len(), 16);
+        assert_eq!(read_vec::<u32>(&f, y, 0, 4).unwrap().len(), 4);
+    }
+
+    /// Every launch grid an entry point takes is checked against the device's limits in its shape
+    /// or its `*_args`, before anything is allocated and before the plan queries the driver
+    /// (the fourth audit's findings 1 and 6), the refusal naming the parameter; so is
+    /// a P the caller sets, a last-block merge on a group with no grouped kernel (finding 4) and a
+    /// count of bytes read that overflows (finding 9). No GPU: the shapes compute sizes only.
+    #[test]
+    fn every_grid_and_merge_is_checked_in_the_shape() {
+        let one = Heads {
+            q_heads: 1,
+            kv_heads: 1,
+            head_dim: 128,
+        };
+        let wide = Heads {
+            q_heads: 65_536,
+            kv_heads: 8_192,
+            head_dim: 128,
+        };
+        let desc = ChunkDesc {
+            slot: 0,
+            offset: 0,
+            rows: 1,
+        };
+        let at = RowsAt {
+            slots: 1,
+            class: 65_536,
+            layers: 1,
+            layer: 0,
+            spare_base: 0,
+        };
+        let zeros = vec![0u32; 65_536];
+        let e = |r: Result<()>| r.err().map(|e| e.to_string());
+        let cases: Vec<(&str, Option<String>, &[&str])> = vec![
+            (
+                "the audit's blind prefill chunk of 2^25 rows",
+                e(shapes::prefill_batch_timed(
+                    BatchPrefill::Blind,
+                    one,
+                    (64, 0, 1 << 25),
+                    &[desc],
+                    (1, 1),
+                )
+                .map(|_| ())),
+                &["grid y: chunk / 64 = 524288"],
+            ),
+            (
+                "the blind prefill",
+                e(shapes::blind_chunk(
+                    "attention_prefill_blind",
+                    (1 << 22) * 128,
+                    2 * 64 * 128,
+                    desc,
+                    0,
+                    64,
+                    one,
+                )
+                .map(|_| ())),
+                &["grid y: chunk / 64 = 65536"],
+            ),
+            (
+                "swiglu_rows of 65536 rows",
+                e(shapes::swiglu("swiglu_rows", 2 * 65_536, 65_536).map(|_| ())),
+                &["grid y: rows = 65536"],
+            ),
+            (
+                "the per-row K/V write of 65536 rows",
+                e(shapes::qk_norm_rope_kv_write_rows(
+                    65_536 * 384,
+                    128,
+                    128,
+                    65_536,
+                    65_536,
+                    one,
+                    1e6,
+                    at,
+                )
+                .map(|_| ())),
+                &["grid y: rows = 65536"],
+            ),
+            (
+                "the split-K decode at P = 65536",
+                e(shapes::decode_split(
+                    "attention_decode_split",
+                    128,
+                    128,
+                    128,
+                    1,
+                    one,
+                    (SplitMerge::Kernel, Some(65_536)),
+                    &[],
+                )
+                .map(|_| ())),
+                &["grid y: splits = 65536"],
+            ),
+            (
+                "the split-K decode at P = 0",
+                e(shapes::decode_split(
+                    "attention_decode_split",
+                    128,
+                    128,
+                    128,
+                    1,
+                    one,
+                    (SplitMerge::Kernel, Some(0)),
+                    &[],
+                )
+                .map(|_| ())),
+                &["attention_decode_split: splits must be positive"],
+            ),
+            (
+                "the audit's last-block merge for a group without a grouped kernel",
+                e(shapes::decode_timed(
+                    Heads { q_heads: 3, ..one },
+                    (32_768, 1024, 1),
+                    (DecodeAttention::SplitK, SplitMerge::LastBlock, None),
+                    &[],
+                )
+                .map(|_| ())),
+                &["attention_decode_timed: the last-block merge needs a grouped split-K kernel"],
+            ),
+            (
+                "the last-block merge of the split decode",
+                e(shapes::decode_split(
+                    "attention_decode_split",
+                    128,
+                    128,
+                    128,
+                    1,
+                    one,
+                    (SplitMerge::LastBlock, None),
+                    &[],
+                )
+                .map(|_| ())),
+                &["the last-block merge needs a grouped split-K kernel"],
+            ),
+            (
+                "the timed decode's bytes read past u64",
+                e(shapes::decode_timed(
+                    one,
+                    (1, 1, 1 << 55),
+                    (PER_HEAD, SplitMerge::Kernel, None),
+                    &[],
+                )
+                .map(|_| ())),
+                &["rounds = 36028797018963968", "kv bytes = 512"],
+            ),
+            (
+                "the timed decode at P = 65536",
+                e(shapes::decode_timed(
+                    one,
+                    (1, 1, 1),
+                    (PER_HEAD, SplitMerge::Kernel, Some(65_536)),
+                    &[],
+                )
+                .map(|_| ())),
+                &["grid y: splits = 65536"],
+            ),
+            (
+                "the audit's blind merge grid of 2^32 blocks",
+                e(
+                    shapes::decode_batch_timed(
+                        BatchDecode::Blind,
+                        wide,
+                        128,
+                        &[&zeros[..]],
+                        (1, 1),
+                    )
+                    .map(|_| ()),
+                ),
+                &["grid x: slots = 65536 x q_heads = 65536"],
+            ),
+            (
+                "the blind decode's merge grid of 2^32 blocks",
+                e(shapes::decode_blind(
+                    65_536 * wide.q_dim(),
+                    65_536 * 2 * 128 * wide.kv_dim(),
+                    65_536,
+                    128,
+                    wide,
+                    None,
+                )
+                .map(|_| ())),
+                &["grid x: slots = 65536 x q_heads = 65536"],
+            ),
+            (
+                "the blind decode at P = 65536",
+                e(shapes::decode_blind(128, 2 * 128 * 128, 1, 128, one, Some(65_536)).map(|_| ())),
+                &["grid y: splits = 65536"],
+            ),
+            (
+                "the session decode at P = 65536",
+                e(
+                    shapes::session_decode(128, 2 * 128 * 128, 2, 1, 2, 1, 1, one, Some(65_536))
+                        .map(|_| ()),
+                ),
+                &["grid y: splits = 65536"],
+            ),
+            (
+                "the session decode's grid of 2^31 blocks",
+                e(shapes::session_decode(
+                    (1 << 16) * (1 << 22),
+                    1 << 30,
+                    1,
+                    1,
+                    1,
+                    1 << 16,
+                    1 << 16,
+                    Heads {
+                        q_heads: 1 << 15,
+                        kv_heads: 1 << 15,
+                        head_dim: 128,
+                    },
+                    None,
+                )
+                .map(|_| ())),
+                &["grid x: rows = 65536 x kv_heads = 32768"],
+            ),
+            (
+                "the session prefill of 2^22 rows",
+                e(
+                    shapes::session_prefill((1 << 22) * 128, 2 * 128 * 128, 2, 1, 2, 1 << 22, one)
+                        .map(|_| ()),
+                ),
+                &["grid y: rows_cap / 64 = 65536"],
+            ),
+            (
+                "the decode states at P = 65536",
+                e(shapes::decode_states(128, 2 * 128 * 128, 0, 128, one, 65_536).map(|_| ())),
+                &["grid y: splits = 65536"],
+            ),
+            (
+                "the rows of a prefill of 524296 positions",
+                e(shapes::prefill_rows(
+                    "attention_prefill_rows",
+                    524_296 * 128,
+                    524_296 * 128,
+                    524_296 * 128,
+                    524_296,
+                    0,
+                    one,
+                    &[],
+                )
+                .map(|_| ())),
+                &["grid y: ceil((t - pos0) / 8) = 65537"],
+            ),
+            (
+                "the scalar prefill chunk of 524296 rows",
+                e(shapes::prefill_chunk(
+                    PrefillAttention::Scalar,
+                    524_296 * 128,
+                    524_296 * 128,
+                    524_296 * 128,
+                    524_296,
+                    0,
+                    one,
+                )
+                .map(|_| ())),
+                &["grid y: ceil(rows / 8) = 65537"],
+            ),
+            (
+                "the tensor-core prefill chunk of 2^22 + 1 rows",
+                e(shapes::prefill_chunk(
+                    PrefillAttention::Mma,
+                    ((1 << 22) + 1) * 128,
+                    ((1 << 22) + 1) * 128,
+                    ((1 << 22) + 1) * 128,
+                    (1 << 22) + 1,
+                    0,
+                    one,
+                )
+                .map(|_| ())),
+                &["grid y: ceil(rows / 64) = 65537"],
+            ),
+            (
+                "the MoE GEMV of 65536 slots",
+                e(shapes::moe_gemv(64, (1, 8, 8), 65_536, 65_536 * 8, 1, true).map(|_| ())),
+                &["grid y: slots = 65536"],
+            ),
+            (
+                "the MoE combination of 65536 rows",
+                e(shapes::moe_combine(65_536 * 8, 65_536, 8, 1).map(|_| ())),
+                &["grid y: rows = 65536"],
+            ),
+            (
+                "the MoE routing of 2^31 rows",
+                e(shapes::moe_route(1 << 31, 1, 1).map(|_| ())),
+                &["grid x: rows = 2147483648"],
+            ),
+        ];
+        let mut faults = Vec::new();
+        for (what, err, names) in &cases {
+            match err {
+                None => faults.push(format!("{what}: accepted")),
+                Some(e) if names.iter().all(|n| e.contains(n)) => {}
+                Some(e) => faults.push(format!("{what}: the refusal does not name {names:?}: {e}")),
+            }
+        }
+        assert!(faults.is_empty(), "{}", faults.join("\n"));
+        // The edges are served: 65535 blocks along y, P = 65535.
+        assert!(shapes::swiglu("swiglu_rows", 2 * 65_535, 65_535).is_ok());
+        assert!(shapes::decode_split(
+            "attention_decode_split",
+            128,
+            128,
+            128,
+            1,
+            one,
+            (SplitMerge::Kernel, Some(65_535)),
+            &[]
+        )
+        .is_ok());
+        assert!(shapes::session_prefill(
+            (1 << 22) * 128 - 64 * 128,
+            2 * 128 * 128,
+            2,
+            1,
+            2,
+            (1 << 22) - 64,
+            one
+        )
+        .is_ok());
+        assert!(shapes::prefill_rows(
+            "attention_prefill_rows",
+            524_280 * 128,
+            524_280 * 128,
+            524_280 * 128,
+            524_280,
+            0,
+            one,
+            &[]
+        )
+        .is_ok());
+        assert!(shapes::decode_timed(
+            one,
+            (1, 1, 1 << 30),
+            (PER_HEAD, SplitMerge::LastBlock, None),
+            &[]
+        )
+        .is_ok());
+    }
+
+    /// One refused size per entry point of `Kernels` that allocates: its shape,
+    /// from the lengths of its inputs and the caller's sizes, refuses a size that overflows, or
+    /// that does not fit the u32 or i32 its kernel or cuBLAS takes, with an error that names the
+    /// parameter, where the entry point would have allocated, zeroed or launched with it. The
+    /// audit's case first. No GPU: a shape computes sizes only.
+    #[test]
+    fn every_shape_refuses_a_size_past_its_type() {
+        let one = Heads {
+            q_heads: 1,
+            kv_heads: 1,
+            head_dim: 128,
+        };
+        let rows_at = |layers: usize| RowsAt {
+            slots: 1,
+            class: 1,
+            layers,
+            layer: 0,
+            spare_base: 0,
+        };
+        let cache_at = CacheAt {
+            layers: 1 << 60,
+            max_ctx: 1,
+            layer: 0,
+            pos: 0,
+        };
+        let desc = ChunkDesc {
+            slot: 0,
+            offset: 0,
+            rows: 1,
+        };
+        let e = |r: Result<()>| r.err().map(|e| e.to_string());
+        let cases: Vec<(&str, Option<String>, &[&str])> = vec![
+            (
+                "qk_norm_rope_kv_write_rows, layers 2^54",
+                e(shapes::qk_norm_rope_kv_write_rows(
+                    384,
+                    128,
+                    128,
+                    1,
+                    1,
+                    one,
+                    1e6,
+                    rows_at(1 << 54),
+                )
+                .map(|_| ())),
+                &["layers = 18014398509481984"],
+            ),
+            (
+                "qk_norm_rope_kv_write_rows, layers 2^24",
+                e(shapes::qk_norm_rope_kv_write_rows(
+                    384,
+                    128,
+                    128,
+                    1,
+                    1,
+                    one,
+                    1e6,
+                    rows_at(1 << 24),
+                )
+                .map(|_| ())),
+                &["slot_stride", "layers = 16777216", "u32"],
+            ),
+            (
+                "embedding",
+                e(shapes::embedding(0, 1 << 63).map(|_| ())),
+                &["hidden = 9223372036854775808"],
+            ),
+            (
+                "add_rmsnorm",
+                e(shapes::add_rmsnorm(1 << 62, 1 << 62, 1 << 62).map(|_| ())),
+                &["hidden 4611686018427387904 exceeds u32"],
+            ),
+            (
+                "qk_norm_rope_kv_write",
+                e(shapes::qk_norm_rope_kv_write(384, 128, 128, one, 1e6, cache_at).map(|_| ())),
+                &["layers = 1152921504606846976"],
+            ),
+            (
+                "rope_kv_write",
+                e(shapes::rope_kv_write(384, one, 64, 1, 16_384, cache_at).map(|_| ())),
+                &["rope_kv_write", "layers = 1152921504606846976"],
+            ),
+            (
+                "rope_kv_write, a period past u32",
+                e(shapes::rope_kv_write(
+                    384,
+                    one,
+                    64,
+                    1,
+                    1 << 32,
+                    CacheAt {
+                        layers: 1,
+                        ..cache_at
+                    },
+                )
+                .map(|_| ())),
+                &["scale_period 4294967296 exceeds u32"],
+            ),
+            (
+                "gemv and gemm, a product",
+                e(shapes::gemm(0, 1 << 33, 1 << 31, 1, 1, Out::Bf16).map(|_| ())),
+                &["rows = 8589934592", "cols = 2147483648"],
+            ),
+            (
+                "gemv and gemm, the i32 of cuBLAS",
+                e(shapes::gemm(1 << 31, 1 << 31, 1, 1, 1, Out::Bf16).map(|_| ())),
+                &["rows 2147483648 exceeds i32"],
+            ),
+            (
+                "attention_decode and the split",
+                e(shapes::decode("attention_decode", 128, 0, 0, 1 << 60, one).map(|_| ())),
+                &["ctx = 1152921504606846976"],
+            ),
+            (
+                "attention_decode_timed",
+                e(shapes::decode_timed(
+                    one,
+                    (1 << 40, 1 << 20, 1),
+                    (PER_HEAD, SplitMerge::Kernel, None),
+                    &[],
+                )
+                .map(|_| ())),
+                &["layers = 1048576", "ctx = 1099511627776"],
+            ),
+            (
+                "attention_decode_blind",
+                e(shapes::decode_blind(128, 0, 1, 1 << 56, one, None).map(|_| ())),
+                &["class = 72057594037927936"],
+            ),
+            (
+                "session_decode",
+                e(
+                    shapes::session_decode(128, 0, 0, 1 << 40, 1 << 40, 1, 1, one, None)
+                        .map(|_| ()),
+                ),
+                &["lanes = 1099511627776", "table_stride = 1099511627776"],
+            ),
+            (
+                "session_prefill",
+                e(shapes::session_prefill(64 * 128, 0, 0, 1 << 40, 1 << 40, 64, one).map(|_| ())),
+                &["lanes = 1099511627776", "table_stride = 1099511627776"],
+            ),
+            (
+                "attention_decode_batch_timed, the blind slot stride",
+                e(shapes::decode_batch_timed(
+                    BatchDecode::Blind,
+                    one,
+                    128,
+                    &[&[0][..]],
+                    (1 << 17, 1),
+                )
+                .map(|_| ())),
+                &["slot_stride", "layers = 131072", "u32"],
+            ),
+            (
+                "attention_decode_batch_timed, a product",
+                e(shapes::decode_batch_timed(
+                    BatchDecode::SplitPerSlot,
+                    one,
+                    128,
+                    &[&[0][..]],
+                    (1 << 60, 1),
+                )
+                .map(|_| ())),
+                &["layers = 1152921504606846976"],
+            ),
+            (
+                "attention_decode_states",
+                e(shapes::decode_states(128, 0, 0, 1 << 56, one, 1).map(|_| ())),
+                &["class = 72057594037927936"],
+            ),
+            (
+                "attention_prefill_rows and _at",
+                e(
+                    shapes::prefill_rows("attention_prefill_rows", 0, 0, 0, 1 << 60, 0, one, &[])
+                        .map(|_| ()),
+                ),
+                &["t - pos0 = 1152921504606846976"],
+            ),
+            (
+                "attention_prefill_chunk",
+                e(
+                    shapes::prefill_chunk(PrefillAttention::Mma, 128, 0, 0, 1 << 60, 0, one)
+                        .map(|_| ()),
+                ),
+                &["max_ctx = 1152921504606846976"],
+            ),
+            (
+                "attention_prefill_timed",
+                e(shapes::prefill_timed(
+                    PrefillAttention::Mma,
+                    one,
+                    1 << 40,
+                    &[(0, 1)],
+                    (1 << 20, 1),
+                )
+                .map(|_| ())),
+                &["layers = 1048576", "ctx = 1099511627776"],
+            ),
+            (
+                "attention_prefill_blind and _states",
+                e(shapes::blind_chunk(
+                    "attention_prefill_blind",
+                    64 * 128,
+                    0,
+                    desc,
+                    1 << 62,
+                    64,
+                    one,
+                )
+                .map(|_| ())),
+                &["slots + 1 = 4611686018427387905"],
+            ),
+            (
+                "attention_prefill_batch_timed, q of the chunk",
+                e(shapes::prefill_batch_timed(
+                    BatchPrefill::Blind,
+                    one,
+                    (64, 0, 1 << 56),
+                    &[desc],
+                    (1, 1),
+                )
+                .map(|_| ())),
+                &["chunk = 72057594037927936"],
+            ),
+            (
+                "attention_prefill_batch_timed, the blind slot stride",
+                e(shapes::prefill_batch_timed(
+                    BatchPrefill::Blind,
+                    one,
+                    (64, 0, 64),
+                    &[desc],
+                    (1 << 18, 1),
+                )
+                .map(|_| ())),
+                &["slot_stride", "layers = 262144", "u32"],
+            ),
+            (
+                "swiglu",
+                e(shapes::swiglu("swiglu", 1 << 62, 1).map(|_| ())),
+                &["inter 2305843009213693952 exceeds u32"],
+            ),
+            (
+                "swiglu_rows",
+                e(shapes::swiglu("swiglu_rows", 2, 1 << 63).map(|_| ())),
+                &["rows = 9223372036854775808"],
+            ),
+            (
+                "moe_route",
+                e(shapes::moe_route(1 << 62, 1, 1).map(|_| ())),
+                &["logits = 4611686018427387904"],
+            ),
+            (
+                "moe_gemv",
+                e(shapes::moe_gemv(0, (1 << 40, 1 << 40, 8), 1, 8, 1, true).map(|_| ())),
+                &["experts = 1099511627776", "rows = 1099511627776"],
+            ),
+            (
+                "moe_combine",
+                e(shapes::moe_combine(0, 2, usize::MAX, 1).map(|_| ())),
+                &["hidden = 18446744073709551615"],
+            ),
+            (
+                "moe_combine_dense",
+                e(shapes::moe_combine_dense(0, 1, 1, usize::MAX, 2, 1).map(|_| ())),
+                &["experts = 2", "hidden = 18446744073709551615"],
+            ),
+            (
+                "moe_ffn_dense",
+                e(shapes::moe_ffn_dense(0, 0, 0, 1, 1, 1, 8, 1 << 40, 1 << 40, 1).map(|_| ())),
+                &["experts = 1099511627776", "inter = 1099511627776"],
+            ),
+            (
+                "argmax",
+                e(shapes::argmax(1 << 62).map(|_| ())),
+                &["logits = 4611686018427387904"],
+            ),
+            (
+                "the K/V write's launch",
+                e(kv_rows_args(1, one, 1, 1, 1 << 32, 0).map(|_| ())),
+                &["slot_stride 4294967296 exceeds u32"],
+            ),
+            (
+                "the blind prefill's launch",
+                e(prefill_blind_args(1 << 38, one, 0, 64, 1 << 14).map(|_| ())),
+                &["grid y: chunk / 64 = 4294967296"],
+            ),
+        ];
+        let mut faults = Vec::new();
+        for (what, err, names) in &cases {
+            match err {
+                None => faults.push(format!("{what}: accepted")),
+                Some(e) if names.iter().all(|n| e.contains(n)) => {}
+                Some(e) => faults.push(format!("{what}: the refusal does not name {names:?}: {e}")),
+            }
+        }
+        assert!(faults.is_empty(), "{}", faults.join("\n"));
+    }
+
+    /// The same shapes serve the sizes that fit: the bytes, counts and u32 the entry points then
+    /// take are the products they took before these checks.
+    #[test]
+    fn the_shapes_serve_sizes_that_fit() {
+        let h = Heads {
+            q_heads: 32,
+            kv_heads: 8,
+            head_dim: 128,
+        };
+        let at = RowsAt {
+            slots: 3,
+            class: 256,
+            layers: 4,
+            layer: 2,
+            spare_base: 0,
+        };
+        let width = 32 * 128 + 2 * 8 * 128;
+        let s = shapes::qk_norm_rope_kv_write_rows(5 * width, 128, 128, 5, 5, h, 1e6, at).unwrap();
+        let stride = 4 * 2 * 256 * 1024;
+        assert_eq!(s.cache.n, 4 * stride);
+        assert_eq!(s.cache.bytes, 8 * stride as u64);
+        assert_eq!(s.layer_at, (2 * 2 * 256 * 1024 * 2) as u64);
+        assert_eq!((s.q.n, s.q.bytes), (5 * 4096, 2 * 5 * 4096));
+        assert_eq!(s.args, kv_rows_args(5, h, 3, 256, stride, 0).unwrap());
+        let d = shapes::decode_batch_timed(BatchDecode::Blind, h, 256, &[&[0, 0, 0][..]], (4, 1))
+            .unwrap();
+        assert_eq!(d.slot_stride, stride);
+        assert_eq!(d.kv_bytes, (3 * stride * 2) as u64);
+        assert_eq!(d.layer_k.at(3).unwrap(), (3 * 2 * 256 * 1024 * 2) as u64);
+        assert_eq!(
+            d.layer_v.at_from(d.slot_kv.at(2).unwrap(), 1).unwrap(),
+            (2 * stride * 2 + (2 + 1) * 256 * 1024 * 2) as u64
+        );
+        let c = shapes::prefill_chunk(
+            PrefillAttention::Mma,
+            70 * 4096,
+            4000 * 1024,
+            4000 * 1024,
+            4000,
+            100,
+            h,
+        )
+        .unwrap();
+        assert_eq!(
+            (c.q.n, c.out.n, c.guard_n, c.guard_at),
+            (70 * 4096, 134 * 4096, 64 * 4096, 2 * 70 * 4096)
+        );
+        assert_eq!(c.seen, 170 * 1024);
+        let g = shapes::gemm(6 * 10, 6, 10, 3 * 10, 3, Out::F32).unwrap();
+        assert_eq!(
+            (g.w_bytes, g.x_bytes, g.y.bytes, g.y.len),
+            (120, 60, 72, 72)
+        );
+        // Ministral 3's K/V write: the cache of qk_norm_rope_kv_write, the tables as given.
+        let cache_at = CacheAt {
+            layers: 4,
+            max_ctx: 256,
+            layer: 2,
+            pos: 7,
+        };
+        let r = shapes::rope_kv_write(width, h, 64, 3, 16_384, cache_at).unwrap();
+        let n = shapes::qk_norm_rope_kv_write(width, 128, 128, h, 1e9, cache_at).unwrap();
+        let plane = 256 * 1024 * 2;
+        assert_eq!(
+            (r.cache.len, r.cache.bytes),
+            (4 * 2 * plane, (4 * 2 * plane) as u64)
+        );
+        assert_eq!(
+            (r.k_off, r.v_off),
+            ((2 * 2 * plane) as u64, (5 * plane) as u64)
+        );
+        assert_eq!(r.k_row, 2 * 2 * plane + 7 * 2048..2 * 2 * plane + 8 * 2048);
+        assert_eq!((r.cache, r.k_off, r.v_off), (n.cache, n.k_off, n.v_off));
+        assert_eq!((r.k_row.clone(), r.v_row.clone()), (n.k_row, n.v_row));
+        assert_eq!((r.q, r.qkv_bytes), (n.q, n.qkv_bytes));
+        assert_eq!((r.inv_bytes, r.scale_bytes), (256, 12));
+        assert_eq!(r.grid.dims(), (40, 1));
+        assert_eq!(
+            (r.qh, r.kvh, r.pos32, r.max_ctx32, r.period32, r.scales32),
+            (32, 8, 7, 256, 16_384, 3)
+        );
+    }
+
+    /// The positions a session entry point serves: a row of a request below its
+    /// lane's capacity, a chunk that ends on it at the latest and holds at most the rows of q;
+    /// rows and chunks with no request at any position.
+    #[test]
+    fn positions_past_a_lanes_capacity_are_refused() {
+        let cap = 2 * SESSION_PAGE as u32;
+        let e = |r: Result<()>| r.unwrap_err().to_string();
+        assert!(check_positions("d", &[0, 1], &[cap - 1, 0], 2, 2).is_ok());
+        for pos in [cap, cap + 1, u32::MAX] {
+            let err = e(check_positions("d", &[1, 0], &[0, pos], 2, 2));
+            assert!(
+                err.contains("row_pos") && err.contains("capacity of 256"),
+                "{err}"
+            );
+        }
+        for lane in [2, SESSION_NO_LANE] {
+            assert!(check_positions("d", &[lane], &[u32::MAX], 2, 2).is_ok());
+        }
+        for desc in [
+            [0, cap - 64, 64, 1],
+            [0, 0, 64, 0],
+            [5, u32::MAX, 999, 1],
+            [0, u32::MAX, 0, 1],
+        ] {
+            check_chunk("p", desc, 1, 2, 64).unwrap_or_else(|err| panic!("{desc:?}: {err}"));
+        }
+        for desc in [[0, cap - 63, 64, 1], [0, cap, 1, 1], [0, u32::MAX, 64, 1]] {
+            let err = e(check_chunk("p", desc, 1, 2, 64));
+            assert!(
+                err.contains("desc") && err.contains("capacity of 256"),
+                "{desc:?}: {err}"
+            );
+        }
+        let err = e(check_chunk("p", [0, 0, 65, 1], 1, 2, 64));
+        assert!(
+            err.contains("desc") && err.contains("64 rows of q"),
+            "{err}"
+        );
+    }
+
+    /// `check_capacity` at its edge: 2^25 - 1 pages of 128 positions (2^32 - 128 positions) fit
+    /// a u32; 2^25 pages (2^32 positions, 0 modulo 2^32) and more do not, and the refusal names
+    /// `table_stride`.
+    #[test]
+    fn a_table_capacity_past_u32_is_refused() {
+        let edge = (u32::MAX as usize + 1) / SESSION_PAGE;
+        assert_eq!(edge, 33_554_432);
+        for fits in [0, 1, 320, edge - 1] {
+            check_capacity("t", fits).unwrap_or_else(|e| panic!("table_stride {fits}: {e}"));
+        }
+        for past in [
+            edge,
+            edge + 1,
+            u32::MAX as usize,
+            u32::MAX as usize + 1,
+            usize::MAX,
+        ] {
+            let e = check_capacity("t", past)
+                .expect_err("a capacity past u32 accepted")
+                .to_string();
+            assert!(e.contains(&format!("table_stride {past}")), "{e}");
+        }
+    }
+
+    /// `kv_rows_args`, the check of the blind batch's per-row K/V write (`launch_kv_write_rows`),
+    /// refuses a geometry whose [q; k; v] row does not fit the u32 the kernel indexes it with, as
+    /// `Heads::check_packed` does for the other K/V writes: 33 554 430 q heads of 128 and 3 kv
+    /// heads pass `Heads::check` (q_dim 2^32 - 256, kv_dim 384), and their row of 2^32 + 512
+    /// values wraps. The edge: a row of 2^32 values
+    /// is refused, one of 2^32 - 128, the largest a head_dim of 128 can make below 2^32, passes
+    /// (2^32 - 1 is no multiple of 128). The refusal comes from the arguments, before any launch.
+    #[test]
+    fn kv_rows_args_refuses_a_packed_row_past_u32() {
+        let heads = |q_heads, kv_heads| Heads {
+            q_heads,
+            kv_heads,
+            head_dim: 128,
+        };
+        let h = heads(33_554_430, 3);
+        h.check().expect("q_dim and kv_dim each fit a u32");
+        let e = kv_rows_args(1, h, 1, 1, 768, 0)
+            .expect_err("a row of 2^32 + 512 values")
+            .to_string();
+        assert!(
+            e.contains("K/V write rows") && e.contains("[q; k; v]"),
+            "{e}"
+        );
+        // q_dim + 2 kv_dim = 2^32: refused.
+        let e = kv_rows_args(1, heads((1 << 25) - 2, 1), 1, 1, 256, 0)
+            .expect_err("a row of 2^32 values")
+            .to_string();
+        assert!(e.contains("[q; k; v]"), "{e}");
+        // q_dim + 2 kv_dim = 2^32 - 128: served.
+        let a = kv_rows_args(1, heads((1 << 25) - 3, 1), 1, 1, 256, 0).expect("2^32 - 128");
+        assert_eq!((a.qh, a.kvh), ((1 << 25) - 3, 1));
     }
 }

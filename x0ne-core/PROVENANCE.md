@@ -33,7 +33,61 @@ step is prepared with no driver call (`BatchEngine::prepare`) before it is
 launched (`BatchEngine::launch`), and an entry point of the tests that
 returns two reads from the device hands them over only once both
 succeeded, so that a second read that fails zeroes the first on the host
-(`runtime/src/ops.rs`)). The copy is named by its
+(`runtime/src/ops.rs`); 2026-12-12: Ministral 3's text model runs on the
+GPU, read by `config::read_model`, which `Engine::load` and `load_from`
+call (`config::read_any` still takes the two Qwen3 families alone, for the
+blind batch): its weights are planned without the q and k norms and
+uploaded from the tensors under the config's prefix, the vision tower's
+never read, and one kernel, `x0ne_rope_kv_write_bf16`
+(`kernels/cuda/rope.cu`), takes the place of the K/V write of Qwen3, with
+no norm, YaRN's frequencies and attention factor and Llama 4's query scale
+from two tables computed on the host (`ops::yarn_inv_freq`,
+`ops::query_scales`); with it comes what x0ne Core merged since
+2026-12-09: a Qwen3-MoE engine prefills by chunks through every expert,
+the chosen ones kept by selection (`MoePrefill::Dense`, its default; a
+batched GEMM of cuBLAS, `cublasGemmStridedBatchedEx`, and a combination
+kernel in `kernels/cuda/moe.cu`), a route change or a new session after a
+session that was forgotten without being dropped is an error, the
+attention kernels outside the blind batch normalize their output by the
+fast path of the division alone, the tensor-core prefill kernels compute
+their exponentials with a flush to zero below 2^-126
+(`kernels/cuda/attention.cu`, `common.cuh`), and the runtime gains a
+`step-timing` feature for its tests, off here as `fault-hooks` is;
+2026-12-13: each tensor's bytes are checked against its shape before any
+upload, and a weight plan whose layers, q and k norms or LM head are not
+the model's is refused before any write (`runtime/src/weights.rs`), and the
+K/V write entry points refuse a row of [q; k; v] that does not fit the u32
+their kernels index it with (`Heads::check_packed`, `runtime/src/ops.rs`);
+2026-12-13 too, on another line of x0ne Core: its session batch,
+`SessionEngine` (`runtime/src/session.rs`) and its kernels
+(`kernels/cuda/session.cu`), the requests of one client stepped together,
+not blind (a step's time follows how many of them run), each holding a
+lane from `open` to its release and its K/V in pages of 128 positions
+reserved at `open` (`session::positions_for`) and zeroed at its release
+before another lane can be given them; every entry point of
+`ops::Kernels` checks its whole shape, its launch grids and the host
+buffers a caller sizes before any allocation or driver call
+(`runtime/src/sizes.rs`), so that `ops::prefill_chunks` and
+`ops::inv_freq` return a `Result`; 2026-12-15:
+`SessionEngine::step_launched`, a step that calls its caller's `launched`
+once its submission returns, its graphs queued on the stream or the
+submission failed part way, and before anything waits for the device or a
+failed step is scrubbed, `step` being it with a `launched` that does
+nothing; 2026-12-17: x0ne Core's merge of these two lines, the session
+batch and Ministral 3. The session batch, as the blind batch, reads a
+config with `config::read_any`, the two Qwen3 families alone, builds
+dense models only, and refuses a layer without q and k norms: Ministral 3
+is served by `Engine`, one answer at a time. Ministral 3's K/V write
+(`Kernels::rope_kv_write`) checks its whole shape, its launch grid and
+every size before any allocation or driver call, as every entry point of
+`ops::Kernels`, and writes the cache in the layout of the session side's
+`qk_norm_rope_kv_write`; `ops::yarn_inv_freq` and `ops::query_scales` take
+their buffers through `sizes::host_vec` and return a `Result`, a table the
+host cannot hold refused; `Heads::check_packed` counts the row of
+[q; k; v] with checked arithmetic, and the blind batch's per-row K/V
+write checks it too (`ops::kv_rows_args`); 2026-12-18: comments
+alone are reworded in six files, no code changes).
+The copy is named by its
 content, not by a commit: the fingerprint below, whose first 12 digits
 `x0ne-infer` prints when it loads a model (`core: copy ...`). Nothing in them is changed here: a change is made in
 x0ne Core, then copied. x0ne Core's repository is not public: the fingerprint
@@ -42,7 +96,7 @@ that a reader cannot check.
 
 Copied (`crates/<path>` there, `<path>` here). Run from `crates/` there or
 from this directory here, `sha256sum <these files, in this order> | sha256sum`
-prints `b9f62c524862a3bcf4473dfa019ef1e90b9988f7cc54bc41ffad60a3f9128183`.
+prints `e35ef86e581fe11d61157d3b9c2b24f5cf93e76156b8871cf6034f6193138da8`.
 
 - `kernels/Cargo.toml`
 - `kernels/build.rs`
@@ -56,6 +110,7 @@ prints `b9f62c524862a3bcf4473dfa019ef1e90b9988f7cc54bc41ffad60a3f9128183`.
 - `kernels/cuda/probe.cu`
 - `kernels/cuda/rmsnorm.cu`
 - `kernels/cuda/rope.cu`
+- `kernels/cuda/session.cu`
 - `kernels/cuda/swiglu.cu`
 - `kernels/cuda/x0ne_kernels.cu`
 - `kernels/cuda/x0ne_kernels.h`
@@ -74,6 +129,8 @@ prints `b9f62c524862a3bcf4473dfa019ef1e90b9988f7cc54bc41ffad60a3f9128183`.
 - `runtime/src/ops.rs`
 - `runtime/src/refs.rs`
 - `runtime/src/roofline.rs`
+- `runtime/src/session.rs`
+- `runtime/src/sizes.rs`
 - `runtime/src/st.rs`
 - `runtime/src/weights.rs`
 - `runtime/src/wipe.rs`
@@ -106,6 +163,7 @@ Not copied, kept in x0ne Core with the tests that need them: its own CPU oracle
 never resolves), the tools (`crates/tools`: references, throughput benches),
 the frozen references (`refs/`), the runtime's integration tests
 (`crates/runtime/tests`), the build and test scripts. `x0ne-infer` serves
-through `runtime/src/engine.rs` and what it uses; `refs.rs`, `roofline.rs` and
+through `runtime/src/engine.rs`, `batch.rs` and `session.rs` and what they
+use; `refs.rs`, `roofline.rs` and
 the `x0ne-core-roofline` binary are copied so that `runtime/src/lib.rs` stays
 x0ne Core's, and serving uses none of them.

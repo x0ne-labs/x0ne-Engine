@@ -1,15 +1,19 @@
 //! The client's verdict on a cloud TD, computed on the client's machine from
 //! the attestation document and its own anchors, in order:
-//! clock, config, binding, quote and live Intel collateral, Google firmware
-//! endorsement, event log against the image reference, GPU, model.
+//! the image reference's log proof, clock, config, binding, quote and live
+//! Intel collateral, Google firmware endorsement, event log against the image
+//! reference, GPU, model. The reference was admitted when the relay started
+//! (`reference::load`); its log proof must still hold when the TD's document
+//! comes (`transparency::Logged::fresh_at`), as a new admission would
+//! require: past it, refused with the log's code, 100.
 //!
 //! Nothing but `GET /v2/attestation` has been sent when this runs, and
 //! nothing but `GET /v2/attestation/session` is sent unless it returns `Ok`
 //! and that connection's session quote (and, with the GPU product, its GPU
 //! evidence) passes [`SessionCheck`](crate::remote_verify::SessionCheck).
 //!
-//! Under an SEV-SNP reference ([`Pinned::Snp`](crate::remote_verify::Pinned::Snp)) the order is clock and AMD
-//! CRL, config, binding, SEV-SNP report against the reference's policy and
+//! Under an SEV-SNP reference ([`Pinned::Snp`](crate::remote_verify::Pinned::Snp)) the order is the
+//! reference's log proof, clock and AMD CRL, config, binding, SEV-SNP report against the reference's policy and
 //! predicted launch digests, GPU, model
 //! ([`verify_snp_document`](crate::remote_verify::verify_snp_document)); a session
 //! pins one TEE and never falls back to the other.
@@ -26,7 +30,7 @@ use x0ne_confidential::model::{AttestationEvidence, EvidenceFormat, Verdict, Ver
 use x0ne_confidential::policy::VerificationPolicy;
 
 /// The clock may differ from Intel's by this much; more is a wrong clock.
-pub const CLOCK_SKEW_SECS: u64 = 300;
+pub const CLOCK_SKEW_SECS: u64 = crate::nras::CLOCK_SKEW_SECS;
 const PCS_TIMEOUT_SECS: u64 = 20;
 const MAX_COLLATERAL_BYTES: usize = 4 * 1024 * 1024;
 
@@ -593,6 +597,14 @@ pub async fn verify_document(
     http: &reqwest::Client,
     now: u64,
 ) -> Result<Report, Refusal> {
+    // 0. The reference's log proof, admitted when the relay started: past
+    // its date a new admission is refused as stale, and so is this verdict.
+    exp.reference.logged().fresh_at(now).map_err(|why| {
+        refuse(
+            crate::transparency::EXIT_NOT_LOGGED,
+            format!("image reference {}: {why}", exp.reference.path.display()),
+        )
+    })?;
     if doc.schema != crate::attest_v2::SCHEMA {
         return Err(refuse(
             88,
@@ -1674,6 +1686,13 @@ pub async fn verify_snp_document(
     http: &reqwest::Client,
     now: u64,
 ) -> Result<(Report, SnpCrl), Refusal> {
+    // 0. The reference's log proof, as for TDX (`verify_document`).
+    exp.reference.logged().fresh_at(now).map_err(|why| {
+        refuse(
+            crate::transparency::EXIT_NOT_LOGGED,
+            format!("image reference {}: {why}", exp.reference.path.display()),
+        )
+    })?;
     if doc.schema != crate::attest_v2::SCHEMA {
         return Err(refuse(
             88,
@@ -2077,6 +2096,11 @@ pub struct ReadyStatus {
     /// `(prompt tokens, chunk)` rows, the chunk being sized per prompt; absent in older files.
     #[serde(default)]
     pub prefill_chunks: Option<Vec<(u64, u64)>>,
+    /// The answers the TD computes at once: the slots of its batch, 1 for
+    /// one at a time; absent from a TD built before its batch:
+    /// one.
+    #[serde(default)]
+    pub lanes: Option<u32>,
 }
 
 /// The largest answer the relay carries for the model owner's SDK
@@ -2103,37 +2127,103 @@ struct Conn {
     exporter: [u8; 32],
     /// The task driving the connection: aborted, the TCP connection closes.
     task: tokio::task::AbortHandle,
+    /// The session's stop, looked at last before a request is handed to
+    /// the connection ([`Self::send_by`]).
+    stop: Arc<Stop>,
 }
 
 impl Conn {
-    /// Hands `req` to the connection once it is ready, unless `by` refuses
-    /// then ([`HandOver::refused`]): its caller gone ([`TdError::Left`]) or
-    /// its `not_after` passed ([`TdError::Late`]), nothing handed over. That
-    /// look at the caller and the clock is the last statement before
-    /// `send_request`, with no `.await` between them, and `send_request`
-    /// queues the request for the connection's task at once: nothing is
-    /// handed over past `not_after`, or for a caller seen gone. The task
-    /// writes the first byte as soon as it runs, and nothing here cuts a
-    /// request handed over, a caller who leaves then included; the call
-    /// timeout of [`CHAT_TIMEOUT`] (15 minutes), applied by the callers,
-    /// still ends it.
+    /// A connection whose HTTP `driver` runs in a task of its own, until
+    /// it ends or the session stops ([`Stop`]): at the stop the driver is
+    /// dropped the next time its task runs, and the connection closed, a
+    /// request handed to it just before the stop cut with it. The driver is
+    /// not held to the stop's own lock: what it is writing as the stop is
+    /// recorded, a request already in its hands or part of one, may still
+    /// go out. What holds is that no request is handed to a connection
+    /// once the stop is recorded ([`Self::send_by`]). A loss of the TD
+    /// closes nothing.
+    fn driven<F>(
+        send: hyper::client::conn::http1::SendRequest<axum::body::Body>,
+        exporter: [u8; 32],
+        stop: &Arc<Stop>,
+        driver: F,
+    ) -> Self
+    where
+        F: std::future::Future + Send + 'static,
+    {
+        let mut halt = stop.watch();
+        let task = tokio::spawn(async move {
+            tokio::select! {
+                biased;
+                () = halted(&mut halt, |h| h.stopped.is_some()) => {}
+                _ = driver => {}
+            }
+        })
+        .abort_handle();
+        Self {
+            send,
+            exporter,
+            task,
+            stop: stop.clone(),
+        }
+    }
+
+    /// Hands `req` to the connection once it is ready, unless the session
+    /// stopped or lost its TD, or `by` refuses ([`HandOver::refused`]):
+    /// its caller gone ([`TdError::Left`]) or its `not_after` passed
+    /// ([`TdError::Late`]). The wait for the connection to be ready is the
+    /// one wait of a request ([`Stop::waits`]): it ends at the stop and at
+    /// the loss of the TD too, whoever sends (until 2026-12-13 at a stop
+    /// only: a request held a connection that was not ready through a loss
+    /// of the TD, until it was ready or until its own deadline).
+    /// Then, under a read of the session's stop ([`Stop::gate`]), with no
+    /// `.await` between: the look at the stop, the look at the caller and
+    /// the clock, and `send_request`, which queues the request for the
+    /// connection's task at once. A stop, which writes that value, comes
+    /// either before (nothing handed over) or after (handed over before it:
+    /// its connection is then closed, and a write of it already in the
+    /// driver's hands may still complete, [`Self::driven`]). This is the one
+    /// call of `send_request` to the TD. A caller who leaves once its
+    /// request is handed over does not cut it; the call timeout of
+    /// [`CHAT_TIMEOUT`] (15 minutes), applied by the callers, still ends it.
     async fn send_by(
         &mut self,
         req: axum::http::Request<axum::body::Body>,
         by: Option<HandOver<'_>>,
         what: &str,
     ) -> Result<axum::http::Response<hyper::body::Incoming>, TdError> {
-        self.send
-            .ready()
-            .await
-            .map_err(|e| TdError::Failed(format!("{what}: {e}")))?;
-        if let Some(refused) = by.and_then(|by| by.refused()) {
-            return Err(refused);
+        let stop = self.stop.clone();
+        if let Err(e) = stop.waits(by, self.send.ready()).await? {
+            // Closed by the session's stop, or of its own.
+            if stop.gate().halted() {
+                return Err(TdError::Stopped);
+            }
+            return Err(TdError::Failed(format!("{what}: {e}")));
         }
-        let answered = self.send.send_request(req);
-        answered
-            .await
-            .map_err(|e| TdError::Failed(format!("{what}: {e}")))
+        #[cfg(test)]
+        stop.writes_now(AtTheWrite::Looks);
+        let answered = {
+            let halt = stop.gate();
+            if halt.halted() {
+                return Err(TdError::Stopped);
+            }
+            if let Some(refused) = by.and_then(|by| by.refused()) {
+                return Err(refused);
+            }
+            #[cfg(test)]
+            stop.writes_now(AtTheWrite::Writes);
+            #[cfg(test)]
+            stop.note(Mark::Sent);
+            self.send.send_request(req)
+        };
+        answered.await.map_err(|e| {
+            // Handed over before the stop and cut with its connection at it.
+            if stop.gate().stopped.is_some() {
+                TdError::Failed(format!("{what}: cut as the session stopped"))
+            } else {
+                TdError::Failed(format!("{what}: {e}"))
+            }
+        })
     }
 }
 
@@ -2146,9 +2236,9 @@ fn keeps_conn<T>(out: &Result<T, TdError>) -> bool {
 
 /// Until when, and for whom, a request may be handed to a connection to the
 /// TD: before `not_after`, and while its `caller`, when it has one, still
-/// waits for the answer. Looked at while a connection is awaited
-/// (`TdClient::checked_by`) and last right before the request is handed
-/// over (`Conn::send_by`); never after, so neither the wait's end nor the
+/// waits for the answer. Every wait of the request ends there
+/// (`Stop::waits`), and the request's hand-over looks at both last
+/// (`Conn::send_by`); never after, so neither the wait's end nor the
 /// caller leaving cuts a request handed over.
 #[derive(Clone, Copy)]
 pub struct HandOver<'a> {
@@ -2157,9 +2247,6 @@ pub struct HandOver<'a> {
 }
 
 impl<'a> HandOver<'a> {
-    /// How often the caller is looked at while a connection is awaited.
-    pub const LOOK_EVERY: std::time::Duration = crate::local_api::TD_BUSY_RETRY_EVERY;
-
     /// Before `not_after`, whoever asked.
     pub fn before(not_after: tokio::time::Instant) -> Self {
         Self {
@@ -2179,6 +2266,11 @@ impl<'a> HandOver<'a> {
         self.not_after
     }
 
+    /// The caller, when the request has one.
+    pub fn caller(&self) -> Option<&'a crate::server::Caller> {
+        self.caller
+    }
+
     /// Why the request is not handed over now, if it is not: its caller
     /// gone ([`TdError::Left`]), or `not_after` reached ([`TdError::Late`]).
     fn refused(&self) -> Option<TdError> {
@@ -2188,31 +2280,6 @@ impl<'a> HandOver<'a> {
             Some(TdError::Late)
         } else {
             None
-        }
-    }
-
-    /// What `ready` gives, awaited while the request may still be handed
-    /// over: dropped at `not_after`, or once the caller is seen gone, which
-    /// is looked at every [`Self::LOOK_EVERY`] as nothing wakes for it.
-    async fn awaits<F: std::future::Future>(
-        &self,
-        mut ready: std::pin::Pin<&mut F>,
-    ) -> Result<F::Output, TdError> {
-        loop {
-            let look = if self.caller.is_some() {
-                self.not_after
-                    .min(tokio::time::Instant::now() + Self::LOOK_EVERY)
-            } else {
-                self.not_after
-            };
-            tokio::select! {
-                biased;
-                out = &mut ready => return Ok(out),
-                () = tokio::time::sleep_until(look) => {}
-            }
-            if let Some(refused) = self.refused() {
-                return Err(refused);
-            }
         }
     }
 }
@@ -2225,7 +2292,961 @@ impl Drop for Conn {
     }
 }
 
-type Pool = Arc<std::sync::Mutex<Vec<Conn>>>;
+/// Resolves once `halt` says `so`, or its session is gone. The value read
+/// is let go here, not held.
+async fn halted(halt: &mut tokio::sync::watch::Receiver<Halt>, so: impl FnMut(&Halt) -> bool) {
+    let _ = halt.wait_for(so).await;
+}
+
+/// Whether the session may still send, and why not: one value for every
+/// reason a session stops sending (`Stop`).
+#[derive(Clone, Debug, Default)]
+pub struct Halt {
+    /// The session stopped, and why: the first stop stands.
+    pub stopped: Option<Stopped>,
+    /// Its TD was lost: no new request is sent, and what is under way goes
+    /// on to its end.
+    pub lost: bool,
+    /// SECURITY (invariant 9): its TD was lost because it
+    /// said its model left service ([`TdClient::lose_out_of_service`]),
+    /// not because it could not be reached. What the relay has not handed
+    /// to that TD was never computed: its caller may send it to another
+    /// node, and is told so.
+    pub out_of_service: bool,
+}
+
+impl Halt {
+    /// Nothing more is handed to the TD.
+    pub fn halted(&self) -> bool {
+        self.stopped.is_some() || self.lost
+    }
+}
+
+/// Why a session stopped.
+#[derive(Clone, Debug)]
+pub enum Stopped {
+    /// A new connection's attestation was refused (`TdClient::stop_on`).
+    Refused(Refusal),
+    /// The relay refused what the TD answered, a receipt or its protocol:
+    /// the relay's exit code, and why.
+    Failed { code: i32, why: String },
+    /// The relay was told to stop.
+    Operator,
+}
+
+/// The session's stop: one value ([`Halt`]) written by every stop, an
+/// attestation refusal ([`TdClient::stop_on`]), a receipt or a protocol
+/// the relay refused, the relay's own stop ([`TdClient::stop_with`]), and
+/// by the loss of the TD ([`TdClient::lose`]). Every hand-out reads it, of
+/// a connection to a request ([`Pool::ask`]) and of a request to a
+/// connection ([`Conn::send_by`]), and hands out under that read; every
+/// wait of a request ends when it changes ([`Self::waits`]); every
+/// connection's driver ends at a stop ([`Conn::driven`]). Until 2026-12-13
+/// the relay's own stops and the loss were flags of the local endpoint that
+/// the hand-out of a request to a connection did not look at.
+struct Stop {
+    halt: tokio::sync::watch::Sender<Halt>,
+    /// In tests, what went on under the stop's value, in its order. A build
+    /// that serves has no such field.
+    #[cfg(test)]
+    trace: std::sync::Mutex<Vec<Mark>>,
+    /// In tests, what happens at the one write ([`Conn::send_by`]), at each
+    /// of its two instants ([`AtTheWrite`]), on the request's own thread:
+    /// where a stop from another thread falls. A build that serves has no
+    /// such field.
+    #[cfg(test)]
+    at_the_write: std::sync::Mutex<Option<Arc<dyn Fn(AtTheWrite) + Send + Sync>>>,
+}
+
+/// The two instants of the one write ([`Conn::send_by`]) a test can hold.
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum AtTheWrite {
+    /// Past every wait of the request, before its look at the stop.
+    Looks,
+    /// Past the look, under the same read of the stop, before the write.
+    Writes,
+}
+
+/// What goes on under the stop's value, as a test reads it back.
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Mark {
+    /// The session stopped.
+    Refused,
+    /// The TD was lost.
+    Lost,
+    /// A connection handed to a request ([`Pool::ask`]).
+    Out,
+    /// A request handed to a connection ([`Conn::send_by`]).
+    Sent,
+}
+
+impl Default for Stop {
+    fn default() -> Self {
+        Self {
+            halt: tokio::sync::watch::Sender::new(Halt::default()),
+            #[cfg(test)]
+            trace: std::sync::Mutex::default(),
+            #[cfg(test)]
+            at_the_write: std::sync::Mutex::new(None),
+        }
+    }
+}
+
+impl Stop {
+    /// The stop as it is, read: no stop is recorded while the read lives.
+    /// Each caller reads it once and never across an `.await`.
+    fn gate(&self) -> tokio::sync::watch::Ref<'_, Halt> {
+        self.halt.borrow()
+    }
+
+    /// Stops the session for `why`, unless it stopped already: the first
+    /// stop stands. Whether this one was recorded.
+    fn stop(&self, why: Stopped) -> bool {
+        self.halt.send_if_modified(|h| {
+            if h.stopped.is_some() {
+                return false;
+            }
+            h.stopped = Some(why);
+            #[cfg(test)]
+            self.note(Mark::Refused);
+            true
+        })
+    }
+
+    /// The TD was lost.
+    fn lose(&self) {
+        self.halt.send_if_modified(|h| {
+            if h.lost {
+                return false;
+            }
+            h.lost = true;
+            #[cfg(test)]
+            self.note(Mark::Lost);
+            true
+        });
+    }
+
+    /// The TD said its model left service: lost, as [`Self::lose`], and
+    /// said out of service ([`Halt::out_of_service`]), whether or not it
+    /// was held lost before.
+    fn lose_out_of_service(&self) {
+        self.halt.send_if_modified(|h| {
+            if h.lost && h.out_of_service {
+                return false;
+            }
+            #[cfg(test)]
+            if !h.lost {
+                self.note(Mark::Lost);
+            }
+            h.lost = true;
+            h.out_of_service = true;
+            true
+        });
+    }
+
+    /// The stop's value as it changes.
+    fn watch(&self) -> tokio::sync::watch::Receiver<Halt> {
+        self.halt.subscribe()
+    }
+
+    /// The one wait of a request: `fut`'s output, unless, first, the
+    /// session stops or loses its TD ([`TdError::Stopped`]), the caller of
+    /// `by` leaves ([`TdError::Left`], as its connection closes:
+    /// [`crate::server::Caller::left`]) or `by`'s `not_after` comes
+    /// ([`TdError::Late`]); in that order when several are so at once.
+    /// Without `by`, only the stop ends it. `fut` is dropped when it ends
+    /// otherwise, which gives back whatever it was handed. A wait whose
+    /// time runs out on a session that halted ends with the halt
+    /// ([`TdError::Stopped`]), never as one that ran out of time: until
+    /// 2026-12-13 the wait for a connection being opened, which a loss
+    /// does not end, ended late on a lost session, and its request was
+    /// told busy.
+    async fn waits<F: std::future::Future>(
+        &self,
+        by: Option<HandOver<'_>>,
+        fut: F,
+    ) -> Result<F::Output, TdError> {
+        self.waits_in(by, fut, false).await
+    }
+
+    /// [`Self::waits`] for the connection the TD client hands a request,
+    /// from the line or by opening one ([`TdClient::checked`]), and for
+    /// that wait alone: `fut`'s outcome is looked at first, so that a
+    /// request failed with an opening gets that failure, which was handed
+    /// to it before the session lost its TD; and a loss of the TD does not
+    /// end it (a stop does): an opening under way ends with its own
+    /// outcome, the requests that wait in the line are told of the loss by
+    /// the pool ([`Pool::close`]). A request that has its connection waits
+    /// for it to be ready with [`Self::waits`], which a loss ends. Nothing
+    /// handed this way reaches the TD after a stop or a loss: the hand-out
+    /// of a connection reads both ([`Pool::ask`], [`Opening::opened`]), and
+    /// so does the one write ([`Conn::send_by`]).
+    async fn waits_for_conn<F: std::future::Future>(
+        &self,
+        by: Option<HandOver<'_>>,
+        fut: F,
+    ) -> Result<F::Output, TdError> {
+        self.waits_in(by, fut, true).await
+    }
+
+    /// [`Self::waits`], `fut` looked at first or last.
+    async fn waits_in<F: std::future::Future>(
+        &self,
+        by: Option<HandOver<'_>>,
+        fut: F,
+        fut_first: bool,
+    ) -> Result<F::Output, TdError> {
+        use std::future::Future as _;
+        use std::task::Poll;
+        let mut halt = self.watch();
+        let caller = by.and_then(|by| by.caller);
+        let not_after = by.map(|by| by.not_after);
+        let left = async {
+            match caller {
+                Some(caller) => caller.left().await,
+                None => std::future::pending().await,
+            }
+        };
+        let late = async {
+            match not_after {
+                Some(at) => tokio::time::sleep_until(at).await,
+                None => std::future::pending().await,
+            }
+        };
+        let ends: fn(&Halt) -> bool = if fut_first {
+            |h| h.stopped.is_some()
+        } else {
+            Halt::halted
+        };
+        let halts = halted(&mut halt, ends);
+        let (mut fut, mut halts) = (std::pin::pin!(fut), std::pin::pin!(halts));
+        let (mut left, mut late) = (std::pin::pin!(left), std::pin::pin!(late));
+        std::future::poll_fn(|cx| {
+            if fut_first {
+                if let Poll::Ready(out) = fut.as_mut().poll(cx) {
+                    return Poll::Ready(Ok(out));
+                }
+            }
+            if halts.as_mut().poll(cx).is_ready() {
+                return Poll::Ready(Err(TdError::Stopped));
+            }
+            if left.as_mut().poll(cx).is_ready() {
+                return Poll::Ready(Err(TdError::Left));
+            }
+            if late.as_mut().poll(cx).is_ready() {
+                // Its time ran out: on a session that halted meanwhile the
+                // halt is its answer. A wait for a connection being opened
+                // does not end at a loss, and so reaches its deadline on a
+                // session that lost its TD.
+                let ended = if self.gate().halted() {
+                    TdError::Stopped
+                } else {
+                    TdError::Late
+                };
+                return Poll::Ready(Err(ended));
+            }
+            if !fut_first {
+                if let Poll::Ready(out) = fut.as_mut().poll(cx) {
+                    return Poll::Ready(Ok(out));
+                }
+            }
+            Poll::Pending
+        })
+        .await
+    }
+
+    /// Notes `mark`; called under the stop's value, whose order the trace
+    /// then has.
+    #[cfg(test)]
+    fn note(&self, mark: Mark) {
+        self.trace
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(mark);
+    }
+
+    /// In tests, runs what [`Self::at_the_write`] holds, at `at`.
+    #[cfg(test)]
+    fn writes_now(&self, at: AtTheWrite) {
+        let then = self
+            .at_the_write
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if let Some(then) = then {
+            then(at);
+        }
+    }
+}
+
+/// The session's checked connections that are free, and the requests that
+/// wait for one, in the order they came, each with what it was handed
+/// ([`Got`]): one lock, and one function that assigns
+/// ([`Pool::hand_out`], through [`Pool::serve`]), run under it after every
+/// change. Its rule, the path's fifth invariant: **every usable connection,
+/// and the turn to open one, is at the request that waited longest**. So,
+/// each time: what was handed and not taken yet comes back; a connection
+/// the TD closed is dropped, before any is assigned; the connections there
+/// are go to the oldest requests that wait; and, with none left, none
+/// being opened and no refusal of the TD's quote limits in force, the
+/// oldest request that has nothing is handed the turn to open one. A
+/// connection that an opening yields is the line's, not its opener's
+/// ([`Opening::opened`]): it goes to the request that waited longest, as
+/// one given back does. A request that opens stays at its place in the
+/// line, and is handed nothing while it does. A new connection that fails
+/// fails, in the same step, every request that waits for one
+/// ([`Opening::failed`]); one that the TD's quote limits refuse leaves its
+/// request waiting at its place, and the pool wakes the line itself when
+/// the refusal's wait ends ([`Pool::refuses`]). A request that ends gives
+/// back what it was handed ([`Place`], dropped).
+///
+/// Until 2026-12-13 a connection just opened was its opener's, a
+/// connection handed to a request and closed by the TD before it was
+/// taken was found closed only once the turn to open had gone to a later
+/// request, and what was handed stayed where it was handed: a request
+/// could lose its rank to a later one, and wait to its deadline behind it.
+struct Pool {
+    stop: Arc<Stop>,
+    state: std::sync::Mutex<Pooled>,
+    /// In tests, told when no request holds the turn to open
+    /// (`Pool::open_now`).
+    #[cfg(test)]
+    turn_free: tokio::sync::Notify,
+    /// This pool, for its own wake-up of the line ([`Pool::refuses`]).
+    me: std::sync::Weak<Pool>,
+}
+
+#[derive(Default)]
+struct Pooled {
+    /// Free, the one given back last at the end.
+    free: Vec<Conn>,
+    /// The requests that wait, by the order they came in.
+    line: std::collections::BTreeMap<u64, Slot>,
+    /// The order of the request that joined the line last.
+    came: u64,
+    /// The turn to open a connection is out: handed to a request, or taken
+    /// by one (in tests, also taken out of the line, `Pool::open_now`).
+    opening: bool,
+    /// The TD's quote limits refused a new connection: none is opened for
+    /// a request before this instant, and a request that does not wait
+    /// such refusals out gets this one.
+    refused: Option<(tokio::time::Instant, TdError)>,
+    /// The pool's one wake-up of the line, armed for the instant `refused`
+    /// ends ([`Pool::refuses`]).
+    wakes: Option<tokio::task::AbortHandle>,
+}
+
+/// A request's place in the line, as the pool holds it.
+struct Slot {
+    got: Got,
+    /// Woken when it is handed something it did not have.
+    wake: Arc<tokio::sync::Notify>,
+    /// It waits out the TD's quote refusals (it has a deadline).
+    waits_out: bool,
+}
+
+/// SECURITY (invariant 9 at the relay; audit of stage 4a,
+/// pass 2): what a request that waits for a connection is told of a failure
+/// handed to it, `handed`: that failure, unless the TD has said its model
+/// left service ([`Halt::out_of_service`]); then the session's halt
+/// ([`TdError::Stopped`]), which the relay answers as a request its caller
+/// may send to another node. Nothing of a request in the line was sent,
+/// whatever handed it the failure: the pool closed for a TD that could not
+/// be reached ([`TdClient::lose`]), a new connection that failed
+/// ([`Opening::failed`]), the TD's quote limits. Read where the request
+/// takes what it was handed ([`Pool::ask`]), under the pool's lock and the
+/// read of the halt: the TD's word and the failure may come in any order,
+/// from any thread, and the word wins. Until this was written the pool was
+/// closed with one reason or the other, by whichever loss closed it first:
+/// a broken connection handled between the TD's word and its own close left
+/// the line the failure of a TD lost.
+fn unsent(halt: &Halt, handed: TdError) -> TdError {
+    if halt.out_of_service {
+        TdError::Stopped
+    } else {
+        handed
+    }
+}
+
+/// What a request in the line was handed.
+enum Got {
+    Nothing,
+    /// The turn to open a connection, not taken yet.
+    Open,
+    /// It opens a connection: the turn taken, until the opening ends
+    /// ([`Opening`]). It is handed nothing meanwhile.
+    Opening,
+    Conn(Conn),
+    /// Why it gets none: a new connection failed, the TD's quote limits,
+    /// the session's stop.
+    Failed(TdError),
+}
+
+impl Got {
+    /// It holds something to act on: a connection, the turn, a failure.
+    fn told(&self) -> u8 {
+        match self {
+            Self::Nothing | Self::Opening => 0,
+            Self::Open => 1,
+            Self::Conn(_) => 2,
+            Self::Failed(_) => 3,
+        }
+    }
+}
+
+/// What [`Pool::ask`] gives a request.
+enum Next<'a> {
+    Conn(Conn),
+    /// It was handed the turn to open a connection, which it takes by
+    /// asking again: a connection handed to it by then is taken instead.
+    Turn,
+    /// It opens a connection, its turn held until the opening ends.
+    Open(Opening<'a>),
+    /// It waits to be told.
+    Wait,
+}
+
+impl Pool {
+    fn new(stop: Arc<Stop>) -> Arc<Self> {
+        Arc::new_cyclic(|me| Self {
+            stop,
+            state: std::sync::Mutex::default(),
+            #[cfg(test)]
+            turn_free: tokio::sync::Notify::new(),
+            me: me.clone(),
+        })
+    }
+
+    /// The TD's quote limits refuse new connections for `wait` from now,
+    /// `busy`, and the pool arms its one wake-up of the line for the
+    /// instant that wait ends: a task of the pool's own, which serves the
+    /// line then, so that the request that waited longest is handed the
+    /// turn to open whoever is left in the line, and whatever became of the
+    /// request whose connection was refused. Until 2026-12-13 the wait was
+    /// timed by the requests, each for itself and only by one that asked
+    /// once the refusal was recorded: with that one gone, on a connection
+    /// given back, a request that waited from before slept until its own
+    /// deadline. A wake-up armed before is let go: one at a time.
+    fn refuses(&self, state: &mut Pooled, wait: std::time::Duration, busy: TdError) {
+        let at = tokio::time::Instant::now() + wait;
+        state.refused = Some((at, busy));
+        Self::disarm(state);
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let pool = self.me.clone();
+        let woken = runtime.spawn(async move {
+            tokio::time::sleep_until(at).await;
+            if let Some(pool) = pool.upgrade() {
+                let mut state = pool.lock();
+                pool.serve(&mut state);
+            }
+        });
+        // Kept until the next refusal, the next opening, the halt or the
+        // pool's end, even once it has run: letting go of one that has run
+        // does nothing.
+        state.wakes = Some(woken.abort_handle());
+    }
+
+    /// Lets the wake-up go, if one is armed.
+    fn disarm(state: &mut Pooled) {
+        if let Some(armed) = state.wakes.take() {
+            armed.abort();
+        }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, Pooled> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// `conn` given back: to the request that waited longest, free when
+    /// none waits. Closed, or the session halted: dropped, which closes it.
+    fn put(&self, conn: Conn) {
+        let mut state = self.lock();
+        if conn.send.is_closed() || self.stop.gate().halted() {
+            return;
+        }
+        state.free.push(conn);
+        self.serve(&mut state);
+    }
+
+    /// The hand-out, under the lock, after every change
+    /// ([`Self::hand_out`]): in a build that serves, nothing else assigns a
+    /// connection or the turn to open.
+    fn serve(&self, state: &mut Pooled) {
+        self.hand_out(state);
+        #[cfg(test)]
+        self.turn_told(state);
+    }
+
+    /// In tests, the turn to open told free to an opening out of the line
+    /// (`Pool::open_now`).
+    #[cfg(test)]
+    fn turn_told(&self, state: &Pooled) {
+        if !state.opening {
+            self.turn_free.notify_waiters();
+        }
+    }
+
+    /// The one function that assigns (the pool's rule, [`Pool`]): after
+    /// it, the usable connections are at the oldest requests that wait, the
+    /// turn to open at the next when it may be handed, and no connection
+    /// the TD closed is anywhere. A request is woken when it holds
+    /// something it did not.
+    fn hand_out(&self, state: &mut Pooled) {
+        let now = tokio::time::Instant::now();
+        if state.refused.as_ref().is_some_and(|(at, _)| *at <= now) {
+            state.refused = None;
+        }
+        let Pooled {
+            free,
+            line,
+            opening,
+            refused,
+            ..
+        } = state;
+        // What was handed and not taken yet comes back, to be handed again
+        // from the oldest request on.
+        let mut handed = std::collections::VecDeque::new();
+        let mut told = Vec::with_capacity(line.len());
+        for slot in line.values_mut() {
+            told.push(slot.got.told());
+            match std::mem::replace(&mut slot.got, Got::Nothing) {
+                Got::Conn(conn) => handed.push_back(conn),
+                Got::Open => *opening = false,
+                kept @ (Got::Nothing | Got::Opening | Got::Failed(_)) => slot.got = kept,
+            }
+        }
+        // A connection the TD closed is dropped before any is assigned.
+        handed.retain(|conn: &Conn| !conn.send.is_closed());
+        free.retain(|conn| !conn.send.is_closed());
+        for slot in line.values_mut() {
+            if !matches!(slot.got, Got::Nothing) {
+                continue;
+            }
+            let Some(conn) = handed.pop_front().or_else(|| free.pop()) else {
+                break;
+            };
+            slot.got = Got::Conn(conn);
+        }
+        // None is left: each came from a request that waits.
+        free.extend(handed);
+        if let Some((_, busy)) = refused {
+            for slot in line.values_mut() {
+                if matches!(slot.got, Got::Nothing) && !slot.waits_out {
+                    slot.got = Got::Failed(busy.clone());
+                }
+            }
+        } else if !*opening {
+            // A request has nothing only when no connection is free.
+            if let Some(slot) = line.values_mut().find(|s| matches!(s.got, Got::Nothing)) {
+                slot.got = Got::Open;
+                *opening = true;
+            }
+        }
+        for (slot, told) in line.values().zip(told) {
+            let tells = slot.got.told();
+            if tells != 0 && tells != told {
+                slot.wake.notify_one();
+            }
+        }
+    }
+
+    /// What the request of `place` takes now: a connection, the turn to
+    /// open one, or to wait; or why it gets none. In the line from its
+    /// first ask on, at the place of its first ask, until it takes a
+    /// connection or ends. Handed the turn to open, it is told so
+    /// ([`Next::Turn`]) and takes it at its next ask, with `take`: a
+    /// connection handed to it in between is taken instead. The stop is
+    /// read first, and held until what is handed is out: nothing is handed
+    /// to a request once the session stopped or lost its TD, and a failure
+    /// handed to it is told under that same read ([`unsent`]).
+    fn ask<'p>(&'p self, place: &mut Place<'_>, take: bool) -> Result<Next<'p>, TdError> {
+        let mut state = self.lock();
+        let halt = self.stop.gate();
+        // A failure handed to it before the session halted is its answer:
+        // it hands nothing out.
+        if let Some(came) = place.came {
+            let failed = state
+                .line
+                .get(&came)
+                .is_some_and(|slot| matches!(slot.got, Got::Failed(_)));
+            if failed {
+                if let Some(Slot {
+                    got: Got::Failed(why),
+                    ..
+                }) = state.line.remove(&came)
+                {
+                    return Err(unsent(&halt, why));
+                }
+            }
+        }
+        if halt.halted() {
+            return Err(TdError::Stopped);
+        }
+        let came = *place.came.get_or_insert_with(|| {
+            state.came += 1;
+            state.came
+        });
+        state.line.entry(came).or_insert_with(|| Slot {
+            got: Got::Nothing,
+            wake: place.wake.clone(),
+            waits_out: place.waits_out,
+        });
+        // Served again at each ask: a refusal's wait that has passed ends
+        // here, and a connection closed since it was handed is dropped.
+        self.serve(&mut state);
+        let Some(slot) = state.line.get_mut(&came) else {
+            return Ok(Next::Wait);
+        };
+        match std::mem::replace(&mut slot.got, Got::Nothing) {
+            Got::Conn(conn) => {
+                state.line.remove(&came);
+                #[cfg(test)]
+                self.stop.note(Mark::Out);
+                Ok(Next::Conn(conn))
+            }
+            Got::Open if take => {
+                slot.got = Got::Opening;
+                Ok(Next::Open(Opening {
+                    pool: self,
+                    done: false,
+                    came: Some(came),
+                }))
+            }
+            Got::Open => {
+                slot.got = Got::Open;
+                Ok(Next::Turn)
+            }
+            Got::Failed(why) => {
+                state.line.remove(&came);
+                Err(unsent(&halt, why))
+            }
+            // Told when it is handed something; when a refusal's wait
+            // ends, by the pool's own wake-up ([`Self::refuses`]).
+            kept @ (Got::Nothing | Got::Opening) => {
+                slot.got = kept;
+                Ok(Next::Wait)
+            }
+        }
+    }
+
+    /// In tests, the turn to open a connection, out of the line, once
+    /// nothing is being opened ([`TdClient::connect_verified`]), or the
+    /// stop: what such an opening yields is the line's, as any is. No build
+    /// that serves has it: there the turn is handed by [`Self::hand_out`]
+    /// only (until 2026-12-13 this was product code that nothing called).
+    #[cfg(test)]
+    async fn open_now(&self) -> Result<Opening<'_>, TdError> {
+        loop {
+            let free = self.turn_free.notified();
+            let mut free = std::pin::pin!(free);
+            free.as_mut().enable();
+            {
+                let mut state = self.lock();
+                if self.stop.gate().halted() {
+                    return Err(TdError::Stopped);
+                }
+                if !state.opening {
+                    state.opening = true;
+                    return Ok(Opening {
+                        pool: self,
+                        done: false,
+                        came: None,
+                    });
+                }
+            }
+            self.stop.waits(None, free).await?;
+        }
+    }
+
+    /// The TD's quote limits refuse new connections for `wait` from now
+    /// (zero: no more).
+    #[cfg(test)]
+    fn refuse_for(&self, wait: std::time::Duration, why: TdError) {
+        let mut state = self.lock();
+        if wait.is_zero() {
+            state.refused = None;
+            Self::disarm(&mut state);
+        } else {
+            self.refuses(&mut state, wait, why);
+        }
+        self.serve(&mut state);
+    }
+
+    /// The session halted: every free connection is closed, and every
+    /// request that waits gets `why`: the stop, or for a loss of the TD the
+    /// failure it is, as a failed opening gives. What the request is told
+    /// of it is decided when it takes it, under the halt as it is then
+    /// ([`unsent`]): a TD that said its model left service is the halt.
+    fn close(&self, why: &TdError) {
+        let mut state = self.lock();
+        Self::disarm(&mut state);
+        state.free.clear();
+        for slot in state.line.values_mut() {
+            // A failure handed before stays the request's answer.
+            if !matches!(slot.got, Got::Failed(_)) {
+                slot.got = Got::Failed(why.clone());
+                slot.wake.notify_one();
+            }
+        }
+    }
+
+    /// The free connections.
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.lock().free.len()
+    }
+
+    /// The requests in the line that have no connection yet.
+    #[cfg(test)]
+    fn waiting(&self) -> usize {
+        self.waiting_places().len()
+    }
+
+    /// Their places, the oldest first.
+    #[cfg(test)]
+    fn waiting_places(&self) -> Vec<u64> {
+        let state = self.lock();
+        let waits = state
+            .line
+            .iter()
+            .filter(|(_, s)| matches!(s.got, Got::Nothing | Got::Open));
+        waits.map(|(came, _)| *came).collect()
+    }
+
+    /// The places of the requests that were handed a connection and have
+    /// not taken it yet.
+    #[cfg(test)]
+    fn handed_places(&self) -> Vec<u64> {
+        let state = self.lock();
+        let handed = state
+            .line
+            .iter()
+            .filter(|(_, s)| matches!(s.got, Got::Conn(_)));
+        handed.map(|(came, _)| *came).collect()
+    }
+
+    /// The pool as it stands, for a test that checks its rule: the line,
+    /// the oldest first, each request's place and what it holds (`n`
+    /// nothing, `t` the turn to open, `o` opening, `c` a connection, `x` a
+    /// connection the TD closed, `f` a failure); the free connections;
+    /// whether the turn to open is out; whether a refusal is in force; and
+    /// the connections the TD closed among the free and the handed.
+    #[cfg(test)]
+    fn shape(&self) -> Shape {
+        let state = self.lock();
+        let now = tokio::time::Instant::now();
+        let closed = |conn: &Conn| usize::from(conn.send.is_closed());
+        let mut shape = Shape {
+            line: Vec::new(),
+            free: state.free.len(),
+            opening: state.opening,
+            refused: state.refused.as_ref().is_some_and(|(at, _)| *at > now),
+            closed: state.free.iter().map(closed).sum(),
+        };
+        for (came, slot) in &state.line {
+            let holds = match &slot.got {
+                Got::Nothing => 'n',
+                Got::Open => 't',
+                Got::Opening => 'o',
+                Got::Conn(conn) if conn.send.is_closed() => {
+                    shape.closed += 1;
+                    'x'
+                }
+                Got::Conn(_) => 'c',
+                Got::Failed(_) => 'f',
+            };
+            shape.line.push((*came, holds));
+        }
+        shape
+    }
+}
+
+impl Drop for Pool {
+    /// Its wake-up goes with it: a task that would sleep on to the end of
+    /// a refusal's wait for a pool that is no more.
+    fn drop(&mut self) {
+        let state = self.state.get_mut().unwrap_or_else(|e| e.into_inner());
+        Self::disarm(state);
+    }
+}
+
+/// [`Pool::shape`].
+#[cfg(test)]
+#[derive(Debug)]
+struct Shape {
+    line: Vec<(u64, char)>,
+    free: usize,
+    opening: bool,
+    refused: bool,
+    closed: usize,
+}
+
+/// A turn to open a connection, taken: one at a time. It ends with the
+/// opening's outcome, each told under the pool's lock; dropped before (the
+/// request ended), it is given back and passes on. The opening serves the
+/// line, not the request that makes it: what it yields goes to the request
+/// that waited longest.
+struct Opening<'a> {
+    pool: &'a Pool,
+    done: bool,
+    /// The place of the request of the line that opens; none, in tests,
+    /// for an opening out of the line (`Pool::open_now`).
+    came: Option<u64>,
+}
+
+impl Opening<'_> {
+    /// The request that opened waits again, at its place: its opening
+    /// ended. Not one told a failure meanwhile, which stays its answer.
+    fn back(&self, state: &mut Pooled) {
+        let Some(came) = self.came else {
+            return;
+        };
+        if let Some(slot) = state.line.get_mut(&came) {
+            if matches!(slot.got, Got::Opening) {
+                slot.got = Got::Nothing;
+            }
+        }
+    }
+
+    /// The new connection, the line's: handed, in this step, to the
+    /// request that waited longest, its opener when that is the one; free
+    /// when none waits. Until 2026-12-13 it was its opener's whoever
+    /// waited. Once the session halted it is closed, and none is handed.
+    fn opened(mut self, conn: Conn) -> Result<(), TdError> {
+        self.done = true;
+        let mut state = self.pool.lock();
+        let halt = self.pool.stop.gate();
+        state.opening = false;
+        state.refused = None;
+        Pool::disarm(&mut state);
+        self.back(&mut state);
+        if halt.halted() {
+            return Err(TdError::Stopped);
+        }
+        state.free.push(conn);
+        self.pool.serve(&mut state);
+        Ok(())
+    }
+
+    /// The TD's quote limits refused it, `busy`: none is opened for `wait`,
+    /// and the request that opened it waits again at its own place, in this
+    /// one step under the pool's lock: a connection given back from now on
+    /// is handed to it before it is to a request that came after it, and
+    /// one that does not wait such refusals out is handed this one. On a
+    /// session that halted nothing is recorded and no wake-up is armed: its
+    /// pool is closed (until 2026-12-13 a refusal that came back after a
+    /// loss armed a wake-up again, for nobody).
+    fn refused(mut self, wait: std::time::Duration, busy: TdError) {
+        self.done = true;
+        let mut state = self.pool.lock();
+        state.opening = false;
+        if !self.pool.stop.gate().halted() {
+            self.pool.refuses(&mut state, wait, busy);
+        }
+        self.back(&mut state);
+        self.pool.serve(&mut state);
+    }
+
+    /// It failed otherwise: every request that waits for a connection
+    /// fails too, in this step, unsent; a request that asks after it is
+    /// not touched. Its opener has the opening's own failure. On a session
+    /// that stopped, the requests that wait get the stop, not this
+    /// failure: a stop writes its halt, which ends every connection's
+    /// driver, before it closes the pool, and an opening cut that way can
+    /// fail between the two (until 2026-12-13 the requests that waited
+    /// then ended as on a TD that failed, and the pool's close left them
+    /// that answer).
+    fn failed(mut self) {
+        self.done = true;
+        let mut state = self.pool.lock();
+        state.opening = false;
+        let why = if self.pool.stop.gate().stopped.is_some() {
+            TdError::Stopped
+        } else {
+            TdError::Failed(
+                "a new connection to the attested VM failed while this request waited for one"
+                    .into(),
+            )
+        };
+        for slot in state.line.values_mut() {
+            if matches!(slot.got, Got::Nothing) {
+                slot.got = Got::Failed(why.clone());
+                slot.wake.notify_one();
+            }
+        }
+        self.pool.serve(&mut state);
+    }
+}
+
+impl Drop for Opening<'_> {
+    fn drop(&mut self) {
+        if !self.done {
+            let mut state = self.pool.lock();
+            state.opening = false;
+            self.back(&mut state);
+            self.pool.serve(&mut state);
+        }
+    }
+}
+
+/// A request's place among those that wait for a connection: the order it
+/// came in, kept through all its waits and its own opening, and what wakes
+/// it. Dropped, as when its request ends or its wait is cut, it leaves the
+/// line and gives back what it was handed: a connection to the next
+/// request, the turn to open to the next.
+struct Place<'a> {
+    pool: &'a Pool,
+    /// Its order among the requests that waited, from its first ask on.
+    came: Option<u64>,
+    wake: Arc<tokio::sync::Notify>,
+    waits_out: bool,
+}
+
+impl<'a> Place<'a> {
+    fn of(pool: &'a Pool, waits_out: bool) -> Self {
+        Self {
+            pool,
+            came: None,
+            wake: Arc::new(tokio::sync::Notify::new()),
+            waits_out,
+        }
+    }
+
+    /// Until it is told something: handed a connection, the turn to open
+    /// or a failure, by whoever changed the line or by the pool's own
+    /// wake-up at the end of a refusal's wait ([`Pool::refuses`]).
+    async fn wakes(&self) {
+        self.wake.notified().await;
+    }
+}
+
+impl Drop for Place<'_> {
+    fn drop(&mut self) {
+        let Some(came) = self.came else {
+            return;
+        };
+        let mut state = self.pool.lock();
+        let Some(slot) = state.line.remove(&came) else {
+            return;
+        };
+        match slot.got {
+            Got::Conn(conn) => {
+                if !self.pool.stop.gate().halted() {
+                    state.free.push(conn);
+                }
+            }
+            Got::Open => state.opening = false,
+            // Nothing of the pool's goes with it: an opening's turn is its
+            // guard's ([`Opening`], dropped before this).
+            Got::Nothing | Got::Opening | Got::Failed(_) => return,
+        }
+        self.pool.serve(&mut state);
+    }
+}
 
 /// The body of a streamed answer, read a frame at a time. Behind a trait so
 /// the relay's reading of it is tested with a scripted source.
@@ -2249,8 +3270,17 @@ pub struct BodyBroke;
 pub struct TdStream {
     body: std::pin::Pin<Box<hyper::body::Incoming>>,
     conn: Conn,
-    pool: Pool,
+    pool: Arc<Pool>,
     read: usize,
+    since: tokio::time::Instant,
+}
+
+impl TdStream {
+    /// The instant its request had its connection in hand: the stream's
+    /// time counts from there.
+    pub fn since(&self) -> tokio::time::Instant {
+        self.since
+    }
 }
 
 impl FrameSource for TdStream {
@@ -2277,12 +3307,7 @@ impl FrameSource for TdStream {
     }
 
     fn keep(self) {
-        if !self.conn.send.is_closed() {
-            self.pool
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .push(self.conn);
-        }
+        self.pool.put(self.conn);
     }
 }
 
@@ -2330,6 +3355,20 @@ fn retry_after_secs(headers: &axum::http::HeaderMap) -> Option<u32> {
     Some(secs.min(MAX_RETRY_AFTER_SECS))
 }
 
+/// How long a request waits after the TD's quote limits refused the session
+/// quote of a new connection for it, before that connection is opened
+/// again: the refusal's `Retry-After` (120 s at most, [`retry_after_secs`]),
+/// `local_api::TD_QUOTE_WAIT` when it names none, and never less than
+/// `local_api::TD_BUSY_RETRY_EVERY`, which a `Retry-After: 0` would make a
+/// loop.
+pub(crate) fn quote_wait(retry_after: Option<u32>) -> std::time::Duration {
+    retry_after
+        .map_or(crate::local_api::TD_QUOTE_WAIT, |secs| {
+            std::time::Duration::from_secs(u64::from(secs))
+        })
+        .max(crate::local_api::TD_BUSY_RETRY_EVERY)
+}
+
 /// A body as JSON, or the start of its text as an error.
 fn json_or_error(bytes: &[u8]) -> serde_json::Value {
     serde_json::from_slice(bytes).unwrap_or_else(
@@ -2343,7 +3382,9 @@ pub enum TdError {
     /// The TD's quote limits turned a new connection away (429, or 503
     /// `busy`): it answered over the pinned channel and is at its limit.
     /// Nothing else was sent on that connection. `retry_after`: the
-    /// refusal's `Retry-After`, in seconds.
+    /// refusal's `Retry-After`, in seconds. A request sent with a
+    /// [`HandOver`] never gets it: it waits the refusal out
+    /// (`TdClient::checked`).
     Busy {
         why: String,
         retry_after: Option<u32>,
@@ -2354,6 +3395,9 @@ pub enum TdError {
     /// The request's caller left before it was handed to a connection
     /// (`Conn::send_by`): nothing of it was sent.
     Left,
+    /// The session stopped, or lost its TD, before the request was handed
+    /// to a connection (`Stop`): nothing of it was sent.
+    Stopped,
     /// No answer, or one the session cannot go on with.
     Failed(String),
 }
@@ -2367,6 +3411,9 @@ impl std::fmt::Display for TdError {
             }
             Self::Left => {
                 f.write_str("its caller left before it was handed over: nothing was sent")
+            }
+            Self::Stopped => {
+                f.write_str("the session stopped before it was handed over: nothing was sent")
             }
         }
     }
@@ -2395,13 +3442,55 @@ pub struct TdClient {
     host: String,
     client_nonce: [u8; 32],
     pin: Arc<ServerPin>,
+    /// The key exchange group of the connection opened last.
+    key_exchange: std::sync::Mutex<Option<rustls::NamedGroup>>,
     /// The connection the document came on, not yet checked.
     pending: tokio::sync::Mutex<Option<Conn>>,
-    /// Checked connections, free.
-    idle: Pool,
+    /// Checked connections, free, the requests that wait for one, and the
+    /// one turn to open a new one ([`Pool`]): one at a time, so the TD has
+    /// one session quote of this client in flight at most, however many
+    /// requests ask for a connection at once.
+    idle: Arc<Pool>,
     check: std::sync::OnceLock<SessionCheck>,
-    /// The first check a later connection failed: the session must stop.
-    refused: std::sync::Mutex<Option<Refusal>>,
+    /// Whether the session may still send ([`Stop`]): stopped by a check a
+    /// later connection failed ([`Self::stop_on`]), by the relay
+    /// ([`Self::stop_with`]), or its TD lost ([`Self::lose`]).
+    stop: Arc<Stop>,
+    /// In tests, the connections [`Self::open`] gives, in this order,
+    /// instead of dialing the endpoint, which is unreachable once none is
+    /// left: the session quote and the check of each are the real ones. A
+    /// build that serves has no such field.
+    #[cfg(test)]
+    dialed: std::sync::Mutex<Option<std::collections::VecDeque<Conn>>>,
+    /// In tests, what happens, once, at the instant a request handed the
+    /// turn to open a connection is about to take it ([`Self::checked`]):
+    /// where a connection that another thread gives back falls. A build
+    /// that serves has no such field.
+    #[cfg(test)]
+    at_the_leave: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    /// In tests, what happens, once, at the instant a new connection that
+    /// failed has failed the requests that wait ([`Self::checked`]). A
+    /// build that serves has no such field.
+    #[cfg(test)]
+    at_the_failure: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    /// In tests, what happens at the instant the TD's quote limits have
+    /// refused the connection a request opened, when that request waits
+    /// such refusals out ([`Self::checked`]), with its place in the line:
+    /// where a connection that another thread gives back falls. A build
+    /// that serves has no such field.
+    #[cfg(test)]
+    at_the_refusal: std::sync::Mutex<Option<Box<dyn FnMut(Option<u64>) + Send>>>,
+    /// In tests, what happens, once, between the two steps of a stop
+    /// ([`Self::stop_with`]): its halt written, its pool not closed yet,
+    /// where an opening that another thread makes can fail. A build that
+    /// serves has no such field.
+    #[cfg(test)]
+    at_the_halt: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    /// In tests, what every opening waits for before anything of it, one
+    /// permit each ([`Self::open`]): a handshake that does not end until the
+    /// test lets it. A build that serves has no such field.
+    #[cfg(test)]
+    open_gate: std::sync::Mutex<Option<Arc<tokio::sync::Semaphore>>>,
 }
 
 impl TdClient {
@@ -2429,16 +3518,30 @@ impl TdClient {
             .to_string();
         rustls::pki_types::ServerName::try_from(host.clone())
             .map_err(|e| format!("endpoint {endpoint:?}: {e}"))?;
+        let stop = Arc::new(Stop::default());
         Ok(Self {
             connector: tokio_rustls::TlsConnector::from(Arc::new(tls)),
             endpoint: endpoint.to_string(),
             host,
             client_nonce,
             pin,
+            key_exchange: std::sync::Mutex::new(None),
             pending: tokio::sync::Mutex::new(None),
-            idle: Pool::default(),
+            idle: Pool::new(stop.clone()),
             check: std::sync::OnceLock::new(),
-            refused: std::sync::Mutex::new(None),
+            stop,
+            #[cfg(test)]
+            dialed: std::sync::Mutex::new(None),
+            #[cfg(test)]
+            at_the_leave: std::sync::Mutex::new(None),
+            #[cfg(test)]
+            at_the_failure: std::sync::Mutex::new(None),
+            #[cfg(test)]
+            at_the_refusal: std::sync::Mutex::new(None),
+            #[cfg(test)]
+            at_the_halt: std::sync::Mutex::new(None),
+            #[cfg(test)]
+            open_gate: std::sync::Mutex::new(None),
         })
     }
 
@@ -2451,15 +3554,143 @@ impl TdClient {
         self.pin.checks()
     }
 
+    /// The key exchange group of the connection opened last, as this end
+    /// computed its keys: the hybrid group (`tls::HYBRID_GROUP`) with a TD
+    /// that has it, X25519 with a TD built before. None before any handshake.
+    pub fn key_exchange_group(&self) -> Option<rustls::NamedGroup> {
+        *self.key_exchange.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     /// Why a later connection was refused, once one was.
     pub fn refusal(&self) -> Option<Refusal> {
-        self.refused
+        match &self.stop.gate().stopped {
+            Some(Stopped::Refused(r)) => Some(r.clone()),
+            _ => None,
+        }
+    }
+
+    /// Whether the session may still send, as it is now.
+    pub fn halt(&self) -> Halt {
+        self.stop.gate().clone()
+    }
+
+    /// [`Self::halt`] as it changes.
+    pub fn halts(&self) -> tokio::sync::watch::Receiver<Halt> {
+        self.stop.watch()
+    }
+
+    /// The session stops for `why`, unless it stopped already: from then on
+    /// nothing is handed to the TD, every request that waits gets the stop,
+    /// every connection is closed (`Stop`).
+    pub fn stop_with(&self, why: Stopped) {
+        self.stop.stop(why);
+        #[cfg(test)]
+        self.halts_now();
+        self.idle.close(&TdError::Stopped);
+    }
+
+    /// In tests, waits for [`Self::open_gate`] to let one more opening
+    /// through, when a test set one.
+    #[cfg(test)]
+    async fn opens_now(&self) {
+        let gate = self
+            .open_gate
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .clone()
+            .clone();
+        if let Some(gate) = gate {
+            if let Ok(through) = gate.acquire().await {
+                through.forget();
+            }
+        }
+    }
+
+    /// In tests, runs what [`Self::at_the_halt`] holds, once.
+    #[cfg(test)]
+    fn halts_now(&self) {
+        let then = self
+            .at_the_halt
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        if let Some(then) = then {
+            then();
+        }
+    }
+
+    /// The TD was lost: nothing more is handed to it, every request that
+    /// waits gets the stop, the free connections are closed; what is under
+    /// way goes on.
+    pub fn lose(&self) {
+        self.says_lost();
+        self.closes_as_lost();
+    }
+
+    /// The first half of [`Self::lose`]: the halt says the TD is lost.
+    fn says_lost(&self) {
+        self.stop.lose();
+    }
+
+    /// Its second half: the pool closed, each request that waits for a
+    /// connection handed the loss, as a failure of the TD.
+    fn closes_as_lost(&self) {
+        self.idle.close(&TdError::Failed(
+            "the attested VM was lost while this request waited for a connection".into(),
+        ));
+    }
+
+    /// SECURITY (invariant 9): the TD said its model left
+    /// service. Lost, as [`Self::lose`]: nothing more is handed to it, the
+    /// free connections are closed, what is under way goes on. A request
+    /// that waits for a connection gets the session's halt
+    /// ([`TdError::Stopped`]: nothing of it was sent), not the failure of a
+    /// TD that cannot be reached: the relay answers it, and every request
+    /// it has not handed over, as one its caller may send to another node
+    /// ([`Halt::out_of_service`]). So does it whatever closes the pool, and
+    /// when: from the instant the halt says so, a request of the line is
+    /// told the halt for any failure it was handed, before or after
+    /// (`unsent`, read in `Pool::ask`).
+    pub fn lose_out_of_service(&self) {
+        self.says_out_of_service();
+        self.closes_as_out_of_service();
+    }
+
+    /// The first half of [`Self::lose_out_of_service`]: the halt says the
+    /// TD is lost, and that it said its model left service.
+    fn says_out_of_service(&self) {
+        self.stop.lose_out_of_service();
+    }
+
+    /// Its second half: the pool closed, each request that waits for a
+    /// connection handed the session's halt.
+    fn closes_as_out_of_service(&self) {
+        self.idle.close(&TdError::Stopped);
+    }
+
+    /// The one wait of a request: `fut`, until the session stops or loses
+    /// its TD, or `by`'s caller leaves or its time ends (`Stop::waits`).
+    pub async fn awaits<F: std::future::Future>(
+        &self,
+        by: Option<HandOver<'_>>,
+        fut: F,
+    ) -> Result<F::Output, TdError> {
+        self.stop.waits(by, fut).await
     }
 
     async fn open(&self) -> Result<Conn, String> {
+        #[cfg(test)]
+        self.opens_now().await;
+        #[cfg(test)]
+        if let Some(dialed) = self
+            .dialed
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_mut()
+        {
+            return dialed
+                .pop_front()
+                .ok_or_else(|| format!("connect {}: nothing listens (test)", self.endpoint));
+        }
         let tcp = tokio::time::timeout(
             CONNECT_TIMEOUT,
             tokio::net::TcpStream::connect(&self.endpoint),
@@ -2474,20 +3705,14 @@ impl TdClient {
             .await
             .map_err(|_| "TLS handshake: timed out".to_string())?
             .map_err(|e| format!("TLS handshake: {e}"))?;
+        *self.key_exchange.lock().unwrap_or_else(|e| e.into_inner()) =
+            crate::tls::negotiated_group(tls.get_ref().1);
         let exporter = crate::tls::exporter(tls.get_ref().1, &self.client_nonce)
             .map_err(|e| format!("TLS exporter: {e}"))?;
         let (send, conn) = hyper::client::conn::http1::handshake(hyper_util::rt::TokioIo::new(tls))
             .await
             .map_err(|e| format!("HTTP: {e}"))?;
-        let task = tokio::spawn(async move {
-            let _ = conn.await;
-        })
-        .abort_handle();
-        Ok(Conn {
-            send,
-            exporter,
-            task,
-        })
+        Ok(Conn::driven(send, exporter, &self.stop, conn))
     }
 
     async fn exchange(
@@ -2498,7 +3723,7 @@ impl TdClient {
         body: Option<Vec<u8>>,
         timeout: std::time::Duration,
     ) -> Result<TdAnswer, String> {
-        self.exchange_by(conn, method, path, body, timeout, None)
+        self.exchange_by(conn, method, path, body.map(Into::into), timeout, None)
             .await
             .map_err(|e| e.to_string())
     }
@@ -2510,7 +3735,7 @@ impl TdClient {
         conn: &mut Conn,
         method: axum::http::Method,
         path: &str,
-        body: Option<Vec<u8>>,
+        body: Option<hyper::body::Bytes>,
         timeout: std::time::Duration,
         by: Option<HandOver<'_>>,
     ) -> Result<TdAnswer, TdError> {
@@ -2525,45 +3750,19 @@ impl TdClient {
         })
     }
 
-    /// One request, its body of this content type, the answer's bytes as they came.
-    async fn exchange_raw(
-        &self,
-        conn: &mut Conn,
-        method: axum::http::Method,
-        path: &str,
-        body: Option<(&'static str, Vec<u8>)>,
-        timeout: std::time::Duration,
-    ) -> Result<(axum::http::StatusCode, Option<u32>, hyper::body::Bytes), String> {
-        self.exchange_capped(conn, method, path, body, timeout, MAX_BODY_BYTES)
-            .await
-    }
-
-    /// [`Self::exchange_raw`], the answer refused past `cap` bytes. An error
-    /// names the method, the path and the transport's reason, never a byte
-    /// of either body.
-    async fn exchange_capped(
-        &self,
-        conn: &mut Conn,
-        method: axum::http::Method,
-        path: &str,
-        body: Option<(&'static str, Vec<u8>)>,
-        timeout: std::time::Duration,
-        cap: usize,
-    ) -> Result<(axum::http::StatusCode, Option<u32>, hyper::body::Bytes), String> {
-        self.exchange_capped_by(conn, method, path, body, timeout, cap, None)
-            .await
-            .map_err(|e| e.to_string())
-    }
-
-    /// [`Self::exchange_capped`], handed to the connection only as
-    /// `by` lets it when given ([`Conn::send_by`]).
+    /// One request, its body of this content type, the answer's bytes as
+    /// they came, refused past `cap` bytes; handed to the connection only
+    /// as `by` lets it when given ([`Conn::send_by`]). An error names the
+    /// method, the path and the transport's reason, never a byte of either
+    /// body; a stop stays the stop ([`TdError::Stopped`]), not its text
+    /// (until 2026-12-13 these exchanges were typed as text).
     #[allow(clippy::too_many_arguments)]
     async fn exchange_capped_by(
         &self,
         conn: &mut Conn,
         method: axum::http::Method,
         path: &str,
-        body: Option<(&'static str, Vec<u8>)>,
+        body: Option<(&'static str, hyper::body::Bytes)>,
         timeout: std::time::Duration,
         cap: usize,
         by: Option<HandOver<'_>>,
@@ -2578,7 +3777,7 @@ impl TdClient {
                 req = req.header(axum::http::header::CONTENT_TYPE, content_type);
                 b
             }
-            None => Vec::new(),
+            None => hyper::body::Bytes::new(),
         };
         let req = req
             .body(axum::body::Body::from(body))
@@ -2589,7 +3788,7 @@ impl TdClient {
             let retry_after = retry_after_secs(resp.headers());
             let bytes = axum::body::to_bytes(axum::body::Body::new(resp.into_body()), cap)
                 .await
-                .map_err(|e| format!("{what}: {e}"))?;
+                .map_err(|e| self.cut_or(&what, &e))?;
             Ok::<_, TdError>((status, retry_after, bytes))
         };
         tokio::time::timeout(timeout, exchange)
@@ -2600,26 +3799,33 @@ impl TdClient {
     /// `GET /v2/e2e/key?nonce=<nonce>` for an SDK, on a new connection to
     /// the pinned TD: the TD quotes once per connection, and a checked one
     /// took its session quote. The answer is the TD's status and bytes as
-    /// they came: the SDK verifies the document, this relay does not.
+    /// they came: the SDK verifies the document, this relay does not. The
+    /// opening of that connection is the request's one wait
+    /// (`Stop::waits`): it ends when the session stops or loses its TD,
+    /// when `by`'s caller leaves, and at `by`'s `not_after`; and the
+    /// request is handed to the connection only as `by` lets it
+    /// (`Conn::send_by`). Until 2026-12-14 the opening was awaited as it
+    /// was: a stop met only once the handshake had ended, and a caller's
+    /// leaving not at all.
     pub async fn e2e_key(
         &self,
         nonce: &[u8; 32],
+        by: HandOver<'_>,
     ) -> Result<(axum::http::StatusCode, hyper::body::Bytes), TdError> {
-        if let Some(r) = self.refusal() {
-            return Err(TdError::Failed(format!("session stopped: {r}")));
-        }
         let path = format!("/v2/e2e/key?nonce={}", hex(nonce));
-        let mut conn = self.open().await.map_err(TdError::Failed)?;
+        let opened = self.stop.waits(Some(by), self.open()).await?;
+        let mut conn = opened.map_err(TdError::Failed)?;
         let (status, _, bytes) = self
-            .exchange_raw(
+            .exchange_capped_by(
                 &mut conn,
                 axum::http::Method::GET,
                 &path,
                 None,
                 REQUEST_TIMEOUT,
+                MAX_BODY_BYTES,
+                Some(by),
             )
-            .await
-            .map_err(TdError::Failed)?;
+            .await?;
         Ok((status, bytes))
     }
 
@@ -2629,7 +3835,7 @@ impl TdClient {
     /// TD's `Retry-After`. Nothing here can open either.
     pub async fn e2e_chat(
         &self,
-        sealed: Vec<u8>,
+        sealed: hyper::body::Bytes,
         by: Option<HandOver<'_>>,
     ) -> Result<(axum::http::StatusCode, Option<u32>, hyper::body::Bytes), TdError> {
         let mut conn = self.checked_by(by).await?;
@@ -2645,10 +3851,7 @@ impl TdClient {
             )
             .await;
         if keeps_conn(&out) {
-            self.idle
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .push(conn);
+            self.idle.put(conn);
         }
         out
     }
@@ -2659,7 +3862,7 @@ impl TdClient {
     /// of that record's size. Verified by whoever bills on it, not here.
     pub async fn e2e_chat_referenced(
         &self,
-        sealed: Vec<u8>,
+        sealed: hyper::body::Bytes,
         reference: &str,
         by: Option<HandOver<'_>>,
     ) -> Result<
@@ -2696,7 +3899,7 @@ impl TdClient {
             let bytes =
                 axum::body::to_bytes(axum::body::Body::new(resp.into_body()), MAX_BODY_BYTES)
                     .await
-                    .map_err(|e| format!("{what}: {e}"))?;
+                    .map_err(|e| self.cut_or(what, &e))?;
             Ok::<_, TdError>((status, retry_after, bytes, record))
         };
         let out = tokio::time::timeout(CHAT_TIMEOUT, exchange)
@@ -2704,10 +3907,7 @@ impl TdClient {
             .map_err(|_| TdError::Failed(format!("{what}: timed out")))
             .and_then(|r| r);
         if keeps_conn(&out) {
-            self.idle
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .push(conn);
+            self.idle.put(conn);
         }
         out
     }
@@ -2715,17 +3915,22 @@ impl TdClient {
     /// `POST /v2/e2e/chat` for an SDK's chunked request
     /// (`message/ohttp-chunked-req`), carried as it came, on a checked
     /// connection, handed to it only as `by` lets it when given
-    /// (`Conn::send_by`); the TD's head by `deadline`. A 2xx hands the
-    /// body over unread, frame by frame: its connection returns to the pool
-    /// only through [`FrameSource::keep`]. Nothing here can open either side.
+    /// (`Conn::send_by`); the TD's head `within` that long of the instant
+    /// the connection is in hand ([`TdStream::since`]), not of the instant
+    /// the request asked for one: the wait for a connection has its own
+    /// bound, `by`. A 2xx hands the body over unread, frame by frame: its
+    /// connection returns to the pool only through [`FrameSource::keep`].
+    /// Nothing here can open either side.
     pub async fn e2e_chat_stream(
         &self,
-        sealed: Vec<u8>,
-        deadline: tokio::time::Instant,
+        sealed: hyper::body::Bytes,
+        within: std::time::Duration,
         by: Option<HandOver<'_>>,
     ) -> Result<SealedStream, TdError> {
         let what = "POST /v2/e2e/chat";
         let mut conn = self.checked_by(by).await?;
+        let since = tokio::time::Instant::now();
+        let deadline = since + within;
         let req = axum::http::Request::builder()
             .method(axum::http::Method::POST)
             .uri("/v2/e2e/chat")
@@ -2740,10 +3945,7 @@ impl TdClient {
         let resp = match sent {
             Ok(Ok(resp)) => resp,
             Ok(Err(unsent @ (TdError::Late | TdError::Left))) => {
-                self.idle
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .push(conn);
+                self.idle.put(conn);
                 return Err(unsent);
             }
             Ok(Err(e)) => return Err(e),
@@ -2758,10 +3960,7 @@ impl TdClient {
                 .await
                 .map_err(|_| format!("{what}: timed out"))?
                 .map_err(|e| format!("{what}: {e}"))?;
-            self.idle
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .push(conn);
+            self.idle.put(conn);
             return Ok(SealedStream::Refused {
                 status,
                 retry_after,
@@ -2780,6 +3979,7 @@ impl TdClient {
                 conn,
                 pool: self.idle.clone(),
                 read: 0,
+                since,
             },
         })
     }
@@ -2790,12 +3990,13 @@ impl TdClient {
             body: value,
             retry_after,
         } = self
-            .exchange(
+            .exchange_by(
                 conn,
                 axum::http::Method::GET,
                 "/v2/attestation/session",
                 None,
                 REQUEST_TIMEOUT,
+                None,
             )
             .await?;
         if !status.is_success() {
@@ -2860,79 +4061,213 @@ impl TdClient {
         self.check
             .set(check)
             .map_err(|_| refuse(88, "the session was already established"))?;
-        self.idle
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .push(conn);
+        self.idle.put(conn);
         Ok(())
     }
 
-    /// A new connection whose session quote passed the check, or the refusal.
+    /// In tests, a new connection whose session quote passed the check, or
+    /// the refusal.
+    #[cfg(test)]
     pub async fn connect_verified(&self) -> Result<(), String> {
-        let conn = self.verified_conn_new().await?;
-        self.idle
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .push(conn);
+        self.verified_conn_new().await?;
         Ok(())
     }
 
-    async fn verified_conn_new(&self) -> Result<Conn, TdError> {
+    /// In tests, a new connection, opened and attested now, out of the
+    /// line, when no other is being opened ([`Pool::open_now`]): the line's,
+    /// as every connection opened is ([`Opening::opened`]); none once the
+    /// session stopped.
+    #[cfg(test)]
+    async fn verified_conn_new(&self) -> Result<(), TdError> {
+        let opening = self.idle.open_now().await?;
+        match self.attested_conn().await {
+            Ok(conn) => opening.opened(conn),
+            Err(TdError::Busy { why, retry_after }) => {
+                let busy = TdError::Busy { why, retry_after };
+                opening.refused(quote_wait(retry_after), busy.clone());
+                Err(busy)
+            }
+            Err(failed) => {
+                opening.failed();
+                Err(failed)
+            }
+        }
+    }
+
+    /// A new connection: its handshake, its session quote, and that quote
+    /// checked against the session before anything else is sent on it.
+    /// Called with the turn to open only ([`Opening`]).
+    async fn attested_conn(&self) -> Result<Conn, TdError> {
         let check = self.check.get().ok_or_else(|| {
             TdError::Failed("the session is not established: nothing is sent".into())
         })?;
         let mut conn = self.open().await?;
         let session = self.session_doc(&mut conn).await?;
         if let Err(r) = check.verify(&session, &conn.exporter) {
-            let mut refused = self.refused.lock().unwrap_or_else(|e| e.into_inner());
-            refused.get_or_insert(r.clone());
+            self.stop_on(&r);
             return Err(TdError::Failed(format!("new connection refused: {r}")));
         }
         Ok(conn)
     }
 
-    /// A checked connection: a free one still open, else a new one.
-    async fn checked(&self) -> Result<Conn, TdError> {
-        if let Some(r) = self.refusal() {
-            return Err(TdError::Failed(format!("session stopped: {r}")));
+    /// Why an answer broke off, `e`: cut as the session stopped, which
+    /// closed its connection, or `e` itself.
+    fn cut_or(&self, what: &str, e: &dyn std::fmt::Display) -> TdError {
+        if self.stop.gate().stopped.is_some() {
+            TdError::Failed(format!("{what}: cut as the session stopped"))
+        } else {
+            TdError::Failed(format!("{what}: {e}"))
         }
+    }
+
+    /// The session stops on `r`, the refusal of a connection's attestation
+    /// ([`Self::stop_with`]): the first stop stands.
+    fn stop_on(&self, r: &Refusal) {
+        self.stop_with(Stopped::Refused(r.clone()));
+    }
+
+    /// A checked connection for one request: the one the pool hands it, in
+    /// the order the requests came ([`Pool`]): a free one, one given back,
+    /// or one just opened, by this request or by another. It opens one when
+    /// it is handed the turn to open, one opening at a time: the lanes of a
+    /// batch ask for theirs together, and the TD's quote limits, which take
+    /// one quote at a time and 8 waiting, would refuse the rest. A request
+    /// handed that turn that is given a connection back before it opens
+    /// takes that one and opens none. What its opening yields is the
+    /// line's: it asks again, and takes it when it is the request that
+    /// waited longest ([`Opening::opened`]); refused by the TD's quote
+    /// limits, it waits again at its place ([`Opening::refused`]).
+    ///
+    /// With `waits_out`, a new connection the TD's quote limits refuse
+    /// ([`TdError::Busy`]) is not an error: no new connection is opened
+    /// before the refusal's wait has passed ([`quote_wait`]), and meanwhile
+    /// the request is in the line for a connection given back; when that
+    /// wait ends the pool hands the turn to open to the request that
+    /// waited longest ([`Pool::refuses`]). Only for a
+    /// caller that waits within its own deadline ([`Self::checked_by`] with
+    /// a [`HandOver`]): nothing here ends the wait on a TD that refuses for
+    /// ever. Without, the refusal is the error, at once, whoever met it.
+    ///
+    /// A new connection that fails otherwise ([`TdError::Failed`]: the TD
+    /// not reached, a handshake or a session quote that does not end, a
+    /// quote the session refuses) fails the requests that wait for a
+    /// connection then, in the same step, unsent ([`Opening::failed`]).
+    async fn checked(&self, waits_out: bool) -> Result<Conn, TdError> {
+        let mut place = Place::of(&self.idle, waits_out);
+        let mut take = false;
         loop {
-            let free = self.idle.lock().unwrap_or_else(|e| e.into_inner()).pop();
-            match free {
-                Some(c) if !c.send.is_closed() => return Ok(c),
-                Some(_) => {}
-                None => return self.verified_conn_new().await,
+            match self.idle.ask(&mut place, take)? {
+                Next::Conn(conn) => return Ok(conn),
+                Next::Wait => {
+                    take = false;
+                    place.wakes().await;
+                }
+                // Handed the turn to open: taken at once, by the next ask;
+                // a connection handed to it in between wins.
+                Next::Turn => {
+                    #[cfg(test)]
+                    self.leaves_now();
+                    take = true;
+                }
+                Next::Open(opening) => {
+                    take = false;
+                    match self.attested_conn().await {
+                        // The line's: this request's when it asks again,
+                        // if it is the one that waited longest.
+                        Ok(conn) => opening.opened(conn)?,
+                        // A request that does not wait refusals out is
+                        // handed this one when it asks again.
+                        Err(TdError::Busy { why, retry_after }) => {
+                            let busy = TdError::Busy { why, retry_after };
+                            opening.refused(quote_wait(retry_after), busy);
+                            #[cfg(test)]
+                            self.refused_now(place.came);
+                        }
+                        Err(failed) => {
+                            opening.failed();
+                            #[cfg(test)]
+                            self.fails_now();
+                            return Err(failed);
+                        }
+                    }
+                }
             }
         }
     }
 
-    /// [`Self::checked`], waited for while `by` lets the request be handed
-    /// over ([`HandOver::awaits`]), ready then to take a request: until its
-    /// `not_after` at most ([`TdError::Late`]), and no longer than its
-    /// caller waits ([`TdError::Left`], seen within
-    /// [`HandOver::LOOK_EVERY`]). A new connection's handshake and session
-    /// quote are cut there, as nothing was handed to it yet. Whoever sends
-    /// on it looks at `by` once more, last, right before handing the request
-    /// over ([`Conn::send_by`]).
+    /// In tests, runs what [`Self::at_the_leave`] holds, once.
+    #[cfg(test)]
+    fn leaves_now(&self) {
+        let then = self
+            .at_the_leave
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        if let Some(then) = then {
+            then();
+        }
+    }
+
+    /// In tests, runs what [`Self::at_the_failure`] holds, once.
+    #[cfg(test)]
+    fn fails_now(&self) {
+        let then = self
+            .at_the_failure
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        if let Some(then) = then {
+            then();
+        }
+    }
+
+    /// In tests, runs what [`Self::at_the_refusal`] holds, for the request
+    /// whose place in the line is `came`.
+    #[cfg(test)]
+    fn refused_now(&self, came: Option<u64>) {
+        let mut then = self
+            .at_the_refusal
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(then) = then.as_mut() {
+            then(came);
+        }
+    }
+
+    /// In tests, as if the TD's quote limits had refused a new connection
+    /// for `wait` from now (zero: no more).
+    #[cfg(test)]
+    fn refuse_for(&self, wait: std::time::Duration) {
+        let busy = TdError::Busy {
+            why: "/v2/attestation/session answered 429 Too Many Requests".into(),
+            retry_after: u32::try_from(wait.as_secs()).ok(),
+        };
+        self.idle.refuse_for(wait, busy);
+    }
+
+    /// [`Self::checked`], then the connection ready to take a request,
+    /// both waited for as the request's one wait ([`Stop::waits`]): until
+    /// `by`'s `not_after` at most ([`TdError::Late`]), no longer than its
+    /// caller waits ([`TdError::Left`]), and no longer than the session
+    /// serves ([`TdError::Stopped`]); without `by`, until the session stops
+    /// only. A new connection's handshake and session quote are cut there,
+    /// as nothing was handed to it yet, and so is the wait for the TD's
+    /// quote limits, which only a request with a `by` waits out. A loss of
+    /// the TD ends the second wait, of a request that has its connection,
+    /// as a stop does, and the connection is closed; the first it leaves to
+    /// its own outcome ([`Stop::waits_for_conn`]). Whoever sends on it
+    /// looks at `by` and the stop once more, last, right before handing the
+    /// request over ([`Conn::send_by`]).
     async fn checked_by(&self, by: Option<HandOver<'_>>) -> Result<Conn, TdError> {
-        let checked = std::pin::pin!(self.checked());
-        let Some(by) = by else {
-            return checked.await;
-        };
-        let mut conn = by.awaits(checked).await??;
+        let mut conn = self
+            .stop
+            .waits_for_conn(by, self.checked(by.is_some()))
+            .await??;
         // Its error, if any, is the send's own, met again where it sends.
-        let ready = {
-            let ready = std::pin::pin!(conn.send.ready());
-            by.awaits(ready).await
-        };
-        if let Err(refused) = ready {
-            if !conn.send.is_closed() {
-                self.idle
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .push(conn);
-            }
-            return Err(refused);
+        let ready = self.stop.waits(by, conn.send.ready()).await;
+        if let Err(ended) = ready {
+            self.idle.put(conn);
+            return Err(ended);
         }
         Ok(conn)
     }
@@ -2944,7 +4279,8 @@ impl TdClient {
         body: Option<Vec<u8>>,
         timeout: std::time::Duration,
     ) -> Result<TdAnswer, TdError> {
-        self.request_by(method, path, body, timeout, None).await
+        self.request_by(method, path, body.map(Into::into), timeout, None)
+            .await
     }
 
     /// [`Self::request`], handed to a connection only as `by` lets it
@@ -2953,7 +4289,7 @@ impl TdClient {
         &self,
         method: axum::http::Method,
         path: &str,
-        body: Option<Vec<u8>>,
+        body: Option<hyper::body::Bytes>,
         timeout: std::time::Duration,
         by: Option<HandOver<'_>>,
     ) -> Result<TdAnswer, TdError> {
@@ -2962,10 +4298,7 @@ impl TdClient {
             .exchange_by(&mut conn, method, path, body, timeout, by)
             .await;
         if keeps_conn(&out) {
-            self.idle
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .push(conn);
+            self.idle.put(conn);
         }
         out
     }
@@ -3030,54 +4363,63 @@ impl TdClient {
     /// (`--owner-key-from-client`), on a checked connection: the TD's status
     /// and bytes as they came, at most [`MAX_CARRIED_ANSWER_BYTES`]. The SDK
     /// verifies the document; this relay neither reads nor vouches for it.
+    /// Waited for and handed over as `by` lets it (`TdClient::carry`).
     pub async fn carry_model_key_recipient(
         &self,
         release_nonce: &[u8; 32],
+        by: HandOver<'_>,
     ) -> Result<(axum::http::StatusCode, hyper::body::Bytes), TdError> {
         let path = format!("/v2/model-key/recipient?nonce={}", hex(release_nonce));
-        self.carry(axum::http::Method::GET, &path, None).await
+        self.carry(axum::http::Method::GET, &path, None, by).await
     }
 
     /// `POST /v2/model-key` for the model owner's SDK: its wrapped key as it
     /// came, on a checked connection; the TD's status and bytes as they came,
-    /// at most [`MAX_CARRIED_ANSWER_BYTES`].
+    /// at most [`MAX_CARRIED_ANSWER_BYTES`]. Waited for and handed over as
+    /// `by` lets it (`TdClient::carry`).
     pub async fn carry_model_key(
         &self,
-        wrapped: Vec<u8>,
+        wrapped: hyper::body::Bytes,
+        by: HandOver<'_>,
     ) -> Result<(axum::http::StatusCode, hyper::body::Bytes), TdError> {
-        self.carry(
-            axum::http::Method::POST,
-            "/v2/model-key",
-            Some(("application/json", wrapped)),
-        )
-        .await
+        let body = Some(("application/json", wrapped));
+        self.carry(axum::http::Method::POST, "/v2/model-key", body, by)
+            .await
     }
 
-    /// One exchange carried for the model owner's SDK, on a checked
-    /// connection, which goes back to the pool after a whole answer only.
+    /// One exchange carried for the model owner's SDK, as a chat request
+    /// is sent: its connection waited for as the request's one wait
+    /// ([`Self::checked_by`]: within `by`, no longer than its caller waits
+    /// nor than the session serves, a refusal of the TD's quote limits
+    /// waited out in the line), and the request handed over only as `by`
+    /// lets it ([`Conn::send_by`]). The connection goes back to the pool
+    /// after a whole answer, or unsent. Until 2026-12-13 these exchanges
+    /// took a connection outside that wait: a stop did not end the opening
+    /// of one, a refusal of the quote limits was their answer at once, on
+    /// a lost session too, and nothing bounded their time in the line.
     async fn carry(
         &self,
         method: axum::http::Method,
         path: &str,
-        body: Option<(&'static str, Vec<u8>)>,
+        body: Option<(&'static str, hyper::body::Bytes)>,
+        by: HandOver<'_>,
     ) -> Result<(axum::http::StatusCode, hyper::body::Bytes), TdError> {
-        let mut conn = self.checked().await?;
-        let (status, _, bytes) = self
-            .exchange_capped(
+        let mut conn = self.checked_by(Some(by)).await?;
+        let out = self
+            .exchange_capped_by(
                 &mut conn,
                 method,
                 path,
                 body,
                 REQUEST_TIMEOUT,
                 MAX_CARRIED_ANSWER_BYTES,
+                Some(by),
             )
-            .await
-            .map_err(TdError::Failed)?;
-        self.idle
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .push(conn);
-        Ok((status, bytes))
+            .await;
+        if keeps_conn(&out) {
+            self.idle.put(conn);
+        }
+        out.map(|(status, _, bytes)| (status, bytes))
     }
 
     /// `POST /v2/model-key`: the owner's key, wrapped.
@@ -3126,10 +4468,19 @@ impl TdClient {
         by: Option<HandOver<'_>>,
     ) -> Result<TdAnswer, TdError> {
         let bytes = serde_json::to_vec(body).map_err(|e| format!("chat body: {e}"))?;
+        self.chat_bytes(bytes.into(), by).await
+    }
+
+    /// [`Self::chat`], its body as the bytes that go to the TD.
+    pub async fn chat_bytes(
+        &self,
+        body: hyper::body::Bytes,
+        by: Option<HandOver<'_>>,
+    ) -> Result<TdAnswer, TdError> {
         self.request_by(
             axum::http::Method::POST,
             "/v1/chat/completions",
-            Some(bytes),
+            Some(body),
             CHAT_TIMEOUT,
             by,
         )
@@ -3137,18 +4488,36 @@ impl TdClient {
     }
 
     /// `body` with `stream: true`, on a checked connection, handed to it
-    /// only as `by` lets it when given (`Conn::send_by`); the headers by
-    /// `deadline`. A 2xx hands the body over unread: its connection returns
-    /// to the pool only through [`FrameSource::keep`].
+    /// only as `by` lets it when given (`Conn::send_by`); the headers
+    /// `within` that long of the instant the connection is in hand
+    /// ([`TdStream::since`]). A 2xx hands the body over unread: its
+    /// connection returns to the pool only through [`FrameSource::keep`].
+    /// Until 2026-12-13 the stream's time was counted from before the wait
+    /// for a connection: a request that waited a refusal of the TD's quote
+    /// limits out had that much less for its stream, which the relay then
+    /// cut, losing the session, while the TD answered as it should.
     pub async fn chat_stream(
         &self,
         body: &serde_json::Value,
-        deadline: tokio::time::Instant,
+        within: std::time::Duration,
+        by: Option<HandOver<'_>>,
+    ) -> Result<ChatStream, TdError> {
+        let bytes = serde_json::to_vec(body).map_err(|e| format!("chat body: {e}"))?;
+        self.chat_stream_bytes(bytes.into(), within, by).await
+    }
+
+    /// [`Self::chat_stream`], its body as the bytes that go to the TD,
+    /// `stream: true` in them.
+    pub async fn chat_stream_bytes(
+        &self,
+        bytes: hyper::body::Bytes,
+        within: std::time::Duration,
         by: Option<HandOver<'_>>,
     ) -> Result<ChatStream, TdError> {
         let what = "POST /v1/chat/completions";
-        let bytes = serde_json::to_vec(body).map_err(|e| format!("chat body: {e}"))?;
         let mut conn = self.checked_by(by).await?;
+        let since = tokio::time::Instant::now();
+        let deadline = since + within;
         let req = axum::http::Request::builder()
             .method(axum::http::Method::POST)
             .uri("/v1/chat/completions")
@@ -3160,10 +4529,7 @@ impl TdClient {
         let resp = match sent {
             Ok(Ok(resp)) => resp,
             Ok(Err(unsent @ (TdError::Late | TdError::Left))) => {
-                self.idle
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .push(conn);
+                self.idle.put(conn);
                 return Err(unsent);
             }
             Ok(Err(e)) => return Err(e),
@@ -3178,10 +4544,7 @@ impl TdClient {
                 .await
                 .map_err(|_| format!("{what}: timed out"))?
                 .map_err(|e| format!("{what}: {e}"))?;
-            self.idle
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .push(conn);
+            self.idle.put(conn);
             return Ok(ChatStream::Status(TdAnswer {
                 status,
                 body: json_or_error(&bytes),
@@ -3200,13 +4563,14 @@ impl TdClient {
                 conn,
                 pool: self.idle.clone(),
                 read: 0,
+                since,
             },
         })
     }
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     /// What one request to [`flaky`] gets.
@@ -3389,6 +4753,19 @@ mod tests {
             parse_http_date("Fri, 31 Dec 9999 23:59:59 GMT"),
             Some(253_402_300_799)
         );
+    }
+
+    /// The wait after the TD's quote limits refused a new connection: what
+    /// the refusal's `Retry-After` says, a second when it says nothing, and
+    /// never less than 100 ms, which a `Retry-After: 0` would make a loop
+    /// of handshakes against a TD that refuses.
+    #[test]
+    fn a_quote_refusal_is_waited_as_long_as_it_says_and_never_in_a_loop() {
+        let secs = std::time::Duration::from_secs;
+        assert_eq!(quote_wait(Some(2)), secs(2));
+        assert_eq!(quote_wait(Some(120)), secs(120));
+        assert_eq!(quote_wait(None), secs(1));
+        assert_eq!(quote_wait(Some(0)), std::time::Duration::from_millis(100));
     }
 
     #[test]
@@ -3780,17 +5157,13 @@ mod tests {
                 .await
                 .unwrap();
         let (go, held) = tokio::sync::oneshot::channel::<()>();
-        let task = tokio::spawn(async move {
-            let _ = held.await;
-            let _ = driver.await;
-        })
-        .abort_handle();
-        client.idle.lock().unwrap().push(Conn {
-            send,
-            exporter: [0; 32],
-            task,
-        });
-        let kept = || client.idle.lock().unwrap().len();
+        client
+            .idle
+            .put(Conn::driven(send, [0; 32], &client.stop, async move {
+                let _ = held.await;
+                let _ = driver.await;
+            }));
+        let kept = || client.idle.len();
         let body = serde_json::json!({ "messages": [{ "role": "user", "content": "hi" }] });
         let in_time = Duration::from_secs(5);
         let late = Some(&TdError::Late);
@@ -3819,7 +5192,7 @@ mod tests {
         .expect("whole chat, past its deadline: Late");
         assert_eq!(got.as_ref().err(), late);
         assert_eq!(kept(), 1, "the connection is kept");
-        let far = Instant::now() + Duration::from_secs(60);
+        let far = Duration::from_secs(60);
         let got = timeout(
             in_time,
             client.chat_stream(&body, far, Some(HandOver::before(Instant::now()))),
@@ -3828,7 +5201,7 @@ mod tests {
         .expect("streamed chat, past its deadline: Late");
         assert_eq!(got.as_ref().err(), late);
         assert_eq!(kept(), 1, "the connection is kept");
-        let sealed = vec![0x5a; 64];
+        let sealed = hyper::body::Bytes::from(vec![0x5a; 64]);
         let got = timeout(
             in_time,
             client.e2e_chat(sealed.clone(), Some(HandOver::before(Instant::now()))),
@@ -3888,16 +5261,12 @@ mod tests {
                 .await
                 .unwrap();
         let (go, held) = tokio::sync::oneshot::channel::<()>();
-        let task = tokio::spawn(async move {
-            let _ = held.await;
-            let _ = driver.await;
-        })
-        .abort_handle();
-        client.idle.lock().unwrap().push(Conn {
-            send,
-            exporter: [0; 32],
-            task,
-        });
+        client
+            .idle
+            .put(Conn::driven(send, [0; 32], &client.stop, async move {
+                let _ = held.await;
+                let _ = driver.await;
+            }));
         (client, theirs, go)
     }
 
@@ -3917,11 +5286,13 @@ mod tests {
         use tokio::io::AsyncReadExt as _;
         use tokio::time::{timeout, Instant};
         let (client, mut theirs, go) = piped(64 * 1024).await;
-        let kept = || client.idle.lock().unwrap().len();
+        let kept = || client.idle.len();
         let body = serde_json::json!({ "messages": [{ "role": "user", "content": "hi" }] });
         let in_time = Duration::from_secs(5);
         let left = Some(&TdError::Left);
         let far = Instant::now() + Duration::from_secs(60);
+        // A stream's own time, from its connection on.
+        let in_all = Duration::from_secs(60);
 
         let caller = crate::server::Caller::default();
         let by = || Some(HandOver::before(far).asked_by(Some(&caller)));
@@ -3950,12 +5321,12 @@ mod tests {
             .expect("whole chat, its caller gone: Left");
         assert_eq!(got.as_ref().err(), left);
         assert_eq!(kept(), 1, "the connection is kept");
-        let got = timeout(in_time, client.chat_stream(&body, far, by()))
+        let got = timeout(in_time, client.chat_stream(&body, in_all, by()))
             .await
             .expect("streamed chat, its caller gone: Left");
         assert_eq!(got.as_ref().err(), left);
         assert_eq!(kept(), 1, "the connection is kept");
-        let sealed = vec![0x5a; 64];
+        let sealed = hyper::body::Bytes::from(vec![0x5a; 64]);
         let got = timeout(in_time, client.e2e_chat(sealed.clone(), by()))
             .await
             .expect("whole sealed chat, its caller gone: Left");
@@ -3970,7 +5341,7 @@ mod tests {
         .expect("referenced sealed chat, its caller gone: Left");
         assert_eq!(got.as_ref().err(), left);
         assert_eq!(kept(), 1, "the connection is kept");
-        let got = timeout(in_time, client.e2e_chat_stream(sealed, far, by()))
+        let got = timeout(in_time, client.e2e_chat_stream(sealed, in_all, by()))
             .await
             .expect("chunked sealed chat, its caller gone: Left");
         assert_eq!(got.as_ref().err(), left);
@@ -4018,7 +5389,7 @@ mod tests {
         seen.truncate(got);
         assert!(got > 0 && got < len, "{got} of {len} bytes at first");
         caller.leaves();
-        tokio::time::sleep(HandOver::LOOK_EVERY * 3).await;
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
         let head_end = loop {
             if let Some(at) = seen.windows(4).position(|w| w == b"\r\n\r\n") {
                 break at + 4;
@@ -4041,5 +5412,3866 @@ mod tests {
         assert_eq!(got, head_end + len);
         assert!(!sending.is_finished(), "it waits for the TD's answer");
         sending.abort();
+    }
+
+    // ── The session's stop, and the order of the requests that wait ─────────
+
+    /// The exporter of every connection a scripted TD is given.
+    const EXPORTER: [u8; 32] = [0x33; 32];
+    /// Longer than any wait of these tests: on the paused clock, reached
+    /// only by a request that nothing answers.
+    const LONG: std::time::Duration = std::time::Duration::from_secs(600);
+
+    /// How a scripted TD answers the session quote of one connection.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(crate) enum Quote {
+        /// Evidence bound to the connection's exporter: the check passes.
+        Honest,
+        /// Evidence bound to another connection's exporter, as a quote
+        /// replayed onto this one: the check refuses it (88) and the
+        /// session stops.
+        Replayed,
+        /// The TD's quote limits: 429 with this `Retry-After`.
+        Limited(u32),
+        /// 500: a quote that failed in the TD.
+        Broken,
+    }
+
+    /// One connection of a scripted TD: how it answers the session quote,
+    /// and what lets that answer and each chat answer go, one permit each.
+    #[derive(Clone)]
+    struct FarLine {
+        quote: Quote,
+        quotes: Arc<tokio::sync::Semaphore>,
+        answers: Arc<tokio::sync::Semaphore>,
+        /// Told, the TD closes its end of the connection.
+        gone: Arc<tokio::sync::Notify>,
+    }
+
+    /// The TD's end of connections over in-memory pipes, scripted: an HTTP
+    /// server on each that notes every request it reads and holds each
+    /// answer until the test lets it go.
+    #[derive(Clone)]
+    pub(crate) struct Far(Arc<FarState>);
+
+    /// What the line did with a connection given back at the instant the
+    /// TD's quote limits had refused the connection a request opened
+    /// ([`Far::gives_back_at_refusals`]).
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(crate) struct AtARefusal {
+        /// The place of the request whose opening was refused.
+        pub(crate) opener: u64,
+        /// The oldest place among the requests without a connection as it
+        /// was given back, the opener's counted.
+        pub(crate) oldest: u64,
+        /// The place the connection was handed to; none: it is free.
+        pub(crate) handed: Option<u64>,
+        /// The requests that waited behind the opener then.
+        pub(crate) behind: usize,
+    }
+
+    struct FarState {
+        /// Each request read, in the order they came: its connection and
+        /// what it asked, `quote` for a session quote, else the chat's text
+        /// or the sealed bytes.
+        seen: std::sync::Mutex<Vec<(usize, String)>>,
+        /// The connections whose pipe the client closed.
+        closed: std::sync::Mutex<Vec<usize>>,
+        lines: std::sync::Mutex<Vec<FarLine>>,
+        /// The next chat answers, whatever their connection: a status and
+        /// a body; `200 {"ok":true}` once none is left ([`Far::says`]).
+        said: std::sync::Mutex<std::collections::VecDeque<(u16, String)>>,
+    }
+
+    /// The session documents a scripted TD answers: the one bound to
+    /// [`EXPORTER`], and one bound to another connection's.
+    fn session_docs() -> &'static (String, String) {
+        static DOCS: std::sync::OnceLock<(String, String)> = std::sync::OnceLock::new();
+        DOCS.get_or_init(|| {
+            let doc = |exporter| serde_json::to_string(&snp_session(&bound(v3(exporter)))).unwrap();
+            (doc(EXPORTER), doc([0x34; 32]))
+        })
+    }
+
+    /// A chat body whose text is `what`.
+    fn chat(what: &str) -> serde_json::Value {
+        serde_json::json!({ "messages": [{ "role": "user", "content": what }] })
+    }
+
+    /// Every task run until none can go on: on the paused clock a sleep
+    /// ends only once the runtime has nothing else to do.
+    async fn settle() {
+        tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+    }
+
+    /// A connection of `client` over `ours`, its HTTP driver held back
+    /// until `held` resolves when given: not ready before.
+    async fn conn_on(
+        client: &TdClient,
+        ours: tokio::io::DuplexStream,
+        held: Option<tokio::sync::oneshot::Receiver<()>>,
+    ) -> Conn {
+        let (send, driver) =
+            hyper::client::conn::http1::handshake(hyper_util::rt::TokioIo::new(ours))
+                .await
+                .unwrap();
+        Conn::driven(send, EXPORTER, &client.stop, async move {
+            if let Some(held) = held {
+                let _ = held.await;
+            }
+            let _ = driver.await;
+        })
+    }
+
+    impl Far {
+        pub(crate) fn new() -> Self {
+            Self(Arc::new(FarState {
+                seen: std::sync::Mutex::default(),
+                closed: std::sync::Mutex::default(),
+                lines: std::sync::Mutex::default(),
+                said: std::sync::Mutex::default(),
+            }))
+        }
+
+        /// A client whose session is established on an SEV-SNP check, and
+        /// whose new connections are the ones [`Self::dial`] gives: with
+        /// none, the TD is not reached.
+        pub(crate) fn client(&self, identity: &TlsIdentity) -> TdClient {
+            let client = TdClient::new(identity, "td.invalid:443", [7; 32]).unwrap();
+            assert!(client
+                .check
+                .set(SessionCheck(SessionKind::Snp(session_check())))
+                .is_ok());
+            *client.dialed.lock().unwrap() = Some(std::collections::VecDeque::new());
+            client
+        }
+
+        /// A new connection served by this TD, which answers its session
+        /// quote as `quote` says: the client's end, its number, and what
+        /// holds its HTTP driver back when `held`.
+        async fn pipe_as(
+            &self,
+            client: &TdClient,
+            quote: Quote,
+            held: bool,
+        ) -> (Conn, usize, Option<tokio::sync::oneshot::Sender<()>>) {
+            let (ours, theirs) = tokio::io::duplex(64 * 1024);
+            let id = {
+                let mut lines = self.0.lines.lock().unwrap();
+                lines.push(FarLine {
+                    quote,
+                    quotes: Arc::new(tokio::sync::Semaphore::new(0)),
+                    answers: Arc::new(tokio::sync::Semaphore::new(0)),
+                    gone: Arc::new(tokio::sync::Notify::new()),
+                });
+                lines.len() - 1
+            };
+            let gone = self.line(id).gone;
+            let far = self.clone();
+            let service = hyper::service::service_fn(
+                move |req: axum::http::Request<hyper::body::Incoming>| {
+                    let far = far.clone();
+                    async move { Ok::<_, std::convert::Infallible>(far.answered(id, req).await) }
+                },
+            );
+            let far = self.clone();
+            tokio::spawn(async move {
+                let serving = hyper::server::conn::http1::Builder::new()
+                    .serve_connection(hyper_util::rt::TokioIo::new(theirs), service);
+                tokio::select! {
+                    _ = serving => far.0.closed.lock().unwrap().push(id),
+                    () = gone.notified() => {}
+                }
+            });
+            let (go, wait) = if held {
+                let (go, wait) = tokio::sync::oneshot::channel();
+                (Some(go), Some(wait))
+            } else {
+                (None, None)
+            };
+            (conn_on(client, ours, wait).await, id, go)
+        }
+
+        /// [`Self::pipe_as`], the connection ready at once.
+        async fn pipe(&self, client: &TdClient, quote: Quote) -> (Conn, usize) {
+            let (conn, id, _) = self.pipe_as(client, quote, false).await;
+            (conn, id)
+        }
+
+        /// The next connection `client` opens is a new one of this TD,
+        /// which answers its session quote as `quote` says: its number.
+        pub(crate) async fn dial(&self, client: &TdClient, quote: Quote) -> usize {
+            let (conn, id) = self.pipe(client, quote).await;
+            let mut dialed = client.dialed.lock().unwrap();
+            dialed.as_mut().expect("a scripted client").push_back(conn);
+            id
+        }
+
+        /// A checked connection of this TD, free in `client`'s pool, its
+        /// HTTP driver held back until what is returned is sent or dropped:
+        /// the request that takes it has a connection that is not ready.
+        /// Its number.
+        pub(crate) async fn gives_held(
+            &self,
+            client: &TdClient,
+        ) -> (usize, tokio::sync::oneshot::Sender<()>) {
+            let (conn, id, go) = self.pipe_as(client, Quote::Honest, true).await;
+            client.idle.put(conn);
+            (id, go.expect("a held driver"))
+        }
+
+        /// From now on, at each instant the TD's quote limits have refused
+        /// the connection a request of `client` opened (a request that
+        /// waits such refusals out), a checked connection of this TD is
+        /// given back to the pool, as from another thread, `spares` times
+        /// at most; what the line did with each is noted in what is
+        /// returned.
+        pub(crate) async fn gives_back_at_refusals(
+            &self,
+            client: &TdClient,
+            spares: usize,
+        ) -> Arc<std::sync::Mutex<Vec<AtARefusal>>> {
+            let mut spare = Vec::new();
+            for _ in 0..spares {
+                spare.push(self.pipe(client, Quote::Honest).await.0);
+            }
+            let noted = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let (pool, notes) = (client.idle.clone(), noted.clone());
+            *client.at_the_refusal.lock().unwrap() = Some(Box::new(move |came| {
+                let (Some(opener), Some(conn)) = (came, spare.pop()) else {
+                    return;
+                };
+                let (waited, had) = (pool.waiting_places(), pool.handed_places());
+                pool.put(conn);
+                let handed = pool.handed_places().into_iter().find(|c| !had.contains(c));
+                notes.lock().unwrap().push(AtARefusal {
+                    opener,
+                    oldest: waited
+                        .iter()
+                        .copied()
+                        .chain([opener])
+                        .min()
+                        .unwrap_or(opener),
+                    handed,
+                    behind: waited.iter().filter(|c| **c > opener).count(),
+                });
+            }));
+            noted
+        }
+
+        fn line(&self, id: usize) -> FarLine {
+            self.0.lines.lock().unwrap()[id].clone()
+        }
+
+        /// Lets one session quote of connection `id` be answered.
+        pub(crate) fn quote(&self, id: usize) {
+            self.line(id).quotes.add_permits(1);
+        }
+
+        /// Lets one chat of connection `id` be answered.
+        pub(crate) fn answer(&self, id: usize) {
+            self.line(id).answers.add_permits(1);
+        }
+
+        /// The TD closes its end of connection `id`.
+        fn hangs_up(&self, id: usize) {
+            self.line(id).gone.notify_one();
+        }
+
+        /// Every request this TD read, in the order they came.
+        pub(crate) fn seen(&self) -> Vec<(usize, String)> {
+            self.0.seen.lock().unwrap().clone()
+        }
+
+        /// What the chats this TD read asked, in the order they came.
+        pub(crate) fn asked(&self) -> Vec<String> {
+            let seen = self.seen();
+            let chats = seen.into_iter().filter(|(_, what)| what != "quote");
+            chats.map(|(_, what)| what).collect()
+        }
+
+        /// The connections whose pipe the client closed.
+        pub(crate) fn closed(&self) -> Vec<usize> {
+            self.0.closed.lock().unwrap().clone()
+        }
+
+        /// The next chat answer this TD lets go, whatever its connection,
+        /// is `status` and `body`.
+        pub(crate) fn says(&self, status: u16, body: &str) {
+            self.0.said.lock().unwrap().push_back((status, body.into()));
+        }
+
+        /// Lets every answer of every connection go, held or to come.
+        pub(crate) fn answers_all(&self) {
+            for line in self.0.lines.lock().unwrap().iter() {
+                line.quotes.add_permits(1 << 16);
+                line.answers.add_permits(1 << 16);
+            }
+        }
+
+        async fn answered(
+            &self,
+            id: usize,
+            req: axum::http::Request<hyper::body::Incoming>,
+        ) -> axum::http::Response<axum::body::Body> {
+            let json = |status: u16, body: &str| {
+                axum::http::Response::builder()
+                    .status(status)
+                    .header(axum::http::header::CONTENT_TYPE, "application/json")
+                    .body(axum::body::Body::from(body.to_string()))
+                    .unwrap()
+            };
+            let quote = req.uri().path() == "/v2/attestation/session";
+            let body = axum::body::to_bytes(axum::body::Body::new(req.into_body()), 1 << 22)
+                .await
+                .unwrap_or_default();
+            let line = self.line(id);
+            let note = |what: String| self.0.seen.lock().unwrap().push((id, what));
+            if quote {
+                note("quote".into());
+                line.quotes.acquire().await.unwrap().forget();
+                let (honest, replayed) = session_docs();
+                return match line.quote {
+                    Quote::Honest => json(200, honest),
+                    Quote::Replayed => json(200, replayed),
+                    Quote::Limited(secs) => {
+                        let mut refused = json(429, r#"{"error":"too many quotes"}"#);
+                        refused
+                            .headers_mut()
+                            .insert(axum::http::header::RETRY_AFTER, secs.into());
+                        refused
+                    }
+                    Quote::Broken => json(500, r#"{"error":"session quote unavailable"}"#),
+                };
+            }
+            let text = serde_json::from_slice::<serde_json::Value>(&body)
+                .ok()
+                .and_then(|v| v["messages"][0]["content"].as_str().map(str::to_string));
+            note(text.unwrap_or_else(|| String::from_utf8_lossy(&body).into_owned()));
+            line.answers.acquire().await.unwrap().forget();
+            let said = self.0.said.lock().unwrap().pop_front();
+            let (status, body) = said.unwrap_or((200, r#"{"ok":true}"#.into()));
+            json(status, &body)
+        }
+    }
+
+    /// From now on every connection `client` opens waits, before anything
+    /// of it, for a permit of the gate returned: a handshake that does not
+    /// end until the test lets it.
+    pub(crate) fn holds_openings(client: &TdClient) -> Arc<tokio::sync::Semaphore> {
+        let gate = Arc::new(tokio::sync::Semaphore::new(0));
+        *client.open_gate.lock().unwrap() = Some(gate.clone());
+        gate
+    }
+
+    /// Whether `out` is the error of a session that stopped.
+    fn stopped<T>(out: &Result<T, TdError>) -> bool {
+        matches!(out, Err(TdError::Stopped))
+    }
+
+    /// What went on under the stop's lock of `client`, in its order.
+    pub(crate) fn trace(client: &TdClient) -> Vec<Mark> {
+        client.stop.trace.lock().unwrap().clone()
+    }
+
+    /// Panics, naming `when`, if `client` handed a connection to a request
+    /// or a request to a connection once a refusal was recorded.
+    fn nothing_out_after_the_stop(client: &TdClient, when: &str) {
+        let trace = trace(client);
+        let Some(at) = trace.iter().position(|mark| *mark == Mark::Refused) else {
+            return;
+        };
+        assert_eq!(
+            trace[at + 1..],
+            [] as [Mark; 0],
+            "{when}: handed out after the refusal was recorded (before it: {:?})",
+            &trace[..at]
+        );
+    }
+
+    /// SECURITY (the session's stop): once the attestation of a new
+    /// connection is refused, no request goes out, whatever it was waiting
+    /// for. The interleaving an audit found on 2026-12-11: A's request is on
+    /// an attested connection; B opens another, whose session quote is one
+    /// replayed from another connection; C waits behind B for its turn to
+    /// open its own. B's check refuses the quote, which stops the session,
+    /// and at that instant A's answer ends and its connection goes back to
+    /// the pool, before C runs again. C gets the refusal, and nothing of it
+    /// reaches the TD, on A's connection or on any other. Until 2026-12-12
+    /// a request woken with its turn to open took the connection given back
+    /// without looking at the stop again: C's request went out on a session
+    /// that had just refused its TD. Which of its two wake-ups such a
+    /// request acted on was drawn, one time in two each: hence the trials.
+    #[tokio::test(start_paused = true)]
+    async fn a_request_that_waits_to_open_gets_the_refusal_not_a_connection_given_back() {
+        const TRIALS: usize = 48;
+        let identity = TlsIdentity::generate("relay").unwrap();
+        for trial in 0..TRIALS {
+            let far = Far::new();
+            let client = Arc::new(far.client(&identity));
+            let until = tokio::time::Instant::now() + LONG;
+            // A's connection: checked, in use.
+            let (a_conn, a) = far.pipe(&client, Quote::Honest).await;
+            // B's: the next one opened, its session quote a replayed one.
+            let b = far.dial(&client, Quote::Replayed).await;
+            let asks_b = {
+                let client = client.clone();
+                tokio::spawn(async move {
+                    let out = client.chat(&chat("b"), Some(HandOver::before(until))).await;
+                    // A's answer ends at this instant: its connection goes
+                    // back to the pool before C runs again.
+                    client.idle.put(a_conn);
+                    out.map(|answer| answer.status.as_u16())
+                })
+            };
+            settle().await;
+            assert_eq!(
+                far.seen(),
+                [(b, "quote".to_string())],
+                "trial {trial}: B's session quote is asked"
+            );
+            let asks_c = {
+                let client = client.clone();
+                tokio::spawn(async move {
+                    let out = client.chat(&chat("c"), Some(HandOver::before(until))).await;
+                    out.map(|answer| answer.status.as_u16())
+                })
+            };
+            settle().await;
+            assert!(
+                !asks_b.is_finished() && !asks_c.is_finished(),
+                "trial {trial}: B waits for its quote, C behind B"
+            );
+            far.quote(b);
+            let refused_b = tokio::time::timeout(LONG, asks_b)
+                .await
+                .expect("B is answered")
+                .unwrap();
+            assert!(
+                matches!(&refused_b, Err(TdError::Failed(why)) if why.contains("new connection refused")),
+                "trial {trial}: {refused_b:?}"
+            );
+            assert_eq!(client.refusal().map(|r| r.code), Some(88), "trial {trial}");
+            settle().await;
+            let seen = far.seen();
+            assert!(
+                !seen.iter().any(|(_, what)| what == "c"),
+                "trial {trial}: C's request went out after the refusal (A's connection is {a}, \
+                 B's {b}): {seen:?}"
+            );
+            assert!(
+                asks_c.is_finished(),
+                "trial {trial}: C still waits after the refusal"
+            );
+            let refused_c = asks_c.await.unwrap();
+            assert!(stopped(&refused_c), "trial {trial}: {refused_c:?}");
+            assert_eq!(far.asked(), [] as [String; 0], "trial {trial}");
+            // Read under the stop's own lock: B's session quote was handed
+            // to its connection, then the refusal, then nothing.
+            assert_eq!(trace(&client), [Mark::Sent, Mark::Refused], "trial {trial}");
+            // A's connection, given back to a session that had stopped, is
+            // closed, as B's is.
+            let mut closed = far.closed();
+            closed.sort_unstable();
+            assert_eq!(closed, [a, b], "trial {trial}: the connections closed");
+            assert_eq!(
+                (client.idle.len(), client.idle.waiting()),
+                (0, 0),
+                "trial {trial}"
+            );
+        }
+    }
+
+    /// SECURITY (the session's stop): a request that already has its
+    /// connection is not handed to it once the session has stopped. For
+    /// each send of the relay (whole and streamed chat, whole, referenced
+    /// and chunked sealed chat): the request takes a checked connection
+    /// whose HTTP driver is held back, so that it waits for it to be ready;
+    /// a new connection's session quote is then refused, a replayed one,
+    /// which stops the session; the first connection becomes ready. The
+    /// request gets the refusal and the TD reads nothing of it. Until
+    /// 2026-12-12 the stop was looked at when a connection was taken, not
+    /// when the request was handed to it.
+    #[tokio::test(start_paused = true)]
+    async fn nothing_is_handed_to_a_connection_once_the_session_has_stopped() {
+        let identity = TlsIdentity::generate("relay").unwrap();
+        for kind in 0..5 {
+            let far = Far::new();
+            let client = Arc::new(far.client(&identity));
+            let until = tokio::time::Instant::now() + LONG;
+            let (conn, _, go) = far.pipe_as(&client, Quote::Honest, true).await;
+            client.idle.put(conn);
+            let sends = {
+                let client = client.clone();
+                tokio::spawn(async move {
+                    let by = Some(HandOver::before(until));
+                    let sealed = hyper::body::Bytes::from(vec![0x5a; 64]);
+                    match kind {
+                        0 => client.chat(&chat("c"), by).await.map(|_| ()),
+                        1 => client.chat_stream(&chat("c"), LONG, by).await.map(|_| ()),
+                        2 => client.e2e_chat(sealed, by).await.map(|_| ()),
+                        3 => client
+                            .e2e_chat_referenced(sealed, &"ab".repeat(32), by)
+                            .await
+                            .map(|_| ()),
+                        _ => client.e2e_chat_stream(sealed, LONG, by).await.map(|_| ()),
+                    }
+                })
+            };
+            settle().await;
+            assert!(!sends.is_finished(), "kind {kind}: its connection is ready");
+            assert_eq!(client.idle.len(), 0, "kind {kind}: it has its connection");
+            let replayed = far.dial(&client, Quote::Replayed).await;
+            far.quote(replayed);
+            let refused = client.connect_verified().await.unwrap_err();
+            assert!(refused.contains("new connection refused"), "{refused}");
+            assert_eq!(client.refusal().map(|r| r.code), Some(88), "kind {kind}");
+            // The connection's driver ended with the stop: nothing to let go.
+            let _ = go.expect("held").send(());
+            settle().await;
+            assert_eq!(
+                far.asked(),
+                [] as [String; 0],
+                "kind {kind}: handed to its connection after the session stopped"
+            );
+            assert!(sends.is_finished(), "kind {kind}: still waits");
+            let out = sends.await.unwrap();
+            assert!(stopped(&out), "kind {kind}: {out:?}");
+            // The connection went out before the stop, the request never.
+            assert_eq!(
+                trace(&client),
+                [Mark::Out, Mark::Sent, Mark::Refused],
+                "kind {kind}: its connection, the new one's session quote, the refusal"
+            );
+        }
+    }
+
+    /// The request that waited longest gets each connection given back,
+    /// before any that came after it. One connection to the TD, and the
+    /// TD's quote limits have refused another for the next 120 s. A caller
+    /// holds the connection and asks again the instant it is answered, six
+    /// times; three requests come while its first is at the TD, then one
+    /// more before each of the TD's next five answers. The TD reads the
+    /// requests in the order they came, each at the next answer, and all
+    /// are answered. Until 2026-12-12 a connection given back woke every
+    /// request that waited and went to whichever ran first: the caller that
+    /// had just been answered took its own connection back each time, and
+    /// the requests that waited got none before their own deadline.
+    #[tokio::test(start_paused = true)]
+    async fn the_request_that_waited_longest_gets_the_connection_given_back() {
+        const AGAIN: usize = 6;
+        const LATER: usize = 5;
+        let identity = TlsIdentity::generate("relay").unwrap();
+        let far = Far::new();
+        let client = Arc::new(far.client(&identity));
+        let (conn, line) = far.pipe(&client, Quote::Honest).await;
+        client.idle.put(conn);
+        client.refuse_for(std::time::Duration::from_secs(120));
+        let until = tokio::time::Instant::now() + std::time::Duration::from_secs(100);
+        let asks = |what: String| {
+            let client = client.clone();
+            tokio::spawn(async move {
+                let out = client
+                    .chat(&chat(&what), Some(HandOver::before(until)))
+                    .await;
+                out.map(|answer| answer.status.as_u16())
+            })
+        };
+        let mut callers = Vec::new();
+        callers.push({
+            let client = client.clone();
+            tokio::spawn(async move {
+                for n in 0..AGAIN {
+                    let what = format!("again {n}");
+                    let by = Some(HandOver::before(until));
+                    client.chat(&chat(&what), by).await?;
+                }
+                Ok(200)
+            })
+        });
+        settle().await;
+        // The order the requests came in.
+        let mut came = vec!["again 0".to_string()];
+        for n in 0..3 {
+            came.push(format!("waits {n}"));
+            callers.push(asks(format!("waits {n}")));
+            settle().await;
+        }
+        assert_eq!(far.asked(), came[..1], "the first request is at the TD");
+        let mut answered = 0;
+        while answered < came.len() {
+            if answered < LATER {
+                came.push(format!("later {answered}"));
+                callers.push(asks(format!("later {answered}")));
+                settle().await;
+            }
+            // The TD answers the request it holds: its connection goes
+            // back, and the caller that asks again does so at once.
+            far.answer(line);
+            if let Some(n) = came[answered].strip_prefix("again ") {
+                let next = n.parse::<usize>().unwrap() + 1;
+                if next < AGAIN {
+                    came.push(format!("again {next}"));
+                }
+            }
+            answered += 1;
+            settle().await;
+            let at_the_td = far.asked();
+            let due = &came[..came.len().min(answered + 1)];
+            assert_eq!(
+                at_the_td, due,
+                "after {answered} answers, the TD read the requests in another order than they came"
+            );
+        }
+        assert_eq!(came.len(), AGAIN + 3 + LATER);
+        for caller in callers {
+            let out: Result<u16, TdError> = tokio::time::timeout(LONG, caller)
+                .await
+                .expect("answered")
+                .unwrap();
+            assert_eq!(out, Ok(200));
+        }
+        assert_eq!(client.idle.len(), 1, "the connection is free again");
+        assert_eq!(client.idle.waiting(), 0, "no request is left in the line");
+    }
+
+    /// SECURITY (the session's stop): a connection handed to a request
+    /// that waits, before the session stops, is not taken by it after. Two
+    /// requests wait in the line; a connection is given back, which hands
+    /// it to the first, and at that same instant, before that request
+    /// runs, a refusal is recorded. Both requests get the refusal; the
+    /// connection is closed, and the TD reads nothing. A failure is a
+    /// request that wakes with a connection in hand and goes on with it:
+    /// the look at the stop must follow the wait, not precede it.
+    #[tokio::test(start_paused = true)]
+    async fn a_connection_handed_over_before_the_stop_is_not_taken_after_it() {
+        let identity = TlsIdentity::generate("relay").unwrap();
+        let far = Far::new();
+        let client = Arc::new(far.client(&identity));
+        client.refuse_for(std::time::Duration::from_secs(120));
+        let until = tokio::time::Instant::now() + std::time::Duration::from_secs(100);
+        let began = tokio::time::Instant::now();
+        let waits: Vec<_> = ["first", "second"]
+            .into_iter()
+            .map(|what| {
+                let client = client.clone();
+                tokio::spawn(async move {
+                    let by = Some(HandOver::before(until));
+                    client.chat(&chat(what), by).await.map(|_| ())
+                })
+            })
+            .collect();
+        settle().await;
+        assert_eq!(client.idle.waiting(), 2, "both wait in the line");
+        let (conn, line) = far.pipe(&client, Quote::Honest).await;
+        client.idle.put(conn);
+        assert_eq!(
+            client.idle.waiting(),
+            1,
+            "the first was handed the connection"
+        );
+        client.stop_on(&refuse(88, "a connection's quote was refused"));
+        settle().await;
+        for (n, wait) in waits.into_iter().enumerate() {
+            assert!(wait.is_finished(), "request {n} still waits after the stop");
+            let out = wait.await.unwrap();
+            assert!(stopped(&out), "request {n}: {out:?}");
+        }
+        assert!(
+            began.elapsed() < std::time::Duration::from_secs(1),
+            "told {:?} after",
+            began.elapsed()
+        );
+        assert_eq!(trace(&client), [Mark::Refused], "nothing was handed out");
+        assert_eq!(far.asked(), [] as [String; 0], "the TD read a request");
+        assert_eq!(far.closed(), [line], "the connection handed over is closed");
+        assert_eq!((client.idle.len(), client.idle.waiting()), (0, 0));
+    }
+
+    /// SECURITY (the session's stop): a session that stopped keeps no
+    /// connection to its TD and opens no other. Two connections are free
+    /// and a third is in use when a fourth's session quote, a replayed
+    /// one, stops the session: the TD's ends of all four close at once,
+    /// the one in use too (its driver ends at the stop); given back, it is
+    /// not kept; and a connection asked for after that is not dialed, a new
+    /// one on the side or a request's. A failure is a session that refused
+    /// its TD and keeps attested channels to it open, or still opens one.
+    /// Until 2026-12-13 a connection in use was closed only once given
+    /// back, and what was handed to it went on being written.
+    #[tokio::test(start_paused = true)]
+    async fn a_stopped_session_closes_its_connections_and_opens_no_other() {
+        let identity = TlsIdentity::generate("relay").unwrap();
+        let far = Far::new();
+        let client = Arc::new(far.client(&identity));
+        let (in_use, used) = far.pipe(&client, Quote::Honest).await;
+        let mut free = Vec::new();
+        for _ in 0..2 {
+            let (conn, id) = far.pipe(&client, Quote::Honest).await;
+            client.idle.put(conn);
+            free.push(id);
+        }
+        assert_eq!(client.idle.len(), 2);
+        let replayed = far.dial(&client, Quote::Replayed).await;
+        far.quote(replayed);
+        let refused = client.connect_verified().await.unwrap_err();
+        assert!(refused.contains("new connection refused"), "{refused}");
+        settle().await;
+        let closed = || {
+            let mut closed = far.closed();
+            closed.sort_unstable();
+            closed
+        };
+        assert_eq!(
+            closed(),
+            [used, free[0], free[1], replayed],
+            "the free connections, the one in use and the refused one, closed at the stop"
+        );
+        assert_eq!(client.idle.len(), 0);
+        client.idle.put(in_use);
+        settle().await;
+        assert_eq!(client.idle.len(), 0, "kept after the stop");
+        // Nothing is dialed any more.
+        let never = far.dial(&client, Quote::Honest).await;
+        let refused = client.connect_verified().await.unwrap_err();
+        assert!(refused.contains("session stopped"), "{refused}");
+        let out = client.chat(&chat("after"), None).await;
+        assert!(stopped(&out), "{out:?}");
+        settle().await;
+        assert_eq!(
+            client.dialed.lock().unwrap().as_ref().map(|d| d.len()),
+            Some(1),
+            "a connection was opened after the stop"
+        );
+        assert!(!far.seen().iter().any(|(id, _)| *id == never));
+        assert_eq!(trace(&client), [Mark::Sent, Mark::Refused]);
+    }
+
+    /// SECURITY (the session's stop): the requests that wait for a
+    /// connection are told of the stop at once, and a request already at
+    /// the TD is cut with its connection. One connection, its request held
+    /// at the TD; two more requests wait in the line through a quote
+    /// refusal of 120 s. A new connection's session quote, a replayed one,
+    /// stops the session: both get the refusal in that instant, not at the
+    /// end of the 120 s or of their own 100 s; the request at the TD ends
+    /// then too, cut with its connection, which is closed (a write already
+    /// in that connection's hands may still complete: `Conn::driven`).
+    /// A failure is a request left to wait on a TD its session refused.
+    /// Until 2026-12-13 a request handed to its connection before the stop
+    /// went on to its answer, which the relay did not return anyway.
+    #[tokio::test(start_paused = true)]
+    async fn the_requests_that_wait_are_told_of_the_stop_at_once() {
+        let identity = TlsIdentity::generate("relay").unwrap();
+        let far = Far::new();
+        let client = Arc::new(far.client(&identity));
+        client.refuse_for(std::time::Duration::from_secs(120));
+        let until = tokio::time::Instant::now() + std::time::Duration::from_secs(100);
+        let asks = |what: &'static str| {
+            let client = client.clone();
+            tokio::spawn(async move {
+                let by = Some(HandOver::before(until));
+                client.chat(&chat(what), by).await.map(|_| ())
+            })
+        };
+        let (conn, line) = far.pipe(&client, Quote::Honest).await;
+        client.idle.put(conn);
+        let at_the_td = asks("at the TD");
+        settle().await;
+        let waits = [asks("first"), asks("second")];
+        settle().await;
+        assert_eq!(far.asked(), ["at the TD"]);
+        assert_eq!((client.idle.len(), client.idle.waiting()), (0, 2));
+        let stopped_at = tokio::time::Instant::now();
+        let replayed = far.dial(&client, Quote::Replayed).await;
+        far.quote(replayed);
+        let refused = client.connect_verified().await.unwrap_err();
+        assert!(refused.contains("new connection refused"), "{refused}");
+        settle().await;
+        for (n, wait) in waits.into_iter().enumerate() {
+            assert!(wait.is_finished(), "request {n} was not told of the stop");
+            let out = wait.await.unwrap();
+            assert!(stopped(&out), "request {n}: {out:?}");
+        }
+        assert!(
+            stopped_at.elapsed() < std::time::Duration::from_secs(1),
+            "told {:?} after the stop",
+            stopped_at.elapsed()
+        );
+        assert_eq!(client.idle.waiting(), 0);
+        assert!(
+            at_the_td.is_finished(),
+            "a request at the TD goes on after the stop"
+        );
+        let cut = at_the_td.await.unwrap();
+        assert!(matches!(cut, Err(TdError::Failed(_))), "{cut:?}");
+        far.answer(line);
+        settle().await;
+        let mut closed = far.closed();
+        closed.sort_unstable();
+        assert_eq!(closed, [line, replayed], "closed at the stop");
+        assert_eq!(
+            far.asked(),
+            ["at the TD"],
+            "the TD read a request that waited"
+        );
+        assert_eq!(
+            trace(&client),
+            [Mark::Out, Mark::Sent, Mark::Sent, Mark::Refused],
+            "the first request and the new connection's quote, then the refusal"
+        );
+    }
+
+    /// A request that leaves the line leaves nothing in it, and passes on
+    /// a connection it was handed. Three requests wait for one connection,
+    /// in use. The second's caller gives up: the line holds two. The
+    /// connection is given back, which hands it to the first, whose caller
+    /// gives up at that instant, before it ran: the connection goes to the
+    /// third, which the TD reads, and is free once it is answered. A
+    /// fourth request whose own deadline passes while it waits leaves the
+    /// line too. A failure is a connection lost with the request it was
+    /// handed to, the next one waiting beside nothing, or a line that
+    /// keeps the places of the requests that left.
+    #[tokio::test(start_paused = true)]
+    async fn a_request_that_leaves_the_line_passes_on_what_it_was_handed() {
+        let identity = TlsIdentity::generate("relay").unwrap();
+        let far = Far::new();
+        let client = Arc::new(far.client(&identity));
+        client.refuse_for(std::time::Duration::from_secs(120));
+        let secs = std::time::Duration::from_secs;
+        let asks = |what: &'static str, within: std::time::Duration| {
+            let client = client.clone();
+            let until = tokio::time::Instant::now() + within;
+            tokio::spawn(async move {
+                let by = Some(HandOver::before(until));
+                client.chat(&chat(what), by).await.map(|_| ())
+            })
+        };
+        let first = asks("first", secs(100));
+        settle().await;
+        let second = asks("second", secs(100));
+        settle().await;
+        let third = asks("third", secs(100));
+        settle().await;
+        assert_eq!(client.idle.waiting(), 3);
+        second.abort();
+        settle().await;
+        assert_eq!(
+            client.idle.waiting(),
+            2,
+            "the request that left kept its place"
+        );
+        let (conn, line) = far.pipe(&client, Quote::Honest).await;
+        client.idle.put(conn);
+        assert_eq!(client.idle.waiting(), 1, "handed to the first");
+        first.abort();
+        settle().await;
+        assert_eq!(far.asked(), ["third"], "the connection went on to the next");
+        assert_eq!((client.idle.len(), client.idle.waiting()), (0, 0));
+        let fourth = asks("fourth", secs(5));
+        settle().await;
+        assert_eq!(client.idle.waiting(), 1);
+        tokio::time::sleep(secs(6)).await;
+        assert_eq!(fourth.await.unwrap(), Err(TdError::Late));
+        assert_eq!(
+            client.idle.waiting(),
+            0,
+            "a request cut at its deadline kept its place"
+        );
+        far.answer(line);
+        assert_eq!(third.await.unwrap(), Ok(()));
+        assert_eq!((client.idle.len(), client.idle.waiting()), (1, 0));
+        assert_eq!(far.closed(), [] as [usize; 0], "no connection was lost");
+    }
+
+    /// A connection the TD closed is not handed to a request: neither a
+    /// free one, which a request passes over for the next, nor one handed
+    /// to a request that waits, which goes on waiting in its place. Two
+    /// free connections, the one given back last closed by the TD: a
+    /// request goes out on the other. Then a place in the line, handed a
+    /// connection that the TD closes before the request looks: it gets
+    /// none and is still in the line. A failure is a request sent on a
+    /// closed connection, which fails it, beside one that was open.
+    #[tokio::test(start_paused = true)]
+    async fn a_connection_the_td_closed_is_not_handed_to_a_request() {
+        let identity = TlsIdentity::generate("relay").unwrap();
+        let far = Far::new();
+        let client = Arc::new(far.client(&identity));
+        client.refuse_for(std::time::Duration::from_secs(120));
+        let until = tokio::time::Instant::now() + std::time::Duration::from_secs(100);
+        let (conn, open) = far.pipe(&client, Quote::Honest).await;
+        client.idle.put(conn);
+        let (conn, closed) = far.pipe(&client, Quote::Honest).await;
+        client.idle.put(conn);
+        far.hangs_up(closed);
+        settle().await;
+        assert_eq!(
+            client.idle.len(),
+            2,
+            "both are in the pool, one of them closed"
+        );
+        let asks = {
+            let client = client.clone();
+            tokio::spawn(async move { asks_as(&client, Asks::Chat, "asks".into(), until).await })
+        };
+        settle().await;
+        assert_eq!(far.seen(), [(open, "asks".to_string())]);
+        assert_eq!(client.idle.len(), 0, "the closed one is dropped");
+        far.answer(open);
+        assert_eq!(asks.await.unwrap(), Ok(()));
+        // Handed to a place in the line, then closed before it looks.
+        let mut taker = Place::of(&client.idle, true);
+        let Ok(Next::Conn(_taken)) = client.idle.ask(&mut taker, false) else {
+            panic!("the open connection, free again, not taken");
+        };
+        let mut place = Place::of(&client.idle, true);
+        assert!(matches!(client.idle.ask(&mut place, false), Ok(Next::Wait)));
+        let came = place.came;
+        assert_eq!(client.idle.waiting(), 1, "it waits in the line");
+        let (conn, handed) = far.pipe(&client, Quote::Honest).await;
+        client.idle.put(conn);
+        assert_eq!(
+            (client.idle.len(), client.idle.waiting()),
+            (0, 0),
+            "handed over"
+        );
+        far.hangs_up(handed);
+        settle().await;
+        assert!(
+            matches!(client.idle.ask(&mut place, false), Ok(Next::Wait)),
+            "a closed connection was handed to the request"
+        );
+        assert_eq!(client.idle.waiting(), 1, "it waits again, in its place");
+        assert_eq!(place.came, came);
+    }
+
+    /// A request keeps its place in the line through an opening of its
+    /// own, and a connection just opened goes to the request that waited
+    /// longest. Three times two requests and no connection, the first to
+    /// come opening one while the second waits. The TD's quote limits
+    /// refuse that opening for 120 s: of the two, which then wait for a
+    /// connection given back, the first gets the one that comes, though it
+    /// was handed nothing while it opened. The opening passes: the
+    /// connection goes to its opener, the request that waited longest, and
+    /// the second request opens the next. And one of the relay's own
+    /// exchanges, which does not wait a quote refusal out, is handed the
+    /// refusal at once while an older request waits it out, and a
+    /// connection opened out of the line goes to that older request. A
+    /// failure is a request sent to the back of the line by the TD's own
+    /// refusal, or a connection that a later request takes from the one
+    /// that waited longest.
+    #[tokio::test(start_paused = true)]
+    async fn a_request_keeps_its_place_in_the_line_through_its_own_opening() {
+        let identity = TlsIdentity::generate("relay").unwrap();
+        let until = tokio::time::Instant::now() + std::time::Duration::from_secs(100);
+        let asks = |client: &Arc<TdClient>, how: Asks, what: &'static str| {
+            let client = client.clone();
+            tokio::spawn(async move { asks_as(&client, how, what.into(), until).await })
+        };
+
+        // Refused by the quote limits: back in the line at its place.
+        let far = Far::new();
+        let client = Arc::new(far.client(&identity));
+        let limited = far.dial(&client, Quote::Limited(120)).await;
+        let first = asks(&client, Asks::Chat, "first");
+        settle().await;
+        let second = asks(&client, Asks::Chat, "second");
+        settle().await;
+        assert_eq!(far.seen(), [(limited, "quote".to_string())]);
+        assert_eq!(
+            client.idle.waiting(),
+            1,
+            "the second waits, the first opens"
+        );
+        far.quote(limited);
+        settle().await;
+        assert_eq!(client.idle.waiting(), 2, "both wait the refusal out");
+        let (conn, line) = far.pipe(&client, Quote::Honest).await;
+        client.idle.put(conn);
+        settle().await;
+        assert_eq!(far.asked(), ["first"], "the request that came first");
+        far.answer(line);
+        settle().await;
+        assert_eq!(far.asked(), ["first", "second"]);
+        far.answer(line);
+        assert_eq!(first.await.unwrap(), Ok(()));
+        assert_eq!(second.await.unwrap(), Ok(()));
+
+        // An opening that passes: the connection goes to its opener, the
+        // request that waited longest.
+        let far = Far::new();
+        let client = Arc::new(far.client(&identity));
+        let opened = far.dial(&client, Quote::Honest).await;
+        let next = far.dial(&client, Quote::Honest).await;
+        far.quote(next);
+        let first = asks(&client, Asks::Chat, "first");
+        settle().await;
+        let second = asks(&client, Asks::Chat, "second");
+        settle().await;
+        assert_eq!(client.idle.waiting(), 1);
+        far.quote(opened);
+        settle().await;
+        let chats = |far: &Far| -> Vec<(usize, String)> {
+            let seen = far.seen();
+            seen.into_iter().filter(|(_, w)| w != "quote").collect()
+        };
+        assert_eq!(
+            chats(&far),
+            [(opened, "first".to_string()), (next, "second".to_string())],
+            "each on the connection it opened"
+        );
+        far.answers_all();
+        assert_eq!(first.await.unwrap(), Ok(()));
+        assert_eq!(second.await.unwrap(), Ok(()));
+        assert_eq!((client.idle.len(), client.idle.waiting()), (2, 0));
+
+        // A refusal pending: a request that does not wait refusals out gets
+        // it at once and opens nothing (until 2026-12-13 it opened one, and
+        // asked the TD a quote it had just refused); a connection opened out
+        // of the line goes to the request that waited longest.
+        let far = Far::new();
+        let client = Arc::new(far.client(&identity));
+        client.refuse_for(std::time::Duration::from_secs(120));
+        let opened = far.dial(&client, Quote::Honest).await;
+        far.quote(opened);
+        let older = asks(&client, Asks::Chat, "older");
+        settle().await;
+        assert_eq!(client.idle.waiting(), 1, "it waits the refusal out");
+        let owner = asks(&client, Asks::Unbound, "its own");
+        settle().await;
+        let refused = owner.await.unwrap();
+        assert!(matches!(refused, Err(TdError::Busy { .. })), "{refused:?}");
+        assert!(far.seen().is_empty(), "a quote asked during the refusal");
+        client.connect_verified().await.unwrap();
+        settle().await;
+        assert_eq!(
+            chats(&far),
+            [(opened, "older".to_string())],
+            "the connection opened goes to the request that waited longest"
+        );
+        far.answers_all();
+        assert_eq!(older.await.unwrap(), Ok(()));
+    }
+
+    /// What [`Opening::opened`] gave its caller: the connection, where an
+    /// opening's yield was its opener's; nothing, where it is the line's.
+    trait Yielded {
+        fn kept(self) -> Option<Conn>;
+    }
+
+    impl Yielded for () {
+        fn kept(self) -> Option<Conn> {
+            None
+        }
+    }
+
+    /// A refusal of the TD's quote limits, as an opening meets it.
+    fn limits_refuse(secs: u32) -> TdError {
+        TdError::Busy {
+            why: "/v2/attestation/session answered 429 Too Many Requests".into(),
+            retry_after: Some(secs),
+        }
+    }
+
+    /// The path's fifth invariant, on the interleaving of the audit of
+    /// 2026-12-13: a connection handed to a request and closed by the TD
+    /// before the request takes it does not cost the request its rank.
+    /// A waits before B, both through a refusal of the TD's quote limits. A
+    /// connection given back is handed to A, and the TD closes it before A
+    /// looks. The refusal's wait ends: the turn to open is A's, the oldest
+    /// request that has nothing, not B's. Until 2026-12-13 the pool handed
+    /// the turn to B, as A still held the closed connection, and found it
+    /// closed only then: B opened and kept the first connection, and A
+    /// could wait to its deadline behind it. Then an opening serves the
+    /// line, not its opener: B opens while A, older, holds a connection
+    /// the TD then closes; what B's opening yields goes to A, and B opens
+    /// the next. A failure is a request overtaken by one that came after
+    /// it.
+    #[tokio::test(start_paused = true)]
+    async fn a_connection_closed_in_a_requests_hands_does_not_cost_it_its_rank() {
+        let identity = TlsIdentity::generate("relay").unwrap();
+        let secs = std::time::Duration::from_secs;
+        let far = Far::new();
+        let client = Arc::new(far.client(&identity));
+        let pool: &Pool = &client.idle;
+        client.refuse_for(secs(1));
+        let (mut a, mut b) = (Place::of(pool, true), Place::of(pool, true));
+        assert!(matches!(pool.ask(&mut a, false), Ok(Next::Wait)));
+        assert!(matches!(pool.ask(&mut b, false), Ok(Next::Wait)));
+        let (conn, handed) = far.pipe(&client, Quote::Honest).await;
+        pool.put(conn);
+        assert_eq!(pool.handed_places(), [a.came.unwrap()], "handed to A");
+        far.hangs_up(handed);
+        settle().await;
+        tokio::time::advance(secs(1) + std::time::Duration::from_millis(100)).await;
+        settle().await;
+        // The refusal's wait has ended, and the pool has served its line.
+        assert!(
+            matches!(pool.ask(&mut a, false), Ok(Next::Turn)),
+            "A, which waited longest and whose connection the TD closed, is not handed the turn \
+             to open: {:?}",
+            pool.shape()
+        );
+        assert!(
+            matches!(pool.ask(&mut b, false), Ok(Next::Wait)),
+            "B, which came after A, opens before it"
+        );
+        drop((a, b));
+
+        // An opening serves the line.
+        let far = Far::new();
+        let client = Arc::new(far.client(&identity));
+        let pool: &Pool = &client.idle;
+        let (mut a, mut b) = (Place::of(pool, true), Place::of(pool, true));
+        assert!(matches!(pool.ask(&mut a, false), Ok(Next::Turn)));
+        assert!(matches!(pool.ask(&mut b, false), Ok(Next::Wait)));
+        // A, handed the turn and not opening yet, is handed a connection
+        // given back instead, and the turn passes to B, which opens.
+        let (conn, handed) = far.pipe(&client, Quote::Honest).await;
+        pool.put(conn);
+        assert!(matches!(pool.ask(&mut b, false), Ok(Next::Turn)));
+        let Ok(Next::Open(opening)) = pool.ask(&mut b, true) else {
+            panic!("B does not open: {:?}", pool.shape());
+        };
+        far.hangs_up(handed);
+        settle().await;
+        assert!(
+            matches!(pool.ask(&mut a, false), Ok(Next::Wait)),
+            "A waits again: its connection is closed, and B opens"
+        );
+        let (opened, _) = far.pipe(&client, Quote::Honest).await;
+        let kept = opening.opened(opened).map(Yielded::kept);
+        assert!(
+            matches!(kept, Ok(None)),
+            "the connection B opened stayed B's, while A, which came before it, waits"
+        );
+        assert!(
+            matches!(pool.ask(&mut a, false), Ok(Next::Conn(_))),
+            "what B's opening yields goes to A, which waited longest: {:?}",
+            pool.shape()
+        );
+        assert!(
+            matches!(pool.ask(&mut b, false), Ok(Next::Turn)),
+            "B, left with nothing, is handed the turn to open the next"
+        );
+    }
+
+    /// A refusal of the TD's quote limits that comes back once the session
+    /// lost its TD arms no wake-up of the line: the pool is closed, and
+    /// nobody waits in it. An opening is under way; the TD is lost, which
+    /// closes the pool and lets its wake-up go; the opening's quote then
+    /// comes back refused for 120 s. Until 2026-12-13 that refusal armed
+    /// the wake-up again: a task that slept two minutes on a session that
+    /// was over.
+    #[tokio::test(start_paused = true)]
+    async fn a_refusal_that_comes_back_after_a_loss_arms_no_wake_up() {
+        let identity = TlsIdentity::generate("relay").unwrap();
+        let far = Far::new();
+        let client = Arc::new(far.client(&identity));
+        let pool: &Pool = &client.idle;
+        let mut a = Place::of(pool, true);
+        assert!(matches!(pool.ask(&mut a, false), Ok(Next::Turn)));
+        let Ok(Next::Open(opening)) = pool.ask(&mut a, true) else {
+            panic!("A does not open");
+        };
+        client.lose();
+        opening.refused(std::time::Duration::from_secs(120), limits_refuse(120));
+        assert!(
+            pool.lock().wakes.is_none(),
+            "a wake-up is armed on a pool that the loss closed"
+        );
+        assert!(
+            pool.ask(&mut a, false).is_err(),
+            "A is told of the loss, not to wait"
+        );
+    }
+
+    /// A pool that ends takes its wake-up with it. A refusal of 120 s arms
+    /// the pool's wake-up; the client, and its pool, are dropped: the
+    /// wake-up's task ends then, not two minutes later. Until 2026-12-13
+    /// the task slept on to the end of the refusal's wait, to find its pool
+    /// gone.
+    #[tokio::test(start_paused = true)]
+    async fn a_pool_that_ends_takes_its_wake_up_with_it() {
+        let identity = TlsIdentity::generate("relay").unwrap();
+        let far = Far::new();
+        let client = Arc::new(far.client(&identity));
+        client.refuse_for(std::time::Duration::from_secs(120));
+        let armed = client.idle.lock().wakes.clone().expect("a wake-up armed");
+        settle().await;
+        assert!(!armed.is_finished(), "it sleeps to the end of the refusal");
+        drop(client);
+        settle().await;
+        assert!(
+            armed.is_finished(),
+            "the wake-up of a pool that is no more still sleeps"
+        );
+    }
+
+    /// The path's fifth invariant over drawn schedules, on the pool itself:
+    /// **every usable connection, and the turn to open one, is at the
+    /// request that waited longest**. The requests are played by the test,
+    /// each a place of the real pool that asks when the draw lets it run,
+    /// one in three slowly, so that what a request was handed can stay in
+    /// its hands for a while: requests come, some of which do not wait a
+    /// refusal out; connections are given back; a request handed the turn
+    /// takes it, and its opening passes, is refused by the TD's quote
+    /// limits for 1 to 30 s, fails, or is dropped with its request;
+    /// requests leave, wherever they are; the TD closes connections that
+    /// are free or in a request's hands, one or all of them; the clock
+    /// moves, past the end of a refusal's wait or not. Half of the
+    /// schedules start where an audit found, on 2026-12-13, a request's
+    /// rank lost: a slow request with a connection in its hands, and a
+    /// later one that opens. Each time the pool has served its line, read
+    /// under its lock ([`Pool::shape`]):
+    ///
+    /// - no connection the TD closed is in a request's hands;
+    /// - no request holds a connection while an older one has none, and
+    ///   none is free while a request waits (the service follows the
+    ///   order the requests came in, and nothing usable is left unused);
+    /// - the turn to open is out once at most, and, handed, it is at the
+    ///   oldest request that has nothing;
+    /// - it is handed to nobody while the TD's quote limits refuse;
+    /// - and no request waits with nothing while no connection is being
+    ///   opened and no refusal is in force (the line goes on).
+    ///
+    /// And a request that takes a connection, from the pool or from its
+    /// own opening, leaves no older request with nothing behind it. The
+    /// draws do reach the audit's interleaving, a connection closed in a
+    /// request's hands with another request in the line, and an opening
+    /// that passes while an older request has nothing or a closed
+    /// connection: counted, and asserted. A failure prints its seed and
+    /// its schedule.
+    #[tokio::test(start_paused = true)]
+    async fn every_connection_and_turn_is_at_the_request_that_waited_longest() {
+        /// A request, played by the test.
+        struct Req<'a> {
+            /// Its opening, when it opens: declared, and so dropped,
+            /// before its place.
+            opening: Option<Opening<'a>>,
+            place: Place<'a>,
+            /// The pool told it the turn to open is its.
+            turn: bool,
+            /// It runs one step in this many.
+            runs: usize,
+        }
+        /// The pool's rule, read on what it holds once it has served.
+        fn rule(shape: &Shape, openings: usize) -> Result<(), &'static str> {
+            let holds = shape.line.iter().map(|(_, holds)| *holds);
+            let waits: Vec<char> = holds
+                .filter(|h| matches!(h, 'n' | 't' | 'c' | 'x'))
+                .collect();
+            let served = waits
+                .iter()
+                .position(|h| !matches!(h, 'c' | 'x'))
+                .unwrap_or(waits.len());
+            let turns = waits.iter().filter(|h| **h == 't').count();
+            if shape.line.iter().any(|(_, holds)| *holds == 'x') {
+                return Err("a connection the TD closed is in a request's hands");
+            }
+            if waits[served..].contains(&'c') {
+                return Err("a request holds a connection while an older one has none");
+            }
+            if shape.free > 0 && served < waits.len() {
+                return Err("a connection is free while a request waits");
+            }
+            if turns + openings > 1 || shape.opening != (turns + openings == 1) {
+                return Err("the turn to open is not out exactly as often as it is held");
+            }
+            if turns == 1 && waits[served] != 't' {
+                return Err("the turn to open is not at the oldest request that has nothing");
+            }
+            if turns == 1 && shape.refused {
+                return Err("the turn to open is handed while the TD's quote limits refuse");
+            }
+            if turns + openings == 0 && !shape.refused && served < waits.len() {
+                return Err("a request waits with nothing, none opened and no refusal in force");
+            }
+            let opens = shape.line.iter().filter(|(_, holds)| *holds == 'o').count();
+            if opens != openings {
+                return Err("a request is held as opening with no opening of its own");
+            }
+            Ok(())
+        }
+        /// Whether a request older than `came` has nothing, or a
+        /// connection the TD closed.
+        fn overtakes(shape: &Shape, came: u64) -> bool {
+            let mut older = shape.line.iter().filter(|(place, _)| *place < came);
+            older.any(|(_, holds)| matches!(holds, 'n' | 't' | 'x'))
+        }
+        let cases = 240 * crate::prop_kit_tests::deep();
+        let identity = TlsIdentity::generate("relay").unwrap();
+        let secs = |n: usize| std::time::Duration::from_secs(n as u64);
+        let (mut closed_in_hand, mut yielded_behind) = (0, 0);
+        for seed in 0..cases as u64 {
+            let mut rng = crate::prop_kit_tests::Rng::new(0x15_1669_1001 + seed);
+            let far = Far::new();
+            let client = Arc::new(far.client(&identity));
+            let pool: &Pool = &client.idle;
+            let mut reqs: Vec<Req<'_>> = Vec::new();
+            // The connections given to the pool, by their number at the TD.
+            let mut given: Vec<usize> = Vec::new();
+            let mut log: Vec<String> = Vec::new();
+            // A connection was closed since the pool last served its line.
+            let mut stale = false;
+            if seed % 2 == 1 {
+                // The audit's setup: a slow request, handed the turn, then
+                // a connection given back; and a later request that opens.
+                let mut slow = Req {
+                    opening: None,
+                    place: Place::of(pool, true),
+                    turn: true,
+                    runs: 8,
+                };
+                assert!(matches!(pool.ask(&mut slow.place, false), Ok(Next::Turn)));
+                let (conn, id) = far.pipe(&client, Quote::Honest).await;
+                given.push(id);
+                pool.put(conn);
+                let mut later = Req {
+                    opening: None,
+                    place: Place::of(pool, true),
+                    turn: false,
+                    runs: 2,
+                };
+                assert!(matches!(pool.ask(&mut later.place, false), Ok(Next::Turn)));
+                let Ok(Next::Open(opening)) = pool.ask(&mut later.place, true) else {
+                    panic!("seed {seed}: the later request does not open");
+                };
+                later.opening = Some(opening);
+                log.push(format!(
+                    "a slow request holds connection {id}, a later one opens"
+                ));
+                reqs.push(slow);
+                reqs.push(later);
+            }
+            for step in 0..rng.between(20, 70) {
+                let draw = rng.below(100);
+                let opens: Vec<usize> = (0..reqs.len())
+                    .filter(|r| reqs[*r].opening.is_some())
+                    .collect();
+                let turns: Vec<usize> = (0..reqs.len()).filter(|r| reqs[*r].turn).collect();
+                let mut served = false;
+                if draw < 20 {
+                    let waits_out = rng.chance(5, 6);
+                    let runs = if rng.chance(1, 3) { 8 } else { 2 };
+                    log.push(format!("{step}: a request comes (waits out: {waits_out})"));
+                    reqs.push(Req {
+                        opening: None,
+                        place: Place::of(pool, waits_out),
+                        turn: false,
+                        runs,
+                    });
+                } else if draw < 36 {
+                    let (conn, id) = far.pipe(&client, Quote::Honest).await;
+                    log.push(format!("{step}: connection {id} given back"));
+                    given.push(id);
+                    pool.put(conn);
+                    served = true;
+                } else if draw < 52 && !turns.is_empty() {
+                    let who = *rng.pick(&turns);
+                    reqs[who].turn = false;
+                    // A failure handed before is its answer: the pool
+                    // serves nothing as it gives it.
+                    served = true;
+                    match pool.ask(&mut reqs[who].place, true) {
+                        Ok(Next::Open(opening)) => {
+                            log.push(format!("{step}: {:?} opens", reqs[who].place.came));
+                            reqs[who].opening = Some(opening);
+                        }
+                        Ok(Next::Conn(_)) => {
+                            log.push(format!("{step}: {:?} takes one", reqs[who].place.came));
+                            drop(reqs.remove(who));
+                        }
+                        Err(_) => {
+                            served = false;
+                            drop(reqs.remove(who));
+                        }
+                        Ok(Next::Turn) => reqs[who].turn = true,
+                        Ok(Next::Wait) => {}
+                    }
+                } else if draw < 70 && !opens.is_empty() {
+                    let who = *rng.pick(&opens);
+                    let opening = reqs[who].opening.take().expect("an opening");
+                    let came = reqs[who].place.came.expect("a place");
+                    match rng.below(10) {
+                        0..=4 => {
+                            let (conn, id) = far.pipe(&client, Quote::Honest).await;
+                            log.push(format!("{step}: {came}'s opening passes, connection {id}"));
+                            given.push(id);
+                            yielded_behind += usize::from(overtakes(&pool.shape(), came));
+                            if let Ok(Some(_kept)) = opening.opened(conn).map(Yielded::kept) {
+                                assert!(
+                                    !overtakes(&pool.shape(), came),
+                                    "seed {seed}, step {step}: {came} keeps the connection it \
+                                     opened while an older request has nothing; {:?}; {log:#?}",
+                                    pool.shape()
+                                );
+                                drop(reqs.remove(who));
+                            }
+                        }
+                        5..=7 => {
+                            let wait = rng.between(1, 30);
+                            log.push(format!("{step}: {came}'s opening refused for {wait} s"));
+                            opening.refused(secs(wait), limits_refuse(wait as u32));
+                        }
+                        8 => {
+                            log.push(format!("{step}: {came}'s opening fails"));
+                            opening.failed();
+                            drop(reqs.remove(who));
+                        }
+                        _ => {
+                            log.push(format!("{step}: {came} leaves as it opens"));
+                            drop(opening);
+                            drop(reqs.remove(who));
+                        }
+                    }
+                    served = true;
+                } else if draw < 76 && !reqs.is_empty() {
+                    let mut left = reqs.remove(rng.below(reqs.len()));
+                    log.push(format!("{step}: {:?} leaves", left.place.came));
+                    drop(left.opening.take());
+                    drop(left);
+                } else if draw < 92 && !given.is_empty() {
+                    // All it has, or one of the last given, likely still in
+                    // the pool.
+                    let closes: Vec<usize> = if rng.chance(1, 3) {
+                        std::mem::take(&mut given)
+                    } else {
+                        let last = given.len() - 1 - rng.below(given.len().min(3));
+                        vec![given.remove(last)]
+                    };
+                    for id in &closes {
+                        far.hangs_up(*id);
+                    }
+                    settle().await;
+                    let shape = pool.shape();
+                    log.push(format!("{step}: the TD closes connections {closes:?}"));
+                    let in_hand = shape.line.iter().any(|(_, holds)| *holds == 'x');
+                    closed_in_hand += usize::from(in_hand && shape.line.len() > 1);
+                    stale = stale || shape.closed > 0;
+                } else {
+                    let by = rng.between(1, 40);
+                    log.push(format!("{step}: {by} s pass"));
+                    tokio::time::advance(secs(by)).await;
+                    settle().await;
+                }
+                stale = stale && !served;
+                if !stale {
+                    let openings = reqs.iter().filter(|r| r.opening.is_some()).count();
+                    let shape = pool.shape();
+                    if let Err(broken) = rule(&shape, openings) {
+                        panic!("seed {seed}, step {step}: {broken}; {shape:?}; {log:#?}");
+                    }
+                }
+                // Then some of the requests run, in a drawn order: each asks,
+                // as when it is woken.
+                let mut order: Vec<Option<u64>> = reqs.iter().map(|r| r.place.came).collect();
+                for _ in 0..order.len() {
+                    let came = order.swap_remove(rng.below(order.len()));
+                    let who = reqs.iter().position(|r| r.place.came == came);
+                    let Some(who) = who.filter(|who| rng.below(reqs[*who].runs) == 0) else {
+                        continue;
+                    };
+                    if reqs[who].opening.is_some() {
+                        continue;
+                    }
+                    let asked = match pool.ask(&mut reqs[who].place, false) {
+                        Ok(asked) => asked,
+                        // A failure handed before: the pool serves nothing
+                        // as it gives it.
+                        Err(_) => {
+                            log.push(format!("{step}: {came:?} is told why it gets none"));
+                            drop(reqs.remove(who));
+                            continue;
+                        }
+                    };
+                    stale = false;
+                    let came = reqs[who].place.came.expect("a place");
+                    let openings = reqs.iter().filter(|r| r.opening.is_some()).count();
+                    let shape = pool.shape();
+                    if let Err(broken) = rule(&shape, openings) {
+                        panic!(
+                            "seed {seed}, step {step}, as {came} asks: {broken}; {shape:?}; \
+                             {log:#?}"
+                        );
+                    }
+                    match asked {
+                        Next::Conn(_) => {
+                            assert!(
+                                !overtakes(&shape, came),
+                                "seed {seed}, step {step}: {came} takes a connection while an \
+                                 older request has nothing; {shape:?}; {log:#?}"
+                            );
+                            log.push(format!("{step}: {came} takes a connection"));
+                            drop(reqs.remove(who));
+                        }
+                        Next::Turn => reqs[who].turn = true,
+                        Next::Wait => reqs[who].turn = false,
+                        Next::Open(_) => panic!("seed {seed}: an opening not asked for"),
+                    }
+                }
+            }
+            for mut left in reqs {
+                drop(left.opening.take());
+            }
+            assert_eq!(pool.waiting(), 0, "seed {seed}: the line at the end");
+        }
+        // The draws reach the interleaving an audit found on 2026-12-13.
+        assert!(
+            closed_in_hand * 8 >= cases && yielded_behind * 120 >= cases,
+            "{closed_in_hand} connections closed in a request's hands and {yielded_behind} \
+             openings that passed behind an older request with nothing, in {cases} schedules"
+        );
+    }
+
+    /// SECURITY (the session's stop): a stop wins over an opening that fails
+    /// as it comes. A stop is two steps, its halt written and then its pool
+    /// closed, and the halt ends every connection's driver: an opening
+    /// under way on another thread can fail between the two. A opens; B
+    /// waits behind it; the session stops from another thread, and between
+    /// the stop's two steps A's opening fails. B is told the session
+    /// stopped. Until 2026-12-13 B was handed the opening's failure, which
+    /// the pool's close then left as its answer: a request that waited as
+    /// the session stopped ended as on a TD that failed.
+    #[tokio::test(start_paused = true)]
+    async fn a_stop_wins_over_an_opening_that_fails_between_its_two_steps() {
+        let identity = TlsIdentity::generate("relay").unwrap();
+        let far = Far::new();
+        let client = Arc::new(far.client(&identity));
+        let pool: &Pool = &client.idle;
+        let (mut a, mut b) = (Place::of(pool, true), Place::of(pool, true));
+        assert!(matches!(pool.ask(&mut a, false), Ok(Next::Turn)));
+        let Ok(Next::Open(opening)) = pool.ask(&mut a, true) else {
+            panic!("A does not open");
+        };
+        assert!(matches!(pool.ask(&mut b, false), Ok(Next::Wait)));
+        // The stop, held between its two steps.
+        let (reached, is_reached) = std::sync::mpsc::channel::<()>();
+        let (go_on, may_go_on) = std::sync::mpsc::channel::<()>();
+        *client.at_the_halt.lock().unwrap() = Some(Box::new(move || {
+            reached.send(()).unwrap();
+            may_go_on.recv().unwrap();
+        }));
+        let stops = {
+            let client = client.clone();
+            std::thread::spawn(move || client.stop_with(Stopped::Operator))
+        };
+        is_reached.recv().unwrap();
+        assert!(client.halt().stopped.is_some(), "the halt is written");
+        assert_eq!(pool.waiting(), 1, "B still waits: the pool is not closed");
+        opening.failed();
+        go_on.send(()).unwrap();
+        stops.join().unwrap();
+        let told = pool.ask(&mut b, false);
+        assert!(
+            matches!(told, Err(TdError::Stopped)),
+            "B waited as the session stopped, and is told of a connection that failed: {:?}",
+            told.err()
+        );
+    }
+
+    /// What happens, once, at the instant a request of `client` that has
+    /// its turn to open a connection, and found none, is about to leave
+    /// the line to open its own.
+    fn at_the_leave(client: &TdClient, then: impl FnOnce() + Send + 'static) {
+        *client.at_the_leave.lock().unwrap() = Some(Box::new(then));
+    }
+
+    /// The connections whose session quote a scripted TD was asked, in the
+    /// order they were opened.
+    fn quoted(far: &Far) -> Vec<usize> {
+        let seen = far.seen();
+        let quotes = seen.into_iter().filter(|(_, what)| what == "quote");
+        quotes.map(|(id, _)| id).collect()
+    }
+
+    /// The request that waited longest keeps the connection handed to it
+    /// at the instant it leaves the line to open one of its own. The
+    /// interleaving an audit found on 2026-12-12: A waits before B, both
+    /// behind a request that opens a connection. That opening ends, and A
+    /// takes the turn to open, looks, and finds no connection. At that
+    /// instant a connection is given back, as from another thread, which
+    /// hands it to A, the first of the line; then A leaves the line to
+    /// open its own. A's request goes out on the connection it was handed,
+    /// the TD reads it before B's, and A opens nothing: the one connection
+    /// opened after that is B's. Until 2026-12-12 the look and the leave
+    /// were two steps: A, as it left, passed the connection on to B, whose
+    /// request overtook A's, and A went on to open another, which the TD's
+    /// quote limits may refuse and which may fail, though A's caller had
+    /// neither left nor run out of time.
+    #[tokio::test(start_paused = true)]
+    async fn a_request_keeps_the_connection_handed_to_it_as_it_leaves_to_open() {
+        use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+        const TRIALS: usize = 16;
+        let identity = TlsIdentity::generate("relay").unwrap();
+        for trial in 0..TRIALS {
+            let far = Far::new();
+            let client = Arc::new(far.client(&identity));
+            let until = tokio::time::Instant::now() + LONG;
+            let asks = |what: &'static str| {
+                let client = client.clone();
+                tokio::spawn(async move {
+                    let out = client
+                        .chat(&chat(what), Some(HandOver::before(until)))
+                        .await;
+                    out.map(|answer| answer.status.as_u16())
+                })
+            };
+            // A checked connection, in use: given back as A leaves.
+            let (in_use, given) = far.pipe(&client, Quote::Honest).await;
+            // A request opens a connection, its session quote held back: A
+            // and B wait behind it for their turn to open one.
+            let first = far.dial(&client, Quote::Honest).await;
+            let opens = asks("opens");
+            settle().await;
+            assert_eq!(quoted(&far), [first], "trial {trial}: the first opening");
+            let a = asks("a");
+            settle().await;
+            let b = asks("b");
+            settle().await;
+            assert_eq!(
+                client.idle.waiting(),
+                2,
+                "trial {trial}: A and B wait in the line, A first"
+            );
+            // The one connection that can still be opened, its quote let go.
+            let second = far.dial(&client, Quote::Honest).await;
+            far.quote(second);
+            // The line as the connection is given back, and right after.
+            let line = Arc::new((AtomicUsize::new(usize::MAX), AtomicUsize::new(usize::MAX)));
+            {
+                let (pool, line) = (client.idle.clone(), line.clone());
+                at_the_leave(&client, move || {
+                    line.0.store(pool.waiting(), SeqCst);
+                    pool.put(in_use);
+                    line.1.store(pool.waiting(), SeqCst);
+                });
+            }
+            // The first opening ends: its opener has its connection, and A
+            // the turn to open.
+            far.quote(first);
+            settle().await;
+            assert_eq!(
+                (line.0.load(SeqCst), line.1.load(SeqCst)),
+                (2, 1),
+                "trial {trial}: A took the turn to open with B behind it in the line, and the \
+                 connection given back was handed to A, the first of the line"
+            );
+            let seen = far.seen();
+            let of_a_and_b: Vec<(usize, &str)> = seen
+                .iter()
+                .filter(|(_, what)| what == "a" || what == "b")
+                .map(|(id, what)| (*id, what.as_str()))
+                .collect();
+            assert_eq!(
+                of_a_and_b,
+                [(given, "a"), (second, "b")],
+                "trial {trial}: A was handed connection {given} as it left the line to open: its \
+                 request goes out on it, before B's, and B opens connection {second}; the TD read \
+                 {seen:?}"
+            );
+            assert!(
+                seen.contains(&(first, "opens".to_string())),
+                "trial {trial}: {seen:?}"
+            );
+            assert_eq!(
+                quoted(&far),
+                [first, second],
+                "trial {trial}: the connections opened"
+            );
+            far.answers_all();
+            for (who, asked) in [opens, a, b].into_iter().enumerate() {
+                let out = tokio::time::timeout(LONG, asked)
+                    .await
+                    .expect("answered")
+                    .unwrap();
+                assert_eq!(out, Ok(200), "trial {trial}: request {who}");
+            }
+            assert_eq!(
+                (client.idle.len(), client.idle.waiting()),
+                (3, 0),
+                "trial {trial}: the three connections free, the line empty"
+            );
+            assert_eq!(
+                far.closed(),
+                [] as [usize; 0],
+                "trial {trial}: a connection was closed"
+            );
+        }
+    }
+
+    /// SECURITY (the session's stop): a connection handed to a request at
+    /// the instant it leaves the line to open its own is not taken by it
+    /// once the session has stopped. The turn to open a connection is
+    /// held, as by a request that opens one, and A and B wait for it in
+    /// the line; the turn is let go and A takes it and finds no
+    /// connection; at that instant a connection is given back, which hands
+    /// it to A, and a refusal is recorded. A and B get the refusal, the TD
+    /// reads nothing, the connection handed to A is closed, and none is
+    /// opened. A failure is a request that, leaving the line, takes what
+    /// it was handed without a look at the stop.
+    #[tokio::test(start_paused = true)]
+    async fn a_connection_handed_at_the_leave_is_not_taken_once_the_session_stopped() {
+        let identity = TlsIdentity::generate("relay").unwrap();
+        let far = Far::new();
+        let client = Arc::new(far.client(&identity));
+        let until = tokio::time::Instant::now() + LONG;
+        let asks = |what: &'static str| {
+            let client = client.clone();
+            tokio::spawn(async move {
+                let by = Some(HandOver::before(until));
+                client.chat(&chat(what), by).await.map(|_| ())
+            })
+        };
+        let (in_use, given) = far.pipe(&client, Quote::Honest).await;
+        let turn = client.idle.open_now().await.expect("the turn to open");
+        let waits = [asks("a"), asks("b")];
+        settle().await;
+        assert_eq!(client.idle.waiting(), 2, "A and B wait in the line");
+        // A connection that could be opened: it must not be.
+        let never = far.dial(&client, Quote::Honest).await;
+        far.quote(never);
+        {
+            let stops = client.clone();
+            at_the_leave(&client, move || {
+                stops.idle.put(in_use);
+                stops.stop_on(&refuse(88, "a connection's quote was refused"));
+            });
+        }
+        drop(turn);
+        settle().await;
+        assert_eq!(
+            client.refusal().map(|r| r.code),
+            Some(88),
+            "no request took the turn to open"
+        );
+        for (n, wait) in waits.into_iter().enumerate() {
+            assert!(wait.is_finished(), "request {n} still waits after the stop");
+            let out = wait.await.unwrap();
+            assert!(stopped(&out), "request {n}: {out:?}");
+        }
+        assert_eq!(
+            far.seen(),
+            [] as [(usize, String); 0],
+            "the TD read a request, or a connection was opened, after the stop"
+        );
+        assert_eq!(trace(&client), [Mark::Refused], "nothing was handed out");
+        let mut closed = far.closed();
+        closed.sort_unstable();
+        assert_eq!(
+            closed,
+            [given, never],
+            "the connection handed to A is closed, and the one never opened goes with the session"
+        );
+        assert_eq!((client.idle.len(), client.idle.waiting()), (0, 0));
+        assert_eq!(
+            client.dialed.lock().unwrap().as_ref().map(|d| d.len()),
+            Some(1),
+            "a connection was opened after the stop"
+        );
+    }
+
+    // ── The fifth audit (2026-12-12), its findings 5, 6 and 8 ─────────────
+
+    /// The requests that waited for a connection while a new one was opened
+    /// fail with it when it fails, whatever is given back at that instant
+    /// (fifth audit, finding 5). A's connection is in use; B opens a new
+    /// one, whose session quote fails in the TD (500); C waits behind B. At
+    /// the instant B's failure is recorded, A's connection is given back.
+    /// C fails as B does, unsent: the TD reads no chat. Until 2026-12-13 C
+    /// took the connection given back at its next look, before the count of
+    /// failed openings was looked at, and went out on it.
+    #[tokio::test(start_paused = true)]
+    async fn the_requests_behind_a_failed_opening_fail_whatever_is_given_back_then() {
+        let identity = TlsIdentity::generate("relay").unwrap();
+        let far = Far::new();
+        let client = Arc::new(far.client(&identity));
+        let until = tokio::time::Instant::now() + LONG;
+        let asks = |what: &'static str| {
+            let client = client.clone();
+            tokio::spawn(async move {
+                let out = client
+                    .chat(&chat(what), Some(HandOver::before(until)))
+                    .await;
+                out.map(|answer| answer.status.as_u16())
+            })
+        };
+        let (in_use, given) = far.pipe(&client, Quote::Honest).await;
+        let broken = far.dial(&client, Quote::Broken).await;
+        let b = asks("b");
+        settle().await;
+        let c = asks("c");
+        settle().await;
+        assert_eq!(client.idle.waiting(), 1, "C waits behind B's opening");
+        {
+            let pool = client.idle.clone();
+            *client.at_the_failure.lock().unwrap() = Some(Box::new(move || pool.put(in_use)));
+        }
+        far.quote(broken);
+        settle().await;
+        let b = tokio::time::timeout(LONG, b)
+            .await
+            .expect("B answered")
+            .unwrap();
+        assert!(matches!(b, Err(TdError::Failed(_))), "B: {b:?}");
+        assert_eq!(
+            far.asked(),
+            [] as [String; 0],
+            "C went out on connection {given}, given back as B's opening failed"
+        );
+        let c = tokio::time::timeout(LONG, c)
+            .await
+            .expect("C answered")
+            .unwrap();
+        assert!(matches!(c, Err(TdError::Failed(_))), "C: {c:?}");
+        assert_eq!(client.idle.len(), 1, "the connection given back is free");
+    }
+
+    /// A request that joins the line as a new connection fails keeps its
+    /// rank (fifth audit, finding 6): the connection given back next goes to
+    /// it, not to a request that came after it; and a request that waited
+    /// while that connection was opened fails with it. No turn to open is
+    /// handed (the TD's quote limits refused one for 120 s); B opens one out
+    /// of the line; C1 waits; B's opening fails; C2 asks at that instant;
+    /// then a connection is given back, and D asks. C1 fails, C2 gets the
+    /// connection, D waits. Until 2026-12-13 the failure was told by
+    /// clearing the whole line after it was counted: a request that joined
+    /// between the two was taken out of the line, the connection given back
+    /// went to the pool, and D, later, took it.
+    #[tokio::test(start_paused = true)]
+    async fn a_request_that_joins_the_line_as_an_opening_fails_keeps_its_rank() {
+        let identity = TlsIdentity::generate("relay").unwrap();
+        let far = Far::new();
+        let client = far.client(&identity);
+        let (conn, _) = far.pipe(&client, Quote::Honest).await;
+        client.refuse_for(std::time::Duration::from_secs(120));
+        let pool = &client.idle;
+        let b = pool.open_now().await.expect("B's turn to open");
+        let mut c1 = Place::of(pool, true);
+        assert!(
+            matches!(pool.ask(&mut c1, false), Ok(Next::Wait)),
+            "C1 waits"
+        );
+        b.failed();
+        let mut c2 = Place::of(pool, true);
+        assert!(
+            matches!(pool.ask(&mut c2, false), Ok(Next::Wait)),
+            "C2 waits"
+        );
+        pool.put(conn);
+        let mut d = Place::of(pool, true);
+        assert!(
+            matches!(pool.ask(&mut d, false), Ok(Next::Wait)),
+            "D, who came after C2, took the connection given back while C2 was in the line"
+        );
+        assert!(
+            matches!(pool.ask(&mut c1, false), Err(TdError::Failed(_))),
+            "C1 waited while B's connection was opened, and does not fail with it"
+        );
+        assert!(
+            matches!(pool.ask(&mut c2, false), Ok(Next::Conn(_))),
+            "C2 was not handed the connection given back"
+        );
+    }
+
+    /// SECURITY (the session's stop, fifth audit, finding 8): a request that
+    /// has its connection and waits for it to be ready gets the refusal at
+    /// the stop, not at its own deadline. The connection's HTTP driver is
+    /// held back, so that it is not ready; a new connection's replayed
+    /// quote stops the session; the driver stays held. The request ends
+    /// with the refusal within a second, its deadline 600 s away, and the
+    /// TD reads nothing. Until 2026-12-13 the wait for the connection to be
+    /// ready looked at the caller and the clock only: the request held its
+    /// connection, and its lane at the relay, until its deadline.
+    #[tokio::test(start_paused = true)]
+    async fn a_stop_reaches_at_once_a_request_whose_connection_is_not_ready() {
+        let identity = TlsIdentity::generate("relay").unwrap();
+        let far = Far::new();
+        let client = Arc::new(far.client(&identity));
+        let until = tokio::time::Instant::now() + LONG;
+        let (conn, _, go) = far.pipe_as(&client, Quote::Honest, true).await;
+        client.idle.put(conn);
+        let sends = {
+            let client = client.clone();
+            tokio::spawn(
+                async move { client.chat(&chat("c"), Some(HandOver::before(until))).await },
+            )
+        };
+        settle().await;
+        assert!(!sends.is_finished(), "its connection is ready");
+        let replayed = far.dial(&client, Quote::Replayed).await;
+        far.quote(replayed);
+        let refused = client.connect_verified().await.unwrap_err();
+        assert!(refused.contains("new connection refused"), "{refused}");
+        let out = tokio::time::timeout(std::time::Duration::from_secs(1), sends)
+            .await
+            .expect("still waits for its connection 1 s after the stop")
+            .unwrap();
+        assert!(stopped(&out), "{out:?}");
+        drop(go);
+        assert_eq!(far.asked(), [] as [String; 0]);
+    }
+
+    // ── The sixth audit (2026-12-13), its findings 2 and 3 ────────────────
+
+    /// A request whose new connection the TD's quote limits refuse is back
+    /// in the line, at its own place, in the step that ends its opening
+    /// (sixth audit, finding 2). At the pool: C's connection is in use; A
+    /// is handed the turn to open and takes it; B waits behind A. A's quote
+    /// is refused for 120 s and, before A asks anything again, C's
+    /// connection is given back. It is A's: B, asking, still waits, and A
+    /// takes it at its next ask. Until 2026-12-13 a request was out of the
+    /// line from the refusal of its quote to its next ask: a connection
+    /// given back in between went to the request behind it, which
+    /// overtook it, and it could then run out of time behind that one.
+    #[tokio::test(start_paused = true)]
+    async fn a_request_refused_a_quote_is_back_at_its_place_in_the_step_that_refuses_it() {
+        let identity = TlsIdentity::generate("relay").unwrap();
+        let far = Far::new();
+        let client = far.client(&identity);
+        let (in_use, _) = far.pipe(&client, Quote::Honest).await;
+        let pool = &client.idle;
+        let mut a = Place::of(pool, true);
+        assert!(
+            matches!(pool.ask(&mut a, false), Ok(Next::Turn)),
+            "A is handed the turn to open"
+        );
+        let Ok(Next::Open(opening)) = pool.ask(&mut a, true) else {
+            panic!("A takes the turn to open");
+        };
+        let mut b = Place::of(pool, true);
+        assert!(
+            matches!(pool.ask(&mut b, false), Ok(Next::Wait)),
+            "B waits behind A's opening"
+        );
+        let busy = TdError::Busy {
+            why: "/v2/attestation/session answered 429 Too Many Requests".into(),
+            retry_after: Some(120),
+        };
+        opening.refused(std::time::Duration::from_secs(120), busy);
+        pool.put(in_use);
+        assert!(
+            matches!(pool.ask(&mut b, false), Ok(Next::Wait)),
+            "B, who came after A, took the connection given back as A's quote was refused"
+        );
+        assert!(
+            matches!(pool.ask(&mut a, false), Ok(Next::Conn(_))),
+            "A was not handed the connection given back"
+        );
+        assert_eq!(pool.waiting(), 1, "B alone waits the refusal out");
+    }
+
+    /// The sixth audit's interleaving for its finding 2, through the
+    /// client: A opens a connection, B waits behind it; the TD's quote
+    /// limits refuse A's connection (429, `Retry-After: 120`), and at that
+    /// instant, before A does anything else, a connection in use is given
+    /// back, as from another thread. A's request goes out on it; B still
+    /// waits, and goes out on the same connection once A is answered. A
+    /// failure is B's request read by the TD before A's.
+    #[tokio::test(start_paused = true)]
+    async fn a_connection_given_back_as_a_quote_is_refused_goes_to_the_request_refused() {
+        let identity = TlsIdentity::generate("relay").unwrap();
+        let far = Far::new();
+        let client = Arc::new(far.client(&identity));
+        let until = tokio::time::Instant::now() + LONG;
+        let asks = |what: &'static str| {
+            let client = client.clone();
+            tokio::spawn(async move {
+                let out = client
+                    .chat(&chat(what), Some(HandOver::before(until)))
+                    .await;
+                out.map(|answer| answer.status.as_u16())
+            })
+        };
+        // The connection in use, the TD's first: given back at the refusal.
+        let given = 0;
+        let noted = far.gives_back_at_refusals(&client, 1).await;
+        let limited = far.dial(&client, Quote::Limited(120)).await;
+        let a = asks("a");
+        settle().await;
+        assert_eq!(quoted(&far), [limited], "A opens a connection");
+        let b = asks("b");
+        settle().await;
+        assert_eq!(client.idle.waiting(), 1, "B waits behind A's opening");
+        far.quote(limited);
+        settle().await;
+        assert_eq!(
+            far.asked(),
+            ["a"],
+            "B overtook A, whose quote was refused as connection {given} was given back; at \
+             the refusal: {:?}",
+            noted.lock().unwrap()
+        );
+        assert_eq!(
+            *noted.lock().unwrap(),
+            [AtARefusal {
+                opener: 1,
+                oldest: 1,
+                handed: Some(1),
+                behind: 1
+            }]
+        );
+        assert_eq!(client.idle.waiting(), 1, "B waits the refusal out");
+        far.answer(given);
+        settle().await;
+        assert_eq!(far.asked(), ["a", "b"]);
+        far.answer(given);
+        for (who, asked) in [("A", a), ("B", b)] {
+            let out = tokio::time::timeout(LONG, asked)
+                .await
+                .expect("answered")
+                .unwrap();
+            assert_eq!(out, Ok(200), "{who}");
+        }
+        assert_eq!(quoted(&far), [limited], "a quote asked during the refusal");
+    }
+
+    /// SECURITY (the loss of the TD, sixth audit, finding 3): a request
+    /// that has its connection and waits for it to be ready ends at the
+    /// loss of the TD, as at a stop, not at its own deadline. The
+    /// connection's HTTP driver is held back, so that it is not ready; the
+    /// TD is lost; the driver stays held. The request ends with the
+    /// session's halt at once, its deadline 600 s away, the TD reads
+    /// nothing, and its connection is closed, not kept. Until 2026-12-13
+    /// that wait ended at a stop only, as the wait for a connection being
+    /// opened does: the request held its connection, its lane and its
+    /// place at the relay until its deadline, and was then told busy.
+    #[tokio::test(start_paused = true)]
+    async fn a_loss_of_the_td_reaches_at_once_a_request_whose_connection_is_not_ready() {
+        let identity = TlsIdentity::generate("relay").unwrap();
+        let far = Far::new();
+        let client = Arc::new(far.client(&identity));
+        let until = tokio::time::Instant::now() + LONG;
+        let (held, go) = far.gives_held(&client).await;
+        let sends = {
+            let client = client.clone();
+            tokio::spawn(
+                async move { client.chat(&chat("c"), Some(HandOver::before(until))).await },
+            )
+        };
+        settle().await;
+        assert!(!sends.is_finished(), "its connection is ready");
+        assert_eq!(
+            (client.idle.len(), client.idle.waiting()),
+            (0, 0),
+            "the request has the connection"
+        );
+        let lost_at = tokio::time::Instant::now();
+        client.lose();
+        let out = tokio::time::timeout(std::time::Duration::from_secs(1), sends)
+            .await
+            .expect("still waits for its connection 1 s after the loss of the TD")
+            .unwrap();
+        assert!(stopped(&out), "{out:?}");
+        assert!(lost_at.elapsed() < std::time::Duration::from_millis(10));
+        drop(go);
+        settle().await;
+        assert_eq!(far.asked(), [] as [String; 0]);
+        assert_eq!(client.idle.len(), 0, "its connection is kept");
+        assert_eq!(far.closed(), [held], "its connection is not closed");
+        assert_eq!(trace(&client), [Mark::Out, Mark::Lost]);
+    }
+
+    /// SECURITY (the loss of the TD, sixth audit, finding 3, at the one
+    /// write): the wait of the write itself for its connection to be ready
+    /// ends at the loss of the TD too, whoever asks and with no deadline. A
+    /// connection whose driver is held back; a request handed to
+    /// `send_by`, with no deadline; the TD is lost: the request ends with
+    /// the session's halt at once, unsent. Until 2026-12-13 it waited
+    /// until the connection was ready, and with a driver that never runs
+    /// for ever.
+    #[tokio::test(start_paused = true)]
+    async fn the_one_write_stops_waiting_for_its_connection_at_a_loss_of_the_td() {
+        let identity = TlsIdentity::generate("relay").unwrap();
+        let client = Arc::new(TdClient::new(&identity, "td.invalid:443", [7; 32]).unwrap());
+        let (ours, _theirs) = tokio::io::duplex(64 * 1024);
+        let (go, held) = tokio::sync::oneshot::channel();
+        let mut conn = conn_on(&client, ours, Some(held)).await;
+        let sends = tokio::spawn(async move {
+            let out = conn
+                .send_by(post("after"), None, "POST /v1/chat/completions")
+                .await;
+            (out.map(|_| ()), conn)
+        });
+        settle().await;
+        assert!(!sends.is_finished(), "its connection is ready");
+        client.lose();
+        let (out, conn) = tokio::time::timeout(std::time::Duration::from_secs(1), sends)
+            .await
+            .expect("still waits for its connection 1 s after the loss of the TD")
+            .unwrap();
+        assert_eq!(out, Err(TdError::Stopped));
+        assert_eq!(trace(&client), [Mark::Lost]);
+        drop((go, conn));
+    }
+
+    /// What a loss of the TD does not end: a connection being opened, its
+    /// session quote asked, ends with its own outcome, and the request that
+    /// opens it gets that outcome, not the loss; the request that waits
+    /// behind it in the line is told of the loss at once, as a failure of
+    /// the TD. A opens a connection whose quote the TD holds; B waits; the
+    /// TD is lost: B fails at once, A goes on; the quote then fails in the
+    /// TD (500), and A fails with that. A failure is an opening cut by the
+    /// loss before its own outcome is known: its caller is then told of
+    /// the loss where the TD's own failure was the answer (the first race
+    /// `make ci` found on 2026-12-13).
+    #[tokio::test(start_paused = true)]
+    async fn a_loss_of_the_td_lets_an_opening_end_with_its_own_outcome() {
+        let identity = TlsIdentity::generate("relay").unwrap();
+        let far = Far::new();
+        let client = Arc::new(far.client(&identity));
+        let until = tokio::time::Instant::now() + LONG;
+        let asks = |what: &'static str| {
+            let client = client.clone();
+            tokio::spawn(async move {
+                let by = Some(HandOver::before(until));
+                client.chat(&chat(what), by).await.map(|_| ())
+            })
+        };
+        let broken = far.dial(&client, Quote::Broken).await;
+        let a = asks("a");
+        settle().await;
+        assert_eq!(quoted(&far), [broken], "A opens a connection");
+        let b = asks("b");
+        settle().await;
+        assert_eq!(client.idle.waiting(), 1, "B waits behind A's opening");
+        client.lose();
+        let b = tokio::time::timeout(std::time::Duration::from_secs(1), b)
+            .await
+            .expect("B still waits in the line 1 s after the loss of the TD")
+            .unwrap();
+        let lost = "was lost while this request waited";
+        assert!(
+            matches!(&b, Err(TdError::Failed(why)) if why.contains(lost)),
+            "B: {b:?}"
+        );
+        settle().await;
+        assert!(
+            !a.is_finished(),
+            "the loss of the TD cut an opening whose session quote was asked"
+        );
+        far.quote(broken);
+        let a = tokio::time::timeout(std::time::Duration::from_secs(1), a)
+            .await
+            .expect("A's opening ends with its quote")
+            .unwrap();
+        let its_own = "/v2/attestation/session answered 500";
+        assert!(
+            matches!(&a, Err(TdError::Failed(why)) if why.contains(its_own)),
+            "A: {a:?}"
+        );
+        assert_eq!(far.asked(), [] as [String; 0]);
+    }
+
+    // ── The audit of stage 4a, pass 2 ───────────────────────
+
+    /// One half of a loss of the TD, as [`TdClient::lose_out_of_service`]
+    /// and [`TdClient::lose`] run them: the halt written, then the pool
+    /// closed.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(crate) enum LossHalf {
+        SaysOutOfService,
+        ClosesAsOutOfService,
+        SaysLost,
+        ClosesAsLost,
+    }
+
+    /// `half`, run by the client's own function for it.
+    pub(crate) fn loss_half(client: &TdClient, half: LossHalf) {
+        match half {
+            LossHalf::SaysOutOfService => client.says_out_of_service(),
+            LossHalf::ClosesAsOutOfService => client.closes_as_out_of_service(),
+            LossHalf::SaysLost => client.says_lost(),
+            LossHalf::ClosesAsLost => client.closes_as_lost(),
+        }
+    }
+
+    /// Every order in which a TD said out of service and a TD lost can run
+    /// beside each other, on two threads: the four halves, each loss's
+    /// first before its second. Six orders.
+    pub(crate) fn loss_orders() -> Vec<[LossHalf; 4]> {
+        use LossHalf::{ClosesAsLost, ClosesAsOutOfService, SaysLost, SaysOutOfService};
+        let halves = [
+            SaysOutOfService,
+            ClosesAsOutOfService,
+            SaysLost,
+            ClosesAsLost,
+        ];
+        let mut orders = Vec::new();
+        for a in halves {
+            for b in halves {
+                for c in halves {
+                    for d in halves {
+                        let order = [a, b, c, d];
+                        let at = |half| order.iter().position(|h| *h == half);
+                        if halves.iter().all(|h| order.contains(h))
+                            && at(SaysOutOfService) < at(ClosesAsOutOfService)
+                            && at(SaysLost) < at(ClosesAsLost)
+                        {
+                            orders.push(order);
+                        }
+                    }
+                }
+            }
+        }
+        orders
+    }
+
+    /// SECURITY (invariant 9 at the relay; audit of stage 4a,
+    /// pass 2): once the TD said its model left service, a request that
+    /// waits for a connection is told the session's halt, never the failure
+    /// of a TD that cannot be reached, whatever else loses that TD and at
+    /// whatever point. The relay runs on several threads: the 503
+    /// `out_of_service` of one request and the broken connection of another
+    /// are handled side by side, each in two steps (the halt written, the
+    /// pool closed). In each of the six orders of those four steps: A opens
+    /// a connection, whose session quote the TD holds; B waits behind that
+    /// opening; the four steps run; B is told the halt at once
+    /// ([`TdError::Stopped`]: the relay answers it as a request its caller
+    /// may send to another node), and so is A once its connection is
+    /// attested; nothing is sent. Until this was fixed, in the three orders
+    /// where the pool is closed for the loss first, B kept the failure
+    /// that close handed it, and was answered 502, never to come back. A
+    /// failure is a request of which nothing was sent told not to send
+    /// again, by the order of two threads.
+    #[tokio::test(start_paused = true)]
+    async fn out_of_service_wins_over_a_loss_of_the_td_in_every_order_of_their_steps() {
+        let identity = TlsIdentity::generate("relay").unwrap();
+        let orders = loss_orders();
+        assert_eq!(orders.len(), 6, "{orders:?}");
+        for order in orders {
+            let far = Far::new();
+            let client = Arc::new(far.client(&identity));
+            let until = tokio::time::Instant::now() + LONG;
+            let asks = |what: &'static str| {
+                let client = client.clone();
+                tokio::spawn(async move {
+                    let by = Some(HandOver::before(until));
+                    client.chat(&chat(what), by).await.map(|_| ())
+                })
+            };
+            let held = far.dial(&client, Quote::Honest).await;
+            let a = asks("a");
+            settle().await;
+            assert_eq!(quoted(&far), [held], "{order:?}: A opens a connection");
+            let b = asks("b");
+            settle().await;
+            assert_eq!(
+                client.idle.waiting(),
+                1,
+                "{order:?}: B waits behind A's opening"
+            );
+            for half in order {
+                loss_half(&client, half);
+            }
+            let halt = client.halt();
+            assert!(halt.lost && halt.out_of_service, "{order:?}: {halt:?}");
+            let b = tokio::time::timeout(std::time::Duration::from_secs(1), b)
+                .await
+                .unwrap_or_else(|_| panic!("{order:?}: B still waits in the line"))
+                .unwrap();
+            assert_eq!(
+                b,
+                Err(TdError::Stopped),
+                "{order:?}: B, of which nothing was sent"
+            );
+            far.quote(held);
+            let a = tokio::time::timeout(std::time::Duration::from_secs(1), a)
+                .await
+                .unwrap_or_else(|_| panic!("{order:?}: A's opening does not end"))
+                .unwrap();
+            assert_eq!(
+                a,
+                Err(TdError::Stopped),
+                "{order:?}: A, once its connection is attested"
+            );
+            assert_eq!(far.asked(), [] as [String; 0], "{order:?}");
+        }
+    }
+
+    /// SECURITY (invariant 9 at the relay; audit of stage 4a,
+    /// pass 2): the same for the other failure the line is handed, a new
+    /// connection that fails. A opens a connection whose session quote the
+    /// TD holds; B waits behind it. The TD is said out of service; before
+    /// the pool is closed for it, A's quote fails in the TD (500), which
+    /// hands B the failure of a new connection. B, of which nothing was
+    /// sent, is told the halt; A, whose own exchange failed, has that
+    /// failure. A failure is B told a new connection failed, never to come
+    /// back, on a TD that had said it serves nothing more.
+    #[tokio::test(start_paused = true)]
+    async fn a_new_connection_that_fails_once_the_td_said_out_of_service_costs_the_line_the_halt() {
+        let identity = TlsIdentity::generate("relay").unwrap();
+        let far = Far::new();
+        let client = Arc::new(far.client(&identity));
+        let until = tokio::time::Instant::now() + LONG;
+        let asks = |what: &'static str| {
+            let client = client.clone();
+            tokio::spawn(async move {
+                let by = Some(HandOver::before(until));
+                client.chat(&chat(what), by).await.map(|_| ())
+            })
+        };
+        let broken = far.dial(&client, Quote::Broken).await;
+        let a = asks("a");
+        settle().await;
+        assert_eq!(quoted(&far), [broken], "A opens a connection");
+        let b = asks("b");
+        settle().await;
+        assert_eq!(client.idle.waiting(), 1, "B waits behind A's opening");
+        loss_half(&client, LossHalf::SaysOutOfService);
+        far.quote(broken);
+        let a = tokio::time::timeout(std::time::Duration::from_secs(1), a)
+            .await
+            .expect("A's opening ends with its quote")
+            .unwrap();
+        let its_own = "/v2/attestation/session answered 500";
+        assert!(
+            matches!(&a, Err(TdError::Failed(why)) if why.contains(its_own)),
+            "A: {a:?}"
+        );
+        settle().await;
+        loss_half(&client, LossHalf::ClosesAsOutOfService);
+        let b = tokio::time::timeout(std::time::Duration::from_secs(1), b)
+            .await
+            .expect("B still waits in the line")
+            .unwrap();
+        assert_eq!(b, Err(TdError::Stopped), "B, of which nothing was sent");
+        assert_eq!(far.asked(), [] as [String; 0]);
+    }
+
+    // ── The seventh audit (2026-12-13), its findings 1 and 4 ──────────────
+
+    /// The line goes on when a quote refusal's wait ends, whoever is still
+    /// in it (seventh audit, finding 1). A opens a connection and B waits
+    /// behind it; the TD's quote limits refuse A's connection (429,
+    /// `Retry-After: 1`); a connection in use is given back at that
+    /// instant, which A takes for a request the TD holds, as a long stream
+    /// is held. B is alone in the line, and nothing else happens in the
+    /// pool. One second after the refusal B is handed the turn to open and
+    /// asks its own connection's session quote; attested, its request goes
+    /// out. Until 2026-12-13 the wait of a refusal was timed by the
+    /// requests themselves, and only by one that asked once the refusal was
+    /// recorded: B, who waited before it, slept until its own deadline,
+    /// with a TD that could have served it, and was told busy.
+    #[tokio::test(start_paused = true)]
+    async fn the_line_goes_on_when_a_refusals_wait_ends_whoever_is_left_in_it() {
+        let identity = TlsIdentity::generate("relay").unwrap();
+        let far = Far::new();
+        let client = Arc::new(far.client(&identity));
+        let until = tokio::time::Instant::now() + LONG;
+        let asks = |what: &'static str| {
+            let client = client.clone();
+            tokio::spawn(async move {
+                let out = client
+                    .chat(&chat(what), Some(HandOver::before(until)))
+                    .await;
+                out.map(|answer| answer.status.as_u16())
+            })
+        };
+        // The connection in use, the TD's first: given back at the refusal.
+        let given = 0;
+        let noted = far.gives_back_at_refusals(&client, 1).await;
+        let limited = far.dial(&client, Quote::Limited(1)).await;
+        let second = far.dial(&client, Quote::Honest).await;
+        let a = asks("a");
+        settle().await;
+        let b = asks("b");
+        settle().await;
+        assert_eq!(client.idle.waiting(), 1, "B waits behind A's opening");
+        let refused_at = tokio::time::Instant::now();
+        far.quote(limited);
+        settle().await;
+        assert_eq!(far.seen().last(), Some(&(given, "a".to_string())));
+        assert_eq!(
+            noted.lock().unwrap().len(),
+            1,
+            "A took the connection given back"
+        );
+        assert_eq!(quoted(&far), [limited], "a quote asked during the refusal");
+        // A second and a little more: nothing else happens in the pool.
+        tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+        settle().await;
+        assert_eq!(
+            quoted(&far),
+            [limited, second],
+            "B, alone in the line, was not handed the turn to open {:?} after a refusal of 1 s",
+            refused_at.elapsed()
+        );
+        far.quote(second);
+        settle().await;
+        assert_eq!(far.asked(), ["a", "b"]);
+        assert!(refused_at.elapsed() < std::time::Duration::from_secs(2));
+        far.answers_all();
+        for (who, asked) in [("A", a), ("B", b)] {
+            let out = tokio::time::timeout(LONG, asked)
+                .await
+                .expect("answered")
+                .unwrap();
+            assert_eq!(out, Ok(200), "{who}");
+        }
+    }
+
+    /// SECURITY (the loss of the TD, seventh audit, finding 4): a request
+    /// whose own time runs out while the connection it opens is still
+    /// being attested, on a session that lost its TD meanwhile, ends with
+    /// the session's halt, not as one that ran out of time. A opens a
+    /// connection whose session quote the TD holds; the TD is lost, and the
+    /// opening goes on, as an opening does; A's deadline comes first. A
+    /// failure is A told that its wait ran out: at the relay that is the
+    /// busy 503, `Retry-After: 5`, for a session that is over.
+    #[tokio::test(start_paused = true)]
+    async fn a_request_out_of_time_in_its_opening_after_a_loss_ends_with_the_loss() {
+        let identity = TlsIdentity::generate("relay").unwrap();
+        let far = Far::new();
+        let client = Arc::new(far.client(&identity));
+        let held = far.dial(&client, Quote::Honest).await;
+        let until = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
+        let a = {
+            let client = client.clone();
+            tokio::spawn(async move {
+                let by = Some(HandOver::before(until));
+                client.chat(&chat("a"), by).await.map(|_| ())
+            })
+        };
+        settle().await;
+        assert_eq!(quoted(&far), [held], "A opens a connection");
+        client.lose();
+        settle().await;
+        assert!(!a.is_finished(), "the loss cut an opening under way");
+        let out = tokio::time::timeout(std::time::Duration::from_secs(31), a)
+            .await
+            .expect("A ends at its own deadline")
+            .unwrap();
+        assert_eq!(
+            out,
+            Err(TdError::Stopped),
+            "its wait ran out on a lost session"
+        );
+        // Without a loss, the same request is late, and only late.
+        let far = Far::new();
+        let client = Arc::new(far.client(&identity));
+        far.dial(&client, Quote::Honest).await;
+        let until = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
+        let by = Some(HandOver::before(until));
+        assert_eq!(
+            client.chat(&chat("a"), by).await.map(|_| ()),
+            Err(TdError::Late)
+        );
+    }
+
+    /// SECURITY (I1, the one write): the call that hands a request to a
+    /// connection looks at the session's stop itself, whatever else did.
+    /// A connection ready, its driver not tied to the stop (as a driver
+    /// that had not yet run since the stop): the session stops, then the
+    /// request is handed to `send_by` directly, past every wait. It gets
+    /// the stop, and the TD reads nothing. A failure is a write that relies
+    /// on the waits before it, which another thread can pass the instant
+    /// before the stop.
+    #[tokio::test(start_paused = true)]
+    async fn the_one_write_looks_at_the_stop_whatever_came_before() {
+        use tokio::io::AsyncReadExt as _;
+        let identity = TlsIdentity::generate("relay").unwrap();
+        let client = TdClient::new(&identity, "td.invalid:443", [7; 32]).unwrap();
+        let (mut conn, mut theirs) = raw_conn(&client).await;
+        settle().await;
+        client.stop_with(Stopped::Operator);
+        let out = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            conn.send_by(post("after"), None, "POST /v1/chat/completions"),
+        )
+        .await
+        .expect("handed over after the stop: it waits for an answer");
+        assert!(matches!(out, Err(TdError::Stopped)), "{out:?}");
+        drop(conn);
+        let mut seen = Vec::new();
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            theirs.read_to_end(&mut seen),
+        )
+        .await
+        .expect("the pipe closes")
+        .unwrap();
+        assert!(
+            seen.is_empty(),
+            "{} bytes reached the TD after the stop",
+            seen.len()
+        );
+    }
+
+    /// A connection of `client`'s session over an in-memory pipe, the TD's
+    /// end returned, its driver not tied to the stop (as a driver that had
+    /// not yet run since the stop), outside the pool.
+    async fn raw_conn(client: &TdClient) -> (Conn, tokio::io::DuplexStream) {
+        let (ours, theirs) = tokio::io::duplex(64 * 1024);
+        let (send, driver) =
+            hyper::client::conn::http1::handshake(hyper_util::rt::TokioIo::new(ours))
+                .await
+                .unwrap();
+        let task = tokio::spawn(async move {
+            let _ = driver.await;
+        })
+        .abort_handle();
+        let conn = Conn {
+            send,
+            exporter: EXPORTER,
+            task,
+            stop: client.stop.clone(),
+        };
+        (conn, theirs)
+    }
+
+    /// A chat request to the TD, its question `what`.
+    fn post(what: &str) -> axum::http::Request<axum::body::Body> {
+        axum::http::Request::post("/v1/chat/completions")
+            .header(axum::http::header::HOST, "td.invalid:443")
+            .body(axum::body::Body::from(chat(what).to_string()))
+            .unwrap()
+    }
+
+    /// Holds the request's own thread at `at` of the one write until `go`
+    /// is sent, after telling `there`.
+    fn hold_at(
+        client: &TdClient,
+        at: AtTheWrite,
+        there: std::sync::mpsc::Sender<()>,
+        go: std::sync::mpsc::Receiver<()>,
+    ) {
+        let (there, go) = (std::sync::Mutex::new(there), std::sync::Mutex::new(go));
+        *client.stop.at_the_write.lock().unwrap() = Some(Arc::new(move |now| {
+            if now == at {
+                there.lock().unwrap().send(()).unwrap();
+                go.lock()
+                    .unwrap()
+                    .recv_timeout(std::time::Duration::from_secs(20))
+                    .expect("let go within 20 s");
+            }
+        }));
+    }
+
+    /// SECURITY (I1, the one write, across threads): a request past every
+    /// wait of its own, on one thread, and the session stopped from another
+    /// thread before it looks at the stop: the write's own look is all that
+    /// stands between it and the TD. Held there by the test hook, the
+    /// request is let go once the stop is recorded: it gets the stop, the
+    /// TD reads nothing, and nothing was handed out after the stop. A
+    /// failure is a write that relies on the waits before it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_stop_from_another_thread_past_every_wait_is_seen_by_the_write() {
+        use tokio::io::AsyncReadExt as _;
+        let identity = TlsIdentity::generate("relay").unwrap();
+        let client = Arc::new(TdClient::new(&identity, "td.invalid:443", [7; 32]).unwrap());
+        let (mut conn, mut theirs) = raw_conn(&client).await;
+        let (there, looks) = std::sync::mpsc::channel();
+        let (go, gone) = std::sync::mpsc::channel();
+        hold_at(&client, AtTheWrite::Looks, there, gone);
+        let sends = tokio::spawn(async move {
+            let out = conn
+                .send_by(post("after"), None, "POST /v1/chat/completions")
+                .await;
+            (out, conn)
+        });
+        tokio::task::spawn_blocking(move || looks.recv_timeout(std::time::Duration::from_secs(5)))
+            .await
+            .unwrap()
+            .expect("the request past its waits, at its look");
+        let stopper = {
+            let client = client.clone();
+            std::thread::spawn(move || client.stop_with(Stopped::Operator))
+        };
+        stopper.join().unwrap();
+        go.send(()).unwrap();
+        let (out, conn) = tokio::time::timeout(std::time::Duration::from_secs(5), sends)
+            .await
+            .expect("handed over after the stop: it waits for an answer")
+            .unwrap();
+        assert!(matches!(out, Err(TdError::Stopped)), "{out:?}");
+        assert_eq!(trace(&client), [Mark::Refused]);
+        drop(conn);
+        let mut seen = Vec::new();
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            theirs.read_to_end(&mut seen),
+        )
+        .await
+        .expect("the pipe closes")
+        .unwrap();
+        assert!(
+            seen.is_empty(),
+            "{} bytes reached the TD after the stop",
+            seen.len()
+        );
+    }
+
+    /// SECURITY (I1, the look and the write under one read of the stop):
+    /// a request that looked at the stop and found none, held by the test
+    /// hook between its look and its write, and a stop from another thread
+    /// meanwhile: the stop waits for the write, 300 ms and more, and is
+    /// recorded after it (the trace: the request handed over, then the
+    /// stop). The request reaches the TD, handed over before the stop. A failure is a stop recorded between a look and the write
+    /// it allowed: a request sent after the stop.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_stop_from_another_thread_waits_for_the_write_it_did_not_precede() {
+        use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+        use tokio::io::AsyncReadExt as _;
+        let identity = TlsIdentity::generate("relay").unwrap();
+        let client = Arc::new(TdClient::new(&identity, "td.invalid:443", [7; 32]).unwrap());
+        let (mut conn, mut theirs) = raw_conn(&client).await;
+        let (there, writes) = std::sync::mpsc::channel();
+        let (go, gone) = std::sync::mpsc::channel();
+        hold_at(&client, AtTheWrite::Writes, there, gone);
+        let sends = tokio::spawn(async move {
+            let _ = conn
+                .send_by(post("before"), None, "POST /v1/chat/completions")
+                .await;
+        });
+        tokio::task::spawn_blocking(move || writes.recv_timeout(std::time::Duration::from_secs(5)))
+            .await
+            .unwrap()
+            .expect("the request past its look, at its write");
+        let stopped = Arc::new(AtomicBool::new(false));
+        let stopper = {
+            let (client, stopped) = (client.clone(), stopped.clone());
+            std::thread::spawn(move || {
+                client.stop_with(Stopped::Operator);
+                stopped.store(true, SeqCst);
+            })
+        };
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        assert!(
+            !stopped.load(SeqCst),
+            "the stop was recorded between the look and the write"
+        );
+        go.send(()).unwrap();
+        tokio::task::spawn_blocking(move || stopper.join().unwrap())
+            .await
+            .unwrap();
+        assert_eq!(trace(&client), [Mark::Sent, Mark::Refused]);
+        let mut seen = [0u8; 25];
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            theirs.read_exact(&mut seen),
+        )
+        .await
+        .expect("the request reaches the TD")
+        .unwrap();
+        assert_eq!(&seen, b"POST /v1/chat/completions");
+        sends.abort();
+    }
+
+    /// The three exchanges that are not a caller's request, each overtaken
+    /// by the session's stop at its one write (held there by the test hook,
+    /// the stop made from another thread): a new connection's session quote
+    /// (a chat that opens one), the SDK's `GET /v2/e2e/key` and a carried
+    /// exchange of the model owner. Each ends with the stop itself,
+    /// `TdError::Stopped`, as a request does, and nothing is sent. A failure
+    /// is the stop read back from its own text as another failure: a caller
+    /// behind it is then told of a failure of the TD, not of the stop; one
+    /// such opening failed a run of `make ci`, in
+    /// `the_line_and_the_stop_hold_with_callers_on_several_threads`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_exchange_overtaken_by_the_stop_ends_with_the_stop() {
+        let identity = TlsIdentity::generate("relay").unwrap();
+        for kind in ["session quote", "e2e key", "carried"] {
+            let far = Far::new();
+            let client = Arc::new(far.client(&identity));
+            match kind {
+                "carried" => {
+                    let (conn, _) = far.pipe(&client, Quote::Honest).await;
+                    client.idle.put(conn);
+                }
+                _ => {
+                    far.dial(&client, Quote::Honest).await;
+                }
+            }
+            let (there, looks) = std::sync::mpsc::channel();
+            let (go, gone) = std::sync::mpsc::channel();
+            hold_at(&client, AtTheWrite::Looks, there, gone);
+            let asks = {
+                let client = client.clone();
+                tokio::spawn(async move {
+                    match kind {
+                        "session quote" => client.chat(&chat("a"), None).await.map(|_| ()),
+                        "e2e key" => {
+                            let by = HandOver::before(tokio::time::Instant::now() + LONG);
+                            client.e2e_key(&[1; 32], by).await.map(|_| ())
+                        }
+                        _ => {
+                            let by = HandOver::before(tokio::time::Instant::now() + LONG);
+                            let key = hyper::body::Bytes::from_static(b"{}");
+                            client.carry_model_key(key, by).await.map(|_| ())
+                        }
+                    }
+                })
+            };
+            tokio::task::spawn_blocking(move || {
+                looks.recv_timeout(std::time::Duration::from_secs(5))
+            })
+            .await
+            .unwrap()
+            .unwrap_or_else(|_| panic!("{kind}: at its write within 5 s"));
+            let stopper = {
+                let client = client.clone();
+                std::thread::spawn(move || client.stop_with(Stopped::Operator))
+            };
+            stopper.join().unwrap();
+            go.send(()).unwrap();
+            let out = tokio::time::timeout(std::time::Duration::from_secs(5), asks)
+                .await
+                .unwrap_or_else(|_| panic!("{kind}: still waits 5 s after the stop"))
+                .unwrap();
+            assert!(stopped(&out), "{kind}: {out:?}");
+            assert!(
+                !trace(&client).contains(&Mark::Sent),
+                "{kind}: sent after the stop"
+            );
+        }
+    }
+
+    /// SECURITY (I1, the one wait): every wait of a request ends at the
+    /// stop by itself, whatever it waits for: a wait for what never comes,
+    /// with no deadline, ends the instant the session stops, and so does
+    /// one whose caller and deadline are far. A failure is a wait that ends
+    /// at a stop only when something else wakes it.
+    #[tokio::test(start_paused = true)]
+    async fn the_one_wait_ends_at_the_stop_by_itself() {
+        let identity = TlsIdentity::generate("relay").unwrap();
+        let client = Arc::new(TdClient::new(&identity, "td.invalid:443", [7; 32]).unwrap());
+        let caller = crate::server::Caller::default();
+        let far = tokio::time::Instant::now() + LONG;
+        let waits = {
+            let (client, caller) = (client.clone(), caller.clone());
+            tokio::spawn(async move {
+                let by = Some(HandOver::before(far).asked_by(Some(&caller)));
+                let none = client.awaits(None, std::future::pending::<()>());
+                let some = client.awaits(by, std::future::pending::<()>());
+                tokio::join!(none, some)
+            })
+        };
+        settle().await;
+        assert!(!waits.is_finished());
+        let stopped_at = tokio::time::Instant::now();
+        client.stop_with(Stopped::Operator);
+        let (none, some) = tokio::time::timeout(std::time::Duration::from_secs(1), waits)
+            .await
+            .expect("a wait outlived the stop")
+            .unwrap();
+        assert_eq!((none, some), (Err(TdError::Stopped), Err(TdError::Stopped)));
+        assert!(stopped_at.elapsed() < std::time::Duration::from_millis(10));
+    }
+
+    /// The first refusal stands: a second one neither replaces it nor is
+    /// recorded.
+    #[test]
+    fn the_first_refusal_of_a_session_stands() {
+        let identity = TlsIdentity::generate("relay").unwrap();
+        let client = TdClient::new(&identity, "td.invalid:443", [7; 32]).unwrap();
+        assert_eq!(client.refusal().map(|r| r.code), None);
+        client.stop_on(&refuse(88, "the first"));
+        client.stop_on(&refuse(65, "another"));
+        let stands = client.refusal().expect("stopped");
+        assert_eq!((stands.code, stands.reason.as_str()), (88, "the first"));
+        assert_eq!(trace(&client), [Mark::Refused]);
+    }
+
+    /// Every request to the TD goes through one call, in
+    /// [`Conn::send_by`], after its look at the session's stop and with no
+    /// `.await` between the two: this file hands a request to hyper in one
+    /// place. A second call anywhere in it would be a way to the TD that
+    /// the stop does not guard, whatever the tests above say of the first.
+    #[test]
+    fn a_request_reaches_the_td_through_one_call_after_a_look_at_the_stop() {
+        let source = include_str!("remote_verify.rs");
+        // Written in two halves: this test is in the file it reads.
+        let call = ["self.send.send", "_request(req)"].concat();
+        let hands_over = ["send", "_request("].concat();
+        let look = ["let halt = stop.", "gate();"].concat();
+        let calls: Vec<&str> = source
+            .lines()
+            .filter(|line| line.contains(&hands_over) && !line.trim_start().starts_with("//"))
+            .map(str::trim)
+            .collect();
+        assert_eq!(
+            calls,
+            [call.as_str()],
+            "the calls that hand a request to hyper"
+        );
+        let at = source.find(&call).expect("the call");
+        let before = &source[..at];
+        let send_by = before.rfind("async fn send_by(").expect("Conn::send_by");
+        let looked = before
+            .rfind(&look)
+            .expect("a look at the stop before the call");
+        assert!(send_by < looked, "the look at the stop is not in send_by");
+        assert!(
+            !before[looked..].contains(".await"),
+            "an await between the look at the stop and the call"
+        );
+        assert!(
+            before[looked..].contains("by.refused()"),
+            "the look at the caller and the clock is no longer between them"
+        );
+        assert!(
+            before[looked..].contains("halt.halted()"),
+            "the stop read is not looked at before the call"
+        );
+    }
+
+    /// How a drawn caller asks.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Asks {
+        Chat,
+        Stream,
+        Sealed,
+        /// One of the model owner's routes: waited for and handed over as
+        /// a chat is, its answer carried as it came.
+        Carried,
+        /// One of the relay's own exchanges: no deadline, and a quote
+        /// refusal is its answer.
+        Unbound,
+    }
+
+    /// One request of `client` as `how` says, its text `what`: sent, and
+    /// its answer read whole, a stream's connection given back.
+    async fn asks_as(
+        client: &TdClient,
+        how: Asks,
+        what: String,
+        until: tokio::time::Instant,
+    ) -> Result<(), TdError> {
+        let by = Some(HandOver::before(until));
+        match how {
+            Asks::Chat => client.chat(&chat(&what), by).await.map(|_| ()),
+            Asks::Stream => match client.chat_stream(&chat(&what), LONG, by).await? {
+                ChatStream::Status(_) => Ok(()),
+                ChatStream::Open { mut body, .. } => {
+                    while let Ok(Some(_)) = body.next_bytes().await {}
+                    body.keep();
+                    Ok(())
+                }
+            },
+            Asks::Sealed => client
+                .e2e_chat(what.into_bytes().into(), by)
+                .await
+                .map(|_| ()),
+            Asks::Carried => client
+                .carry_model_key(what.into_bytes().into(), HandOver::before(until))
+                .await
+                .map(|_| ()),
+            Asks::Unbound => client
+                .request(
+                    axum::http::Method::POST,
+                    "/v2/model-key",
+                    Some(what.into_bytes()),
+                    REQUEST_TIMEOUT,
+                )
+                .await
+                .map(|_| ()),
+        }
+    }
+
+    /// The line for a connection over drawn schedules: 1 to 3 connections
+    /// to the TD and none to be opened (its quote limits refuse for longer
+    /// than the schedule); callers that come one at a time, whole chats,
+    /// streams and sealed requests, some asking again the instant they are
+    /// answered; answers of the TD in a drawn order; callers who give up,
+    /// in the line or with their request at the TD, which closes its
+    /// connection; and up to two more connections given back by hand, half
+    /// of them at the instant the first request of the line gives up, which
+    /// was handed the connection and passes it on. After every step the TD
+    /// has read exactly the requests a first-come-first-served line gives a
+    /// connection to, in that order: a request goes at once only when a
+    /// connection is free and no request waits, and each connection given
+    /// back goes to the one that waited longest. At the end every caller
+    /// who stayed is answered, the free connections are the ones not
+    /// closed, and the line is empty. A failure prints its seed.
+    #[tokio::test(start_paused = true)]
+    async fn the_line_for_a_connection_is_first_come_first_served_over_drawn_schedules() {
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        enum Is {
+            InLine,
+            AtTheTd,
+            Done,
+            Left,
+        }
+        struct Caller {
+            task: tokio::task::JoinHandle<Result<(), TdError>>,
+            /// Its request now, and how many it still asks after it.
+            what: String,
+            again: usize,
+            is: Is,
+        }
+        let cases = 96 * crate::prop_kit_tests::deep();
+        let identity = TlsIdentity::generate("relay").unwrap();
+        for seed in 0..cases as u64 {
+            let mut rng = crate::prop_kit_tests::Rng::new(0xB5_1605_F1F0 + seed);
+            let far = Far::new();
+            let client = Arc::new(far.client(&identity));
+            client.refuse_for(LONG * 4);
+            let until = tokio::time::Instant::now() + LONG * 2;
+            let mut conns = rng.between(1, 3);
+            for _ in 0..conns {
+                let (conn, _) = far.pipe(&client, Quote::Honest).await;
+                client.idle.put(conn);
+            }
+            let mut spare = Vec::new();
+            for _ in 0..rng.below(3) {
+                spare.push(far.pipe(&client, Quote::Honest).await.0);
+            }
+            // The model: the free connections, the line, what the TD read.
+            let mut free = conns;
+            let mut closed = 0;
+            let mut line: std::collections::VecDeque<usize> = std::collections::VecDeque::new();
+            let mut read: Vec<String> = Vec::new();
+            let mut callers: Vec<Caller> = Vec::new();
+            let steps = rng.between(12, 40);
+            let mut log = Vec::new();
+            // A request `what` of caller `who` comes: at once on a free
+            // connection when none waits, else last in the line.
+            fn comes(
+                who: usize,
+                what: &str,
+                free: &mut usize,
+                line: &mut std::collections::VecDeque<usize>,
+                read: &mut Vec<String>,
+            ) -> Is {
+                if *free > 0 && line.is_empty() {
+                    *free -= 1;
+                    read.push(what.to_string());
+                    Is::AtTheTd
+                } else {
+                    line.push_back(who);
+                    Is::InLine
+                }
+            }
+            for step in 0..steps + 200 {
+                let draining = step >= steps;
+                let at_the_td: Vec<usize> = (0..callers.len())
+                    .filter(|c| callers[*c].is == Is::AtTheTd)
+                    .collect();
+                if draining && at_the_td.is_empty() {
+                    break;
+                }
+                let draw = if draining { 50 } else { rng.below(100) };
+                if draw < 45 || (at_the_td.is_empty() && draw < 85) {
+                    // A caller comes.
+                    let how = *rng.pick(&[Asks::Chat, Asks::Chat, Asks::Stream, Asks::Sealed]);
+                    let again = if rng.chance(1, 4) {
+                        rng.between(1, 3)
+                    } else {
+                        0
+                    };
+                    let who = callers.len();
+                    let what = format!("{who}.0");
+                    log.push(format!("{what} comes ({how:?}, {again} more)"));
+                    let task = {
+                        let client = client.clone();
+                        tokio::spawn(async move {
+                            for n in 0..=again {
+                                asks_as(&client, how, format!("{who}.{n}"), until).await?;
+                            }
+                            Ok(())
+                        })
+                    };
+                    let is = comes(who, &what, &mut free, &mut line, &mut read);
+                    callers.push(Caller {
+                        task,
+                        what,
+                        again,
+                        is,
+                    });
+                } else if draw < 85 {
+                    // The TD answers one of the requests it holds: its
+                    // connection goes to the one that waited longest, and
+                    // a caller that asks again comes after that.
+                    let who = *rng.pick(&at_the_td);
+                    let what = callers[who].what.clone();
+                    let on = far.seen().iter().find(|(_, w)| *w == what).unwrap().0;
+                    log.push(format!("{what} answered on connection {on}"));
+                    far.answer(on);
+                    match line.pop_front() {
+                        Some(next) => {
+                            callers[next].is = Is::AtTheTd;
+                            read.push(callers[next].what.clone());
+                        }
+                        None => free += 1,
+                    }
+                    if callers[who].again == 0 {
+                        callers[who].is = Is::Done;
+                    } else {
+                        callers[who].again -= 1;
+                        let n: usize = what.split_once('.').unwrap().1.parse().unwrap();
+                        callers[who].what = format!("{who}.{}", n + 1);
+                        let what = callers[who].what.clone();
+                        callers[who].is = comes(who, &what, &mut free, &mut line, &mut read);
+                    }
+                } else if draw < 92 && !spare.is_empty() {
+                    // A connection is given back by hand: to the first of
+                    // the line, which, one time in two, gives up at that
+                    // very instant, the connection in its hands.
+                    conns += 1;
+                    client.idle.put(spare.pop().expect("a spare connection"));
+                    if let Some(first) = line.front().copied().filter(|_| rng.chance(1, 2)) {
+                        log.push(format!(
+                            "a connection given back as {} leaves",
+                            callers[first].what
+                        ));
+                        callers[first].task.abort();
+                        callers[first].is = Is::Left;
+                        line.pop_front();
+                    } else {
+                        log.push("a connection given back".to_string());
+                    }
+                    match line.pop_front() {
+                        Some(next) => {
+                            callers[next].is = Is::AtTheTd;
+                            read.push(callers[next].what.clone());
+                        }
+                        None => free += 1,
+                    }
+                } else if !callers.is_empty() {
+                    // A caller gives up, wherever it is.
+                    let who = rng.below(callers.len());
+                    log.push(format!(
+                        "{} leaves ({:?})",
+                        callers[who].what, callers[who].is
+                    ));
+                    callers[who].task.abort();
+                    match callers[who].is {
+                        Is::InLine => line.retain(|c| *c != who),
+                        Is::AtTheTd => closed += 1,
+                        Is::Done | Is::Left => {}
+                    }
+                    if callers[who].is != Is::Done {
+                        callers[who].is = Is::Left;
+                    }
+                }
+                settle().await;
+                assert_eq!(
+                    far.asked(),
+                    read,
+                    "seed {seed}, step {step}: the TD read the requests in another order than a \
+                     first-come-first-served line gives; {log:#?}"
+                );
+                assert_eq!(
+                    client.idle.waiting(),
+                    line.len(),
+                    "seed {seed}, step {step}: the line; {log:#?}"
+                );
+            }
+            // Callers still in the line have no connection left to wait
+            // for: each ends at its own deadline, unsent.
+            if !line.is_empty() {
+                assert_eq!(
+                    (free, closed),
+                    (0, conns),
+                    "seed {seed}: requests wait beside a connection; {log:#?}"
+                );
+                tokio::time::sleep(LONG * 2).await;
+                line.clear();
+            }
+            // The TD's ends of the connections their callers left see them
+            // closed once their held answers are let go.
+            far.answers_all();
+            settle().await;
+            assert_eq!(far.asked(), read, "seed {seed}: at the end; {log:#?}");
+            for (who, caller) in callers.into_iter().enumerate() {
+                assert!(
+                    caller.task.is_finished(),
+                    "seed {seed}: caller {who} still waits"
+                );
+                match (caller.is, caller.task.await) {
+                    (Is::Done, Ok(out)) => assert_eq!(out, Ok(()), "seed {seed}: caller {who}"),
+                    (Is::InLine, Ok(out)) => {
+                        assert_eq!(out, Err(TdError::Late), "seed {seed}: caller {who}");
+                    }
+                    (Is::Left, Err(gone)) => assert!(gone.is_cancelled(), "seed {seed}"),
+                    (Is::Left, Ok(_)) => {}
+                    (is, out) => panic!("seed {seed}: caller {who} is {is:?} and ended {out:?}"),
+                }
+            }
+            assert_eq!(
+                (client.idle.len(), client.idle.waiting()),
+                (conns - closed, 0),
+                "seed {seed}: the free connections and the line at the end; {log:#?}"
+            );
+            assert_eq!(free, conns - closed, "seed {seed}: the model's own count");
+            assert_eq!(
+                far.closed().len(),
+                closed,
+                "seed {seed}: connections closed"
+            );
+            assert!(!trace(&client).contains(&Mark::Refused));
+        }
+    }
+
+    /// The line for a connection through openings, over drawn schedules:
+    /// 0 to 2 connections to the TD at first, and the TD lets every
+    /// request that finds none open its own, one at a time, each new
+    /// connection's session quote held back until a drawn instant. Callers
+    /// come one at a time, whole chats, streams, sealed requests and the
+    /// model owner's, some asking again the instant they are answered;
+    /// the TD answers in a drawn order; callers give up, in the line,
+    /// while they open a connection, or with their request at the TD;
+    /// connections are given back by hand, some of them at the very
+    /// instant a request that has its turn to open, and found no
+    /// connection, is about to leave the line, which hands the connection
+    /// to the first of the line. After every step the TD has read exactly
+    /// the requests a first-come-first-served line gives a connection to,
+    /// in that order, and has been asked exactly the session quotes of the
+    /// connections that line opens: a request that leaves the line to open
+    /// takes the connection handed to it by then and opens nothing; a
+    /// connection given back or just opened goes to the request that
+    /// waited longest, its opener when it is that one; a request that
+    /// comes goes at once only when a connection is free and none waits.
+    /// At the end every caller who stayed is answered, the line is empty,
+    /// and the connections closed are those of the callers who left. The
+    /// schedules must hand a connection to a leaving request with another
+    /// behind it in the line more than a few times. A failure prints its
+    /// seed.
+    #[tokio::test(start_paused = true)]
+    async fn the_line_holds_through_openings_over_drawn_schedules() {
+        use std::collections::{BTreeMap, VecDeque};
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        enum Is {
+            InLine,
+            Opens,
+            AtTheTd,
+            Done,
+            Left,
+        }
+        struct Caller {
+            task: tokio::task::JoinHandle<Result<(), TdError>>,
+            /// Its request now, and how many it still asks after it.
+            what: String,
+            again: usize,
+            is: Is,
+            /// The place of its request in the line: the order it first
+            /// waited in.
+            place: u64,
+        }
+        /// What a first-come-first-served line does, one connection opened
+        /// at a time.
+        #[derive(Default)]
+        struct Model {
+            free: usize,
+            /// The requests in the line, by their place.
+            line: BTreeMap<u64, usize>,
+            /// The requests that wait for the turn to open a connection, in
+            /// the order they asked for it.
+            turn: VecDeque<usize>,
+            /// The request that has that turn, and the connection it opens.
+            opens: Option<(usize, usize)>,
+            /// The connections the client opens next, in that order.
+            dialed: VecDeque<usize>,
+            places: u64,
+            /// The requests the TD read, and the session quotes it was asked.
+            read: Vec<String>,
+            quotes: usize,
+            closed: usize,
+            /// A connection is given back at the instant the next request
+            /// is about to leave the line to open.
+            armed: bool,
+            /// How often that connection found another request behind the
+            /// one that left.
+            with_one_behind: usize,
+        }
+        impl Model {
+            /// `who` is given a connection: its request goes to the TD.
+            fn takes(&mut self, callers: &mut [Caller], who: usize) {
+                self.line.remove(&callers[who].place);
+                self.turn.retain(|waits| *waits != who);
+                callers[who].is = Is::AtTheTd;
+                self.read.push(callers[who].what.clone());
+            }
+            /// A connection is free: to the first of the line, if any.
+            fn given_back(&mut self, callers: &mut [Caller]) {
+                match self.line.first_key_value().map(|(_, who)| *who) {
+                    Some(first) => self.takes(callers, first),
+                    None => self.free += 1,
+                }
+            }
+            /// A request of `who` comes: at once on a free connection when
+            /// none waits, else last in the line and for the turn to open.
+            fn comes(&mut self, callers: &mut [Caller], who: usize) {
+                if self.free > 0 && self.line.is_empty() {
+                    self.free -= 1;
+                    callers[who].is = Is::AtTheTd;
+                    self.read.push(callers[who].what.clone());
+                    return;
+                }
+                self.places += 1;
+                callers[who].place = self.places;
+                callers[who].is = Is::InLine;
+                self.line.insert(self.places, who);
+                self.turn.push_back(who);
+                self.turn_passes(callers);
+            }
+            /// The turn to open is free: the first that asked for it takes
+            /// it, in the line and with no connection, and leaves the line
+            /// to open one, unless it is handed one at that instant.
+            fn turn_passes(&mut self, callers: &mut [Caller]) {
+                while self.opens.is_none() {
+                    let Some(who) = self.turn.pop_front() else {
+                        break;
+                    };
+                    if self.armed {
+                        self.armed = false;
+                        self.with_one_behind += usize::from(self.line.len() > 1);
+                        self.given_back(callers);
+                        if callers[who].is == Is::AtTheTd {
+                            // It has a connection: it opens none.
+                            continue;
+                        }
+                    }
+                    self.line.remove(&callers[who].place);
+                    callers[who].is = Is::Opens;
+                    let opened = self.dialed.pop_front().expect("a connection to open");
+                    self.opens = Some((who, opened));
+                    self.quotes += 1;
+                }
+            }
+            /// The connection being opened passed its check: its opener is
+            /// back in the line at its place, and the connection goes to the
+            /// first of the line. An opener left without it asks for the
+            /// turn again, last.
+            fn opened(&mut self, callers: &mut [Caller]) {
+                let (who, _) = self.opens.take().expect("an opening");
+                callers[who].is = Is::InLine;
+                self.line.insert(callers[who].place, who);
+                self.given_back(callers);
+                if callers[who].is == Is::InLine {
+                    self.turn.push_back(who);
+                }
+                self.turn_passes(callers);
+            }
+            /// The caller `who` gives up, wherever its request is.
+            fn leaves(&mut self, callers: &mut [Caller], who: usize) {
+                match callers[who].is {
+                    Is::InLine => {
+                        self.line.remove(&callers[who].place);
+                        self.turn.retain(|waits| *waits != who);
+                    }
+                    // The connection it opened is closed, unchecked.
+                    Is::Opens => {
+                        self.opens = None;
+                        self.closed += 1;
+                    }
+                    Is::AtTheTd => self.closed += 1,
+                    Is::Done | Is::Left => {}
+                }
+                if callers[who].is != Is::Done {
+                    callers[who].is = Is::Left;
+                }
+                self.turn_passes(callers);
+            }
+        }
+        let cases = 96 * crate::prop_kit_tests::deep();
+        let identity = TlsIdentity::generate("relay").unwrap();
+        let mut with_one_behind = 0;
+        for seed in 0..cases as u64 {
+            let mut rng = crate::prop_kit_tests::Rng::new(0xB6_1605_09E0 + seed);
+            let far = Far::new();
+            let client = Arc::new(far.client(&identity));
+            let until = tokio::time::Instant::now() + LONG * 2;
+            let mut model = Model::default();
+            for _ in 0..rng.below(3) {
+                let (conn, _) = far.pipe(&client, Quote::Honest).await;
+                client.idle.put(conn);
+                model.free += 1;
+            }
+            let mut spare = Vec::new();
+            for _ in 0..rng.between(1, 4) {
+                spare.push(far.pipe(&client, Quote::Honest).await.0);
+            }
+            let mut callers: Vec<Caller> = Vec::new();
+            let steps = rng.between(12, 40);
+            let mut log = Vec::new();
+            for step in 0..steps + 400 {
+                // Three connections ahead of the client's next opening.
+                while client.dialed.lock().unwrap().as_ref().map(|d| d.len()) < Some(3) {
+                    model
+                        .dialed
+                        .push_back(far.dial(&client, Quote::Honest).await);
+                }
+                let draining = step >= steps;
+                let at_the_td: Vec<usize> = (0..callers.len())
+                    .filter(|c| callers[*c].is == Is::AtTheTd)
+                    .collect();
+                if draining && at_the_td.is_empty() && model.opens.is_none() {
+                    break;
+                }
+                let draw = match (draining, model.opens.is_some()) {
+                    (false, _) => rng.below(100),
+                    (true, true) if at_the_td.is_empty() || rng.chance(1, 2) => 60,
+                    (true, _) => 40,
+                };
+                if draw < 35 || (draw < 55 && at_the_td.is_empty() && !draining) {
+                    // A caller comes.
+                    let how = *rng.pick(&[
+                        Asks::Chat,
+                        Asks::Chat,
+                        Asks::Stream,
+                        Asks::Sealed,
+                        Asks::Carried,
+                        Asks::Unbound,
+                    ]);
+                    let again = if rng.chance(1, 4) {
+                        rng.between(1, 3)
+                    } else {
+                        0
+                    };
+                    let who = callers.len();
+                    let what = format!("{who}.0");
+                    log.push(format!("{step}: {what} comes ({how:?}, {again} more)"));
+                    let task = {
+                        let client = client.clone();
+                        tokio::spawn(async move {
+                            for n in 0..=again {
+                                asks_as(&client, how, format!("{who}.{n}"), until).await?;
+                            }
+                            Ok(())
+                        })
+                    };
+                    callers.push(Caller {
+                        task,
+                        what,
+                        again,
+                        is: Is::Left,
+                        place: 0,
+                    });
+                    model.comes(&mut callers, who);
+                } else if draw < 55 {
+                    // The TD answers one of the requests it holds: its
+                    // connection goes to the first of the line, and a
+                    // caller that asks again comes after that.
+                    let who = *rng.pick(&at_the_td);
+                    let what = callers[who].what.clone();
+                    let on = far.seen().iter().find(|(_, w)| *w == what).unwrap().0;
+                    log.push(format!("{step}: {what} answered on connection {on}"));
+                    far.answer(on);
+                    model.given_back(&mut callers);
+                    if callers[who].again == 0 {
+                        callers[who].is = Is::Done;
+                    } else {
+                        callers[who].again -= 1;
+                        let n: usize = what.split_once('.').unwrap().1.parse().unwrap();
+                        callers[who].what = format!("{who}.{}", n + 1);
+                        model.comes(&mut callers, who);
+                    }
+                } else if draw < 75 {
+                    // The connection being opened passes its check.
+                    if let Some((who, opened)) = model.opens {
+                        log.push(format!(
+                            "{step}: connection {opened}, opened by {}, passes its check",
+                            callers[who].what
+                        ));
+                        far.quote(opened);
+                        model.opened(&mut callers);
+                    }
+                } else if draw < 80 {
+                    // A connection is given back by hand.
+                    if let Some(conn) = spare.pop() {
+                        log.push(format!("{step}: a connection given back"));
+                        client.idle.put(conn);
+                        model.given_back(&mut callers);
+                    }
+                } else if draw < 90 {
+                    // A connection will be given back at the instant the
+                    // next request is about to leave the line to open.
+                    // One at a time.
+                    let conn = if model.armed { None } else { spare.pop() };
+                    if let Some(conn) = conn {
+                        log.push(format!(
+                            "{step}: a connection to give back as the next request leaves to open"
+                        ));
+                        let pool = client.idle.clone();
+                        at_the_leave(&client, move || pool.put(conn));
+                        model.armed = true;
+                    }
+                } else if !callers.is_empty() {
+                    // A caller gives up, wherever it is.
+                    let who = rng.below(callers.len());
+                    log.push(format!(
+                        "{step}: {} leaves ({:?})",
+                        callers[who].what, callers[who].is
+                    ));
+                    callers[who].task.abort();
+                    model.leaves(&mut callers, who);
+                }
+                settle().await;
+                assert_eq!(
+                    far.asked(),
+                    model.read,
+                    "seed {seed}, step {step}: the TD read the requests in another order than a \
+                     first-come-first-served line gives; {log:#?}"
+                );
+                assert_eq!(
+                    quoted(&far).len(),
+                    model.quotes,
+                    "seed {seed}, step {step}: the connections opened; {log:#?}"
+                );
+                assert_eq!(
+                    (client.idle.len(), client.idle.waiting()),
+                    (model.free, model.line.len()),
+                    "seed {seed}, step {step}: the free connections and the line; {log:#?}"
+                );
+            }
+            // A connection still to give back at a leave is given back as is.
+            if model.armed {
+                client.leaves_now();
+                model.armed = false;
+                model.given_back(&mut callers);
+                settle().await;
+            }
+            assert!(
+                model.line.is_empty() && model.opens.is_none() && model.turn.is_empty(),
+                "seed {seed}: the model's line at the end; {log:#?}"
+            );
+            // The TD's ends of the connections their callers left see them
+            // closed once their held answers are let go.
+            far.answers_all();
+            settle().await;
+            assert_eq!(far.asked(), model.read, "seed {seed}: at the end; {log:#?}");
+            assert_eq!(quoted(&far).len(), model.quotes, "seed {seed}: at the end");
+            for (who, caller) in callers.into_iter().enumerate() {
+                assert!(
+                    caller.task.is_finished(),
+                    "seed {seed}: caller {who} still waits; {log:#?}"
+                );
+                match (caller.is, caller.task.await) {
+                    (Is::Done, Ok(out)) => assert_eq!(out, Ok(()), "seed {seed}: caller {who}"),
+                    (Is::Left, Err(gone)) => assert!(gone.is_cancelled(), "seed {seed}"),
+                    (Is::Left, Ok(_)) => {}
+                    (is, out) => panic!("seed {seed}: caller {who} is {is:?} and ended {out:?}"),
+                }
+            }
+            assert_eq!(
+                (client.idle.len(), client.idle.waiting()),
+                (model.free, 0),
+                "seed {seed}: the free connections and the line at the end; {log:#?}"
+            );
+            assert_eq!(
+                far.closed().len(),
+                model.closed,
+                "seed {seed}: connections closed; {log:#?}"
+            );
+            assert!(!trace(&client).contains(&Mark::Refused));
+            with_one_behind += model.with_one_behind;
+        }
+        // The draws do hand a connection to a request that leaves the line
+        // while another waits behind it.
+        assert!(
+            with_one_behind * 8 >= cases,
+            "{with_one_behind} connections given back at a leave with a request behind, in {cases} \
+             schedules"
+        );
+    }
+
+    /// SECURITY (the session's stop) over drawn schedules: callers of
+    /// every kind, with deadlines of 1 to 200 s and the relay's own
+    /// exchanges with none; connections in the pool and given back by hand, one in
+    /// three not ready until a drawn instant, so that a request waits with
+    /// it in hand; connections opened, their session quotes honest, refused
+    /// by the TD's quote limits for 0 to 30 s, failed, held back, or
+    /// replayed, which stops the session; answers in a drawn order; callers
+    /// who give up; the clock moved; and, in half of the schedules, a
+    /// refusal recorded at a drawn instant, in the same instant as the
+    /// event before it or after the tasks ran. Whatever the draw, read
+    /// under the stop's own lock: once a refusal is recorded, no connection
+    /// is handed to a request and no request to a connection. And: the TD
+    /// reads no more requests than were handed over; a request that comes
+    /// after the stop gets the refusal; once the stop is recorded and the
+    /// tasks have run, no request waits for a connection and none is free;
+    /// at the end, the connections ready, the answers let go and the
+    /// deadlines passed, every caller has ended. A failure prints its seed.
+    #[tokio::test(start_paused = true)]
+    async fn nothing_is_handed_out_after_the_stop_over_drawn_schedules() {
+        let cases = 160 * crate::prop_kit_tests::deep();
+        let identity = TlsIdentity::generate("relay").unwrap();
+        let secs = std::time::Duration::from_secs;
+        let (mut stops, mut waited_at_a_stop) = (0, 0);
+        for seed in 0..cases as u64 {
+            let mut rng = crate::prop_kit_tests::Rng::new(0xB5_1605_5709 + seed);
+            let far = Far::new();
+            let client = Arc::new(far.client(&identity));
+            let stops_by_hand = rng.chance(1, 2);
+            let replays = rng.chance(1, 3);
+            if rng.chance(1, 2) {
+                client.refuse_for(secs(rng.between(1, 60) as u64));
+            }
+            // The connections whose HTTP driver is held back: not ready.
+            let mut not_ready = Vec::new();
+            for _ in 0..rng.below(3) {
+                let held = rng.chance(1, 3);
+                let (conn, _, go) = far.pipe_as(&client, Quote::Honest, held).await;
+                not_ready.extend(go);
+                client.idle.put(conn);
+            }
+            let mut spare = Vec::new();
+            for _ in 0..rng.below(3) {
+                let held = rng.chance(1, 3);
+                let (conn, _, go) = far.pipe_as(&client, Quote::Honest, held).await;
+                not_ready.extend(go);
+                spare.push(conn);
+            }
+            let mut callers: Vec<(tokio::task::JoinHandle<Result<(), TdError>>, bool)> = Vec::new();
+            let mut held_quotes = Vec::new();
+            let mut answered = std::collections::BTreeSet::new();
+            let mut log = Vec::new();
+            let steps = rng.between(10, 45);
+            for step in 0..steps {
+                let stopped_before = client.refusal().is_some();
+                match rng.below(100) {
+                    0..=37 => {
+                        let how = *rng.pick(&[
+                            Asks::Chat,
+                            Asks::Chat,
+                            Asks::Stream,
+                            Asks::Sealed,
+                            Asks::Carried,
+                            Asks::Unbound,
+                        ]);
+                        let until = tokio::time::Instant::now() + secs(rng.between(1, 200) as u64);
+                        let what = format!("{}", callers.len());
+                        log.push(format!("{step}: {what} comes ({how:?})"));
+                        let client = client.clone();
+                        callers.push((
+                            tokio::spawn(async move { asks_as(&client, how, what, until).await }),
+                            stopped_before,
+                        ));
+                    }
+                    38..=57 => {
+                        let held: Vec<(usize, String)> = far
+                            .seen()
+                            .into_iter()
+                            .filter(|(_, what)| what != "quote" && !answered.contains(what))
+                            .collect();
+                        if !held.is_empty() {
+                            let (on, what) = rng.pick(&held).clone();
+                            log.push(format!("{step}: {what} answered on connection {on}"));
+                            far.answer(on);
+                            answered.insert(what);
+                        }
+                    }
+                    58..=63 if !callers.is_empty() => {
+                        let who = rng.below(callers.len());
+                        log.push(format!("{step}: {who} leaves"));
+                        callers[who].0.abort();
+                    }
+                    64..=78 => {
+                        let quote = match rng.below(10) {
+                            0..=5 => Quote::Honest,
+                            6 | 7 => Quote::Limited(rng.below(31) as u32),
+                            8 if replays => Quote::Replayed,
+                            _ => Quote::Broken,
+                        };
+                        let id = far.dial(&client, quote).await;
+                        if rng.chance(3, 4) {
+                            far.quote(id);
+                            log.push(format!("{step}: connection {id} to open, {quote:?}"));
+                        } else {
+                            held_quotes.push(id);
+                            log.push(format!("{step}: connection {id} to open, {quote:?}, held"));
+                        }
+                    }
+                    79..=83 => {
+                        if let Some(id) = held_quotes.pop() {
+                            log.push(format!("{step}: the quote of connection {id} let go"));
+                            far.quote(id);
+                        }
+                    }
+                    84..=87 => {
+                        if let Some(conn) = spare.pop() {
+                            log.push(format!("{step}: a connection given back"));
+                            client.idle.put(conn);
+                        }
+                    }
+                    88 | 89 => {
+                        if let Some(go) = not_ready.pop() {
+                            log.push(format!("{step}: a connection becomes ready"));
+                            let _ = go.send(());
+                        }
+                    }
+                    90..=94 => {
+                        let by = std::time::Duration::from_millis(rng.between(50, 40_000) as u64);
+                        log.push(format!("{step}: {by:?} pass"));
+                        tokio::time::advance(by).await;
+                    }
+                    _ if stops_by_hand && !stopped_before => {
+                        log.push(format!("{step}: a refusal recorded"));
+                        waited_at_a_stop += client.idle.waiting();
+                        client.stop_on(&refuse(88, "a drawn refusal"));
+                    }
+                    _ => {}
+                }
+                // The tasks run, or the next event comes in the same instant.
+                if rng.chance(2, 3) {
+                    settle().await;
+                    if client.refusal().is_some() {
+                        assert_eq!(
+                            (client.idle.len(), client.idle.waiting()),
+                            (0, 0),
+                            "seed {seed}, step {step}: after the stop, connections free and \
+                             requests in the line; {log:#?}"
+                        );
+                    }
+                }
+                nothing_out_after_the_stop(&client, &format!("seed {seed}, step {step}; {log:#?}"));
+            }
+            // The end: every connection ready, every answer let go, every
+            // deadline passed.
+            for go in not_ready {
+                let _ = go.send(());
+            }
+            far.answers_all();
+            for _ in 0..40 {
+                tokio::time::advance(secs(10)).await;
+                settle().await;
+            }
+            nothing_out_after_the_stop(&client, &format!("seed {seed}, the end; {log:#?}"));
+            let marks = trace(&client);
+            let handed = marks.iter().filter(|mark| **mark == Mark::Sent).count();
+            assert!(
+                far.seen().len() <= handed,
+                "seed {seed}: the TD read {} requests, {handed} were handed over; {log:#?}",
+                far.seen().len()
+            );
+            let stopped_now = client.refusal().is_some();
+            stops += usize::from(stopped_now);
+            for (who, (caller, after_the_stop)) in callers.into_iter().enumerate() {
+                assert!(
+                    caller.is_finished(),
+                    "seed {seed}: caller {who} never ended; {log:#?}"
+                );
+                if let (Ok(out), true) = (caller.await, after_the_stop) {
+                    assert!(
+                        stopped(&out),
+                        "seed {seed}: caller {who} came after the stop and got {out:?}; {log:#?}"
+                    );
+                }
+            }
+            assert_eq!(client.idle.waiting(), 0, "seed {seed}: the line at the end");
+            if stopped_now {
+                assert_eq!(client.idle.len(), 0, "seed {seed}: free after the stop");
+            }
+        }
+        // The draws do stop sessions, with requests in the line when they do.
+        assert!(
+            stops * 5 >= cases && waited_at_a_stop > 0,
+            "{stops} of {cases} schedules stopped, {waited_at_a_stop} requests waited at a stop"
+        );
+    }
+
+    /// The line and the stop with callers on several threads, on the real
+    /// clock: what the schedules above cannot draw, two threads at the same
+    /// lock. Forty rounds of 1 to 4 connections, whose TD answers at once.
+    /// One round in two none can be opened, and the requests wait for the
+    /// ones there are; the other, a request that finds none opens its own,
+    /// while other threads give theirs back: a request that leaves the
+    /// line to open beside a connection handed to it. First 16 callers ask 20 times each, whole
+    /// chats, streams and sealed requests, beside 4 callers whose own wait
+    /// is a few milliseconds, which leave the line when it ends: every
+    /// request of the 16 is answered, none waits for ever beside a
+    /// connection given back, and at the end the line is empty and every
+    /// connection is free, the ones opened too, but those closed with a
+    /// caller whose wait ended while it opened one; no more connections
+    /// are open than there are callers. Then the same callers ask without end while the
+    /// session stops, by a replayed quote on a new connection or by a
+    /// refusal recorded as is: every caller ends within 20 s, with the
+    /// refusal or its own short wait; read under the stop's lock, nothing
+    /// was handed out once the refusal was recorded; no connection is free
+    /// and no request in the line. A failure is a wake-up lost between a
+    /// request that joins the line and a connection given back, two locks
+    /// taken in two orders, or a request handed over by one thread while
+    /// another records the refusal.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn the_line_and_the_stop_hold_with_callers_on_several_threads() {
+        const PATIENT: usize = 16;
+        const SHORT: usize = 4;
+        const TIMES: usize = 20;
+        // The connections a round can open: one a caller, and one more for
+        // each time a caller of a short wait gives up while it opens one.
+        const TO_OPEN: usize = PATIENT + SHORT + 4 * SHORT;
+        let ms = std::time::Duration::from_millis;
+        let in_time = std::time::Duration::from_secs(20);
+        let identity = TlsIdentity::generate("relay").unwrap();
+        for round in 0..40 * crate::prop_kit_tests::deep() as u64 {
+            let mut rng = crate::prop_kit_tests::Rng::new(0xB5_1605_7EAD + round);
+            let far = Far::new();
+            let client = Arc::new(far.client(&identity));
+            let opens = round % 2 == 1;
+            if opens {
+                for _ in 0..TO_OPEN {
+                    far.dial(&client, Quote::Honest).await;
+                }
+            } else {
+                client.refuse_for(LONG);
+            }
+            let to_open = || {
+                client
+                    .dialed
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .map_or(0, |d| d.len())
+            };
+            let conns = rng.between(1, 4);
+            for _ in 0..conns {
+                let (conn, _) = far.pipe(&client, Quote::Honest).await;
+                client.idle.put(conn);
+            }
+            far.answers_all();
+            // A caller that asks `times` times, each request within `wait`,
+            // and stops at the first that is not answered. One of a short
+            // wait asks whole answers only: a stream's head has that wait
+            // too, and would end it otherwise than by its place in the line.
+            let caller = |who: usize, times: usize, wait: std::time::Duration, seed: u64| {
+                let client = client.clone();
+                tokio::spawn(async move {
+                    let mut rng = crate::prop_kit_tests::Rng::new(seed);
+                    for n in 0..times {
+                        let how = if wait == LONG {
+                            *rng.pick(&[Asks::Chat, Asks::Stream, Asks::Sealed])
+                        } else {
+                            *rng.pick(&[Asks::Chat, Asks::Sealed])
+                        };
+                        let until = tokio::time::Instant::now() + wait;
+                        asks_as(&client, how, format!("{who}.{n}"), until).await?;
+                        if rng.chance(1, 4) {
+                            tokio::task::yield_now().await;
+                        }
+                    }
+                    Ok::<(), TdError>(())
+                })
+            };
+
+            // Without a stop: every patient caller is answered each time.
+            let mut asking = Vec::new();
+            for who in 0..PATIENT + SHORT {
+                let wait = if who < PATIENT {
+                    LONG
+                } else {
+                    ms(rng.between(0, 3) as u64)
+                };
+                asking.push(caller(who, TIMES, wait, rng.next()));
+            }
+            for (who, asked) in asking.into_iter().enumerate() {
+                let out = tokio::time::timeout(in_time, asked)
+                    .await
+                    .unwrap_or_else(|_| {
+                        panic!("round {round}: caller {who} still waits after 20 s")
+                    })
+                    .unwrap();
+                if who < PATIENT {
+                    assert_eq!(out, Ok(()), "round {round}: caller {who}");
+                } else {
+                    assert!(
+                        matches!(out, Ok(()) | Err(TdError::Late)),
+                        "round {round}: caller {who}, of a short wait: {out:?}"
+                    );
+                }
+            }
+            // Every connection is free again, the ones opened too, but
+            // those closed with the caller that gave up as it opened one:
+            // the TD sees these closed a moment after.
+            let opened = if opens { TO_OPEN - to_open() } else { 0 };
+            assert!(
+                opens || to_open() == 0,
+                "round {round}: a connection was opened"
+            );
+            let settled = tokio::time::Instant::now() + in_time;
+            while client.idle.len() + far.closed().len() != conns + opened {
+                assert!(
+                    tokio::time::Instant::now() < settled,
+                    "round {round}: {conns} connections and {opened} opened, {} free and {} \
+                     closed, once all were answered",
+                    client.idle.len(),
+                    far.closed().len()
+                );
+                tokio::time::sleep(ms(1)).await;
+            }
+            assert_eq!(
+                client.idle.waiting(),
+                0,
+                "round {round}: the line, once all were answered"
+            );
+            assert!(
+                client.idle.len() <= PATIENT + SHORT,
+                "round {round}: {} connections free for {} callers: one was opened beside a \
+                 connection that was free or handed over",
+                client.idle.len(),
+                PATIENT + SHORT
+            );
+            assert!(!trace(&client).contains(&Mark::Refused));
+
+            // With a stop while they ask: every caller ends, with the refusal.
+            let mut asking = Vec::new();
+            for who in 0..PATIENT + SHORT {
+                let wait = if who < PATIENT {
+                    LONG
+                } else {
+                    ms(rng.between(0, 3) as u64)
+                };
+                asking.push(caller(who, usize::MAX, wait, rng.next()));
+            }
+            tokio::time::sleep(ms(rng.between(1, 20) as u64)).await;
+            if rng.chance(1, 2) {
+                // The next connection opened has a replayed quote: opened
+                // here, or by a caller that finds none, whichever has the
+                // turn to open first.
+                let (conn, replayed) = far.pipe(&client, Quote::Replayed).await;
+                let mut dialed = client.dialed.lock().unwrap();
+                dialed.as_mut().expect("a scripted client").push_front(conn);
+                drop(dialed);
+                far.quote(replayed);
+                let refused = client.connect_verified().await.unwrap_err();
+                assert!(
+                    refused.contains("new connection refused")
+                        || refused.contains("session stopped"),
+                    "round {round}: {refused}"
+                );
+                assert_eq!(client.refusal().map(|r| r.code), Some(88), "round {round}");
+            } else {
+                client.stop_on(&refuse(88, "a refusal recorded as is"));
+            }
+            let mut refused_its_own = 0;
+            for (who, asked) in asking.into_iter().enumerate() {
+                let out = tokio::time::timeout(in_time, asked)
+                    .await
+                    .unwrap_or_else(|_| {
+                        panic!("round {round}: caller {who} still asks 20 s after the stop")
+                    })
+                    .unwrap();
+                // The caller that opened the connection of the replayed
+                // quote gets that refusal itself: one at most.
+                let its_own = matches!(&out, Err(TdError::Failed(why)) if why.contains("new connection refused"));
+                refused_its_own += usize::from(its_own);
+                // Handed over before the stop, and cut with its connection
+                // at it (since 2026-12-13).
+                let cut = matches!(&out, Err(TdError::Failed(why))
+                    if why.contains("cut as the session stopped"));
+                assert!(
+                    stopped(&out)
+                        || its_own
+                        || cut
+                        || (who >= PATIENT && out == Err(TdError::Late)),
+                    "round {round}: caller {who} ended with {out:?}"
+                );
+            }
+            assert!(
+                refused_its_own <= usize::from(opens),
+                "round {round}: {refused_its_own} callers were refused a connection of their own"
+            );
+            nothing_out_after_the_stop(&client, &format!("round {round}"));
+            let handed = trace(&client).iter().filter(|m| **m == Mark::Sent).count();
+            assert!(
+                far.seen().len() <= handed,
+                "round {round}: the TD read {} requests, {handed} were handed over",
+                far.seen().len()
+            );
+            assert_eq!(
+                (client.idle.len(), client.idle.waiting()),
+                (0, 0),
+                "round {round}: after the stop"
+            );
+        }
     }
 }

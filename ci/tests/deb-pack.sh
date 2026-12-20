@@ -68,6 +68,11 @@ if [ "$(dpkg-deb -f "$D" Package)" = x0ne-engine ] && [ "$(dpkg-deb -f "$D" Vers
   && grep -q '^Installed-Size: [0-9]' "$ctl" && ! grep -qE '^(Files|Standards-Version):' "$ctl"; then
   pass "control: x0ne-engine $debver amd64, Depends of the ctl, no Files or Standards-Version"
 else fail control "$(cat "$ctl")"; fi
+# No Suggests or Recommends: the release .deb is for Debian and Ubuntu, and a package it names
+# must exist there; x0ne-gcloud-repo exists on x0ne OS alone (apt-cache policy on Debian 13:
+# Candidate: (none)), and anyone could register that name in another repository.
+if ! grep -qE '^(Suggests|Recommends):' "$ctl"; then pass "control: no Suggests or Recommends"
+else fail suggests "$(grep -E '^(Suggests|Recommends):' "$ctl")"; fi
 
 # Contents: the Files: list, the licence files, nothing else; modes, owner and dates.
 dpkg-deb -c "$D" > "$T/list"

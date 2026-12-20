@@ -1,0 +1,462 @@
+{
+ "what": "The checkpoint's own chat template, rendered by transformers: text and ids of a set of text-only",
+ "repository": "mistralai/Ministral-3-14B-Instruct-2512-BF16",
+ "revision": "e4cc03482199411cf0051723b3303e2c6a93c8b6",
+ "transformers": "5.27.0",
+ "files_sha256": [
+  {
+   "file": "chat_template.jinja",
+   "sha256": "17fc5d68ccf26cfaabcd1de8c00d57b2ab3a232c13c6b4db628a5a9e700a2f3c"
+  },
+  {
+   "file": "tokenizer.json",
+   "sha256": "d5f6046775b112f0e2d456ee9dba450684ab964fe5c4e231599bdc6773028135"
+  },
+  {
+   "file": "tokenizer_config.json",
+   "sha256": "9ea1ba673223b06cbb2ad13af6c01b44aa45f2a17da7c7da7829048f325b41cc"
+  }
+ ],
+ "bos_eos": [
+  "<s>",
+  1,
+  "</s>",
+  2
+ ],
+ "cases": [
+  {
+   "messages": [
+    {
+     "role": "user",
+     "content": "hi"
+    }
+   ],
+   "text": "<s>[INST]hi[/INST]",
+   "ids": [
+    1,
+    3,
+    8101,
+    4
+   ],
+   "default_system_added": true
+  },
+  {
+   "messages": [
+    {
+     "role": "user",
+     "content": "Explain how a CPU cache works."
+    }
+   ],
+   "text": "<s>[INST]Explain how a CPU cache works.[/INST]",
+   "ids": [
+    1,
+    3,
+    2763,
+    44122,
+    2606,
+    1261,
+    24861,
+    15009,
+    6113,
+    1046,
+    4
+   ],
+   "default_system_added": true
+  },
+  {
+   "messages": [
+    {
+     "role": "system",
+     "content": "You are terse."
+    },
+    {
+     "role": "user",
+     "content": "hi"
+    }
+   ],
+   "text": "<s>[SYSTEM_PROMPT]You are terse.[/SYSTEM_PROMPT][INST]hi[/INST]",
+   "ids": [
+    1,
+    17,
+    4568,
+    1584,
+    24166,
+    1046,
+    18,
+    3,
+    8101,
+    4
+   ],
+   "default_system_added": false
+  },
+  {
+   "messages": [
+    {
+     "role": "user",
+     "content": "hi"
+    },
+    {
+     "role": "assistant",
+     "content": "Hello."
+    },
+    {
+     "role": "user",
+     "content": "Name a river."
+    }
+   ],
+   "text": "<s>[INST]hi[/INST]Hello.</s>[INST]Name a river.[/INST]",
+   "ids": [
+    1,
+    3,
+    8101,
+    4,
+    22177,
+    1046,
+    2,
+    3,
+    2266,
+    1261,
+    16194,
+    1046,
+    4
+   ],
+   "default_system_added": true
+  },
+  {
+   "messages": [
+    {
+     "role": "system",
+     "content": "S"
+    },
+    {
+     "role": "user",
+     "content": "a"
+    },
+    {
+     "role": "assistant",
+     "content": "b"
+    },
+    {
+     "role": "user",
+     "content": "c"
+    },
+    {
+     "role": "assistant",
+     "content": "d"
+    },
+    {
+     "role": "user",
+     "content": "e"
+    }
+   ],
+   "text": "<s>[SYSTEM_PROMPT]S[/SYSTEM_PROMPT][INST]a[/INST]b</s>[INST]c[/INST]d</s>[INST]e[/INST]",
+   "ids": [
+    1,
+    17,
+    1083,
+    18,
+    3,
+    1097,
+    4,
+    1098,
+    2,
+    3,
+    1099,
+    4,
+    1100,
+    2,
+    3,
+    1101,
+    4
+   ],
+   "default_system_added": false
+  },
+  {
+   "messages": [
+    {
+     "role": "user",
+     "content": "first"
+    },
+    {
+     "role": "user",
+     "content": "second"
+    }
+   ],
+   "text": "<s>[INST]first\n\nsecond[/INST]",
+   "ids": [
+    1,
+    3,
+    11517,
+    1267,
+    13023,
+    4
+   ],
+   "default_system_added": true
+  },
+  {
+   "messages": [
+    {
+     "role": "user",
+     "content": "a"
+    },
+    {
+     "role": "assistant",
+     "content": "b"
+    },
+    {
+     "role": "assistant",
+     "content": "c"
+    },
+    {
+     "role": "user",
+     "content": "d"
+    }
+   ],
+   "text": "<s>[INST]a[/INST]b\n\nc</s>[INST]d[/INST]",
+   "ids": [
+    1,
+    3,
+    1097,
+    4,
+    1098,
+    1267,
+    1099,
+    2,
+    3,
+    1100,
+    4
+   ],
+   "default_system_added": true
+  },
+  {
+   "messages": [
+    {
+     "role": "user",
+     "content": "a"
+    },
+    {
+     "role": "system",
+     "content": "Mid-conversation rule."
+    },
+    {
+     "role": "user",
+     "content": "b"
+    }
+   ],
+   "text": "<s>[INST]a[/INST][SYSTEM_PROMPT]Mid-conversation rule.[/SYSTEM_PROMPT][INST]b[/INST]",
+   "ids": [
+    1,
+    3,
+    1097,
+    4,
+    17,
+    59594,
+    18239,
+    3085,
+    1370,
+    10097,
+    1046,
+    18,
+    3,
+    1098,
+    4
+   ],
+   "default_system_added": true
+  },
+  {
+   "messages": [
+    {
+     "role": "system",
+     "content": "one"
+    },
+    {
+     "role": "system",
+     "content": "two"
+    },
+    {
+     "role": "user",
+     "content": "q"
+    }
+   ],
+   "text": "<s>[SYSTEM_PROMPT]one[/SYSTEM_PROMPT][SYSTEM_PROMPT]two[/SYSTEM_PROMPT][INST]q[/INST]",
+   "ids": [
+    1,
+    17,
+    1774,
+    18,
+    17,
+    33078,
+    18,
+    3,
+    1113,
+    4
+   ],
+   "default_system_added": false
+  },
+  {
+   "messages": [
+    {
+     "role": "system",
+     "content": "Only a system message."
+    }
+   ],
+   "text": "<s>[SYSTEM_PROMPT]Only a system message.[/SYSTEM_PROMPT]",
+   "ids": [
+    1,
+    17,
+    18585,
+    1261,
+    2663,
+    5117,
+    1046,
+    18
+   ],
+   "default_system_added": false
+  },
+  {
+   "messages": [
+    {
+     "role": "user",
+     "content": "  spaces and\nnewlines\n\n kept  "
+    }
+   ],
+   "text": "<s>[INST]  spaces and\nnewlines\n\n kept  [/INST]",
+   "ids": [
+    1,
+    3,
+    1032,
+    18971,
+    1321,
+    1010,
+    3080,
+    21067,
+    1267,
+    11141,
+    1256,
+    4
+   ],
+   "default_system_added": true
+  },
+  {
+   "messages": [
+    {
+     "role": "user",
+     "content": "Unicode: caf\u00e9, \u4e2d\u6587, \ud83d\ude00"
+    }
+   ],
+   "text": "<s>[INST]Unicode: caf\u00e9, \u4e2d\u6587, \ud83d\ude00[/INST]",
+   "ids": [
+    1,
+    3,
+    107166,
+    1058,
+    35858,
+    1044,
+    30549,
+    11449,
+    1044,
+    119685,
+    1152,
+    1128,
+    4
+   ],
+   "default_system_added": true
+  },
+  {
+   "messages": [
+    {
+     "role": "system",
+     "content": ""
+    },
+    {
+     "role": "user",
+     "content": "empty system"
+    }
+   ],
+   "text": "<s>[SYSTEM_PROMPT][/SYSTEM_PROMPT][INST]empty system[/INST]",
+   "ids": [
+    1,
+    17,
+    18,
+    3,
+    12647,
+    2663,
+    4
+   ],
+   "default_system_added": false
+  },
+  {
+   "messages": [
+    {
+     "role": "user",
+     "content": "a"
+    },
+    {
+     "role": "user",
+     "content": ""
+    },
+    {
+     "role": "user",
+     "content": "c"
+    }
+   ],
+   "text": "<s>[INST]a\n\nc[/INST]",
+   "ids": [
+    1,
+    3,
+    1097,
+    1267,
+    1099,
+    4
+   ],
+   "default_system_added": true
+  },
+  {
+   "messages": [
+    {
+     "role": "developer",
+     "content": "Dev rule."
+    },
+    {
+     "role": "user",
+     "content": "hi"
+    }
+   ],
+   "text": "<s>[SYSTEM_PROMPT]Dev rule.[/SYSTEM_PROMPT][INST]hi[/INST]",
+   "ids": [
+    1,
+    17,
+    12612,
+    10097,
+    1046,
+    18,
+    3,
+    8101,
+    4
+   ],
+   "default_system_added": false
+  },
+  {
+   "messages": [
+    {
+     "role": "user",
+     "content": "a"
+    },
+    {
+     "role": "assistant",
+     "content": "b"
+    }
+   ],
+   "text": "<s>[INST]a[/INST]b</s>",
+   "ids": [
+    1,
+    3,
+    1097,
+    4,
+    1098,
+    2
+   ],
+   "default_system_added": true
+  }
+ ]
+}

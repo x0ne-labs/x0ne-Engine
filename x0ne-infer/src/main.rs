@@ -44,7 +44,8 @@
 //! 82 unknown --attest value, 83 local GPU certificate
 //! unreadable (its serial is what binds the token), 84 malformed
 //! --expect-measurement, 87 no reference measurement
-//! to pin (release build) or a measurements file refused, 101 the NRAS key
+//! to pin (release build) or a measurements file refused, 88 a test build that carries the step-keys hook
+//! (the session batch's history of launches): it serves nothing, 101 the NRAS key
 //! file (`--nras-key-file`) refused, before anything is collected, 103 NRAS
 //! refused that key (an exit of its own: 75 may pass, this does not), 105
 //! egress: no listening Unix socket from systemd (`LISTEN_PID`, `LISTEN_FDS`,
@@ -212,6 +213,13 @@ OPTIONS:
                                  256]. One more drops the oldest handshake of
                                  the source address holding the most; each has
                                  10 s to finish
+  --tls-key-exchange <groups>    cloud mode: the key exchange groups the TLS
+                                 listener takes [default: hybrid+x25519, the
+                                 hybrid group or X25519, whichever the client
+                                 lists first]. `hybrid-only` refuses, at the
+                                 handshake, a client that does not offer the
+                                 hybrid group: an older relay. The groups are
+                                 named in docs/attested-channel.md
   --model-store <dir>            cloud mode: where the catalog model is pulled
                                  [default: /run/x0ne/models]
   --catalog-endpoint <url>       cloud mode: where it is pulled from, AFTER the
@@ -237,6 +245,7 @@ is not printed), 64 no evidence, 65-68 gate refusals,
 81 unknown device, 82 unknown --attest value,
 83 local GPU certificate unreadable, 84 malformed --expect-measurement,
 87 no reference measurement to pin, or a measurements file refused,
+88 a test build that carries the step-keys hook: it serves nothing,
 90 the CPU asked to serve (--device cpu, --attest cpu),
 101 NRAS key file refused (--nras-key-file),
 103 NRAS refused that key (HTTP 401 or 403),
@@ -468,6 +477,12 @@ async fn run(
     broker: x0ne_infer::keys::HeldKeyBroker,
     timeline: std::sync::Arc<x0ne_infer::startup::Timeline>,
 ) -> i32 {
+    // SECURITY: a binary that carries the session batch's history of launches
+    // serves nothing, before its arguments are read (`served_by_this_build`).
+    if let Err((code, msg)) = served_by_this_build(cfg!(feature = "step-keys")) {
+        eprintln!("x0ne-infer: {msg}");
+        return code;
+    }
     // Arguments FIRST, and what can be judged without hardware is judged
     // here: a typo in `--device` must cost a millisecond, not a full
     // attestation (the `validate_cap` lesson, cc_cmd).
@@ -943,6 +958,8 @@ async fn run(
         admission: x0ne_infer::server::Admission::new(args.max_queue),
         allowed_hosts: args.allowed_hosts.clone(),
         stream_head: x0ne_infer::server::StreamHead::AtFirstToken,
+        // No client is authenticated here: every request a key of its own.
+        batch_client: None,
     };
     if let Err(e) = x0ne_infer::server::serve_with(listener, state, serving).await {
         eprintln!("x0ne-infer: server error: {e}");
@@ -1060,8 +1077,17 @@ async fn run_cloud(
     let e2e = {
         let mut seed = zeroize::Zeroizing::new([0u8; 32]);
         urandom_into(&mut seed[..]);
-        x0ne_infer::e2e_gateway::E2e::from_seed(&seed, binding, &loaded.bytes)
-            .map_err(|e| (97, format!("e2e gateway key: {e}")))?
+        let e2e = x0ne_infer::e2e_gateway::E2e::from_seed(&seed, binding, &loaded.bytes)
+            .map_err(|e| (97, format!("e2e gateway key: {e}")))?;
+        // SECURITY: a sealed request is keyed by the batch
+        // secret its body seals under the scope `sealed_caller` alone; under
+        // any other config, each is a key of its own.
+        if loaded.config.batches_by_secret() {
+            e2e.batching_by_secret()
+                .map_err(|e| (97, format!("e2e gateway batch key: {e}")))?
+        } else {
+            e2e
+        }
     };
     let evidence_source = std::sync::Arc::new(system_evidence(args, nras_key));
     let anchors = td_anchors(args);
@@ -1228,15 +1254,24 @@ async fn run_cloud(
     let listener = x0ne_infer::gate::bind(&attestation.proof, &tls_listen)
         .await
         .map_err(|e| (69, format!("bind failed: {e}")))?;
-    let tls_config = tls::server_config(&tls_identity, loaded.config.client_spki())
-        .map_err(|e| (97, format!("TLS server config: {e:#}")))?;
+    // The batch key of every /v1 request: the one client mutual TLS accepts,
+    // its requests may share a step; under the scope `sealed_caller`, none:
+    // each a key of its own.
+    let batch_client = loaded.config.v1_batch_client();
+    let tls_config = tls::server_config_with(
+        &tls_identity,
+        loaded.config.client_spki(),
+        args.tls_key_exchange,
+    )
+    .map_err(|e| (97, format!("TLS server config: {e:#}")))?;
     eprintln!(
-        "x0ne-infer: attested, cloud mode: TLS on {} for client SPKI {} (model {}, digest {})",
+        "x0ne-infer: attested, cloud mode: TLS on {} for client SPKI {}, key exchange {} (model {}, digest {})",
         listener
             .local_addr()
             .map(|a| a.to_string())
             .unwrap_or_default(),
         loaded.config.client_spki_sha256,
+        args.tls_key_exchange.group_names(),
         model.name,
         model.digest_hex
     );
@@ -1268,6 +1303,7 @@ async fn run_cloud(
             allowed_hosts: x0ne_infer::server::AllowedHosts::loopback(),
             // A stream's 200 a tick after the request, whatever the model does.
             stream_head: x0ne_infer::server::StreamHead::AtFirstTick,
+            batch_client,
         },
         salt_source: std::sync::Arc::new(urandom32),
         clock: std::sync::Arc::new(now_unix),
@@ -1443,6 +1479,23 @@ fn cpu_serving(cpu_reference: bool, what: &str) -> Result<(), (i32, String)> {
 /// An unknown value is a REFUSAL, not a default: `--attest gpu`, `--attest
 /// none`, `--attest cpu-only` are all plausible things to type. `cpu` is
 /// refused by name (90), never treated as a weaker proof to fall back on.
+/// SECURITY: whether this build may serve. A binary built with
+/// the `step-keys` feature carries the session batch's history of launches,
+/// which names every request and batch key of each step: a test instrument,
+/// refused at compilation by the release profile (`build.rs`) and without
+/// debug assertions (`step_keys.rs`). Whatever profile built it, it serves
+/// nothing: 88, before the arguments are read, so before any evidence, key
+/// or socket, in cloud mode and in the attested server alike.
+fn served_by_this_build(carries_step_keys: bool) -> Result<(), (i32, &'static str)> {
+    if carries_step_keys {
+        return Err((
+            88,
+            "this binary carries the step-keys hook (a test build): it serves nothing",
+        ));
+    }
+    Ok(())
+}
+
 fn validate_attest(spec: &str) -> Result<(), (i32, String)> {
     validate_attest_in(spec, CPU_REFERENCE)
 }
@@ -1564,6 +1617,9 @@ struct Args {
     allowed_hosts: x0ne_infer::server::AllowedHosts,
     /// `--max-handshakes <n>`: cloud mode's TLS handshakes in flight.
     max_handshakes: usize,
+    /// `--tls-key-exchange <groups>`: the groups cloud mode's TLS listener
+    /// takes; the hybrid group or X25519 when not typed.
+    tls_key_exchange: x0ne_infer::tls::KeyExchange,
     /// `--cloud-config <file>`: cloud mode (`run_cloud`).
     cloud_config: Option<std::path::PathBuf>,
     /// `--nras-key-file <file>`: NRAS's API key, read once in `run`.
@@ -1616,6 +1672,7 @@ impl Args {
         let mut max_queue: Option<usize> = None;
         let mut allowed_hosts = x0ne_infer::server::AllowedHosts::loopback();
         let mut max_handshakes = x0ne_infer::cloud_serve::DEFAULT_MAX_HANDSHAKES;
+        let mut tls_key_exchange = x0ne_infer::tls::KeyExchange::default();
         let mut cloud_config: Option<std::path::PathBuf> = None;
         let mut nras_key_file: Option<std::path::PathBuf> = None;
         let mut egress_socket: Option<std::path::PathBuf> = None;
@@ -1653,6 +1710,7 @@ impl Args {
                 | "--max-queue"
                 | "--allow-host"
                 | "--max-handshakes"
+                | "--tls-key-exchange"
                 | "--cloud-config"
                 | "--tls-listen"
                 | "--model-store"
@@ -1713,6 +1771,12 @@ impl Args {
                 }
                 // 0 would serve nobody.
                 "--max-handshakes" => max_handshakes = number(1)?,
+                // A word that names neither list is refused: taken for the
+                // default, a typo of `hybrid-only` would serve X25519.
+                "--tls-key-exchange" => {
+                    tls_key_exchange = x0ne_infer::tls::KeyExchange::from_flag(&value)
+                        .ok_or_else(|| refused(flag, "hybrid+x25519 or hybrid-only"))?;
+                }
                 "--cloud-config" => cloud_config = Some(value.into()),
                 "--tls-listen" => tls_listen = Some(value),
                 "--model-store" => model_store = value.into(),
@@ -1759,6 +1823,7 @@ impl Args {
             max_queue,
             allowed_hosts,
             max_handshakes,
+            tls_key_exchange,
             cloud_config,
             nras_key_file,
             egress_socket,
@@ -2095,6 +2160,8 @@ mod tests {
             "--model-dir ~/model --device cpu --listen 127.0.0.1:8477",
             "--max-queue 0 --max-completion-tokens 1 --max-handshakes 1 --allow-host a.example:8 \
              --expect-measurement rtmr1=00 --measurements m.json --expected-model-digest ab",
+            "--cloud-config /run/x0ne/config.json --tls-key-exchange hybrid-only",
+            "--cloud-config /run/x0ne/config.json --tls-key-exchange hybrid+x25519",
         ] {
             let args = super::Args::parse(line.split_whitespace().map(String::from));
             assert!(args.is_ok(), "{line}: {:?}", args.err());
@@ -2377,6 +2444,45 @@ mod tests {
         );
     }
 
+    /// SECURITY: a binary that carries the session batch's
+    /// history of launches (the `step-keys` feature, test builds only) serves
+    /// nothing. Its first judgement, before the arguments, before any
+    /// evidence, refuses both start-ups that serve (cloud mode and the
+    /// attested server) with exit 88 and a sentence that names the hook;
+    /// a binary without it goes on. `--help`, `--version` and the offline
+    /// commands serve nothing and are not refused. make ci builds the binary
+    /// with the feature and runs it (`ci/inside.sh`, `step_keys_refusal`). A
+    /// failure is a test build that can serve requests.
+    #[test]
+    fn a_binary_that_carries_the_step_keys_hook_serves_nothing() {
+        assert_eq!(super::served_by_this_build(false), Ok(()));
+        let (code, msg) = super::served_by_this_build(true).expect_err("the hook serves nothing");
+        assert_eq!(code, 88);
+        assert!(msg.contains("step-keys hook"), "{msg}");
+        assert!(msg.contains("serves nothing"), "{msg}");
+        let src = include_str!("main.rs");
+        let body = &src[..src.find("#[cfg(test)]").unwrap_or(src.len())];
+        let run = &body[body.find("\nasync fn run(").expect("fn run")..];
+        let flat: String = run.split_whitespace().collect();
+        assert!(
+            flat.starts_with(
+                "asyncfnrun(broker:x0ne_infer::keys::HeldKeyBroker,timeline:std::sync::Arc<x0ne_infer::startup::Timeline>,)->i32{\
+                 //SECURITY:"
+            ),
+            "run does not start with its comment"
+        );
+        let first = &flat[..flat.find("letargs=").expect("the arguments")];
+        assert!(
+            first.contains(
+                "ifletErr((code,msg))=served_by_this_build(cfg!(feature=\"step-keys\")){eprintln!(\"x0ne-infer:{msg}\");returncode;}"
+            ),
+            "run judges the hook after the arguments, or not at all: {first}"
+        );
+        for text in [body, super::USAGE] {
+            assert!(text.contains("88 a test build that carries the step-keys hook"));
+        }
+    }
+
     /// SECURITY: under `--egress-socket` the TD downloads nothing: `run_cloud`
     /// takes its one source from `cloud_fetch::serving_source`, offline under
     /// the flag, and its sealed fetch follows that source; so the catalog
@@ -2504,6 +2610,9 @@ mod tests {
             "--max-queue -1".into(),
             "--max-completion-tokens 0".into(),
             "--max-handshakes 0".into(),
+            format!("--tls-key-exchange {key}"),
+            "--tls-key-exchange hybrid".into(),
+            "--tls-key-exchange x25519".into(),
             format!("--allow-host a/{key}"),
             "--listen".into(),
             "--model-dir x --version".into(),
@@ -2515,6 +2624,79 @@ mod tests {
         }
         let e = super::Args::parse(["--listen".to_string(), String::new()]).err();
         assert_eq!(e.as_deref(), Some("--listen needs a value"));
+    }
+
+    /// `--tls-key-exchange`: the hybrid group or X25519 when not typed,
+    /// the hybrid group alone when asked; any other word is refused (exit
+    /// 2), the flag named and the value not printed. `run_cloud` builds the
+    /// listener's one TLS config from it, and names its groups at start-up.
+    #[test]
+    fn the_key_exchange_flag_is_what_the_tls_listener_takes() {
+        use x0ne_infer::tls::KeyExchange;
+        let parse = |line: &str| super::Args::parse(line.split_whitespace().map(String::from));
+        for (line, expected) in [
+            ("--cloud-config c.json", KeyExchange::HybridFirst),
+            (
+                "--cloud-config c.json --tls-key-exchange hybrid+x25519",
+                KeyExchange::HybridFirst,
+            ),
+            (
+                "--tls-key-exchange hybrid-only --cloud-config c.json",
+                KeyExchange::HybridOnly,
+            ),
+            // Typed twice: the last one, as every other flag.
+            (
+                "--tls-key-exchange hybrid-only --tls-key-exchange hybrid+x25519",
+                KeyExchange::HybridFirst,
+            ),
+        ] {
+            let a = parse(line).unwrap_or_else(|e| panic!("{line}: {e}"));
+            assert_eq!(a.tls_key_exchange, expected, "{line}");
+        }
+        for word in [
+            "hybrid",
+            "x25519",
+            "hybrid-first",
+            "HYBRID-ONLY",
+            "hybrid-only,x25519",
+            "5ec75ec7",
+        ] {
+            let e = parse(&format!("--tls-key-exchange {word}"))
+                .err()
+                .unwrap_or_else(|| panic!("{word} accepted"));
+            assert_eq!(
+                e,
+                "--tls-key-exchange: expected hybrid+x25519 or hybrid-only (the value given is not printed)"
+            );
+        }
+        assert_eq!(
+            parse("--tls-key-exchange").err().as_deref(),
+            Some("--tls-key-exchange needs a value")
+        );
+        let src = include_str!("main.rs");
+        let body = &src[..src.find("#[cfg(test)]").unwrap_or(src.len())];
+        let cloud = &body[body.find("\nasync fn run_cloud(").expect("fn run_cloud")..];
+        let cloud = &cloud[..cloud.find("\n}\n").expect("end of fn run_cloud")];
+        let flat: String = cloud.split_whitespace().collect();
+        let config = "lettls_config=tls::server_config_with(&tls_identity,loaded.config.client_spki(),args.tls_key_exchange";
+        assert!(
+            flat.contains(&format!("{config},)")) || flat.contains(&format!("{config})")),
+            "run_cloud must build its TLS config from --tls-key-exchange"
+        );
+        assert_eq!(cloud.matches("tls::server_config").count(), 1, "one config");
+        assert_eq!(
+            cloud.matches("cloud_serve::serve_tls(").count(),
+            1,
+            "one listener"
+        );
+        assert!(
+            flat.contains("args.tls_key_exchange.group_names(),"),
+            "the start-up line names the groups"
+        );
+        assert!(super::USAGE.contains("--tls-key-exchange <groups>"));
+        for (word, _) in KeyExchange::FLAG_VALUES {
+            assert!(super::USAGE.contains(word), "usage does not name {word}");
+        }
     }
 
     /// The cloud TD keeps no queue: a request that waited behind another

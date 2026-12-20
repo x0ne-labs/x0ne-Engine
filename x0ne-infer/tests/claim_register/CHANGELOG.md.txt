@@ -1,3 +1,3 @@
 == CHANGELOG.md
--- none key+log: the heading of the changes not yet released; the block under it is a heading, so the unit is the heading alone. Since 0.2.0-beta.8 was cut (2026-12-10), the pins and the changes before are said in its section, a released one, which the register does not read: in state key+log nothing is under this heading
+-- none key+log: the heading of the changes not yet released; the block under it is a heading, so the unit is the heading alone. Since 0.2.0-beta.9 was cut (2026-12-18), the changes before are said in its section and the pins in the section of 0.2.0-beta.8, released ones, which the register does not read: in state key+log nothing is under this heading
 ## Unreleased

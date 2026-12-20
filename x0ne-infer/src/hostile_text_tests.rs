@@ -469,6 +469,10 @@ const JSON_FIXTURES: &[(&str, &str)] = &[
         include_str!("../tests/arch/real/ministral3-8b-instruct-2512.json"),
     ),
     (
+        "ministral3:14b config, the catalog's",
+        include_str!("../tests/arch/real/ministral3-14b-instruct-2512.json"),
+    ),
+    (
         "qwen3 config",
         include_str!("../tests/arch/real/qwen3-8b.json"),
     ),
@@ -486,12 +490,35 @@ const JSON_FIXTURES: &[(&str, &str)] = &[
     ),
 ];
 
+/// What x0ne Core's backend does with a `config.json` before any weight: the
+/// text it hands to Core's reader (a Ministral 3 config as written, a Qwen3
+/// one normalized), which is then JSON the engine's own parser reads to the
+/// same family, and the context it would serve, never above the model's own.
+/// With `cuda`, Core's strict reader takes that text too: it may refuse it,
+/// never panic.
+fn read_as_cores_backend(bytes: &[u8]) {
+    let Ok(text) = crate::core_backend::core_config(bytes) else {
+        return;
+    };
+    let spec = crate::model_spec::ModelSpec::parse(bytes).expect("core_config read it");
+    let again = crate::model_spec::ModelSpec::parse(text.as_bytes())
+        .expect("the text handed to Core is a config the engine reads");
+    assert_eq!(again.arch, spec.arch);
+    let context = crate::core_backend::core_context(&spec);
+    assert!((1..=spec.decoder.max_position_embeddings).contains(&context));
+    #[cfg(feature = "cuda")]
+    {
+        let _ = x0ne_core_runtime::config::read_model(&text);
+    }
+}
+
 /// Every reader of a JSON document, on bytes of any shape.
 fn read_as_every_document(bytes: &[u8]) {
     let _ = crate::reference::parse(bytes);
     let _ = crate::snp_reference::parse(bytes);
     let _ = crate::arch::DecoderConfig::parse(bytes);
     let _ = crate::model_spec::parse_qwen3_config(bytes);
+    read_as_cores_backend(bytes);
     let _ = crate::model_key::Wrapped::parse(bytes);
     let _ = crate::model_key::Grant::parse(bytes);
     let _ = crate::model_key::ReleasePolicy::parse(bytes);

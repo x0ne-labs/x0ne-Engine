@@ -2,11 +2,10 @@ Section: misc
 Priority: optional
 Standards-Version: 4.7.0
 Package: x0ne-engine
-Version: 0.2.0~beta.8
+Version: 0.2.0~beta.9
 Maintainer: x0ne <dev@x0ne.co>
 Architecture: amd64
 Depends: libc6 (>= 2.36), libstdc++6, libgcc-s1, ca-certificates
-Suggests: x0ne-gcloud-repo
 Files: /out/bin/x0ne /usr/bin/
  /out/bin/x0ne-engine /usr/bin/
  /out/bin/x0ne-engine-cloud /usr/bin/
@@ -18,7 +17,8 @@ Description: x0ne Engine client: verified models and cloud sessions
  x0ne-engine-cloud: one confidential GPU VM per session, its proof checked
  on this machine before any prompt leaves it, the questions carried by
  x0ne-engine-proxy over the attested channel (a cloud account and
- google-cloud-cli from x0ne-gcloud-repo are the user's). The attested
+ google-cloud-cli are the user's; on x0ne OS, x0ne-gcloud-repo provides
+ the latter). The attested
  server, x0ne-infer, runs in that VM and ships in its image only:
  nothing here installs it, and no server runs on this machine
  (x0ne-engine run is refused and points to x0ne-engine cloud run).

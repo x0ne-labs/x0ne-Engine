@@ -149,7 +149,7 @@ fn core_config_accepts_qwen3_moe() {
         .to_string();
     assert_eq!(
         err,
-        "--backend core serves Qwen3 dense and Qwen3-MoE only, not olmo2"
+        "--backend core serves Qwen3 dense, Qwen3-MoE and Ministral 3 only, not olmo2"
     );
 }
 

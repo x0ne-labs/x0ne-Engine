@@ -143,9 +143,10 @@ What to expect:
 - `x0ne-infer` refuses to start outside a verified TEE and exits 87: this
   version's measurements file has TEST provenance, which a release build
   refuses first ([Running](#running)).
-- `x0ne-engine catalog` lists the five models the catalog pins, all
-  Qwen3: `qwen3:0.6b`, `qwen3:1.7b`, `qwen3:8b`, `qwen3:14b` and
-  `qwen3:32b`. On hardware, this Engine on x0ne Core has served `qwen3:8b`
+- `x0ne-engine catalog` lists the six models the catalog pins: five
+  Qwen3, `qwen3:0.6b`, `qwen3:1.7b`, `qwen3:8b`, `qwen3:14b` and
+  `qwen3:32b`, and `ministral3:14b` ([models](models.md#ministral-3-14b)).
+  On hardware, this Engine on x0ne Core has served `qwen3:8b`
   only, in one TEST run on 2026-11-04
   ([hardware runs](hardware-runs.md)).
 - `x0ne-engine cloud …` needs one more binary next to `x0ne-engine`,

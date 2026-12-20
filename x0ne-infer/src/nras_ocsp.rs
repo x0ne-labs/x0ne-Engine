@@ -25,11 +25,15 @@
 //! of the issuer's name and key, the serial); signed by the issuer's key or
 //! by a responder certificate the response carries, issued by that issuer,
 //! marked `id-kp-OCSPSigning`, inside its window (§4.2.2.2); `responderID`
-//! the signer's (§4.2.2.3); `thisUpdate` not after now, `nextUpdate` present
-//! (RFC 5019 §2.2.4, §4: absent, the response is refused) and not before
-//! now, both within [`crate::nras::CLOCK_SKEW_SECS`]; issued at most
+//! the signer's (§4.2.2.3); `thisUpdate` not after now, within
+//! [`crate::nras::CLOCK_SKEW_SECS`] (a responder's clock may run ahead of
+//! this one); `nextUpdate` present (RFC 5019 §2.2.4, §4: absent, the
+//! response is refused) and not before now, with no skew: a response counts
+//! through its nextUpdate and not a second more (§3.2: one whose nextUpdate
+//! is earlier than the local time is unreliable); issued at most
 //! [`NrasOcspPolicy::max_age_secs`] ago, the day Intel's collateral gets
-//! (`tcb::TcbPolicy::MAX_COLLATERAL_AGE_SECS`); the nonce echoed when the
+//! (`tcb::TcbPolicy::MAX_COLLATERAL_AGE_SECS`); the issuer's certificate and
+//! a delegated responder's inside their windows; the nonce echoed when the
 //! fetcher sent one (RFC 8954), ignored when it did not (RFC 5019 §4); no
 //! critical extension this module does not read.
 //!
@@ -210,6 +214,15 @@ pub struct OcspStanding {
     pub what: &'static str,
     pub serial_hex: String,
     pub status: OcspStatus,
+    /// For a verified `good`: the first second at which the same response
+    /// no longer verifies, the earliest of its nextUpdate plus one (a
+    /// response counts through its nextUpdate, with no skew past it), its
+    /// thisUpdate plus the age limit plus one, its delegated responder
+    /// certificate's notAfter plus one, and its issuer certificate's
+    /// notAfter plus one (the pinned intermediate for the leaf, the pinned
+    /// CA 001 for the intermediate). `u64::MAX` for any other status, which
+    /// no clock turns into a `good`.
+    pub until_unix: u64,
 }
 
 impl std::fmt::Display for OcspStanding {
@@ -736,10 +749,23 @@ pub fn verify_response(
     now_unix: u64,
     policy: &NrasOcspPolicy,
 ) -> Result<OcspStatus, String> {
+    verify_response_until(der, subject, issuer, now_unix, policy).map(|(status, _)| status)
+}
+
+/// [`verify_response`], and for a `good` the first second at which the same
+/// response no longer verifies ([`OcspStanding::until_unix`]).
+fn verify_response_until(
+    der: &[u8],
+    subject: &X509Certificate<'_>,
+    issuer: &X509Certificate<'_>,
+    now_unix: u64,
+    policy: &NrasOcspPolicy,
+) -> Result<(OcspStatus, u64), String> {
     let p = parse(der)?;
 
     // ── The signer: the issuer, or a responder it certified for this ────
     let delegated: Option<X509Certificate<'_>>;
+    let mut signer_until = u64::MAX;
     let signer: &X509Certificate<'_> = if p.responder_by_key == Some(key_sha1(issuer).as_slice())
         || p.responder_by_name == Some(issuer.subject().as_raw())
     {
@@ -799,6 +825,7 @@ pub fn verify_response(
             c.signature_value.data.as_ref(),
             "responder certificate",
         )?;
+        signer_until = crate::pcs::valid_until(&c);
         delegated = Some(c);
         delegated.as_ref().expect("just set")
     };
@@ -863,7 +890,10 @@ pub fn verify_response(
     let next_update = s.next_update.ok_or(
         "no nextUpdate: a response without one cannot be judged current (RFC 5019 §2.2.4)",
     )?;
-    if now_unix > next_update.saturating_add(CLOCK_SKEW_SECS) {
+    // RFC 6960, section 3.2: a response whose nextUpdate is earlier than
+    // the local time is unreliable. It counts through nextUpdate itself and
+    // is refused the second after; no clock skew extends its own end.
+    if now_unix > next_update {
         return Err(format!(
             "nextUpdate {next_update} is before now {now_unix}: the response is stale"
         ));
@@ -876,11 +906,23 @@ pub fn verify_response(
         ));
     }
     Ok(match s.status {
-        OcspStatus::Good { .. } => OcspStatus::Good {
-            this_update: s.this_update,
-            next_update,
-        },
-        other => other,
+        OcspStatus::Good { .. } => {
+            // Accepted through nextUpdate, and through thisUpdate plus the
+            // age limit; refused the second after either.
+            let until = signer_until.min(next_update.saturating_add(1)).min(
+                s.this_update
+                    .saturating_add(policy.max_age_secs)
+                    .saturating_add(1),
+            );
+            (
+                OcspStatus::Good {
+                    this_update: s.this_update,
+                    next_update,
+                },
+                until,
+            )
+        }
+        other => (other, u64::MAX),
     })
 }
 
@@ -901,18 +943,46 @@ fn standing(
             what,
             serial_hex,
             status: OcspStatus::IssuerNotPublished,
+            until_unix: u64::MAX,
         };
     };
+    // The issuer vouches for the response's signer through its own notAfter
+    // (RFC 5280, section 4.1.2.5: valid through it, refused after it). The
+    // pinned intermediate's window is read with the token; CA 001's, when a
+    // caller pins it, is read nowhere else. Outside it, nothing a responder
+    // says under this issuer is established.
+    let (not_before, not_after) = (
+        issuer.validity().not_before.timestamp(),
+        issuer.validity().not_after.timestamp(),
+    );
+    let now = i64::try_from(now_unix).unwrap_or(i64::MAX);
+    if now < not_before || now > not_after {
+        return OcspStanding {
+            what,
+            serial_hex,
+            status: OcspStatus::Unverified(format!(
+                "its issuer's certificate is outside its validity window \
+                 [{not_before}, {not_after}] at {now}"
+            )),
+            until_unix: u64::MAX,
+        };
+    }
     let mut best: Option<OcspStatus> = None;
     let mut last_err = None;
+    // A `good` stands while one of the verified `good`s still would: the
+    // latest of their ends.
+    let mut good_until = 0;
     for der in responses {
-        match verify_response(der, subject, issuer, now_unix, policy) {
-            Ok(status) => {
+        match verify_response_until(der, subject, issuer, now_unix, policy) {
+            Ok((status, until)) => {
                 let rank = |s: &OcspStatus| match s {
                     OcspStatus::Revoked { .. } => 3,
                     OcspStatus::Good { .. } => 2,
                     _ => 1,
                 };
+                if matches!(status, OcspStatus::Good { .. }) {
+                    good_until = good_until.max(until);
+                }
                 if best.as_ref().is_none_or(|b| rank(&status) > rank(b)) {
                     best = Some(status);
                 }
@@ -925,10 +995,16 @@ fn standing(
         (None, Some(e)) => OcspStatus::Unverified(e),
         (None, None) => OcspStatus::NoResponse,
     };
+    // A `good` ends with its issuer's certificate too.
+    let until_unix = match status {
+        OcspStatus::Good { .. } => good_until.min(crate::pcs::valid_until(issuer)),
+        _ => u64::MAX,
+    };
     OcspStanding {
         what,
         serial_hex,
         status,
+        until_unix,
     }
 }
 
@@ -1918,18 +1994,132 @@ pub(crate) mod tests {
                 "{says}: {j:?}"
             );
         }
-        // The clock skew: a response whose nextUpdate passed 100 s ago still counts.
-        let r = Response {
-            next_update: Some(NOW - 100),
-            ..Response::good_at(NOW)
-        };
-        let j = judge(
-            &b,
-            &[respond(&r, &b.leaf_der, &b.inter)],
-            &NrasOcspPolicy::required(),
+        // No clock skew past a response's own end: it counts
+        // through its nextUpdate (RFC 6960, section 3.2: one whose nextUpdate
+        // is earlier than the local time is unreliable), not a second more.
+        for (next, counts) in [(NOW, true), (NOW - 1, false), (NOW - 100, false)] {
+            let r = Response {
+                next_update: Some(next),
+                ..Response::good_at(NOW)
+            };
+            let j = judge(
+                &b,
+                &[respond(&r, &b.leaf_der, &b.inter)],
+                &NrasOcspPolicy::production(),
+            );
+            assert_eq!(
+                matches!(leaf_standing(&j), OcspStatus::Good { .. }),
+                counts,
+                "nextUpdate {next}: {j:?}"
+            );
+            if counts {
+                assert_eq!(j.unwrap()[0].until_unix, next + 1);
+            } else {
+                assert!(
+                    matches!(leaf_standing(&j), OcspStatus::Unverified(w) if w.contains("stale")),
+                    "nextUpdate {next}: {j:?}"
+                );
+            }
+        }
+    }
+
+    /// A delegated responder signs through its certificate's notAfter and not
+    /// a second more: the `good` it signed ends there when that comes first.
+    #[test]
+    fn a_delegated_responders_good_ends_with_its_certificate() {
+        // Valid through 1971-01-01T00:00:00Z.
+        let jan_1971 = 31_536_000;
+        let b = bench();
+        let kp = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+        let responder = end_entity(
+            &b.inter,
+            &kp,
+            &[7],
+            &[ExtendedKeyUsagePurpose::OcspSigning],
+            (1970, 1971),
         );
+        let issued = jan_1971 - 1_000;
+        let r = Response {
+            delegated: Some((responder, Signer::of(&kp))),
+            ..Response::good_at(issued)
+        };
+        let responses = [respond(&r, &b.leaf_der, &b.inter)];
+        let at = |now: u64| {
+            judge_chain(
+                &cert(&b.leaf_der),
+                &cert(&b.inter.der),
+                &responses,
+                now,
+                &NrasOcspPolicy::production(),
+            )
+            .expect("transparent admits")
+        };
+        let j = at(issued);
+        assert!(matches!(j[0].status, OcspStatus::Good { .. }), "{j:?}");
+        assert_eq!(j[0].until_unix, jan_1971 + 1, "{j:?}");
+        let j = at(jan_1971);
+        assert!(matches!(j[0].status, OcspStatus::Good { .. }), "{j:?}");
+        let j = at(jan_1971 + 1);
         assert!(
-            matches!(leaf_standing(&j), OcspStatus::Good { .. }),
+            matches!(&j[0].status, OcspStatus::Unverified(w) if w.contains("validity window")),
+            "{j:?}"
+        );
+    }
+
+    /// SECURITY: a pinned CA 001 vouches for the
+    /// intermediate's `good` through its own notAfter and not a second
+    /// more: the standing's end is the CA's when it comes first, and past it
+    /// the intermediate's status is no longer established, which `required`
+    /// refuses and `transparent` names.
+    #[test]
+    fn a_pinned_ca_001_vouches_through_its_notafter_and_no_longer() {
+        // Valid through 1971-01-01T00:00:00Z.
+        let jan_1971 = 31_536_000;
+        let mut params = ca_params("CA 001");
+        params.not_after = rcgen::date_time_ymd(1971, 1, 1);
+        let kp = p384_kp();
+        let root = Ca {
+            der: params.clone().self_signed(&kp).unwrap().der().to_vec(),
+            signer: Signer::of(&kp),
+            issuer: Issuer::new(params, kp),
+        };
+        let inter = sub_ca("GPU Intermediate 005", p384_kp(), &root);
+        let leaf_der = end_entity(&inter, &p384_kp(), LEAF_SERIAL, &[], (1970, 4096));
+        let b = Bench {
+            root,
+            inter,
+            leaf_der,
+        };
+        let issued = jan_1971 - 1_000;
+        let responses = [
+            respond(&Response::good_at(issued), &b.leaf_der, &b.inter),
+            respond(&Response::good_at(issued), &b.inter.der, &b.root),
+        ];
+        let at = |now: u64, mode: NrasOcspMode| {
+            judge_chain(
+                &cert(&b.leaf_der),
+                &cert(&b.inter.der),
+                &responses,
+                now,
+                &with_ca(&b, NrasOcspPolicy::required()).with_mode(mode),
+            )
+        };
+        let j = at(issued, NrasOcspMode::Required).expect("both good");
+        assert!(matches!(j[1].status, OcspStatus::Good { .. }), "{j:?}");
+        assert_eq!(j[1].until_unix, jan_1971 + 1, "{j:?}");
+        // The leaf's response is not signed under CA 001: its own end stands.
+        assert!(j[0].until_unix > jan_1971 + 1, "{j:?}");
+        let j = at(jan_1971, NrasOcspMode::Required).expect("CA 001's last second");
+        assert!(matches!(j[1].status, OcspStatus::Good { .. }), "{j:?}");
+        let e = at(jan_1971 + 1, NrasOcspMode::Required).expect_err("CA 001 has ended");
+        assert!(
+            matches!(&e, OcspRefused::NotGood { what: "x5c intermediate", standing, .. }
+                if standing.contains("validity window")),
+            "{e}"
+        );
+        let j = at(jan_1971 + 1, NrasOcspMode::Transparent).expect("named, not refused");
+        assert!(
+            matches!(&j[1].status, OcspStatus::Unverified(w) if w.contains("validity window")),
             "{j:?}"
         );
     }
@@ -2152,6 +2342,7 @@ pub(crate) mod tests {
                 what: "x5c leaf",
                 serial_hex: "01".into(),
                 status,
+                until_unix: u64::MAX,
             }
             .to_string()
         };

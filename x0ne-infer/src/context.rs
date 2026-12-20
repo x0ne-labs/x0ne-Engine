@@ -169,6 +169,11 @@ impl AskedConversation {
             Some(Value::Bool(b)) => Ok(*b),
             Some(_) => Err(format!("isolation.{name}: not a boolean")),
         };
+        // SECURITY: an answer computed in a step beside another client's
+        // request is never verified, whatever else the receipt says.
+        if flag("requests_batched_across_clients")? {
+            return Err("isolation: the receipt signs requests batched across clients".into());
+        }
         if flag("prefix_cache_shared_between_sessions")? {
             return Err(
                 "isolation: the receipt signs a prefix cache shared between \
@@ -521,6 +526,35 @@ mod tests {
         let (mut s, x) = turn(true, Some(&honest), 10, Some(&issued));
         s["context"]["shared_with"] = json!("everyone");
         assert!(cont.check_signed(&s, &x).unwrap_err().contains("context"));
+    }
+
+    /// SECURITY: a receipt that signs requests batched across clients is
+    /// refused by every checker of the answer (the relay, the SDK), with or
+    /// without a conversation; one that signs a batch within one client is
+    /// taken. A failure is an answer computed beside another client's request
+    /// marked verified.
+    #[test]
+    fn a_receipt_signing_a_batch_across_clients_is_refused() {
+        let (sent, issued) = (handle(1), handle(2));
+        let cont = AskedConversation::Continue {
+            handle: sent.clone(),
+            end: false,
+        };
+        let none = AskedConversation::None;
+        let honest = SignedContext::commit(&SALT, 2, &[1, 2, 3], Some(&sent), &issued);
+        for (asked, (mut s, x)) in [
+            (&cont, turn(true, Some(&honest), 10, Some(&issued))),
+            (&none, turn(false, None, 10, None)),
+        ] {
+            s["isolation"]["requests_batched_within_client"] = json!(true);
+            asked.check_signed(&s, &x).unwrap();
+            s["isolation"]["requests_batched_across_clients"] = json!(true);
+            let e = asked.check_signed(&s, &x).unwrap_err();
+            assert!(e.contains("across clients"), "{e}");
+            s["isolation"]["requests_batched_across_clients"] = json!("no");
+            let e = asked.check_signed(&s, &x).unwrap_err();
+            assert!(e.contains("not a boolean"), "{e}");
+        }
     }
 
     /// The commitments are the hashes the docs give: label, salt, ids in u32

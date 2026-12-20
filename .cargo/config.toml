@@ -1,0 +1,20 @@
+# Build settings of this tree. cargo reads this file for a build started in the
+# workspace's directory or in one below it: the root's workspace and the
+# workspaces of their own that sit under it, each with its lock file.
+
+# aws-lc-sys, the C library under rustls' aws-lc-rs provider (the TLS of the
+# attested channel, x0ne-infer/src/tls.rs), is built from the source its crate
+# carries, at the version and checksum of Cargo.lock. Left to itself, its build
+# script first looks for an AWS-LC installed on the machine (OPENSSL_DIR,
+# OPENSSL_INCLUDE_DIR and OPENSSL_LIB_DIR, then pkg-config) and links it when
+# it finds one: another library than the lock's, in a binary that then depends
+# on the host it was built on. "0" skips that search; `force` holds it against
+# a value of the environment. The build script reads the switch under its
+# name with the target's suffix before the plain name (builder/main.rs,
+# optional_env_crate_target), so both are forced, for the one target this tree
+# builds, x86_64-unknown-linux-gnu: another target needs its own line. With
+# them, AWS_LC_SYS_SYSTEM_DIR fails the build instead of linking what it names
+# (aws-lc-sys 0.47.0, README, "System AWS-LC").
+[env]
+AWS_LC_SYS_USE_SYSTEM_x86_64_unknown_linux_gnu = { value = "0", force = true }
+AWS_LC_SYS_USE_SYSTEM = { value = "0", force = true }

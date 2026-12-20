@@ -368,15 +368,25 @@ async fn start_td_drawing(
     spec: Spec,
     salt_source: Arc<dyn Fn() -> [u8; 32] + Send + Sync>,
 ) -> Td {
-    let carrier_tls = TlsIdentity::generate("carrier").unwrap();
-    let attest = if spec.gpu { "cpu+gpu" } else { "cpu" };
     // A day: a caller whose clock is an hour ahead still seals (the SDK
     // refuses within a minute of the end), and the TD judges its Date.
+    start_td_lasting(lab, spec, salt_source, 86_400).await
+}
+
+/// [`start_td_drawing`] with a session that ends `session_secs` from now.
+async fn start_td_lasting(
+    lab: &Lab,
+    spec: Spec,
+    salt_source: Arc<dyn Fn() -> [u8; 32] + Send + Sync>,
+    session_secs: u64,
+) -> Td {
+    let carrier_tls = TlsIdentity::generate("carrier").unwrap();
+    let attest = if spec.gpu { "cpu+gpu" } else { "cpu" };
     let config: Loaded = CloudConfig::new(
         MODEL,
         carrier_tls.spki_sha256(),
         test_random(),
-        now() + 86_400,
+        now() + session_secs,
         attest,
         443,
         spec.max_completion_tokens,
@@ -3294,6 +3304,32 @@ async fn a_model_that_keeps_no_conversation_refuses_one_on_the_sealed_stream() {
     assert_eq!(runs.load(SeqCst), ran, "the model did not run");
 }
 
+/// Thinking on the sealed stream is refused by name, 400 at a success's
+/// sizes, the model not run: its framer counts the text one way. A
+/// failure: reasoning streamed as `content`, or the field ignored.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn thinking_is_refused_on_the_sealed_stream_before_the_model() {
+    let (_lab, _td, carrier, client, runs) = stream_lab().await;
+    let ran = runs.load(SeqCst);
+    let body = serde_json::to_vec(&json!({"stream": true,
+        "messages": [{"role": "user", "content": QUESTION}],
+        "chat_template_kwargs": {"enable_thinking": true}}))
+    .unwrap();
+    let (sizes, answer, checked) = stream_through(&client, &carrier, &body).await;
+    assert_eq!(sizes, stream_sizes(16));
+    assert!(checked.is_none());
+    assert_eq!(answer.status, 400);
+    let error = answer.error.expect("refused inside the stream");
+    assert!(
+        error["message"]
+            .as_str()
+            .unwrap()
+            .contains("chat_template_kwargs.enable_thinking"),
+        "{error}"
+    );
+    assert_eq!(runs.load(SeqCst), ran, "the model did not run");
+}
+
 /// SECURITY: a streamed text outside the schema asked is not signed: the
 /// TD checks it again at the end and ends the stream in an error event, at
 /// a success's sizes. The deltas already handed out are not verified, as
@@ -3878,17 +3914,50 @@ async fn a_refused_stream_holds_its_places_as_long_as_an_answer() {
 /// stream is refused before the model runs, at the rhythm of any refusal:
 /// no receipt is signed past the session's end. The SDK refuses to send it
 /// first; a caller whose clock is a second behind the TD's gets the TD's.
+/// The key's end is its verifier's alone to set (no caller moves it), so
+/// the stream's own refusals are read on a TD whose session ends two hours
+/// from now, before any other proof of its key: the session's guard is then
+/// the key's first deadline, a minute before the end, and the stream's
+/// check refuses inside it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_stream_that_could_outlive_the_session_is_refused_before_the_model() {
-    let (_lab, td, carrier, client, runs) = stream_lab().await;
+    let lab = Lab::new().await;
+    let runs = Arc::new(AtomicUsize::new(0));
+    let td = start_td_lasting(
+        &lab,
+        Spec {
+            td: lab.honest(),
+            gpu: false,
+            model: scripted(&runs),
+            max_completion_tokens: 64,
+            quote_limits: cloud_serve::QuoteLimits::default(),
+        },
+        Arc::new(test_random),
+        2 * 3600,
+    )
+    .await;
+    release_and_wait(&td).await;
+    let carrier = Carrier::start(&lab, &td).await;
+    let client = Caller::of(&carrier)
+        .verified(&lab.policy(&lab.honest()))
+        .await
+        .expect("the honest TD's key verifies");
     let ends = td.state.config.config.expires_at_unix;
+    assert_eq!(
+        client.key().evidence_until_unix(),
+        ends - x0ne_sdk::attest::SESSION_EXPIRY_GUARD_SECS,
+        "the session is not this key's first deadline: {:?}",
+        client.key().evidence_deadlines()
+    );
     let skew = i64::try_from(ends - now()).unwrap() - 61;
     td.clock_skew.store(skew, SeqCst);
     let ran = runs.load(SeqCst);
     let at = now().saturating_add_signed(skew);
     let late = client.seal_chat_stream(&stream_question(QUESTION), &test_random(), at);
     assert!(
-        matches!(late, Err(x0ne_sdk::e2e::E2eError::Refused(ref e)) if e.contains("session ends"))
+        matches!(late, Err(x0ne_sdk::e2e::E2eError::Refused(ref e)) if e.contains("session ends")),
+        "{:?}",
+        late.map(|_| ())
     );
     // A caller whose clock is a second behind the TD's sends it anyway.
     let (request, mut pending) = client

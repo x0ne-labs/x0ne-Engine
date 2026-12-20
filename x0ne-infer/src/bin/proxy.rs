@@ -20,8 +20,9 @@
 //! 73 the process could not be made non-dumpable (`harden::process`);
 //! 87 this machine's clock is wrong; 88 the attested channel was not
 //! established or not bound; 89 the image reference is unusable; 96 the
-//! catalog does not serve this model in cloud mode (refused before anything
-//! is created); 97 TLS identity; 98 the local endpoint could not be opened; 99 the image
+//! catalog does not serve this model in cloud mode, or not with the session
+//! batch `--session-batch` asks for (refused before anything is created);
+//! 97 TLS identity; 98 the local endpoint could not be opened; 99 the image
 //! reference is not signed by the x0ne archive key pinned in this build, or
 //! this build pins none (built before the signing ceremony); 100 the image
 //! reference is not shown in the transparency log pinned in this build
@@ -95,7 +96,8 @@ USAGE:
                     [--tcb-policy transparent|strict] [--min-tcb-evaluation N]
                     [--max-collateral-age secs]
                     [--model-key FILE --key-policy FILE]
-                    [--owner-key-from-client --key-policy FILE] [--quiet]
+                    [--owner-key-from-client --key-policy FILE]
+                    [--session-batch LANES,MAX_CTX,CHUNK[,PAGES]] [--quiet]
 
   --protocol <N>               the control protocol; this build speaks 1
   --provider <name>            the cloud provider the reference must name (gcp)
@@ -149,6 +151,16 @@ USAGE:
                                (GET /v2/model-key/recipient, POST /v2/model-key);
                                the relay carries those bytes to the TD and reads
                                none of them. It serves once the TD is ready
+  --session-batch <shape>      LANES,MAX_CTX,CHUNK[,PAGES]: the TD serves its
+                               callers' sealed requests in steps of x0ne Core's
+                               session batch, each step the requests of one batch
+                               secret, which each caller seals inside them (the
+                               scope sealed_caller); a /v1 request is served alone.
+                               At most 32 lanes, MAX_CTX a multiple of 128, CHUNK
+                               64 times a power of two up to 4096, PAGES 0 (every
+                               page) by default. Qwen3 dense models only: any
+                               other is refused before anything is created (96).
+                               Not served yet: no caller of this tree passes it
   --quiet                      the progress, the verdict and the refusals go to the
                                control stream only: the caller prints them, as
                                `x0ne-engine cloud` does; other messages stay on stderr
@@ -239,6 +251,7 @@ fn parse(argv: Vec<String>) -> Result<Option<Parsed>, String> {
     let mut model_key = None;
     let mut key_policy = None;
     let mut from_client = false;
+    let mut session_batch = None;
     let mut it = argv.into_iter();
     while let Some(a) = it.next() {
         let mut value = |flag: &str| it.next().ok_or_else(|| format!("{flag} needs a value"));
@@ -283,6 +296,11 @@ fn parse(argv: Vec<String>) -> Result<Option<Parsed>, String> {
             "--model-key" => model_key = Some(PathBuf::from(value("--model-key")?)),
             "--key-policy" => key_policy = Some(PathBuf::from(value("--key-policy")?)),
             "--owner-key-from-client" => from_client = true,
+            "--session-batch" => {
+                session_batch = Some(x0ne_infer::cloud_config::SessionBatch::from_flag(&value(
+                    "--session-batch",
+                )?)?)
+            }
             "--td-port" => {
                 td_port = value("--td-port")?
                     .parse()
@@ -375,6 +393,7 @@ fn parse(argv: Vec<String>) -> Result<Option<Parsed>, String> {
             attest,
             td_port,
             max_completion_tokens,
+            session_batch,
         },
         reference,
         tlog_proof,
@@ -777,7 +796,7 @@ fn main() {
     let code = runtime.block_on(async move {
         let stdin = tokio::io::BufReader::new(tokio::io::stdin());
         let mut stdout = tokio::io::stdout();
-        relay::run(parsed.args, env, stdin, &mut stdout).await
+        Box::pin(relay::run(parsed.args, env, stdin, &mut stdout)).await
     });
     std::process::exit(code);
 }

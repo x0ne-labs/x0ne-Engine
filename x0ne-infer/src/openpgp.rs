@@ -17,7 +17,7 @@ pub const MAX_KEYRING_BYTES: usize = 64 * 1024;
 /// A detached Ed25519 signature from GnuPG 2.4.7 is 119 bytes.
 pub const MAX_SIGNATURE_BYTES: u64 = 4096;
 /// A signature dated this far ahead of the clock is refused.
-pub const CLOCK_SKEW_SECS: u64 = 300;
+pub const CLOCK_SKEW_SECS: u64 = crate::nras::CLOCK_SKEW_SECS;
 
 const TAG_SIGNATURE: u8 = 2;
 const TAG_PUBLIC_KEY: u8 = 6;
@@ -463,6 +463,19 @@ struct Binding {
     flags: u8,
     expires_at: Option<u64>,
     sig_expires_at: Option<u64>,
+    /// The expiry of the back-signature (0x19) a signing subkey made, when
+    /// it states one: past it the subkey no longer says it is the primary's.
+    back_sig_expires_at: Option<u64>,
+}
+
+/// The newest self-signature of the primary read in one place (a user ID,
+/// or the key itself): when it was made, the key expiration it states
+/// (seconds after the key's creation) and its own expiry (Unix seconds).
+#[derive(Clone, Copy, Debug)]
+struct SelfSig {
+    created: u32,
+    key_expires: Option<u32>,
+    expires_at: Option<u64>,
 }
 
 #[derive(Clone, Debug)]
@@ -475,8 +488,8 @@ struct Subkey {
 #[derive(Clone, Debug, Default)]
 struct UserId {
     raw: Vec<u8>,
-    /// The newest self-signature: (created, key expiration seconds).
-    newest: Option<(u32, Option<u32>)>,
+    /// The newest self-signature.
+    newest: Option<SelfSig>,
     revoked: bool,
 }
 
@@ -489,6 +502,14 @@ pub struct Signer {
     /// A user ID of the key says TEST: a test build's key, never a release
     /// pin (`archive_key::pinned` refuses it).
     pub test_key: bool,
+    /// The first second at which [`Cert::verify_detached`] refuses the same
+    /// signature: the earliest of the primary's expiry and its newest
+    /// self-signature's, the signature's, the subkey's, its binding
+    /// signature's and its back-signature's. Each is an OpenPGP expiration
+    /// time (RFC 9580, sections 5.2.3.10 and 5.2.3.13): refused from that
+    /// second on, accepted the second before. `u64::MAX` when none of them
+    /// expires.
+    pub valid_until_unix: u64,
 }
 
 impl Signer {
@@ -505,6 +526,9 @@ impl Signer {
 pub struct Cert {
     primary: Key,
     primary_expires_at: Option<u64>,
+    /// The expiry of the primary's newest self-signature, when it states
+    /// one: the signature that gives the key its expiry and its flags.
+    primary_self_sig_expires_at: Option<u64>,
     primary_revoked: bool,
     user_ids: Vec<String>,
     subkeys: Vec<Subkey>,
@@ -553,7 +577,7 @@ impl Cert {
         let mut at = At::Primary;
         let mut uids: Vec<UserId> = Vec::new();
         let mut subkeys: Vec<Subkey> = Vec::new();
-        let mut direct: Option<(u32, Option<u32>)> = None;
+        let mut direct: Option<SelfSig> = None;
         let mut primary_revoked = false;
         for p in rest {
             match p.tag {
@@ -664,13 +688,14 @@ impl Cert {
             .filter(|u| !u.revoked)
             .filter_map(|u| u.newest)
             .chain(direct)
-            .max_by_key(|(c, _)| *c)
+            .max_by_key(|s| s.created)
             .ok_or("no valid self-signature by the primary key")?;
         Ok(Cert {
             primary_expires_at: newest_self
-                .1
+                .key_expires
                 .filter(|&e| e != 0)
                 .map(|e| u64::from(primary.created) + u64::from(e)),
+            primary_self_sig_expires_at: newest_self.expires_at,
             user_ids: uids
                 .into_iter()
                 .filter(|u| !u.revoked && u.newest.is_some())
@@ -704,7 +729,9 @@ impl Cert {
     }
 
     /// The primary at `now`: neither revoked nor expired (its newest
-    /// self-signature, on a user ID or direct, gives its expiry).
+    /// self-signature, on a user ID or direct, gives its expiry), that
+    /// self-signature not expired either. An expiration time is the first
+    /// second refused: `now >= e`.
     fn primary_live(&self, now: u64) -> Result<(), String> {
         let primary = self.primary.fpr();
         if self.primary_revoked {
@@ -713,6 +740,12 @@ impl Cert {
         if let Some(e) = self.primary_expires_at.filter(|&e| now >= e) {
             return Err(format!(
                 "the archive key {primary} expired on {}",
+                utc_date(e)
+            ));
+        }
+        if let Some(e) = self.primary_self_sig_expires_at.filter(|&e| now >= e) {
+            return Err(format!(
+                "the archive key {primary}: its self-signature expired on {}",
                 utc_date(e)
             ));
         }
@@ -803,12 +836,28 @@ impl Cert {
             }
             match verify(&s, &k.key, &[data]) {
                 Ok(()) => {
+                    let binding = k.binding.as_ref();
+                    // Every expiry checked above with `now >= e`: the
+                    // earliest is the first second this verdict is refused.
+                    let valid_until_unix = [
+                        self.primary_expires_at,
+                        self.primary_self_sig_expires_at,
+                        s.expired_at(),
+                        binding.and_then(|b| b.sig_expires_at),
+                        binding.and_then(|b| b.back_sig_expires_at),
+                        binding.and_then(|b| b.expires_at),
+                    ]
+                    .into_iter()
+                    .flatten()
+                    .min()
+                    .unwrap_or(u64::MAX);
                     return Ok(Signer {
                         primary_fingerprint: primary,
                         subkey_fingerprint: fpr,
                         signed_at_unix: created,
                         test_key: self.user_ids.iter().any(|u| u.contains("TEST")),
-                    })
+                        valid_until_unix,
+                    });
                 }
                 Err(e) => why = format!("subkey {fpr}: {e}"),
             }
@@ -817,9 +866,15 @@ impl Cert {
     }
 }
 
-fn newest(slot: &mut Option<(u32, Option<u32>)>, s: &Sig) {
-    if slot.is_none_or(|(c, _)| c <= s.created) {
-        *slot = Some((s.created, s.key_expires));
+/// Keeps `s` in `slot` when it is the newest self-signature seen there, with
+/// what it says ends: the key (its expiration) and itself (its own expiry).
+fn newest(slot: &mut Option<SelfSig>, s: &Sig) {
+    if slot.is_none_or(|kept| kept.created <= s.created) {
+        *slot = Some(SelfSig {
+            created: s.created,
+            key_expires: s.key_expires,
+            expires_at: s.expired_at(),
+        });
     }
 }
 
@@ -830,6 +885,7 @@ fn binding(primary: &Key, sub: &Key, s: &Sig) -> Result<Binding, String> {
     verify(s, primary, &[&pf, &sf])
         .map_err(|e| format!("binding of subkey {} to the primary: {e}", sub.fpr()))?;
     let flags = s.key_flags.unwrap_or(0);
+    let mut back_sig_expires_at = None;
     if flags & FLAG_SIGN != 0 {
         let body = s.embedded.as_ref().ok_or_else(|| {
             format!(
@@ -847,6 +903,7 @@ fn binding(primary: &Key, sub: &Key, s: &Sig) -> Result<Binding, String> {
         }
         verify(&back, sub, &[&pf, &sf])
             .map_err(|e| format!("back-signature of subkey {}: {e}", sub.fpr()))?;
+        back_sig_expires_at = back.expired_at();
     }
     if s.created < sub.created {
         return Err(format!(
@@ -862,11 +919,13 @@ fn binding(primary: &Key, sub: &Key, s: &Sig) -> Result<Binding, String> {
             .filter(|&e| e != 0)
             .map(|e| u64::from(sub.created) + u64::from(e)),
         sig_expires_at: s.expired_at(),
+        back_sig_expires_at,
     })
 }
 
 /// A signing subkey at `now`: bound, not revoked, bound for signing,
-/// neither its binding signature nor the subkey expired.
+/// neither its binding signature, its back-signature nor the subkey expired
+/// (each refused from its expiration time on: `now >= e`).
 fn live(k: &Subkey, now: u64) -> Result<&Binding, String> {
     let b = k
         .binding
@@ -880,6 +939,9 @@ fn live(k: &Subkey, now: u64) -> Result<&Binding, String> {
     }
     if let Some(e) = b.sig_expires_at.filter(|&e| now >= e) {
         return Err(format!("its binding signature expired on {}", utc_date(e)));
+    }
+    if let Some(e) = b.back_sig_expires_at.filter(|&e| now >= e) {
+        return Err(format!("its back-signature expired on {}", utc_date(e)));
     }
     if let Some(e) = b.expires_at.filter(|&e| now >= e) {
         return Err(format!("expired on {}", utc_date(e)));
@@ -1356,18 +1418,110 @@ mod tests {
 
     /// A signing subkey bound by `p` under `binding` (key flags added), with
     /// a back-signature of type `back_type` made by the subkey.
-    fn bound(p: &KeyPair, s: &KeyPair, mut binding: Spec, back_type: u8) -> Vec<u8> {
+    fn bound(p: &KeyPair, s: &KeyPair, binding: Spec, back_type: u8) -> Vec<u8> {
+        let mut v = primary_block(p, b"x0ne test <test@invalid>", 0);
+        v.extend(subkey_bound(p, s, binding, Spec::new(back_type, s.created)));
+        v
+    }
+
+    /// The subkey `s` and its binding by `p` under `binding` (key flags
+    /// added), the back-signature made by the subkey under `back`.
+    fn subkey_bound(p: &KeyPair, s: &KeyPair, mut binding: Spec, back: Spec) -> Vec<u8> {
         let (pf, sf) = (p.framing(), s.framing());
         let parts: [&[u8]; 2] = [&pf, &sf];
         binding
             .hashed
             .extend(subpacket(SUB_KEY_FLAGS, &[FLAG_SIGN]));
-        let back = sig_body(s, &Spec::new(back_type, s.created), &parts);
+        let back = sig_body(s, &back, &parts);
         binding.unhashed = subpacket(SUB_EMBEDDED, &back);
-        let mut v = primary_block(p, b"x0ne test <test@invalid>", 0);
-        v.extend(packet(TAG_PUBLIC_SUBKEY, &s.body()));
+        let mut v = packet(TAG_PUBLIC_SUBKEY, &s.body());
         v.extend(packet(TAG_SIGNATURE, &sig_body(p, &binding, &parts)));
         v
+    }
+
+    /// The primary `p`, one user ID and its self-signature (certify only)
+    /// dated `created`, `extra` added to its hashed subpackets.
+    fn primary_signed(p: &KeyPair, created: u32, extra: &[u8]) -> Vec<u8> {
+        let uid = b"x0ne test <test@invalid>";
+        let mut spec = Spec::new(0x13, created);
+        spec.hashed = subpacket(SUB_KEY_FLAGS, &[0x01]);
+        spec.hashed.extend_from_slice(extra);
+        let mut v = packet(TAG_PUBLIC_KEY, &p.body());
+        v.extend(packet(TAG_USER_ID, uid));
+        v.extend(packet(
+            TAG_SIGNATURE,
+            &sig_body(p, &spec, &[&p.framing(), &uid_framing(uid)]),
+        ));
+        v
+    }
+
+    /// SECURITY: the primary's self-signature carries its own
+    /// expiry (subpacket 3), apart from the key's. Past it nothing says the
+    /// key's flags and validity any more: the key is refused from that
+    /// second, accepted the second before, and the signer's end says it.
+    /// The newest self-signature is the one read: a later one without an
+    /// expiry lifts it.
+    #[test]
+    fn a_primary_whose_self_signature_expired_is_refused_and_the_signer_ends_with_it() {
+        let (p, s) = (kp(1, T0), kp(2, T0));
+        let sig = detached(&s, b"reference", T0 + 60);
+        let expiring = subpacket(SUB_SIG_EXPIRES, &DAY.to_be_bytes());
+        let mut v = primary_signed(&p, T0, &expiring);
+        v.extend(subkey_block(&p, &p, &s, FLAG_SIGN, 0, true));
+        let cert = Cert::parse(&v).unwrap();
+        let end = u64::from(T0 + DAY);
+        let signer = cert.verify_detached(b"reference", &sig, end - 1).unwrap();
+        assert_eq!(signer.valid_until_unix, end);
+        assert!(cert.valid_at(end - 1).is_ok());
+        let err = cert.verify_detached(b"reference", &sig, end).unwrap_err();
+        assert!(
+            err.contains("self-signature expired on 2026-10-17"),
+            "{err}"
+        );
+        assert!(cert
+            .valid_at(end)
+            .unwrap_err()
+            .contains("self-signature expired"));
+        // A newer self-signature without an expiry: the key no longer ends there.
+        let uid = b"x0ne test <test@invalid>";
+        let mut newer = Spec::new(0x13, T0 + 3600);
+        newer.hashed = subpacket(SUB_KEY_FLAGS, &[0x01]);
+        let mut v = primary_signed(&p, T0, &expiring);
+        v.extend(packet(
+            TAG_SIGNATURE,
+            &sig_body(&p, &newer, &[&p.framing(), &uid_framing(uid)]),
+        ));
+        v.extend(subkey_block(&p, &p, &s, FLAG_SIGN, 0, true));
+        let cert = Cert::parse(&v).unwrap();
+        let signer = cert.verify_detached(b"reference", &sig, end).unwrap();
+        assert_eq!(signer.valid_until_unix, u64::MAX);
+    }
+
+    /// SECURITY: the subkey's back-signature (0x19) carries
+    /// its own expiry too. Past it the subkey no longer says it belongs to
+    /// the primary: refused from that second, accepted the second before,
+    /// and the signer's end says it.
+    #[test]
+    fn a_subkey_whose_back_signature_expired_is_refused_and_the_signer_ends_with_it() {
+        let (p, s) = (kp(1, T0), kp(2, T0));
+        let sig = detached(&s, b"reference", T0 + 60);
+        let mut back = Spec::new(0x19, T0);
+        back.hashed = subpacket(SUB_SIG_EXPIRES, &(2 * DAY).to_be_bytes());
+        let mut v = primary_block(&p, b"x0ne test <test@invalid>", 0);
+        v.extend(subkey_bound(&p, &s, Spec::new(0x18, T0), back));
+        let cert = Cert::parse(&v).unwrap();
+        let end = u64::from(T0 + 2 * DAY);
+        let signer = cert.verify_detached(b"reference", &sig, end - 1).unwrap();
+        assert_eq!(signer.valid_until_unix, end);
+        let err = cert.verify_detached(b"reference", &sig, end).unwrap_err();
+        assert!(
+            err.contains("back-signature expired on 2026-10-18"),
+            "{err}"
+        );
+        assert!(cert
+            .valid_at(end)
+            .unwrap_err()
+            .contains("back-signature expired"));
     }
 
     /// SECURITY: the embedded back-signature is a primary key binding
@@ -1394,9 +1548,10 @@ mod tests {
         binding.hashed = subpacket(SUB_SIG_EXPIRES, &DAY.to_be_bytes());
         let cert = Cert::parse(&bound(&p, &s, binding, 0x19)).unwrap();
         let sig = detached(&s, b"reference", T0 + 60);
-        assert!(cert
+        let signer = cert
             .verify_detached(b"reference", &sig, u64::from(T0 + DAY) - 1)
-            .is_ok());
+            .unwrap();
+        assert_eq!(signer.valid_until_unix, u64::from(T0 + DAY));
         let err = cert
             .verify_detached(b"reference", &sig, u64::from(T0 + DAY))
             .unwrap_err();
@@ -1404,6 +1559,67 @@ mod tests {
             err.contains("binding signature expired on 2026-10-17"),
             "{err}"
         );
+    }
+
+    /// The detached signature's own expiry (subpacket 3) ends it: verified
+    /// the second before, refused from it, and the signer's end says it.
+    #[test]
+    fn a_signature_past_its_own_expiry_is_refused_and_the_signer_ends_with_it() {
+        let (p, s) = (kp(1, T0), kp(2, T0));
+        let cert = Cert::parse(&keyring(&p, &s, 0)).unwrap();
+        let mut spec = Spec::new(0x00, T0 + 60);
+        spec.hashed = subpacket(SUB_SIG_EXPIRES, &3600u32.to_be_bytes());
+        let sig = packet(
+            TAG_SIGNATURE,
+            &sig_body(&s, &spec, &[b"reference".as_slice()]),
+        );
+        let end = u64::from(T0) + 60 + 3600;
+        let signer = cert.verify_detached(b"reference", &sig, end - 1).unwrap();
+        assert_eq!(signer.valid_until_unix, end);
+        let err = cert.verify_detached(b"reference", &sig, end).unwrap_err();
+        assert!(err.contains("signature expired on 2026-10-16"), "{err}");
+    }
+
+    /// SECURITY: an expiry counts only from the hashed
+    /// subpackets, the part of a signature that its signature covers. One
+    /// written in the unhashed area, which anyone can add or change, is not
+    /// read: it neither ends the signature sooner nor lets it last longer,
+    /// and it gives a key no end.
+    #[test]
+    fn an_expiry_outside_the_signed_part_of_a_signature_is_not_read() {
+        let (p, s) = (kp(1, T0), kp(2, T0));
+        let cert = Cert::parse(&keyring(&p, &s, 0)).unwrap();
+        let end = u64::from(T0) + 60 + 3600;
+        for unsigned in [1u32, 10 * 365 * DAY] {
+            let mut spec = Spec::new(0x00, T0 + 60);
+            spec.hashed = subpacket(SUB_SIG_EXPIRES, &3600u32.to_be_bytes());
+            spec.unhashed = subpacket(SUB_SIG_EXPIRES, &unsigned.to_be_bytes());
+            let sig = packet(
+                TAG_SIGNATURE,
+                &sig_body(&s, &spec, &[b"reference".as_slice()]),
+            );
+            let signer = cert.verify_detached(b"reference", &sig, end - 1).unwrap();
+            assert_eq!(signer.valid_until_unix, end, "unsigned expiry {unsigned}");
+            assert!(cert.verify_detached(b"reference", &sig, end).is_err());
+        }
+        // A key expiration beside the self-signature, not under it.
+        let uid = b"x0ne test <test@invalid>";
+        let mut spec = Spec::new(0x13, T0);
+        spec.hashed = subpacket(SUB_KEY_FLAGS, &[0x01]);
+        spec.unhashed = subpacket(SUB_KEY_EXPIRES, &DAY.to_be_bytes());
+        let mut v = packet(TAG_PUBLIC_KEY, &p.body());
+        v.extend(packet(TAG_USER_ID, uid));
+        v.extend(packet(
+            TAG_SIGNATURE,
+            &sig_body(&p, &spec, &[&p.framing(), &uid_framing(uid)]),
+        ));
+        v.extend(subkey_block(&p, &p, &s, FLAG_SIGN, 0, true));
+        let cert = Cert::parse(&v).unwrap();
+        let sig = detached(&s, b"reference", T0 + 60);
+        let signer = cert
+            .verify_detached(b"reference", &sig, u64::from(T0 + 2 * DAY))
+            .unwrap();
+        assert_eq!(signer.valid_until_unix, u64::MAX);
     }
 
     /// A binding dated before the subkey it binds voids the keyring.
@@ -1450,6 +1666,39 @@ mod tests {
             .verify_detached(b"reference", &late, u64::from(T0 + DAY) - 100)
             .unwrap_err();
         assert!(err.contains("made after it expired"), "{err}");
+    }
+
+    /// The signer says until when the same signature verifies: the first
+    /// second its subkey or its primary has expired, whichever comes first,
+    /// and the check refuses from that second, not before. A key that never
+    /// expires says so with `u64::MAX`.
+    #[test]
+    fn the_signer_says_the_first_second_its_signature_stops_verifying() {
+        let (p, s) = (kp(1, T0), kp(2, T0));
+        let sig = detached(&s, b"reference", T0 + 60);
+        let at = |cert: &Cert, now: u64| cert.verify_detached(b"reference", &sig, now);
+        // The subkey ends first: a day; the primary, five years.
+        let cert = Cert::parse(&keyring(&p, &s, DAY)).unwrap();
+        let until = at(&cert, u64::from(T0) + 3600).unwrap().valid_until_unix;
+        assert_eq!(until, u64::from(T0 + DAY));
+        assert!(at(&cert, until - 1).is_ok());
+        assert!(at(&cert, until).is_err());
+        // The primary ends first: ten days, the subkey never.
+        let mut v = primary_block(&p, b"x0ne test <test@invalid>", 10 * DAY);
+        v.extend(subkey_block(&p, &p, &s, FLAG_SIGN, 0, true));
+        let cert = Cert::parse(&v).unwrap();
+        let until = at(&cert, u64::from(T0) + 3600).unwrap().valid_until_unix;
+        assert_eq!(until, u64::from(T0 + 10 * DAY));
+        assert!(at(&cert, until - 1).is_ok());
+        assert!(at(&cert, until).is_err());
+        // Neither expires.
+        let mut v = primary_block(&p, b"x0ne test <test@invalid>", 0);
+        v.extend(subkey_block(&p, &p, &s, FLAG_SIGN, 0, true));
+        let cert = Cert::parse(&v).unwrap();
+        assert_eq!(
+            at(&cert, u64::from(T0) + 3600).unwrap().valid_until_unix,
+            u64::MAX
+        );
     }
 
     #[test]

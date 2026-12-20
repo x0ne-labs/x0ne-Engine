@@ -52,7 +52,7 @@ Dates are UTC.
   [CHANGELOG](../CHANGELOG.md)). With that padding, t(1) and t(N) of a
   whole answer do not measure decode: their difference is a difference of
   padded sizes. A TD built since then does not pad that time (the
-  Unreleased entry on a whole answer's time); no run on this page was made
+  0.2.0-beta.8 entry on a whole answer's time); no run on this page was made
   with one. The H100 runs of 2026-10-28 and 2026-10-31 ran such a TD: no
   whole answer took less than 1.197 s, and every t(N) - t(1) of their
   medians is a multiple of 100 ms within 0.012 s. No decode rate is derived

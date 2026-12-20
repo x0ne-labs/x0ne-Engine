@@ -22,7 +22,13 @@ x0ne-core-kernels = { path = "../kernels" }
 # For the tests only: off by default, turned on by the dev-dependency on this crate below,
 # which a build of a dependent crate never resolves.
 fault-hooks = []
+# Timed CUDA events between the steps of a prefill pass (`Engine::steps_begin`, `steps_end`), for
+# the timing measures of the tests: off by default, turned on for the tests like fault-hooks. Off,
+# the marks between the steps compile to nothing.
+step-timing = []
 
 [dev-dependencies]
-x0ne-core-runtime = { path = ".", features = ["fault-hooks"] }
+x0ne-core-runtime = { path = ".", features = ["fault-hooks", "step-timing"] }
 x0ne-core-oracle = { path = "../oracle" }
+proc-macro2.workspace = true
+syn.workspace = true

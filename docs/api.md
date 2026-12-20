@@ -14,7 +14,8 @@ tokens, a default of this server, so an answer may end at 256 tokens with
 2; 0 or absent decodes greedily, where OpenAI's default is 1), `top_p` (0 to 1),
 `seed` (drawn from `/dev/urandom` when sampling without one), `stop` (a string
 or up to 4, each at most 256 bytes: the answer ends before the first one met,
-`finish_reason: "stop"`), `response_format` (`text` or `json_schema`, below)
+`finish_reason: "stop"`), `response_format` (`text` or `json_schema`, below),
+`chat_template_kwargs` (`enable_thinking` alone, [below](#qwen3s-thinking-mode))
 and `x0ne` (`conversation` and `end_conversation`,
 [below](#x0neconversation-a-conversations-keys-and-values-kept-between-turns);
 x0ne Core, the engine served, refuses `conversation` with a 400; `reference`,
@@ -35,7 +36,13 @@ soonest (ten frames 100 ms apart, the first with the 200) and at most
 11.6 % later than without the rounding. 8704 frames, 870.4 s, is the last
 size within the 15 minutes a relay waits for a chat: a stream whose text is
 not out by then ends there with an error event, and its generation is
-cancelled. A whole answer is padded in size, not in time: its body ends in
+cancelled. The relay counts those 15 minutes from the instant the request
+has its connection to the TD, not from its wait for one, which has its own
+bound (since 2026-12-13, `remote_verify::TdStream::since`: until then a
+request that had waited a refusal of the TD's quote limits out had that
+much less, and the relay cut a stream the TD was sending as it should,
+losing the session; tested over a scripted TD on both routes,
+`local_api::tests::streams::a_streams_time_counts_from_its_connection_not_from_its_wait_for_one`). A whole answer is padded in size, not in time: its body ends in
 spaces up to a Padme size of at least 16 KiB, and it leaves the TD as soon
 as it is built (since 2026-12-04; until then it left once a Padme number of
 100 ms ticks had passed since its turn began, at least 10, so never within
@@ -95,22 +102,402 @@ request after a model taken and a chunked one after both stream places
 taken; since 2026-11-23 for the open streams, which until then got their
 refusal inside 16 sealed chunks). The wait moves to
 the TD's caller. The relay waits for its own local callers (since
-2026-11-23): it sends their chat requests to the TD one at a time, in the
-order in which their bodies were fully received, whole, streamed and
-sealed alike, each holding its turn until its local answer's body ends
-or its caller leaves. A request takes its place in that line once its
-whole body is in, not when its head arrives: one whose body comes slowly
-may see a later request go first, and its own wait still counts from its
-head's arrival (below). A request the TD
+2026-11-23), and holds each from its head to the end of its answer in a
+place of its own (since 2026-12-13): a chat request, whole,
+streamed or sealed, takes a place at its head, before a byte of its body
+is read, and holds it while its body comes in, while it waits and in its
+turn, until its local answer's body ends or its caller leaves. There are
+as many places as the TD's lanes and four waiters a lane, 64 at least
+(`local_api::line_places`, `local_api::waiters_at_most`: 65 behind a TD of
+one lane, 80 behind 16, 160 behind 32, the most lanes the relay gives a
+TD), and one request more is answered at once with
+the busy 503 of the end of a wait (`Retry-After: 5`, `code: "busy"`), its
+body unread. A request of the model owner's routes (`/v2/model-key`,
+`/v2/model-key/recipient`) takes a place the same way and waits for its
+connection to the TD as a chat request does: within 120 s of its arrival,
+no longer than its caller waits, a refusal of the TD's quote limits waited
+out in the line (since 2026-12-13, `remote_verify::TdClient::carry`: until
+then these requests took their connection outside that wait, so that a
+stop did not end the opening of one, a refusal of the quote limits was
+their answer at once, `Retry-After: 1`, on a session that had lost its TD
+too, and the recipient document's request joined the line for a
+connection with no place taken and no end to its wait; tested over a
+scripted TD,
+`local_api::tests::streams::a_stop_ends_the_owners_wait_for_a_connection_at_once`,
+`local_api::tests::streams::a_lost_session_never_tells_the_owner_to_come_back`,
+`local_api::tests::streams::the_owners_document_request_takes_a_place_and_waits_within_its_time`,
+`local_api::tests::streams::a_session_that_is_over_never_answers_busy_for_the_quote_limits`).
+Every wait of a
+request (for its body to come and to be
+checked, for a lane, for a connection to the TD, between two sends) is in
+its place and ends at its own deadline, at the instant its caller hangs
+up, or at the instant the session stops or loses its TD, but for one: a
+connection that a request is opening when the TD is lost is left to its
+own outcome, 80 s at most, and the request is then told of the loss
+(`remote_verify::TdClient::awaits`; for a body still coming,
+`local_api::Received`, since 2026-12-13: until then a stop or a loss did
+not end that one wait, and the request kept its buffer and its place until
+its body's end or its 30 s, then answered 408 by a session that was over).
+The wait for a lane ends too when the session comes within 60 s of its
+expiry, and the request is then told that the session expires; and
+wherever the relay would say busy, at the end of a wait or with its line
+full, a session that stopped, lost its TD or comes near its expiry says
+that instead (since 2026-12-14:
+from 2026-12-13 to 2026-12-14 the wait for a lane went on to the request's
+own 120 s, and ended on the busy 503 of a session that took no request any
+more; before, it looked at the session every 100 ms;
+`local_api::tests::streams::a_session_near_its_expiry_ends_the_wait_for_a_lane_with_its_expiry`,
+`local_api::tests::streams::a_session_whose_expiry_is_near_never_answers_busy`).
+The expiry is judged on the session's clock, the wall clock of the machine
+the relay runs on, which that wait reads again twice a second
+(`local_api::EXPIRY_LOOK_EVERY`, `local_api::LocalState::expiry_near`): the
+wait ends within a second of the instant that clock comes within 60 s of
+the expiry, a clock set forward or back meanwhile is followed within the
+second, the request keeps its rank among those that wait for a lane, and
+its own 120 s, counted on a clock that only goes forward, do not move
+(since 2026-12-15: from 2026-12-14 to 2026-12-15 that instant was read
+once, as the wait began, so that after a clock set back the wait ended
+early, on the busy 503 of a session that still served, and after one set
+forward it went on past the 60 s;
+`local_api::tests::streams::a_wait_for_a_lane_follows_the_sessions_clock_set_back`,
+`local_api::tests::streams::a_wait_for_a_lane_ends_within_a_second_of_a_clock_set_past_the_guard`,
+`local_api::tests::streams::a_requests_own_time_does_not_follow_the_sessions_clock`,
+`local_api::tests::streams::a_request_keeps_its_rank_for_a_lane_through_its_looks_at_the_clock`).
+The SDK's two requests that take no place, for the TD's key document
+(`/v2/e2e/key`) and for the session's collateral (`/v2/e2e/collateral`),
+end what they wait for the same way: the opening of the key document's
+connection, and the wait behind a request that fetches the collateral then
+the fetch itself, end at the instant the session stops or loses its TD,
+at the instant their caller hangs up, and 120 s after the request came,
+which is then told busy; a fetch keeps what it got for the requests behind
+it, and a fetch cut keeps nothing (since 2026-12-14,
+`remote_verify::TdClient::e2e_key`: until then nothing ended those waits
+but their own outcome and the network's time, and a request could wait
+behind a slow fetch, then make its own, on a session that had stopped;
+`local_api::tests::streams::the_sdks_key_request_ends_its_opening_at_the_stop_its_callers_leaving_and_its_time`,
+`local_api::tests::streams::the_sdks_collateral_request_ends_its_wait_at_the_stop_and_at_its_time`,
+`local_api::tests::streams::a_fetch_keeps_what_it_got_and_one_fetch_is_made_at_a_time`).
+Collateral fetched less than ten minutes before is answered at once,
+whatever the session's state and whatever another request is doing:
+reading it waits neither for a request that fetches nor for anything a
+stop ends, and a request whose wait behind a fetch is ended reads it once
+more before the session answers for itself; with none that recent, a
+session that stopped or lost its TD answers for itself (502 after an
+attestation it refused, 503 otherwise) and fetches nothing
+(`local_api::E2eCarrier::kept`; since 2026-12-15: from
+2026-12-14 to 2026-12-15 the collateral kept was read under the lock that
+puts the fetches one after the other, without waiting for it, so that
+while another request held that lock a session that had stopped or lost
+its TD answered for itself with a collateral in hand, and one that served
+made the request wait behind the fetch;
+`local_api::tests::streams::a_lost_session_serves_the_collateral_it_kept_whatever_another_request_does`,
+`local_api::tests::streams::a_stopped_session_serves_the_collateral_it_kept_whatever_another_request_does`,
+`local_api::tests::streams::collateral_kept_and_still_good_is_served_at_once_behind_a_fetch`,
+`local_api::tests::streams::a_collateral_kept_while_a_request_waited_is_served_as_the_session_ends`,
+`local_api::tests::streams::a_session_that_is_over_with_no_collateral_still_good_answers_for_itself`).
+From
+2026-12-11 to 2026-12-13 a request took its place once its body was
+checked, and the bytes it announced were counted apart (256 MiB in all):
+a body waited for its check outside the line, with no time limit; before
+2026-12-11 every request waited with its body, up to 2 MiB each for up to
+120 s, however many came. The lanes go to the requests in the order they
+ask for one, which is once their body is checked: one whose body comes
+slowly may see a later request go first, and its own wait still counts
+from its head's arrival (below). Tested with the clock paused, one lane,
+16 and 32: 64, 64 and 128 requests wait, the next is refused with no time
+passed, and all who waited are answered
+(`local_api::tests::streams::the_line_for_a_lane_takes_its_waiters_and_tells_the_next_busy_at_once`);
+over drawn schedules of bursts, callers who leave and readers who stop
+(`local_api::tests::streams::the_lanes_and_the_line_hold_over_drawn_schedules`);
+and in the lab through the relay's endpoint, 84 callers behind a held
+request: 20 told busy at once, 64 answered
+(`cloud_e2e_tests::a_flood_past_the_relays_line_is_told_busy_at_once_and_the_line_is_served`).
+A body not whole 30 s after its head
+(`local_api::BODY_WITHIN`, the TD's own bound for a body) is cut, answered
+408 and its connection closed, and one still coming when the session stops
+or loses its TD is answered as the session then answers any request, its
+buffer let go; either answer holds the request's place until it is out,
+as every local answer does (since 2026-12-13: until then the 408 gave the
+place back while it was still being written); the relay looks at that
+time before it
+takes each part of the body, so a body whose last bytes come after it is
+cut as one that never ends (since 2026-12-12; until then bytes that had
+come by the time the relay looked were taken, late or not). A body is read
+part by part into one buffer of its own, each part let go once it is
+copied, and is answered 413 at the part that takes it past its route's
+largest (`local_api::whole`, since 2026-12-13; until then
+every part was kept until the body ended, with its descriptor and the read
+buffer it came in, so that a body in HTTP chunks of one byte cost its
+place 38 times its bytes and more); the post of a model owner's wrapped
+key (`/v2/model-key`) is read the same way, in a place of the relay and
+within the same 30 s, and on a session that takes no key from its client
+it is answered 404 at its head, its body unread (since 2026-12-13: until
+then nothing timed that body nor counted it, and the 404 waited for its
+end). A sealed request is read up to the largest of the kind its media
+type names (since 2026-12-13: until then a whole request was read up to a
+chunked one's largest, and one past its own that did not end was held to
+its 30 s and answered 408). A chat body is
+decoded once, as it is checked, one body at a time for the whole relay
+(`local_api::DECODED_AT_ONCE`), in a step that waits for nothing: what its
+decoded form will take is counted first over the decoder's own tokens,
+before anything is built, and a body past 64 MiB of it is answered 413
+(`local_api::DECODED_AT_MOST`); the server's own rules then judge it, and
+the bytes for the TD are written from that one decoded form, which is then
+dropped (`local_api::ChatBody::read`). The request keeps those bytes, and
+of a JSON schema it asks its canonical bytes, at most 16 KiB, compiled
+again when the answer is verified (`local_api::HeldAsk`). Until 2026-12-13
+the relay decoded a body whole before it judged it, whatever its shape,
+then a second time in its turn, with no look at the session's stop after,
+and kept the compiled schema through every wait. A key equal to
+serde_json's raw-value marker is refused, 400: that decoder takes it for
+a value of its own, so the body would decode to something else than its
+text. What the relay holds is in
+[limitations.md](limitations.md#what-a-local-caller-can-still-hold-at-the-relay).
+Tested over the real endpoint, one lane, its clock paused once the heads
+were in: 65 senders that announce 2 MiB each hold the 65 places, a chunked
+sealed request and a request of one byte are told busy at once, the 65 are
+answered 408 at 30 s and not before, and a whole body of 2 MiB is then
+sent on
+(`local_api::tests::streams::a_request_takes_its_place_at_its_head_and_one_past_the_line_is_busy_at_once`);
+one place a request, whatever it announces, and given back when its
+sender hangs up
+(`local_api::tests::streams::a_request_takes_one_place_whatever_it_announces`);
+a place held while the request waits and while its answer is written
+(`local_api::tests::streams::a_request_holds_its_place_until_its_answer_ends`);
+a request past the line answered at once while a body is decoded, and one
+that waits to be decoded answered at the end of its wait
+(`local_api::tests::streams::a_request_past_the_line_is_busy_at_once_while_a_body_is_decoded`,
+`local_api::tests::streams::a_request_waiting_to_be_decoded_is_busy_at_the_end_of_its_wait`);
+a body whose one part comes 100 ms after its 30 s, or at them, the
+relay's task not run in between, is answered 408 and not sent on
+(`local_api::tests::streams::a_body_whose_last_bytes_come_after_its_time_is_cut`);
+one decoding at a time, and none in a request's turn
+(`local_api::tests::streams::a_chat_body_is_decoded_once_one_at_a_time_in_its_place`);
+the bytes the TD gets are those the relay made of a body it held decoded,
+over 300 drawn bodies
+(`local_api::tests::streams::the_td_gets_of_a_chat_body_the_bytes_a_decoded_body_made`);
+and, by the allocator's count, what a body holds while it is checked and
+while it waits, the densest the rules take and shapes they refuse
+(`x0ne-infer/tests/relay_body_memory.rs`, `x0ne-infer/tests/relay_decode_bound.rs`);
+a body of 65 536 parts of one byte, on both chat routes, of which the
+relay holds none once read
+(`local_api::tests::streams::a_body_in_parts_of_one_byte_is_held_as_its_bytes`,
+`local_api::tests::streams::the_owners_key_post_in_parts_of_one_byte_is_held_as_its_bytes`),
+a body of twice its route's largest, read up to the part that passes it
+(`local_api::tests::streams::a_body_past_its_routes_largest_is_refused_at_the_part_that_passes_it`),
+and, over the endpoint and by the allocator's count, 1 MiB in HTTP chunks
+of one byte held in about its bytes (`x0ne-infer/tests/relay_body_intake.rs`);
+a body cut at its 30 s whose place is held until its 408 is out
+(`local_api::tests::streams::a_body_cut_at_its_time_keeps_its_place_until_its_408_is_out`);
+the owner's key post, 404 with its body unread where no key is taken, in
+a place and cut at 30 s where one is
+(`local_api::tests::streams::the_owners_key_post_is_answered_404_unread_when_no_key_is_taken`,
+`local_api::tests::streams::the_owners_key_post_has_30_s_for_its_body_in_a_place`);
+and a body of numbers that grow as they are written, not written for the
+TD past its bytes and 16 448 more
+(`local_api::tests::streams::what_is_written_for_the_td_is_within_the_body_and_a_schemas_bytes`);
+a body at the route's largest that the relay's stream fields would take
+past what the TD takes, answered 413 by the relay and not sent
+(`local_api::tests::streams::a_body_that_grows_past_what_the_td_takes_is_refused_by_the_relay`);
+and a whole sealed request past the largest of its kind, answered 413 at
+the part that passes it, not at its end
+(`local_api::tests::streams::a_whole_sealed_request_past_its_largest_is_refused_before_its_end`).
+A caller that stops reading its answer and keeps its connection open
+does not keep its turn (since 2026-12-11): once that connection has taken
+no byte of the answer for 30 s while bytes waited on it
+(`local_api::WRITE_STALL`, `server::StalledWrites`), the relay closes it,
+the answer is cut short of its end, and the turn goes to the next request.
+Until then the turn was held for as long
+as the caller kept its socket: hyper, which serves the endpoint, has no
+timer for a write and no longer looks at an answer whose socket is full.
+What a reader that stops can still hold is in
+[limitations.md](limitations.md#what-a-local-caller-can-still-hold-at-the-relay).
+Tested over real
+sockets with the clock paused: four readers that stop on four lanes, a
+fifth caller answered 30 s after, the four connections closed
+(`local_api::tests::streams::readers_that_stop_give_their_lanes_back_after_the_write_stall`);
+an answer already queued whole, which no timer of the relay's own watched
+(`local_api::tests::streams::an_answer_queued_for_a_reader_that_stops_gives_its_lane_back`);
+and a stream of two minutes read as it comes, which is not cut
+(`local_api::tests::streams::a_reader_that_reads_is_not_cut_however_long_its_stream`).
+A request the TD
 answers with this busy 503 is sent again, the same bytes, 100 ms after
 each busy answer when its body is 64 KiB or less
 (`local_api::TD_BUSY_RETRY_EVERY`, `local_api::TD_BUSY_LARGE_BODY`); a
 larger one, which takes the user's uplink each time, 100 ms after the
 first busy answer, then twice the wait before after each further one, at
 most 1 s apart (`local_api::TD_BUSY_RETRY_AT_MOST`). A new connection to
-the TD that its quote limits refuse while the request waits for it (429
-"too many quotes", or their 503) is not passed on: the relay waits the
-refusal's `Retry-After`, 1 s when it names none, and sends again. A
+the TD that its quote limits refuse for a request (429 "too many quotes",
+or their 503) is not passed on, whenever it comes (since 2026-12-11; until
+then only once the TD had answered that request busy): the relay opens no
+new connection for its requests before the refusal's `Retry-After`, 1 s
+when it names none and never less than 100 ms, and a connection given back
+to its pool meanwhile serves one of them at once (since 2026-12-11,
+round 4; until then the refused request slept the whole `Retry-After`,
+or until its own wait ran out, beside it). When that time ends the relay
+wakes the line itself, and the request that waited longest opens a
+connection, whoever is left in the line (`remote_verify::Pool::refuses`,
+since 2026-12-13: until then the time was kept by the requests, each for
+itself and only by one that asked once the refusal was recorded, so that
+a request that had waited from before it slept until its own deadline
+when the refused one had gone on a connection given back).
+Tested in the lab: a refusal
+with `Retry-After: 120`, a connection given back a second later, the
+refused request answered 200 on it within 2 s, no other session quote
+asked (`cloud_e2e_tests::a_connection_given_back_ends_the_wait_of_a_refused_quote`).
+The requests that wait for a connection to the TD get one in the order
+they came (since 2026-12-12), by one rule: every usable connection, and
+the turn to open one, is at the request that waited longest. One lock
+holds the line, and one function assigns under it after every change
+(`remote_verify::Pool::hand_out`): what was handed to a request and not
+taken yet comes back; a connection the TD closed is dropped, before any is
+assigned; the connections there are go to the oldest requests that wait;
+and, with none left, none being opened and no refusal of the quote limits
+in force, the oldest request that has nothing is handed the turn to open
+one. A connection that an opening yields is the line's, not its opener's:
+it goes to the request that waited longest, as one given back does, and
+the opener, when that is another, opens the next. A request that comes
+takes a free connection only when none waits. A request that opens stays
+at its place and is handed nothing while it does; when the TD's quote
+limits refuse its connection it waits again, at its place, in the step
+that records the refusal. One that ends without a connection gives back
+what it was handed. Since 2026-12-13; until then a
+connection just opened was its opener's, a connection handed to a request
+and closed by the TD before it was taken was found closed only once the
+turn to open had gone to a later request, and what was handed stayed where
+it was handed: a request could lose its rank to one that came after it,
+and wait to its own deadline behind it. Until 2026-12-12 a connection given back
+woke every request that waited and went to whichever ran first, a request
+that had just come included. Tested over in-memory pipes, the clock
+paused: a caller that asks again six times, three requests that wait and
+five that come later, which the TD reads in the order they came
+(`remote_verify::tests::the_request_that_waited_longest_gets_the_connection_given_back`);
+96 drawn schedules of one to three connections, callers who come, ask
+again and give up, and answers in a drawn order, each step held against
+a first-come-first-served line
+(`remote_verify::tests::the_line_for_a_connection_is_first_come_first_served_over_drawn_schedules`);
+requests that leave the line, one of them with a connection in hand
+(`remote_verify::tests::a_request_that_leaves_the_line_passes_on_what_it_was_handed`);
+a connection given back at the instant the first of two requests is
+about to take its turn to open one: that request sends on it, before the
+second, and opens nothing
+(`remote_verify::tests::a_request_keeps_the_connection_handed_to_it_as_it_leaves_to_open`);
+and 96 drawn schedules in which requests open their connections, some
+handed one at that instant, each step held against a first-come-first-served
+line and the session quotes it asks
+(`remote_verify::tests::the_line_holds_through_openings_over_drawn_schedules`);
+and a connection given back at the instant the first of two requests has
+its quote refused: that request sends on it, before the second
+(`remote_verify::tests::a_request_refused_a_quote_is_back_at_its_place_in_the_step_that_refuses_it`,
+`remote_verify::tests::a_connection_given_back_as_a_quote_is_refused_goes_to_the_request_refused`);
+and a quote refused for one second whose request goes on a connection
+given back, held there by the TD: the request behind it opens its own
+connection a second later
+(`remote_verify::tests::the_line_goes_on_when_a_refusals_wait_ends_whoever_is_left_in_it`);
+a connection closed by the TD in the hands of the first of two requests,
+which keeps its rank, and an opening whose connection goes to an older
+request
+(`remote_verify::tests::a_connection_closed_in_a_requests_hands_does_not_cost_it_its_rank`);
+and the rule itself over 240 drawn schedules on the pool, read under its
+lock each time it has served: no connection the TD closed anywhere, none
+at a request while an older one has nothing, none free while a request
+waits, the turn to open at the oldest request that has nothing, and no
+request with nothing while none is opened and no refusal is in force
+(`remote_verify::tests::every_connection_and_turn_is_at_the_request_that_waited_longest`).
+It opens its connections to the TD one at a time (since 2026-12-11), each
+attested as the first was before anything is sent on it, and holds that
+turn only while a connection is opened, never through a refusal's wait:
+the requests a TD of several lanes is sent at once would otherwise ask for
+as many session quotes at once, of which the TD takes 10 back to back and
+then one a second. A new connection that fails for another reason (the TD
+not reached, a session quote that does not come or that the session does
+not take) fails, in the same step, every request then waiting for a
+connection, unsent, the session being lost with it; a request that asks
+after that step is not touched, and keeps its rank
+(`cloud_e2e_tests::callers_behind_a_new_connection_that_fails_fail_with_it`,
+`remote_verify::tests::the_requests_behind_a_failed_opening_fail_whatever_is_given_back_then`,
+`remote_verify::tests::a_request_that_joins_the_line_as_an_opening_fails_keeps_its_rank`;
+until 2026-12-13 the failures were a count looked at after a connection
+was taken, and told by clearing the line: a request could take a
+connection given back as an opening failed, or lose its rank to a later
+one).
+The session stops for every request, whatever stopped it and whatever the
+request was waiting for (since 2026-12-12 for a session quote its check
+refuses; since 2026-12-13, for a receipt or a stream the
+relay refuses, for the relay's own stop, and for the loss of the TD, which
+stops what has not been sent): one value says whether the session may
+still send (`remote_verify::Halt`), every stop writes it, and the one call
+that hands a request to a connection, and every hand-out of a connection
+to a request, read it and hand out under that read, so from the instant it
+is written nothing is handed out, on whatever thread. Every wait of a
+request ends at a stop, the wait for a connection to be ready included,
+and every connection to the TD is closed then, the free ones and the ones
+in use: a request handed over just before the stop is cut with its
+connection the next time that connection's task runs, and its answer,
+which the relay would not return after the stop, is not read; no
+connection is opened after it. What holds at the stop is that no request
+is handed to a connection once it is recorded; a write already in the
+connection's hands at that instant, a request or part of one, may still
+complete (the connection's task is not held to the stop's lock).
+A loss of the TD
+cuts nothing under way: the waits at the relay and in the line for a
+connection end, and so does the wait of a request that has its connection
+for that connection to be ready, which is then closed (since 2026-12-13;
+until then that request held its connection, its lane and
+its place until the connection was ready or its own wait ran out, and was
+then told busy); an opening under way ends with its own outcome, which
+its caller gets, within the 20 s its handshake and the 60 s its session
+quote may take at most [by reading `remote_verify::TdClient::open` and
+`session_doc`]; a request whose own time runs out first is told of the
+loss, as is any request whose wait ends on a session that stopped or lost
+its TD, and never the busy 503 (since 2026-12-13: until then it was told
+busy, `Retry-After: 5`, by a session that was over). Until 2026-12-13 the
+relay's own stops were
+not looked at where a request is handed to its connection (a request that
+waited went out after a receipt failed), a wait for a connection to be
+ready did not end at the stop, and a request handed over went on to its
+end. Tested over in-memory pipes against a scripted TD whose session quotes
+the real check reads, the clock paused: a request that waits to open a
+connection at the instant of a refusal, 48 times
+(`remote_verify::tests::a_request_that_waits_to_open_gets_the_refusal_not_a_connection_given_back`);
+a request that has its connection, not yet ready, when the session stops,
+for each of the relay's five sends
+(`remote_verify::tests::nothing_is_handed_to_a_connection_once_the_session_has_stopped`),
+and one whose connection stays not ready, told within the instant
+(`remote_verify::tests::a_stop_reaches_at_once_a_request_whose_connection_is_not_ready`);
+the same request when the TD is lost, and the write's own wait for its
+connection, each ended within the instant, and an opening that a loss
+leaves to its own outcome
+(`remote_verify::tests::a_loss_of_the_td_reaches_at_once_a_request_whose_connection_is_not_ready`,
+`remote_verify::tests::the_one_write_stops_waiting_for_its_connection_at_a_loss_of_the_td`,
+`remote_verify::tests::a_loss_of_the_td_lets_an_opening_end_with_its_own_outcome`);
+a request out of time in its opening on a lost session, answered with the
+loss
+(`remote_verify::tests::a_request_out_of_time_in_its_opening_after_a_loss_ends_with_the_loss`,
+`local_api::tests::streams::a_request_out_of_time_after_the_loss_is_told_of_the_loss_not_busy`,
+`local_api::tests::streams::a_send_out_of_time_on_a_lost_session_is_answered_with_the_loss`);
+a body still coming at a stop and at a loss, on both chat routes
+(`local_api::tests::streams::a_body_still_coming_ends_at_the_stop_and_at_the_loss`);
+a connection handed to a request that waits, the instant before the stop
+(`remote_verify::tests::a_connection_handed_over_before_the_stop_is_not_taken_after_it`);
+the connections closed and none opened
+(`remote_verify::tests::a_stopped_session_closes_its_connections_and_opens_no_other`);
+the requests that wait told at once, the one at the TD cut
+(`remote_verify::tests::the_requests_that_wait_are_told_of_the_stop_at_once`);
+160 drawn schedules of callers, answers, openings whose quotes are
+honest, refused by the TD's limits, failed, held back or replayed,
+callers who give up and refusals recorded at drawn instants: nothing
+handed out once the session stopped
+(`remote_verify::tests::nothing_is_handed_out_after_the_stop_over_drawn_schedules`);
+through the relay's handler, a request that waits for its connection's
+session quote when another's receipt fails, never sent
+(`local_api::tests::streams::a_request_that_waits_is_not_sent_once_a_receipt_failed`);
+and drawn interleavings of the relay's whole path, behind its router: its
+places, lanes, stop and turn to decode held against a model after every
+step, bodies in parts of one byte, connections given back as a quote is
+refused and a loss of the TD while a connection is not ready among the
+draws (`local_api::tests::streams::the_four_invariants_hold_over_drawn_interleavings`).
+A
 request waits 120 s at most from its arrival at the relay (since
 2026-11-24 its head's arrival, the time its body takes to come in
 included; until then, once its body was in), its wait for a turn and
@@ -131,13 +518,14 @@ request left once that connection was ready, past its wait. A request
 handed over in time has its first byte written as soon as the
 connection's task runs, and the end of the wait does not cut a request
 whose first byte is written. Any other
-503 is passed on after one attempt, and so is a quote refusal before the
-TD answered busy. A request whose caller the relay has seen hang up is
-not handed to a connection to the TD: the relay looks at its caller
-every 100 ms while the request waits for its turn, between two sends
-and, since 2026-11-25, while a connection to the TD is opened and
-attested for a send, and once more, with the clock, right before it
-hands the request over. Its place in line or its turn then goes to the
+503 is passed on after one attempt. A request whose caller the relay has
+seen hang up is
+not handed to a connection to the TD: the relay is told the instant its
+caller hangs up, in every wait of the request (since 2026-12-13; until
+then it looked every 100 ms, and not at all while a body waited to be
+decoded), its turn and a connection to the TD being opened and attested
+for a send included (since 2026-11-25), and looks once more, with the
+clock, right before it hands the request over. Its place in line or its turn then goes to the
 next request, and a connection still in its handshake or session quote
 is dropped. Until 2026-11-25 a caller who left while a new connection
 was attested, as after a busy answer that closed the previous one, still
@@ -158,6 +546,14 @@ one is sent at most five times in the first 2 s and answered
 (`cloud_e2e_tests::a_large_request_to_a_td_that_closes_on_busy_is_sent_again_slower_and_served`),
 and a quote refused during the wait is waited out, the question answered
 (`cloud_e2e_tests::a_quote_refused_while_the_td_is_busy_is_waited_out`);
+at T = 5 ms, the TD naming 16 lanes and its quote limits the production
+ones, 16 first requests at once are all answered, the TD never asked two
+session quotes at once
+(`cloud_e2e_tests::a_first_burst_wider_than_the_tds_quote_bucket_reaches_no_caller`),
+and against a TD that refuses every session quote a caller whose wait is
+2.5 s gets the relay's busy 503 at 2.5 s, a quote asked again each second
+until then
+(`cloud_e2e_tests::a_td_that_refuses_every_session_quote_fails_a_caller_at_the_end_of_its_wait`);
 with the clock paused, the sends of a 1 MiB body leave 0, 100, 300, 700
 and 1500 ms after the first and none at the end of a wait of 2.5 s
 (`local_api::tests::streams::a_busy_request_is_sent_again_at_its_pace_until_its_wait`);
@@ -389,6 +785,54 @@ that does not say it. A prompt of `context_length` tokens or more gets a 413
 beside it in the class); an answer stops at the ceiling or where the context
 ends, with `finish_reason: "length"`.
 
+### Qwen3's thinking mode
+
+Since 2026-12-18, `chat_template_kwargs: {"enable_thinking": true}` (the field vLLM
+and SGLang read for Qwen3) turns Qwen3's thinking mode on for one request. It is off
+when absent, `false` or `null`: the prompt then closes an empty `<think>` block, as
+Qwen3's template does with `enable_thinking=False`. On, the block is left to the
+model, and the block that opens the text leaves apart from the answer, up to its first
+`</think>`: `message.reasoning_content` on a whole answer, `delta.reasoning_content`
+chunks before the `content` ones on a stream. Each carries `reasoning` beside it, the
+same text: vLLM's and OpenRouter's name for the field, for clients that read that one.
+A text that does not open with `<think>` (a newline before it included) is all
+`content`, and what follows the first `</think>` is `content`, a second block included.
+Each of the two loses its leading newlines, and nothing else: `<think>R</think>\n\nX`
+gives `reasoning_content: "R"` and `content: "X"`. The receipt commits to the texts so
+shown. A block the budget cut is all reasoning, `content` empty, `finish_reason: "length"`.
+
+- `max_completion_tokens` bounds reasoning and answer together, as on OpenAI's
+  reasoning models; `usage.completion_tokens` counts both.
+- The receipt commits to each apart: `output_commitment_hex` opens on `content`,
+  `reasoning_commitment_hex` on `reasoning_content` under the label
+  `x0ne-infer/commit/reasoning/v1\0`. Absent when thinking was not asked: such a
+  receipt's signed bytes are unchanged. `reasoning` is not committed apart: it
+  repeats `reasoning_content`. `x0ne-sdk` reads either one alone, refuses the two
+  shown as different texts, a reasoning text that opens no commitment, and a
+  commitment whose text is not shown. Its check of a stream, `check_text`, reads no
+  reasoning delta: it refuses a receipt that commits to a reasoning.
+- Refused with a 400 that names the field: on a model without the switch (any family
+  but Qwen3; `false` is accepted there), with a `response_format` schema, on the
+  relay's `/v1` route (a sealed request crosses the relay unread), on the
+  caller-sealed stream, and on the blind batch, until each checks or frames the split.
+- A stream's frames keep their one size: the longer key and the alias take from the
+  text's room, which the two copies of a reasoning delta share.
+
+### gpt-oss's reasoning effort
+
+gpt-oss is not served yet: its prompt format is written (`x0ne-infer/src/harmony.rs`),
+its engine is not. Its system message names the effort it is to reason at: `low`,
+`medium` (its template's default) or `high`. Asked
+`chat_template_kwargs: {"enable_thinking": false}`, the prompt names the low effort
+rather than a 400; absent or `true`, medium (`harmony::thinking_effort`). Its answer is
+split by channel: `analysis` is reasoning, `final` the answer, and an answer of the final
+channel alone has an empty reasoning. The receipt signs the effort as `reasoning_effort`
+(`"low"`, `"medium"` or `"high"`, OpenAI's names for the request field of that name), and
+only beside a reasoning commitment: a receipt that would sign an effort without one is
+not built. It is absent on every other model, whose signed bytes are unchanged. How the
+two channels reach `reasoning_content`, `content` and their commitments is part of
+serving gpt-oss, not written yet.
+
 ### `response_format`: JSON held to a schema
 
 `response_format` is read since 2026-10-30, on both servers and on the
@@ -461,7 +905,8 @@ caller's, or the one the server drew, below 2^53 so that a JavaScript
 client reads it exactly), and an answer under a schema signs
 `json_schema_sha256_hex`, the SHA-256 of the schema serialized with sorted
 keys and no whitespace (`json_schema::canonical`). A greedy answer without
-a schema signs neither, and its receipt is the same bytes as before. The
+a schema signs neither, and without thinking its receipt is the same bytes
+as before. The
 server checks the text against the schema again before it signs: a
 completion outside it gets a 500, or an error event in place of the final
 chunk, and no receipt. The relay and x0ne-sdk (`Pending::open_verified`)
@@ -471,6 +916,59 @@ start, under `finish_reason: "length"`). Otherwise the relay stops the
 session (65) and the SDK refuses the answer. `finish_reason`, `stop` and
 `max_tokens` are not signed. A seed replays an answer on the same build
 and device only.
+
+### A batch of one client
+
+A TD whose session config names a `batch` (`scope` `"client"`;
+`"sealed_caller"` below) serves the requests of the one client its
+mutual TLS accepts together, up to `slots` of them in each step, never a
+request of another client in the same step: a caller-sealed request shares
+a step with none. Each receipt of such a TD signs
+`isolation.requests_batched_within_client: true` ("batched within your
+session"); a receipt of a TD that serves one request at a time leaves the
+field out, and its signed bytes are those it had before the field.
+`isolation.requests_batched_across_clients` stays `false`: the relay and
+x0ne-sdk refuse an answer whose receipt signs it `true`, as a decoding that
+does not match the request (the relay stops the session, 65). The TD's
+`/v2/ready` names its `lanes` (the batch's slots, 1 for one at a time); the
+relay sends that many requests at once, 32 at most (a TD that names more
+gets 32, and the relay says so once as it starts serving), one at a time
+to a TD that names none, and lets four times as many wait for a lane, 64
+at least; the lanes are the relay's from the instant the TD says ready,
+for the requests that already wait too (since 2026-12-13,
+`local_api::LocalState::td_ready`: until then the next request to come
+widened them, and with `--owner-key-from-client` requests that came before
+the TD was ready went one at a time;
+`local_api::tests::streams::the_tds_lanes_are_the_relays_from_the_instant_it_is_ready`)
+([above](#what-the-api-honours-and-what-it-refuses)). What the host can
+learn from a batch is in
+[limitations.md](limitations.md#a-batch-tells-the-host-how-many-of-the-clients-requests-run).
+
+The scope `"sealed_caller"` (not served in this version)
+names x0ne Core's session batch and its shape (`lanes`, `max_ctx`,
+`chunk`, `pages`): a step would hold the caller-sealed requests of one
+batch secret, 32 bytes a client session of x0ne-sdk draws and seals inside
+each of its requests (`x0ne.batch_secret`), which the TD turns into a key
+under a key of its boot; a `/v1` request, and a sealed request with no
+valid secret, is a key of its own. It names no account: callers who share
+a secret share steps. x0ne-sdk takes it and no other batch. The relay
+writes it when it is asked (`x0ne-engine-proxy --session-batch
+LANES,MAX_CTX,CHUNK[,PAGES]`), for a Qwen3 dense model only: for any other
+it stops with 96 before the config, so before any VM; no caller in this
+version asks. The cloud TD serves it on TLS connections whose write delay
+is the batch's reader bound, 30 s: a connection that takes no byte of an
+answer waiting on it for that long is closed, and the answer dropped with
+it. A step that fails stops the batch: the requests in it get an error,
+every other request a 503 with the code `out_of_service`, which a caller
+may send to another node (a sealed request is sealed again for that
+node). That 503 leaves in clear, with `Retry-After`, for a `/v1` request
+and for a sealed request not yet opened; a sealed request that waited in
+the batch's line gets it sealed, as its answer. The TD's `/v2/ready` says
+`out_of_service`, and the relay holds its TD lost from the first such 503
+it reads in clear: it sends that TD nothing more, and gives the same 503,
+in clear, with `Retry-After`, to every request it has not handed over,
+one that waits at the relay for a turn or a connection and one that comes
+after (2026-12-18).
 
 ### `x0ne.conversation`: a conversation's keys and values kept between turns
 
@@ -569,7 +1067,10 @@ no `tools`, and its chats are answered. Tested with Open WebUI 0.12.3 against
 the relay of `x0ne-engine cloud` and a simulated TD (loopback, 2026-10-22).
 The setting is per user: Open WebUI 0.12.3 reads it from the parameters of
 the user's chats (`backend/open_webui/main.py`), and the test set it through
-`POST /api/v1/users/user/settings/update`.
+`POST /api/v1/users/user/settings/update`. Open WebUI's server reaches the
+relay; a connection made from the browser itself would carry `Origin`, which
+the relay's local endpoint refuses with 403 (since 2026-12-11,
+[attested-channel.md](attested-channel.md)).
 
 ## The bill has a ceiling
 

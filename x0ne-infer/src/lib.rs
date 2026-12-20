@@ -40,6 +40,8 @@ pub mod argv;
 pub mod attest_v2;
 pub mod backend;
 pub mod backends;
+/// The batch key of a caller-sealed request, from its sealed batch secret.
+pub mod batch_secret;
 /// make bench's client and its statistics, for `bench_tests` (`scripts/bench.sh`).
 #[cfg(test)]
 mod bench_load_tests;
@@ -115,6 +117,8 @@ pub mod gce_endorsement;
 mod generation_prop_tests;
 /// The TD process: not dumpable, no core file; keys out of swap and dumps.
 pub mod harden;
+/// gpt-oss's harmony format: its prompt, the split of its answer.
+pub mod harmony;
 /// Whole-file hash passes, counted in tests only.
 mod hash_passes;
 /// Hex decoding of untrusted input, re-exported by `cloud_config`.
@@ -149,6 +153,9 @@ pub mod measurements;
 /// Ministral 3 (text), on the Qwen3 fork's in-place KV cache (candle).
 #[cfg(feature = "candle-reference")]
 pub mod ministral3;
+/// `ministral3:14b` through x0ne Core, end to end on a GPU.
+#[cfg(all(test, feature = "cuda"))]
+mod ministral3_core_tests;
 /// The served-model digest (v2): a sorted `sha256sum` manifest, hashed.
 pub mod model_digest;
 /// The model owner's key, released by the owner's relay to one attested TD.
@@ -184,6 +191,8 @@ mod prop_kit_tests;
 /// Qwen3 on candle, forked for an in-place KV cache: the reference of the tests.
 #[cfg(feature = "candle-reference")]
 pub mod qwen3;
+/// Qwen3's thinking mode: the request's switch, the split of its answer.
+pub mod reasoning;
 pub mod receipt;
 /// The image reference the client pins.
 pub mod reference;
@@ -205,6 +214,9 @@ pub mod server;
 mod service_prop_tests;
 /// The key lease on two clocks, judged when a computation starts.
 pub mod serving_lease;
+/// The session batch: one client's requests stepped together by an engine
+/// that is not blind, back to back (x0ne Core's session engine).
+pub mod session_batch;
 pub mod shards;
 /// AMD SEV-SNP: the VCEK or VLEK chain to a pinned AMD root, AMD's CRL, the
 /// report signature, the TCB floor, the guest policy. An SEV-SNP guest produces
@@ -222,6 +234,9 @@ pub mod snp_reference;
 pub mod sse;
 /// The start-up timeline: one journal line per stage, times only.
 pub mod startup;
+/// The session batch's history of launches, for the tests of the TD alone.
+#[cfg(any(test, feature = "step-keys"))]
+pub mod step_keys;
 pub mod stepped;
 /// A streamed answer's body: fixed-size frames at a fixed cadence.
 pub mod stream;

@@ -136,6 +136,14 @@ fn x0ne_infer_refuses_what_it_cannot_read_before_anything() {
             "--max-handshakes",
         ),
         (
+            vec![s("--tls-key-exchange"), secret.clone()],
+            "--tls-key-exchange",
+        ),
+        (
+            vec![s("--tls-key-exchange"), s("hybrid")],
+            "--tls-key-exchange",
+        ),
+        (
             vec![s("--allow-host"), format!("{secret} !")],
             "--allow-host",
         ),

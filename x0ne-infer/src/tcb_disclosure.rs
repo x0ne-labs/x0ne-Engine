@@ -364,7 +364,8 @@ pub const STRICT_REFUSAL: &str = "strict TCB policy: ";
 
 /// A strict relay's check of one receipt: the TD's latest view of Intel's
 /// collateral, in the receipt, must be present, accepted, at the relay's
-/// floor and judged within its age limit. Before 2026-10-28 the TD itself
+/// floor and judged within its age limit, and not after this clock by more
+/// than the crate's skew ([`crate::nras::CLOCK_SKEW_SECS`]). Before 2026-10-28 the TD itself
 /// stopped answering on such a view; a TD now serves under `transparent`,
 /// and a strict client stops instead.
 pub fn strict_receipt_check(
@@ -399,6 +400,17 @@ pub fn strict_receipt_check(
         return refuse(format!(
             "the receipt's view is Intel's TCB evaluation {}/{}, below {floor}",
             latest.tcb_evaluation, latest.qe_evaluation
+        ));
+    }
+    // A view judged ahead of this clock is not fresher than one judged now:
+    // past the crate's skew it is refused, never read as an age of 0.
+    let skew = crate::nras::CLOCK_SKEW_SECS;
+    if latest.judged_at_unix > now_unix.saturating_add(skew) {
+        return refuse(format!(
+            "the receipt's view of Intel's latest collateral is judged at {}, {} s after this \
+             clock ({now_unix}), past the {skew} s skew",
+            latest.judged_at_unix,
+            latest.judged_at_unix - now_unix
         ));
     }
     let age = now_unix.saturating_sub(latest.judged_at_unix);
@@ -523,6 +535,46 @@ mod tests {
             ..strict.clone()
         };
         assert_eq!(strict_receipt_check(&snp, None, 1_000), Ok(()));
+    }
+
+    /// SECURITY: a receipt's view of Intel's latest
+    /// collateral judged after this clock counted as judged now (its age
+    /// saturated at 0), whatever the distance. Within the crate's clock skew
+    /// it is taken; past it, refused, with no overflow at the largest date.
+    #[test]
+    fn a_strict_receipt_judged_past_the_clock_skew_is_refused() {
+        let strict = TcbDisclosure::of_intel(TcbMode::Strict, host_2026_10_28(true), 1_000);
+        let judged_at = |at: u64| {
+            let mut fixed = host_2026_10_28(true);
+            let latest = fixed.latest.as_mut().unwrap();
+            latest.platform = "UpToDate".into();
+            latest.advisories.clear();
+            latest.judged_at_unix = at;
+            TcbDisclosure::of_intel(TcbMode::Transparent, fixed, 1_000)
+        };
+        let now = 50_000;
+        let skew = crate::nras::CLOCK_SKEW_SECS;
+        assert_eq!(skew, 300);
+        for at in [now, now + 1, now + skew] {
+            assert_eq!(
+                strict_receipt_check(&strict, Some(&judged_at(at)), now),
+                Ok(()),
+                "judged at {at}"
+            );
+        }
+        for at in [now + skew + 1, now + 86_400, u64::MAX] {
+            let e = strict_receipt_check(&strict, Some(&judged_at(at)), now).unwrap_err();
+            assert!(e.starts_with(STRICT_REFUSAL), "{e}");
+            assert!(
+                e.contains("after this clock") && e.contains("300 s skew"),
+                "{e}"
+            );
+        }
+        // The largest clock: no addition wraps.
+        assert_eq!(
+            strict_receipt_check(&strict, Some(&judged_at(u64::MAX)), u64::MAX),
+            Ok(())
+        );
     }
 
     /// The JSON form is closed: an unknown field is refused, so a reader

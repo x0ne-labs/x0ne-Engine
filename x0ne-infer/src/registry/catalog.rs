@@ -12,10 +12,10 @@ use serde::Deserialize;
 /// The catalog shipped inside the binary.
 pub const EMBEDDED: &str = include_str!("../../catalog/models.toml");
 
-/// Families the engine serves: Qwen3, the one family x0ne Core runs
-/// (2026-11-04). A catalog entry for anything else would download
-/// bytes the server then refuses. `arch.rs` still reads OLMo and Ministral 3.
-pub const ARCHITECTURES: &[&str] = &["qwen3"];
+/// Families the engine serves, those x0ne Core runs: Qwen3 (2026-11-04) and
+/// Ministral 3's text model (2026-12-12). A catalog entry for anything else
+/// would download bytes the server then refuses. `arch.rs` still reads OLMo.
+pub const ARCHITECTURES: &[&str] = &["qwen3", "ministral3"];
 
 const MAX_FILE_BYTES: u64 = 256 << 30;
 
@@ -385,7 +385,20 @@ mod tests {
         let c = Catalog::embedded();
         let q = c.get("qwen3:0.6b").unwrap();
         assert_eq!(q.architecture, "qwen3");
-        assert!(c.models.iter().all(|e| e.architecture == "qwen3"));
+        // An entry's family is its name's: nothing else is in the catalog.
+        for e in &c.models {
+            assert_eq!(e.architecture, e.family_tag().0, "{}", e.name);
+            assert!(
+                ARCHITECTURES.contains(&e.architecture.as_str()),
+                "{}",
+                e.name
+            );
+        }
+        let families: BTreeSet<&str> = c.models.iter().map(|e| e.family_tag().0).collect();
+        assert_eq!(
+            families.into_iter().collect::<Vec<_>>(),
+            ["ministral3", "qwen3"]
+        );
     }
 
     /// Two independent measurements of the same bytes must agree: the
@@ -432,7 +445,8 @@ mod tests {
                 "qwen3:1.7b",
                 "qwen3:8b",
                 "qwen3:14b",
-                "qwen3:32b"
+                "qwen3:32b",
+                "ministral3:14b"
             ]
         );
     }
@@ -463,6 +477,10 @@ mod tests {
             (
                 "qwen3:32b",
                 "745f026c07a33ff5c1b704b04efff392168f4312244e9d1027f26b0c9ae10f51",
+            ),
+            (
+                "ministral3:14b",
+                "ba565c1c9abcd7ef89a0c9e9ffbf66fc7cfee4a0a7e7d39caba4857d6b2d169b",
             ),
         ] {
             let e = c.get(name).unwrap();
@@ -626,6 +644,145 @@ mod tests {
                 "{name}"
             );
         }
+    }
+
+    /// `ministral3:14b`, frozen 2026-12-12: the -BF16 repository at the commit
+    /// of 2026-11-24, the nine files the engine reads (no LICENSE file is in
+    /// that repository), 27 907 278 830 bytes. Its config.json as published
+    /// (tests/arch/real) is the catalog's file, parses as Ministral 3 in its
+    /// `mistral3` envelope and goes to x0ne Core as written. KV bytes per
+    /// token as for the Qwen3 entries; the context x0ne Core serves it with
+    /// is 16 384 tokens of the model's 262 144 (`core_backend::core_context`),
+    /// a KV cache of 2 684 354 560 bytes. A failure means the catalog changed
+    /// what `ministral3:14b` downloads, or what is served of it.
+    #[test]
+    fn ministral3_14b_is_pinned_and_served_by_core() {
+        use sha2::{Digest, Sha256};
+        let c = Catalog::embedded();
+        let e = c.get("ministral3:14b").unwrap();
+        assert_eq!(
+            (
+                e.repo.as_str(),
+                e.revision.as_str(),
+                e.architecture.as_str(),
+                e.license.as_str()
+            ),
+            (
+                "mistralai/Ministral-3-14B-Instruct-2512-BF16",
+                "e4cc03482199411cf0051723b3303e2c6a93c8b6",
+                "ministral3",
+                "Apache-2.0"
+            )
+        );
+        assert_eq!(e.files.len(), 9);
+        assert_eq!(e.total_bytes(), 27_907_278_830);
+        assert_eq!(e.served_files().count(), 9, "every file listed is served");
+        // Each file's own size and SHA-256, as measured on the files of that
+        // revision (2026-12-12, sha256sum and stat): the totals alone let two
+        // shards' sizes trade places, which the digest does not see (review of
+        // 2026-12-13). Written (sha256, size, path).
+        let measured: [(&str, u64, &str); 9] = [
+            (
+                "b1897778395bb1795489a048ebde2e6d216eee21014ce9c18193d15f097454a6",
+                1_550,
+                "config.json",
+            ),
+            (
+                "d5f6046775b112f0e2d456ee9dba450684ab964fe5c4e231599bdc6773028135",
+                17_078_128,
+                "tokenizer.json",
+            ),
+            (
+                "50d07948f11d89b5eddc5fb21485484555376c0627a9537b37f3f17cc9f5a103",
+                57_944,
+                "model.safetensors.index.json",
+            ),
+            (
+                "a381935aa826a6960e752ab889f51b26870fa4ae34580dc5d33bba3b616a1e3b",
+                4_925_537_056,
+                "model-00001-of-00006.safetensors",
+            ),
+            (
+                "f71f44e7d6408e2933ecf1fe007be40993c1ce2f5a6dec4a73ac85d8d6d4de0b",
+                4_865_565_920,
+                "model-00002-of-00006.safetensors",
+            ),
+            (
+                "4d680c111fee9689b2c170ef058ead26887b88816f05b7701363754e23caa771",
+                4_865_565_968,
+                "model-00003-of-00006.safetensors",
+            ),
+            (
+                "e7d394bc2e748439194f5ccbea3900e31987f5e740cfdef24c94a3ada1097290",
+                4_865_565_968,
+                "model-00004-of-00006.safetensors",
+            ),
+            (
+                "727054c31319d016cce95822b67d0dfee7b67793f59c9d1fd171931692bee12c",
+                4_865_565_968,
+                "model-00005-of-00006.safetensors",
+            ),
+            (
+                "56eb280079466b136fd33638f1b3095cfa9fdb84006a23b36c8944dc7156fdb7",
+                3_502_340_328,
+                "model-00006-of-00006.safetensors",
+            ),
+        ];
+        let listed: Vec<(&str, u64, &str)> = e
+            .files
+            .iter()
+            .map(|f| (f.sha256.as_str(), f.size, f.path.as_str()))
+            .collect();
+        assert_eq!(listed, measured, "each file's size and SHA-256");
+        let mut shards: Vec<&str> = e.weight_files().map(|f| f.path.as_str()).collect();
+        shards.sort_unstable();
+        let want: Vec<String> = (1..=6)
+            .map(|i| format!("model-{i:05}-of-00006.safetensors"))
+            .collect();
+        assert_eq!(shards, want, "every shard, once");
+        assert_eq!(
+            e.weight_files().map(|f| f.size).sum::<u64>(),
+            27_890_141_208
+        );
+        assert_eq!(
+            e.digest_sha256.as_deref(),
+            Some("ba565c1c9abcd7ef89a0c9e9ffbf66fc7cfee4a0a7e7d39caba4857d6b2d169b")
+        );
+        assert_eq!(e.cloud_refusal(), None);
+
+        let json: &[u8] = include_bytes!("../../tests/arch/real/ministral3-14b-instruct-2512.json");
+        let pinned = e.files.iter().find(|f| f.path == "config.json").unwrap();
+        let got: String = Sha256::digest(json)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        assert_eq!(
+            (got, json.len() as u64),
+            (pinned.sha256.clone(), pinned.size)
+        );
+        let spec = crate::model_spec::ModelSpec::parse(json).unwrap();
+        let d = &spec.decoder;
+        assert_eq!(d.arch, crate::arch::Architecture::Ministral3);
+        assert_eq!(
+            (
+                d.num_layers,
+                d.num_kv_heads,
+                d.head_dim,
+                d.max_position_embeddings
+            ),
+            (40, 8, 128, 262_144)
+        );
+        assert_eq!(d.weights_prefix, "language_model.");
+        assert!(!d.tie_word_embeddings, "lm_head is its own tensor");
+        let kv_bytes_per_token = 2 * d.num_layers * d.num_kv_heads * d.head_dim * 2;
+        assert_eq!(kv_bytes_per_token, 163_840);
+        assert_eq!(
+            crate::core_backend::core_config(json).unwrap().as_bytes(),
+            json
+        );
+        let context = crate::core_backend::core_context(&spec);
+        assert_eq!(context, 16_384);
+        assert_eq!(context * kv_bytes_per_token, 2_684_354_560);
     }
 
     /// What the relay and the TD refuse: an entry, single file or sharded,

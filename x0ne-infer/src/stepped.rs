@@ -196,10 +196,34 @@ pub fn run<S: LogitsSession>(
     run_with_table(tokenizer, eos_ids, table.as_ref(), req, params, sink, open)
 }
 
-/// Generates `req` through the session `open` returns, called after
-/// `sink.started()` with the prompt's ids. `eos_ids` end the answer. `table`
-/// is the model's token table when `params` asks a `json_schema`
-/// ([`TableCache::get`], [`table_for`]); a schema without it is refused.
+/// What an `open` that waits is given of its caller ([`run_watched`]): a
+/// look at whether it still reads, and the word that every refusal is past.
+pub struct Watched<'a> {
+    sink: &'a mut dyn TokenSink,
+    started: bool,
+}
+
+impl Watched<'_> {
+    /// Whether the caller still reads ([`TokenSink::alive`]).
+    pub fn alive(&self) -> bool {
+        self.sink.alive()
+    }
+
+    /// Every refusal is past: the caller is told so, once
+    /// ([`TokenSink::started`], a stream's 200). `Break`: nobody reads.
+    pub fn started(&mut self) -> std::ops::ControlFlow<()> {
+        if self.started {
+            return std::ops::ControlFlow::Continue(());
+        }
+        self.started = true;
+        self.sink.started()
+    }
+}
+
+/// [`run_watched`] for a backend whose `open` does not wait and refuses
+/// nothing a caller may send again: the caller is told the request started
+/// before `open` (the 200 may go before the prefill), and is read from the
+/// first token on, as before.
 pub fn run_with_table<S: LogitsSession>(
     tokenizer: &Tokenizer,
     eos_ids: &[u32],
@@ -209,6 +233,46 @@ pub fn run_with_table<S: LogitsSession>(
     sink: &mut dyn TokenSink,
     open: impl FnOnce(&[u32]) -> anyhow::Result<S>,
 ) -> anyhow::Result<Completion> {
+    run_watched(
+        tokenizer,
+        eos_ids,
+        table,
+        req,
+        params,
+        sink,
+        |ids, caller| {
+            // Every refusal is past: the 200 may go before the prefill.
+            if caller.started().is_break() {
+                return Err(Cancelled.into());
+            }
+            if ids.is_empty() {
+                anyhow::bail!("empty prompt");
+            }
+            open(ids)
+        },
+    )
+    .map(|(completion, _ids)| completion)
+}
+
+/// Generates `req` through the session `open` returns, called with the
+/// prompt's ids and its caller ([`Watched`]), for an `open` that waits (a
+/// line, a prompt's chunks), may still refuse there, and leaves when its
+/// caller has: `open` tells the caller the request started
+/// ([`Watched::started`]) once its own refusals are past, and no sooner; an
+/// `open` that returns without having said so has it said here. Gives the
+/// completion and its token ids, in a wiped buffer. `eos_ids` end the
+/// answer. `table` is the model's token table when `params` asks a
+/// `json_schema` ([`TableCache::get`], [`table_for`]); a schema without it
+/// is refused.
+pub fn run_watched<S: LogitsSession>(
+    tokenizer: &Tokenizer,
+    eos_ids: &[u32],
+    table: Option<&TokenTable>,
+    req: &Prepared,
+    params: &GenerationParams,
+    sink: &mut dyn TokenSink,
+    open: impl FnOnce(&[u32], &mut Watched<'_>) -> anyhow::Result<S>,
+) -> anyhow::Result<(Completion, wiped::Buf<u32>)> {
     if params.json_schema.is_some() && table.is_none() {
         return Err(
             JsonSchemaUnsupported("json_schema: no token table for this model".into()).into(),
@@ -220,14 +284,20 @@ pub fn run_with_table<S: LogitsSession>(
         .zip(table)
         .map(|(schema, table)| Constraint::new(schema, table, eos_ids));
     let mut sampler = params.sampling.map(Sampler::new);
-    // Every refusal is past: the 200 may go before the prefill.
-    if sink.started().is_break() {
+    let (opened, told) = {
+        let mut caller = Watched {
+            sink: &mut *sink,
+            started: false,
+        };
+        let opened = open(&req.prompt_ids, &mut caller);
+        (opened, caller.started)
+    };
+    let mut session = opened?;
+    // An `open` that did not say it: every refusal is past now.
+    if !told && sink.started().is_break() {
+        let _ = session.finish();
         return Err(Cancelled.into());
     }
-    if req.prompt_ids.is_empty() {
-        anyhow::bail!("empty prompt");
-    }
-    let mut session = open(&req.prompt_ids)?;
     // The token argmax would pick from the row, read without the row.
     let on_device = constraint.is_none()
         && sampler.as_ref().is_none_or(Sampler::is_greedy)
@@ -312,14 +382,15 @@ pub fn run_with_table<S: LogitsSession>(
     if !rest.is_empty() && sink.delta(rest).is_break() {
         return Err(Cancelled.into());
     }
-    Ok(Completion {
+    let completion = Completion {
         // Moved, not copied: a completion zeroes its text when dropped.
         text: std::mem::take(&mut *text),
         prompt_tokens: req.prompt_ids.len() as u32,
         completion_tokens: generated.len() as u32,
         stopped: stopped || closed,
         length: !closed && generated.len() >= req.max_tokens,
-    })
+    };
+    Ok((completion, generated))
 }
 
 #[cfg(test)]

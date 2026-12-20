@@ -64,8 +64,260 @@ fn the_config_is_read_by_engine_then_normalized_for_core() {
         );
     });
     assert!(core_config(&yarn).is_err(), "yarn");
-    assert!(core_config(&config(olmo)).is_err(), "another family");
+    let other = core_config(&config(olmo)).unwrap_err().to_string();
+    assert!(
+        other.contains("Qwen3 dense, Qwen3-MoE and Ministral 3 only, not olmo2"),
+        "{other}"
+    );
     assert!(core_config(b"{").is_err());
+}
+
+/// mistralai/Ministral-3-14B-Instruct-2512-BF16 `config.json` (the catalog's
+/// `ministral3:14b`, sha256 b1897778…).
+const MINISTRAL3_14B: &[u8] =
+    include_bytes!("../../tests/arch/real/ministral3-14b-instruct-2512.json");
+
+/// The 14B's config with `edit` applied to its `text_config`.
+fn ministral3(edit: impl FnOnce(&mut serde_json::Map<String, serde_json::Value>)) -> Vec<u8> {
+    let mut v: serde_json::Value = serde_json::from_slice(MINISTRAL3_14B).unwrap();
+    edit(v["text_config"].as_object_mut().unwrap());
+    serde_json::to_vec(&v).unwrap()
+}
+
+/// A Ministral 3 config goes to Core as the release wrote it, byte for byte:
+/// Core's reader takes the `mistral3` envelope and its `rope_parameters`
+/// itself. Engine's parser reads it first, so what Engine refuses of the
+/// family never reaches Core.
+#[test]
+fn a_ministral3_config_goes_to_core_as_written() {
+    use sha2::{Digest, Sha256};
+    let hex: String = Sha256::digest(MINISTRAL3_14B)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    assert_eq!(
+        hex,
+        "b1897778395bb1795489a048ebde2e6d216eee21014ce9c18193d15f097454a6"
+    );
+    let core = core_config(MINISTRAL3_14B).unwrap();
+    assert_eq!(core.as_bytes(), MINISTRAL3_14B);
+    let v = read(&core);
+    assert_eq!(v["model_type"], "mistral3");
+    assert_eq!(v["text_config"]["rope_parameters"]["rope_type"], "yarn");
+    assert!(v.get("rope_theta").is_none(), "nothing is lifted");
+
+    for (what, bad) in [
+        (
+            "a sliding window",
+            ministral3(|t| {
+                t.insert("sliding_window".into(), 4096.into());
+            }),
+        ),
+        (
+            "a RoPE type it does not implement",
+            ministral3(|t| {
+                t["rope_parameters"]["rope_type"] = "linear".into();
+            }),
+        ),
+        (
+            "a negative query-scale beta",
+            ministral3(|t| {
+                t["rope_parameters"]["llama_4_scaling_beta"] = (-0.1).into();
+            }),
+        ),
+    ] {
+        assert!(core_config(&bad).is_err(), "{what} reached Core");
+    }
+    let mut fp8: serde_json::Value = serde_json::from_slice(MINISTRAL3_14B).unwrap();
+    fp8["quantization_config"] = serde_json::json!({"quant_method": "fp8"});
+    assert!(
+        core_config(&serde_json::to_vec(&fp8).unwrap()).is_err(),
+        "FP8 weights reached Core"
+    );
+}
+
+/// The context Core serves: a Qwen3's own; Ministral 3's cut at its
+/// `original_max_position_embeddings`, the positions before its query scale
+/// (16 384 of the 14B's 262 144), and never above the model's own.
+#[test]
+fn the_context_served_stops_before_ministral3s_query_scale() {
+    let spec = |c: &[u8]| ModelSpec::parse(c).unwrap();
+    assert_eq!(core_context(&spec(&config(|_| {}))), 40_960);
+    let m14 = spec(MINISTRAL3_14B);
+    assert_eq!(m14.decoder.max_position_embeddings, 262_144);
+    assert_eq!(core_context(&m14), 16_384);
+    // The bound is the first position the scale changes at: every position served has scale 1.
+    let scale = m14.decoder.query_scale.expect("the 14B has a query scale");
+    assert_eq!(scale.at(core_context(&m14) - 1), 1.0);
+    assert!(scale.at(core_context(&m14)) > 1.0);
+
+    let short = ministral3(|t| {
+        t.insert("max_position_embeddings".into(), 8192.into());
+    });
+    assert_eq!(core_context(&spec(&short)), 8192, "the model's own bound");
+    let far = ministral3(|t| {
+        t["rope_parameters"]["original_max_position_embeddings"] = 32_768.into();
+    });
+    assert_eq!(core_context(&spec(&far)), 32_768);
+}
+
+fn chat(role: &str, content: &str) -> ChatMessage {
+    ChatMessage {
+        role: role.into(),
+        content: content.into(),
+    }
+}
+
+/// A chat on Core is its family's template over the messages it holds. For
+/// Ministral 3 nothing is added, also under the digest whose release has a
+/// default system message (the engine before Core added it): a caller's
+/// system message is the only one. A failure is a prompt that follows from
+/// the release or the day, not from the request.
+#[test]
+fn a_chat_on_core_holds_the_callers_messages_alone() {
+    let m = Architecture::Ministral3;
+    let hi = [chat("user", "hi")];
+    let p = core_chat_prompt(m, &hi);
+    assert_eq!(p.as_str(), "<s>[INST]hi[/INST]");
+    assert_eq!(p.markers(), ["<s>", "[INST]", "[/INST]"]);
+    assert!(p.specials_written(), "the template wrote <s>");
+    // The catalog's digest of ministral3:14b names a release with a default system message.
+    let pin = "ba565c1c9abcd7ef89a0c9e9ffbf66fc7cfee4a0a7e7d39caba4857d6b2d169b";
+    let default = m.default_system(pin).expect("the 14B's release");
+    assert_ne!(
+        m.chat_prompt_with(&hi, Some(default)).as_str(),
+        p.as_str(),
+        "the release's template adds one"
+    );
+    let own = core_chat_prompt(m, &[chat("system", "Be brief."), chat("user", "hi")]);
+    assert_eq!(
+        own.as_str(),
+        "<s>[SYSTEM_PROMPT]Be brief.[/SYSTEM_PROMPT][INST]hi[/INST]"
+    );
+    assert!(!own.as_str().contains("You are Ministral"));
+
+    // Every conversation of the release's template, as transformers renders it.
+    let fixture = read(include_str!(
+        "../../tests/arch/ministral3_core_template.json"
+    ));
+    let mut same = 0;
+    for case in fixture["cases"].as_array().unwrap() {
+        let messages: Vec<ChatMessage> = serde_json::from_value(case["messages"].clone()).unwrap();
+        if messages.iter().any(|m| m.role == "developer") {
+            continue;
+        }
+        assert_eq!(
+            core_chat_prompt(m, &messages).as_str(),
+            case["text"].as_str().unwrap(),
+            "{messages:?}"
+        );
+        same += 1;
+    }
+    assert_eq!(same, 15);
+
+    // The Qwen3 families: ChatML, as before.
+    for arch in [Architecture::Qwen3, Architecture::Qwen3Moe] {
+        assert_eq!(core_chat_prompt(arch, &hi), crate::server::chat_prompt(&hi));
+    }
+}
+
+/// Messages Ministral 3's template refuses are refused on Core, before any
+/// prompt is written, with the template's reason: a `ChatRefused`, which the
+/// server answers 400 (review of 2026-12-13: they were rendered). The
+/// table of every such conversation is `arch::tests`'s.
+#[test]
+fn a_chat_its_template_refuses_is_refused_on_core() {
+    let m = Architecture::Ministral3;
+    for (messages, why) in [
+        (
+            vec![chat("user", "a"), chat("assistant", ""), chat("user", "b")],
+            "Assistant message must have a string or a list of chunks in content or a list of tool calls.",
+        ),
+        (
+            vec![chat("assistant", "ok")],
+            "Conversation must start with a user message or system message",
+        ),
+        (
+            vec![chat("user", "a"), chat("tool", "t")],
+            "Unexpected role 'tool' after role 'user'",
+        ),
+        (
+            vec![chat("assistant", "a"), chat("system", "s")],
+            "Unexpected role 'system' after role 'assistant'",
+        ),
+        (
+            vec![chat("observer", "o"), chat("user", "u")],
+            "Conversation must start with a user, system or assistant message, got observer.",
+        ),
+    ] {
+        let e = core_try_chat_prompt(m, &messages).expect_err(why);
+        let refused = e
+            .downcast_ref::<crate::backend::ChatRefused>()
+            .unwrap_or_else(|| panic!("{e}: not a ChatRefused"));
+        assert_eq!(refused.0, why, "{messages:?}");
+        let (status, message) = crate::server::generate_error(e);
+        assert_eq!(status, axum::http::StatusCode::BAD_REQUEST, "{message}");
+    }
+    // What the template writes is written, as before: an answer first is one.
+    let opening = [chat("assistant", "ok"), chat("user", "hi")];
+    assert_eq!(
+        core_try_chat_prompt(m, &opening).unwrap().as_str(),
+        "<s>ok</s>[INST]hi[/INST]"
+    );
+    // The Qwen3 families refuse nothing here: ChatML, as before.
+    for arch in [Architecture::Qwen3, Architecture::Qwen3Moe] {
+        assert_eq!(
+            core_try_chat_prompt(arch, &[chat("assistant", "")]).unwrap(),
+            crate::server::chat_prompt(&[chat("assistant", "")])
+        );
+    }
+}
+
+/// Ministral 3 on Core takes the release's tokenizer.json and no other: its
+/// SHA-256 is checked before the file is parsed (review of 2026-12-13). A
+/// marker declared special is not text a message can type only when the
+/// tokenizer cuts it; that was proven for this file, and an accepted other
+/// file could read a typed `[/INST]` as the control token
+/// (`generation_prop_tests`). The Qwen3 families keep their check of the
+/// markers alone.
+#[test]
+fn ministral3_on_core_takes_the_pinned_tokenizer_alone() {
+    assert_eq!(
+        MINISTRAL3_TOKENIZER_SHA256,
+        "d5f6046775b112f0e2d456ee9dba450684ab964fe5c4e231599bdc6773028135",
+        "the catalog's tokenizer.json of ministral3:14b"
+    );
+    let e = core_tokenizer_check(Architecture::Ministral3, br#"{"version": "1.0"}"#)
+        .expect_err("another tokenizer");
+    let text = e.to_string();
+    assert!(text.contains("tokenizer.json"), "{text}");
+    assert!(text.contains(MINISTRAL3_TOKENIZER_SHA256), "{text}");
+    for arch in [Architecture::Qwen3, Architecture::Qwen3Moe] {
+        core_tokenizer_check(arch, b"any bytes").expect("no pin for the Qwen3 families");
+    }
+}
+
+/// The tokens that end an answer are the family's: `</s>` for Ministral 3,
+/// whose tokenizer has none of ChatML's, and ChatML's for the Qwen3 families.
+#[test]
+fn an_answer_on_core_ends_on_its_familys_tokens() {
+    assert_eq!(core_eos_names(Architecture::Ministral3), ["</s>"]);
+    for arch in [Architecture::Qwen3, Architecture::Qwen3Moe] {
+        assert_eq!(core_eos_names(arch), ["<|im_end|>", "<|endoftext|>"]);
+    }
+    for arch in [
+        Architecture::Qwen3,
+        Architecture::Qwen3Moe,
+        Architecture::Ministral3,
+    ] {
+        // Each is a marker the family's template is held to as a special token.
+        let markers = arch.control_markers();
+        assert!(
+            core_eos_names(arch).iter().any(|e| markers.contains(e)),
+            "{}",
+            arch.name()
+        );
+    }
 }
 
 /// A session config without `batch` is served as it was: Core's model of
@@ -79,7 +331,8 @@ fn the_config_is_read_by_engine_then_normalized_for_core() {
 #[test]
 fn batch_flag_off_uses_core_model() {
     use crate::backend::Isolation;
-    let batched = Isolation {
+    let batched = Isolation::WITHIN_ONE_CLIENT;
+    let across = Isolation {
         requests_batched_across_clients: true,
         ..Isolation::NONE_OF_IT
     };
@@ -89,17 +342,18 @@ fn batch_flag_off_uses_core_model() {
     assert_eq!(off.linked(), Ok(()));
     assert_eq!(off.serves(Isolation::NONE_OF_IT), Ok(()));
     assert!(off.serves(batched).is_err(), "a batched model, no batch");
+    assert!(off.serves(across).is_err(), "across clients, no batch");
     let admission = crate::server::Admission::cloud_lanes(off.lanes());
     assert_eq!(admission.capacity(), 1);
 
-    let batch = crate::cloud_config::Batch {
+    let batch = crate::cloud_config::ScopedBatch::Client(crate::cloud_config::Batch {
         slots: 4,
         class: 4096,
         chunk: 512,
         cadence: 4,
         host_rows: 4,
         host_window_ms: 3,
-    };
+    });
     let on = CoreEngine::of(Some(&batch));
     assert_eq!(
         on,
@@ -127,10 +381,228 @@ fn batch_flag_off_uses_core_model() {
         "a batch, one at a time"
     );
     assert_eq!(on.serves(batched), Ok(()));
+    for across in [
+        across,
+        Isolation {
+            requests_batched_across_clients: true,
+            ..batched
+        },
+    ] {
+        let refused = on.serves(across).unwrap_err();
+        assert!(refused.contains("across clients"), "{refused}");
+    }
     assert_eq!(
         crate::server::Admission::cloud_lanes(on.lanes()).capacity(),
         4
     );
+}
+
+/// The `config.json` of each model of the catalog, the bytes it pins (their
+/// sha256 is held to the pin by the test that reads them).
+const CATALOG_CONFIGS: [&[u8]; 6] = [
+    include_bytes!("../../tests/arch/real/qwen3-0.6b.json"),
+    include_bytes!("../../tests/arch/real/qwen3-1.7b.json"),
+    include_bytes!("../../tests/arch/real/qwen3-8b.json"),
+    include_bytes!("../../tests/arch/real/qwen3-14b.json"),
+    include_bytes!("../../tests/arch/real/qwen3-32b.json"),
+    MINISTRAL3_14B,
+];
+
+/// A session batch within x0ne Core's bounds, as the bench names one.
+fn a_session() -> CoreEngine {
+    CoreEngine::Session {
+        shape: crate::session_batch::SessionShape {
+            lanes: 8,
+            max_ctx: 4096,
+            pages: 0,
+            chunk: 512,
+        },
+    }
+}
+
+/// A blind batch, as a cloud config names one.
+fn a_blind_batch() -> CoreEngine {
+    CoreEngine::of(Some(&crate::cloud_config::ScopedBatch::Client(
+        crate::cloud_config::Batch {
+            slots: 4,
+            class: 4096,
+            chunk: 512,
+            cadence: 4,
+            host_rows: 4,
+            host_window_ms: 3,
+        },
+    )))
+}
+
+/// The session batch a cloud config names under the scope `sealed_caller`.
+fn a_named_session() -> CoreEngine {
+    CoreEngine::of(Some(&crate::cloud_config::ScopedBatch::SealedCaller(
+        crate::cloud_config::SessionBatch {
+            lanes: 8,
+            max_ctx: 4096,
+            chunk: 512,
+            pages: 0,
+        },
+    )))
+}
+
+/// SECURITY (invariant 7): a cloud config names the engine
+/// its batch is, by its scope, and the engine takes the shape it names:
+/// `sealed_caller` is x0ne Core's session batch, never the blind batch;
+/// `client` is the blind batch, never the session batch; no batch, one
+/// answer at a time. Read from the bytes a relay would write, and over a
+/// grid of shapes. The session batch it names takes the Qwen3 dense models
+/// alone (`CoreEngine::admits`). A failure is a node that falls on an
+/// engine its config did not name, the blind batch by default above all.
+#[test]
+fn a_config_names_its_engine_and_never_falls_on_the_blind_batch() {
+    use crate::cloud_config::{Batch, ScopedBatch, SessionBatch};
+    use crate::session_batch::SessionShape;
+    let shape = SessionShape {
+        lanes: 8,
+        max_ctx: 4096,
+        pages: 0,
+        chunk: 512,
+    };
+    assert_eq!(a_named_session(), CoreEngine::Session { shape });
+    assert_eq!(a_named_session(), a_session(), "the bench's session batch");
+    assert_eq!(a_named_session().lanes(), Some(8));
+    assert!(matches!(a_blind_batch(), CoreEngine::Batch { .. }));
+    assert_eq!(CoreEngine::of(None), CoreEngine::One);
+    let config = format!(
+        r#"{{"schema":"x0ne-engine/cloud-config/v1","model":"qwen3:8b","client_spki_sha256":"{}","client_nonce":"{}","expires_at_unix":1760303100,"attest":"cpu+gpu","listen_port":443,"max_completion_tokens":4096,"batch":{{"scope":"sealed_caller","lanes":32,"max_ctx":16384,"chunk":512,"pages":0}}}}"#,
+        "ab".repeat(32),
+        "cd".repeat(32)
+    );
+    let loaded = crate::cloud_config::parse(config.as_bytes()).unwrap();
+    assert_eq!(
+        CoreEngine::of(loaded.config.batch.as_ref()),
+        CoreEngine::Session {
+            shape: SessionShape {
+                lanes: 32,
+                max_ctx: 16384,
+                pages: 0,
+                chunk: 512,
+            }
+        }
+    );
+    for lanes in [1u32, 2, 16, 32] {
+        for (max_ctx, chunk, pages) in [(128u32, 64u32, 0u32), (4096, 512, 9), (16384, 4096, 1)] {
+            let s = SessionBatch {
+                lanes,
+                max_ctx,
+                chunk,
+                pages,
+            };
+            let want = SessionShape {
+                lanes: lanes as usize,
+                max_ctx: max_ctx as usize,
+                pages: pages as usize,
+                chunk: chunk as usize,
+            };
+            assert_eq!(
+                CoreEngine::of(Some(&ScopedBatch::SealedCaller(s))),
+                CoreEngine::Session { shape: want },
+                "{s:?}"
+            );
+        }
+    }
+    let blind = Batch {
+        slots: 8,
+        class: 4096,
+        chunk: 512,
+        cadence: 4,
+        host_rows: 8,
+        host_window_ms: 3,
+    };
+    assert!(
+        matches!(
+            CoreEngine::of(Some(&ScopedBatch::Client(blind))),
+            CoreEngine::Batch { shape, .. } if shape.slots == 8
+        ),
+        "the scope client is the blind batch"
+    );
+    let named = a_named_session();
+    assert_eq!(named.admits(Architecture::Qwen3), Ok(()));
+    assert!(named.admits(Architecture::Ministral3).is_err());
+    assert!(named.admits(Architecture::Qwen3Moe).is_err());
+}
+
+/// The engines of each model of the catalog, judged from the config.json the
+/// catalog pins (its bytes, their sha256 held to the pin) by the family Engine
+/// reads in it, as `open_engine` judges before anything is loaded. One answer
+/// at a time takes every model. The blind batch and the session batch take the
+/// Qwen3 dense models alone: Ministral 3, whose layers have no q and k norms,
+/// is refused by both, by name, and stays one answer at a time, the engine a
+/// config that names no batch gets. A
+/// model added to the catalog without its config here, or without its line
+/// below, fails this test.
+#[test]
+fn each_catalog_model_goes_to_the_engines_of_its_family() {
+    use sha2::{Digest, Sha256};
+    let sha256 = |b: &[u8]| -> String {
+        Sha256::digest(b)
+            .iter()
+            .map(|x| format!("{x:02x}"))
+            .collect()
+    };
+    // The model, then whether one answer at a time, the blind batch and the
+    // session batch take it.
+    let want = [
+        ("qwen3:0.6b", [true, true, true]),
+        ("qwen3:1.7b", [true, true, true]),
+        ("qwen3:8b", [true, true, true]),
+        ("qwen3:14b", [true, true, true]),
+        ("qwen3:32b", [true, true, true]),
+        ("ministral3:14b", [true, false, false]),
+    ];
+    let catalog = crate::registry::catalog::Catalog::embedded();
+    let names: Vec<&str> = catalog.models.iter().map(|e| e.name.as_str()).collect();
+    let listed: Vec<&str> = want.iter().map(|(n, _)| *n).collect();
+    assert_eq!(
+        names, listed,
+        "each model of the catalog, once, in its order"
+    );
+    let engines = [CoreEngine::of(None), a_blind_batch(), a_session()];
+    assert_eq!(engines[0], CoreEngine::One, "no batch named: one at a time");
+    assert!(matches!(engines[1], CoreEngine::Batch { .. }));
+    for (entry, (name, takes)) in catalog.models.iter().zip(want) {
+        let pin = &entry
+            .files
+            .iter()
+            .find(|f| f.path == "config.json")
+            .unwrap_or_else(|| panic!("{name}: no config.json in the catalog"))
+            .sha256;
+        let config = CATALOG_CONFIGS
+            .iter()
+            .find(|c| sha256(c) == *pin)
+            .unwrap_or_else(|| panic!("{name}: no config.json here whose sha256 is {pin}"));
+        core_config(config).unwrap_or_else(|e| panic!("{name}: {e:#}"));
+        let arch = ModelSpec::parse(config).unwrap().arch;
+        assert_eq!(arch.name(), entry.architecture, "{name}");
+        for (engine, take) in engines.iter().zip(takes) {
+            let got = engine.admits(arch);
+            assert_eq!(got.is_ok(), take, "{name} on {engine:?}: {got:?}");
+        }
+    }
+    let m = Architecture::Ministral3;
+    assert_eq!(
+        a_session().admits(m),
+        Err("the session batch serves Qwen3 dense only, not Ministral 3".into())
+    );
+    assert_eq!(
+        a_blind_batch().admits(m),
+        Err("the blind batch serves Qwen3 dense only, not Ministral 3".into())
+    );
+    // Qwen3-MoE, in no entry of the catalog: one at a time, no batch.
+    assert_eq!(CoreEngine::One.admits(Architecture::Qwen3Moe), Ok(()));
+    for engine in [a_blind_batch(), a_session()] {
+        let refused = engine.admits(Architecture::Qwen3Moe).unwrap_err();
+        assert!(
+            refused.ends_with("serves dense models only, not Qwen3-MoE"),
+            "{refused}"
+        );
+    }
 }
 
 /// Core runs on GPU 0 only.
@@ -168,7 +640,7 @@ fn the_copy_of_core_is_the_one_provenance_fingerprints() {
     use sha2::{Digest, Sha256};
     let hex = |b: &[u8]| -> String { b.iter().map(|x| format!("{x:02x}")).collect() };
     let files = listed();
-    assert_eq!(files.len(), 33, "{files:?}");
+    assert_eq!(files.len(), 36, "{files:?}");
     let mut lines = String::new();
     for f in &files {
         let bytes = std::fs::read(core_dir().join(f)).unwrap_or_else(|e| panic!("{f}: {e}"));
@@ -282,6 +754,101 @@ fn no_log_statement_names_the_text() {
     }
 }
 
+/// The code of `CoreSessionStep::step` in `src`, its comments left out:
+/// from the `fn step(` of `impl SessionStep for CoreSessionStep` to the end
+/// of its body.
+fn session_step_body(src: &str) -> String {
+    let at = src
+        .find("impl SessionStep for CoreSessionStep {")
+        .expect("no impl SessionStep for CoreSessionStep");
+    let at = at + src[at..].find("fn step(").expect("no fn step in it");
+    let code: String = src[at..]
+        .lines()
+        .map(|l| l.split("//").next().unwrap_or(""))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let open = code.find('{').expect("no body");
+    let mut depth = 0usize;
+    for (i, c) in code[open..].char_indices() {
+        match c {
+            '{' => depth += 1,
+            '}' => {
+                depth -= 1;
+                if depth == 0 {
+                    return code[..open + i + 1].to_string();
+                }
+            }
+            _ => {}
+        }
+    }
+    panic!("the body of CoreSessionStep::step does not end");
+}
+
+/// How many times `word` stands alone in `code`, not inside a longer name.
+fn names(code: &str, word: &str) -> usize {
+    let ident = |c: Option<char>| c.is_some_and(|c| c.is_alphanumeric() || c == '_');
+    code.match_indices(word)
+        .filter(|(i, _)| {
+            !ident(code[..*i].chars().next_back()) && !ident(code[i + word.len()..].chars().next())
+        })
+        .count()
+}
+
+/// Finding C of the fourth pass: the session step goes to x0ne Core with the
+/// step thread's `launched`, which Core calls once the step is submitted
+/// (its graphs queued on the stream) and before it waits for the device
+/// (`SessionEngine::step_launched`). The adapter never calls it itself:
+/// before Core's step, it lets the requests' locks go before the step is
+/// submitted; after it, it holds them for the step's run. Read in the
+/// source: the adapter is compiled with `cuda` only, and x0ne Core holds the
+/// place of its own call by a reading of its step (`e0_session_launched`).
+/// Each misplaced call is then written into the source and read as one.
+#[test]
+fn the_session_step_hands_launched_to_core() {
+    let read = |src: &str| -> Result<(), String> {
+        let body = session_step_body(src);
+        let flat: String = body.chars().filter(|c| !c.is_whitespace()).collect();
+        // The parameter, and its one use in the body.
+        let used = names(&body, "launched").saturating_sub(1);
+        if used != 1 {
+            return Err(format!(
+                "`launched` is named {used} times in the body of the step; once, handed \
+                 to x0ne Core, is the rule"
+            ));
+        }
+        if !flat.contains(".step_launched(&input,launched)") {
+            return Err("the step does not hand `launched` to Core's step_launched".into());
+        }
+        if flat.contains(".step(&input)") {
+            return Err("the step calls Core's step, which takes no `launched`".into());
+        }
+        Ok(())
+    };
+    let src = include_str!("../core_backend.rs");
+    read(src).unwrap_or_else(|e| panic!("core_backend.rs: {e}"));
+    let at = ".step_launched(&input, launched)";
+    assert_eq!(src.matches(at).count(), 1, "the anchor {at:?}");
+    for (what, to) in [
+        (
+            "called before Core's step",
+            ".step_launched(&input, {\n                launched();\n                || {}\n            })",
+        ),
+        (
+            "called after Core's step",
+            ".step_launched(&input, || {})\n                .inspect(|_| launched())",
+        ),
+        ("never called", ".step_launched(&input, || {})"),
+        (
+            "called twice",
+            ".step_launched(&input, || {\n                launched();\n                launched();\n            })",
+        ),
+        ("Core's step", ".step(&input)"),
+    ] {
+        let mutated = src.replacen(at, to, 1);
+        assert!(read(&mutated).is_err(), "{what}: read as right");
+    }
+}
+
 #[cfg(feature = "cuda")]
 mod linked_tests {
     use super::*;
@@ -337,6 +904,43 @@ mod linked_tests {
             files: vec![],
         };
         assert!(backend.load_files(&empty, &key).is_err(), "no files");
+    }
+
+    /// The family is judged by `open_engine` before the GPU, before any weight
+    /// and before the tokenizer: Ministral 3's config (the catalog's
+    /// `ministral3:14b`) is refused by the session batch and by the blind
+    /// batch, by name; one at a time goes on to the tokenizer check, the one
+    /// Ministral 3 is held to. Every Qwen3 config of the catalog opens on the
+    /// three engines.
+    #[test]
+    fn the_batches_refuse_ministral3_before_the_gpu() {
+        let open = |config: &[u8], engine: CoreEngine| {
+            crate::core_backend::open_engine(
+                ModelArtifacts {
+                    config_json: config.to_vec(),
+                    tokenizer_json: b"{}".to_vec(),
+                },
+                "cuda",
+                engine,
+            )
+            .map(|_| ())
+            .map_err(|e| format!("{e:#}"))
+        };
+        assert_eq!(
+            open(MINISTRAL3_14B, a_session()),
+            Err("the session batch serves Qwen3 dense only, not Ministral 3".into())
+        );
+        assert_eq!(
+            open(MINISTRAL3_14B, a_blind_batch()),
+            Err("the blind batch serves Qwen3 dense only, not Ministral 3".into())
+        );
+        let one = open(MINISTRAL3_14B, CoreEngine::One).unwrap_err();
+        assert!(one.contains("tokenizer.json"), "{one}");
+        for config in &CATALOG_CONFIGS[..5] {
+            for engine in [CoreEngine::One, a_blind_batch(), a_session()] {
+                assert_eq!(open(config, engine), Ok(()), "{engine:?}");
+            }
+        }
     }
 
     /// On a GPU (`--ignored`, `make core-gpu`), with the models it names.
@@ -539,9 +1143,17 @@ mod linked_tests {
                 ok
             };
             let mut same = 0;
+            // One client's requests: a batch serves one key at a time.
+            let client = crate::backend::BatchKey::Client([9u8; 32]);
             for (i, p) in prompts.iter().enumerate() {
                 let c = model
-                    .generate_with(&Prompt::text(p.as_str()), &GenerationParams::greedy(max))
+                    .generate_turn_as(
+                        client,
+                        &Prompt::text(p.as_str()),
+                        &GenerationParams::greedy(max),
+                        None,
+                        &mut NoSink,
+                    )
                     .unwrap();
                 same += usize::from(check("alone", i, &c));
             }
@@ -552,9 +1164,12 @@ mod linked_tests {
                     .map(|p| {
                         scope.spawn(move || {
                             model
-                                .generate_with(
+                                .generate_turn_as(
+                                    client,
                                     &Prompt::text(p.as_str()),
                                     &GenerationParams::greedy(max),
+                                    None,
+                                    &mut NoSink,
                                 )
                                 .unwrap()
                         })

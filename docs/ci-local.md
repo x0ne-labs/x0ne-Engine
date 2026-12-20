@@ -85,7 +85,14 @@ make coverage-update # raise the baseline to the measure of HEAD
   argument (87, `refused by a release build`), the CPU asked to serve (90), each
   variable `x0ne-infer/src/harden.rs` refuses (73), `--device cuda:1` and `cpu:0`
   (81), `--attest gpu` and `CPU` (82), the lab server's flags (2), a session key or
-  a pin in cloud mode (95): see [One recipe](#one-recipe). No `.deb` and no release
+  a pin in cloud mode (95): see [One recipe](#one-recipe). Then the session batch's
+  history of launches (the `step-keys` feature): `x0ne-infer`'s lib built
+  with the profile `release` and the feature must fail on its refusal, with the
+  profile's debug assertions off and on, and a debug binary built with it must exit 88
+  before anything, whatever it is asked; then its lib test binary built with the
+  feature, whose whole answers of a recording batch name their request, runs the test
+  that joins a TD's answers, from another process, to the history file the TD writes.
+  No `.deb` and no release
   archive ships `x0ne-infer`
   since 2026-11-04; the CVM image builds it with `cuda nvml`, which needs nvcc, and
   the release switch is the same code without them. Cargo serialises the builds of one profile on

@@ -3,7 +3,8 @@
 //! after each request. The decode step (embedding, 36 layers, final norm, lm_head, argmax,
 //! position advance) is captured once into a CUDA graph and replayed per token: the token
 //! and the position stay on the device, the host receives 4 bytes per token.
-//! Per layer: add_rmsnorm, qkv, qk_norm_rope_kv_write, attention, o, add_rmsnorm, gate_up, swiglu, down.
+//! Per layer: add_rmsnorm, qkv, qk_norm_rope_kv_write (Ministral 3: rope_kv_write), attention, o,
+//! add_rmsnorm, gate_up, swiglu, down.
 //! E3: the decode attention is split-K (P blocks per q head over interleaved 128-key tiles,
 //! then a merge per q head in a fixed order); E2's per-head kernel stays selectable.
 //! `Session`: a caller that picks each token itself (a server) gets the prefill's last logits
@@ -11,7 +12,13 @@
 //! `Session::into_greedy`: the device picks and feeds each token itself, the host reads 4 bytes.
 //! GM1, Qwen3-MoE: the feed-forward is the router GEMM (f32 logits), the routing kernel, the
 //! [gate; up] and down GEMVs of the chosen experts (indices read on the device), SwiGLU and the
-//! weighted combination. A MoE engine prefills through the decode route, one token per step.
+//! weighted combination. A MoE engine prefills by chunks through the dense constant-shape block
+//! (`MoePrefill::Dense`): every expert on every row, [gate; up] as one GEMM, down as one batched
+//! GEMM, then a combination that keeps the chosen experts' terms by selection, so that no
+//! address, size or launch of a prefill depends on the routing. The decode step keeps the GEMVs.
+//! Ministral 3 (its text model): Qwen3 dense with another preparation of q and k, `QkPrep::Rope`:
+//! no q/k norm, YaRN's frequencies and attention factor, Llama 4's query scale on q; one kernel
+//! (`rope_kv_write`) takes the place of `qk_norm_rope_kv_write` in every pass and in the graph.
 //!
 //! Client data never outlives its request on the device. Every entry point that puts some there
 //! (`run`, `stats`, `logits_at`, the `greedy` family, `moe_routing`, `session`) zeroes it on
@@ -21,7 +28,7 @@
 //! first, and device memory that could not be zeroed is kept, not freed.
 
 use crate::arena::{Arena, Building, Class, Frozen, Slice};
-use crate::config::{self, MoeConfig, Qwen3Config, Qwen3MoeConfig};
+use crate::config::{self, Ministral3Config, MoeConfig, Qwen3Config};
 use crate::error::{format_err, Error, Result};
 #[cfg(feature = "fault-hooks")]
 use crate::gpu::Faults;
@@ -29,8 +36,9 @@ use crate::gpu::{DeviceBacking, Gpu, Graph, HostFloats, HostWords, Out, SplitPla
 use crate::launch;
 use crate::metrics;
 use crate::ops::{
-    as_bytes, as_bytes_mut, attn_scale, inv_freq, launch_prefill, launch_split, read_vec,
-    read_wiped, split_state_bytes, CUBLAS_WORKSPACE,
+    as_bytes, as_bytes_mut, attn_scale, dense_swiglu_tokens, inv_freq, launch_prefill,
+    launch_split, query_scales, read_vec, read_wiped, split_state_bytes, yarn_inv_freq,
+    CUBLAS_WORKSPACE,
 };
 use crate::st::{Safetensors, TensorSource, DEFAULT_FILE_CAP};
 use crate::weights::{self, WeightSlices};
@@ -70,6 +78,23 @@ pub enum DecodeMode {
     Graph,
 }
 
+/// How a MoE engine prefills (`Engine::set_moe_prefill`). The decode step is the same captured
+/// graph under every route: the chosen experts' GEMVs, one row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum MoePrefill {
+    /// Chunks of rows through every expert, the chosen experts' terms kept by selection (never
+    /// by a product with zero). The GEMMs, their sizes, their addresses and the number of
+    /// launches depend on the number of rows of the chunk only, never on the routing or on the
+    /// text. The default.
+    #[default]
+    Dense,
+    /// Chunks of rows through the chosen experts' GEMVs, as the decode step runs them: the time
+    /// can follow the routing, hence the text. Test control, never served.
+    Sparse,
+    /// One row per pass through the decode kernels.
+    Decode,
+}
+
 /// Per position i: argmax and log-sum-exp of the logits predicting token i + 1, and the
 /// log-probability of the actual token i + 1 (NaN at the last position).
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -93,9 +118,65 @@ pub const GREEDY_AHEAD_MAX: usize = RING - 1;
 /// 28 ms instead of 186 ms; 1 ahead loses 0.1 to 0.24 %.
 pub const GREEDY_AHEAD: usize = 2;
 
-/// Client buffers (all `Class::ClientData` but `inv_freq`).
+/// What a family does to q and k between their projection and the attention.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum QkPrep {
+    /// Qwen3: RMSNorm of each head, then RoPE.
+    NormRope,
+    /// Ministral 3: RoPE whose cos and sin are multiplied by `attention_factor` (YaRN), then q
+    /// times the query scale of its position: entry `min(pos / period, blocks - 1)` of
+    /// `Bufs::q_scale`.
+    Rope {
+        attention_factor: f32,
+        period: u32,
+        blocks: u32,
+    },
+}
+
+/// The RoPE of a Ministral 3 engine, computed on the host before any device memory is taken.
+struct RopeTables {
+    /// `head_dim / 2` frequencies: YaRN's, or plain RoPE's when the config has no YaRN.
+    inv_freq: Vec<f32>,
+    attention_factor: f32,
+    /// Positions per entry of `scales`.
+    period: usize,
+    /// The query scale of each block of `period` positions below `max_ctx`.
+    scales: Vec<f32>,
+}
+
+impl RopeTables {
+    fn of(m: &Ministral3Config, max_ctx: usize) -> Result<RopeTables> {
+        let (head_dim, theta) = (m.base.head_dim, m.base.rope_theta);
+        let (inv_freq, attention_factor) = match &m.rope.yarn {
+            None => (inv_freq(head_dim, theta as f32)?, 1.0),
+            Some(y) => {
+                // The config reader refuses such a factor; a config built by hand is refused here.
+                let cs = y.attention_factor as f32;
+                if !(cs > 0.0 && cs.is_normal()) {
+                    return format_err("the attention factor is not a positive normal f32");
+                }
+                (yarn_inv_freq(head_dim, theta, y)?, cs)
+            }
+        };
+        let period = m.rope.original_max_position_embeddings;
+        let scales = query_scales(m.rope.llama_4_scaling_beta, period, max_ctx)?;
+        if inv_freq.iter().chain(&scales).any(|x| !x.is_finite()) {
+            return format_err("a RoPE frequency or a query scale is not finite");
+        }
+        Ok(RopeTables {
+            inv_freq,
+            attention_factor,
+            period,
+            scales,
+        })
+    }
+}
+
+/// Client buffers (all `Class::ClientData` but `inv_freq` and `q_scale`).
 struct Bufs {
     inv_freq: Slice,
+    /// Ministral 3 only: the query scale of each block of positions, f32.
+    q_scale: Option<Slice>,
     /// [layer][k|v][max_ctx][kv_dim] bf16.
     kv: Slice,
     tokens: Slice,
@@ -118,7 +199,8 @@ struct Bufs {
     moe: Option<MoeBufs>,
 }
 
-/// The MoE block's buffers. `gate_up` and `act` of `Bufs` hold the chosen experts' rows.
+/// The MoE block's buffers. `gate_up` and `act` of `Bufs` hold `num_experts` rows per token:
+/// the dense prefill's; the GEMV routes use the first `top_k` per token.
 struct MoeBufs {
     /// `[chunk][num_experts]` f32.
     router_logits: Slice,
@@ -126,8 +208,10 @@ struct MoeBufs {
     ids: Slice,
     /// `[layer][chunk][top_k]` f32.
     weights: Slice,
-    /// `[chunk][top_k][hidden]` f32: the down outputs before the combination.
+    /// `[chunk][top_k][hidden]` f32: the down outputs before the combination (GEMV routes).
     y: Slice,
+    /// `[chunk][num_experts][hidden]` f32: every expert's down output (dense prefill).
+    dense_y: Slice,
 }
 
 pub struct Engine {
@@ -140,12 +224,22 @@ pub struct Engine {
     /// A zeroing failed, or a panic unwound through a request: nothing runs until `session`
     /// has zeroed again.
     poisoned: bool,
+    /// Set when a session opens, cleared by its drop after the zeroing: still set after a
+    /// session forgotten with `mem::forget`, and then a route change and a new session are refused.
+    session_open: bool,
     /// Panics still to raise where a request has read client data back (`panic_after_reads`).
     #[cfg(feature = "fault-hooks")]
     panics: AtomicU64,
+    /// The timed events between the steps of the prefill passes (`steps_begin`).
+    #[cfg(feature = "step-timing")]
+    steps: std::cell::RefCell<StepTimer>,
     cfg: Qwen3Config,
+    /// How q and k are made ready for the attention: the family's.
+    qk: QkPrep,
     /// `Some`: Qwen3-MoE, every layer's feed-forward is this sparse block.
     moe: Option<MoeConfig>,
+    /// How a MoE engine prefills (unused by a dense one).
+    moe_prefill: MoePrefill,
     max_ctx: usize,
     chunk: usize,
     gpu: Gpu,
@@ -171,9 +265,11 @@ fn u32_of(v: usize) -> u32 {
     u32::try_from(v).expect("checked at load: every size fits u32")
 }
 
+/// `q_scales`: the entries of Ministral 3's query scale table; `None` plans no table.
 fn plan_bufs(
     c: &Qwen3Config,
     moe: Option<&MoeConfig>,
+    q_scales: Option<usize>,
     max_ctx: usize,
     chunk: usize,
     splits: u32,
@@ -193,10 +289,10 @@ fn plan_bufs(
             .ok_or_else(|| Error::Arena(format!("{label}: its size overflows")))?;
         a.alloc(label, len, class)
     };
-    // SwiGLU rows per token: one, or one per chosen expert.
+    // SwiGLU rows per token: one, or one per expert (the dense MoE prefill runs them all).
     let (per_token, inter) = match moe {
         None => (1, c.intermediate_size as u64),
-        Some(m) => (m.num_experts_per_tok as u64, m.moe_intermediate_size as u64),
+        Some(m) => (m.num_experts as u64, m.moe_intermediate_size as u64),
     };
     let moe_bufs = match moe {
         None => None,
@@ -207,6 +303,7 @@ fn plan_bufs(
                 ids: buf("moe_ids", &[l, n, k, 4], cd)?,
                 weights: buf("moe_weights", &[l, n, k, 4], cd)?,
                 y: buf("moe_y", &[n, k, h, 4], cd)?,
+                dense_y: buf("moe_dense_y", &[n, e, h, 4], cd)?,
             })
         }
     };
@@ -214,6 +311,10 @@ fn plan_bufs(
     let (qkv, q) = (c.qkv_rows() as u64, c.q_dim() as u64);
     Ok(Bufs {
         inv_freq: buf("inv_freq", &[(c.head_dim / 2) as u64, 4], Class::Weights)?,
+        q_scale: match q_scales {
+            Some(n) => Some(buf("q_scale", &[n as u64, 4], Class::Weights)?),
+            None => None,
+        },
         kv: buf("kv_cache", &kv, cd)?,
         tokens: buf("tokens", &[n, 4], cd)?,
         pos: buf("pos", &[4], cd)?,
@@ -280,6 +381,18 @@ fn check_config(c: &Qwen3Config, moe: Option<&MoeConfig>, opts: EngineOptions) -
         if !all_fit_u32(&big) {
             return format_err("a MoE dimension exceeds u32");
         }
+        // cuBLAS takes the dense prefill's dimensions as i32: [gate; up] of every expert as one
+        // matrix, and the rows of act and dense_y, num_experts wide.
+        let dense = [
+            product(&[m.num_experts, 2, m.moe_intermediate_size]),
+            product(&[m.num_experts, c.hidden_size]),
+        ];
+        if !dense
+            .iter()
+            .all(|s| s.is_some_and(|v| i32::try_from(v).is_ok()))
+        {
+            return format_err("a dense MoE prefill dimension exceeds i32");
+        }
     }
     if c.head_dim != x0ne_core_kernels::HEAD_DIM {
         return format_err(format!(
@@ -312,11 +425,10 @@ fn check_config(c: &Qwen3Config, moe: Option<&MoeConfig>, opts: EngineOptions) -
 
 impl Engine {
     pub fn load(model_dir: &Path, opts: EngineOptions) -> Result<Engine> {
-        let (cfg, moe) =
-            config::read_any(&std::fs::read_to_string(model_dir.join("config.json"))?)?;
-        check_config(&cfg, moe.as_ref().map(|m| &m.moe), opts)?;
+        let model = config::read_model(&std::fs::read_to_string(model_dir.join("config.json"))?)?;
+        check_config(model.base(), model.moe().map(|m| &m.moe), opts)?;
         let src = Safetensors::open_dir(model_dir, DEFAULT_FILE_CAP)?;
-        Engine::build(cfg, moe, &src, opts)
+        Engine::build(model, &src, opts)
     }
 
     /// `load` from a config text and tensors already in memory (`st::SliceSource`).
@@ -325,53 +437,76 @@ impl Engine {
         weights: &impl TensorSource,
         opts: EngineOptions,
     ) -> Result<Engine> {
-        let (cfg, moe) = config::read_any(config_json)?;
-        check_config(&cfg, moe.as_ref().map(|m| &m.moe), opts)?;
-        Engine::build(cfg, moe, weights, opts)
+        let model = config::read_model(config_json)?;
+        check_config(model.base(), model.moe().map(|m| &m.moe), opts)?;
+        Engine::build(model, weights, opts)
     }
 
-    fn build(
-        cfg: Qwen3Config,
-        moe: Option<Qwen3MoeConfig>,
-        src: &impl TensorSource,
-        opts: EngineOptions,
-    ) -> Result<Engine> {
-        match &moe {
-            None => weights::check(&cfg, src)?,
-            Some(m) => weights::check_moe(m, src)?,
+    fn build(model: config::Model, src: &impl TensorSource, opts: EngineOptions) -> Result<Engine> {
+        use config::Model;
+        let cfg = model.base().clone();
+        match &model {
+            Model::Qwen3(c) => weights::check(c, src)?,
+            Model::Qwen3Moe(m) => weights::check_moe(m, src)?,
+            // The names of the vision tower's tensors, which nothing reads.
+            Model::Ministral3(m) => drop(weights::check_ministral3(m, src)?),
         }
-        let gpu = Gpu::new()?;
-        // A MoE engine prefills through the decode route: one row per pass.
-        let chunk = if moe.is_some() {
-            1
-        } else {
-            PREFILL_CHUNK.min(opts.max_ctx)
+        // Ministral 3's RoPE: refused here, before the device, when it cannot be computed.
+        let rope = match &model {
+            Model::Ministral3(m) => Some(RopeTables::of(m, opts.max_ctx)?),
+            _ => None,
         };
+        let qk = match &rope {
+            None => QkPrep::NormRope,
+            Some(t) => QkPrep::Rope {
+                attention_factor: t.attention_factor,
+                period: u32::try_from(t.period)
+                    .map_err(|_| Error::Format("the query scale's period exceeds u32".into()))?,
+                blocks: u32::try_from(t.scales.len())
+                    .map_err(|_| Error::Format("the query scale's table exceeds u32".into()))?,
+            },
+        };
+        let gpu = Gpu::new()?;
+        let chunk = PREFILL_CHUNK.min(opts.max_ctx);
         let split = gpu.split_plan(cfg.num_attention_heads, cfg.num_key_value_heads)?;
         let mut a = Arena::new();
-        let w = match &moe {
-            None => weights::plan(&cfg, &mut a)?,
-            Some(m) => weights::plan_moe(m, &mut a)?,
+        let w = match &model {
+            Model::Qwen3(c) => weights::plan(c, &mut a)?,
+            Model::Qwen3Moe(m) => weights::plan_moe(m, &mut a)?,
+            Model::Ministral3(m) => weights::plan_ministral3(m, &mut a)?,
         };
-        let moe_cfg = moe.as_ref().map(|m| m.moe.clone());
+        let moe_cfg = model.moe().map(|m| m.moe.clone());
         let b = plan_bufs(
             &cfg,
             moe_cfg.as_ref(),
+            rope.as_ref().map(|t| t.scales.len()),
             opts.max_ctx,
             chunk,
             split.splits,
             &mut a,
         )?;
         let mut arena = a.freeze(|len| gpu.allocate(len))?;
-        match &moe {
-            None => weights::upload(&cfg, src, &w, &mut arena)?,
-            Some(m) => weights::upload_moe(m, src, &w, &mut arena)?,
+        match &model {
+            Model::Qwen3(c) => weights::upload(c, src, &w, &mut arena)?,
+            Model::Qwen3Moe(m) => weights::upload_moe(m, src, &w, &mut arena)?,
+            Model::Ministral3(m) => weights::upload_ministral3(m, src, &w, &mut arena)?,
         };
-        arena.write(
-            b.inv_freq,
-            0,
-            as_bytes(&inv_freq(cfg.head_dim, cfg.rope_theta as f32)),
-        )?;
+        match (&rope, b.q_scale) {
+            (None, None) => arena.write(
+                b.inv_freq,
+                0,
+                as_bytes(&inv_freq(cfg.head_dim, cfg.rope_theta as f32)?),
+            )?,
+            (Some(t), Some(q_scale)) => {
+                arena.write(b.inv_freq, 0, as_bytes(&t.inv_freq))?;
+                arena.write(q_scale, 0, as_bytes(&t.scales))?;
+            }
+            _ => {
+                return Err(Error::Gpu(
+                    "the query scale table and its plan disagree".into(),
+                ))
+            }
+        }
         arena.scrub_client_data()?;
         // SAFETY: a CUBLAS_WORKSPACE-byte client slice of the arena, which the engine drops
         // after the Gpu's handle has no GEMM left (field order, `Gpu::drop` synchronizes).
@@ -385,10 +520,15 @@ impl Engine {
             host_logits: Some(host_logits),
             host_token: Some(host_token),
             poisoned: false,
+            session_open: false,
             #[cfg(feature = "fault-hooks")]
             panics: AtomicU64::new(0),
+            #[cfg(feature = "step-timing")]
+            steps: std::cell::RefCell::new(StepTimer::default()),
             cfg,
+            qk,
             moe: moe_cfg,
+            moe_prefill: MoePrefill::default(),
             max_ctx: opts.max_ctx,
             chunk,
             gpu,
@@ -412,13 +552,15 @@ impl Engine {
     /// Opens one request: prefills `prompt` and holds the logits of its last position.
     /// A failed opening leaves the client bytes zeroed (or the engine poisoned), and so does
     /// a panic inside it. This is the way out of a poisoned engine: it zeroes first, and
-    /// opens only if that succeeded.
+    /// opens only if that succeeded. Refused after a session forgotten with `mem::forget`.
     pub fn session(&mut self, prompt: &[u32]) -> Result<Session<'_>> {
+        self.refuse_unzeroed_session()?;
         if self.poisoned {
             self.scrub()?;
         }
         self.check_ids(prompt)?;
         // The session exists before the prefill: its drop zeroes on an error and on a panic.
+        self.session_open = true;
         let s = Session {
             e: self,
             pos: prompt.len(),
@@ -432,9 +574,10 @@ impl Engine {
     /// Prefill as `greedy_inner` does (last row's logits into row 0), the position for the
     /// decode graph, then that row on the host.
     fn open_session(&mut self, prompt: &[u32]) -> Result<()> {
+        let rows = self.prefill_rows();
         let mut start = 0;
         while start < prompt.len() {
-            let len = self.chunk.min(prompt.len() - start);
+            let len = rows.min(prompt.len() - start);
             self.put_tokens(&prompt[start..start + len])?;
             let last = start + len == prompt.len();
             self.forward(
@@ -605,6 +748,48 @@ impl Engine {
         Ok(())
     }
 
+    /// How a MoE engine prefills (sessions, greedy requests, the prefill route, `moe_routing`);
+    /// `None` for a dense model.
+    pub fn moe_prefill(&self) -> Option<MoePrefill> {
+        self.moe.as_ref().map(|_| self.moe_prefill)
+    }
+
+    /// Selects how a MoE engine prefills; refused on a dense model, and after a session forgotten
+    /// with `mem::forget`. The decode graph does not hold it: nothing is captured again and the
+    /// client buffers are left as they are. A session holds the engine until it ends, so the
+    /// route cannot change while one is open:
+    ///
+    /// ```compile_fail,E0499
+    /// use x0ne_core_runtime::engine::{Engine, MoePrefill};
+    /// fn f(e: &mut Engine) -> x0ne_core_runtime::Result<()> {
+    ///     let mut s = e.session(&[1, 2, 3])?;
+    ///     e.set_moe_prefill(MoePrefill::Decode)?;
+    ///     s.step(4)
+    /// }
+    /// ```
+    ///
+    /// Between two sessions it can:
+    ///
+    /// ```no_run
+    /// use x0ne_core_runtime::engine::{Engine, MoePrefill};
+    /// fn f(e: &mut Engine) -> x0ne_core_runtime::Result<()> {
+    ///     let mut s = e.session(&[1, 2, 3])?;
+    ///     s.step(4)?;
+    ///     s.finish()?;
+    ///     e.set_moe_prefill(MoePrefill::Decode)
+    /// }
+    /// ```
+    pub fn set_moe_prefill(&mut self, p: MoePrefill) -> Result<()> {
+        self.refuse_unzeroed_session()?;
+        if self.moe.is_none() {
+            return format_err(format!(
+                "MoE prefill {p:?}: a dense model has no MoE feed-forward"
+            ));
+        }
+        self.moe_prefill = p;
+        Ok(())
+    }
+
     /// How the split-K states are merged.
     pub fn split_merge(&self) -> SplitMerge {
         self.merge
@@ -677,6 +862,17 @@ impl Engine {
         }
     }
 
+    /// The error of a route change or a new session after a session whose drop never ran.
+    fn refuse_unzeroed_session(&self) -> Result<()> {
+        if self.session_open {
+            return Err(Error::Gpu(
+                "a previous session was neither finished nor dropped: its client data is not zeroed"
+                    .into(),
+            ));
+        }
+        Ok(())
+    }
+
     /// The error of an entry point called on a poisoned engine.
     fn refuse_poisoned(&self) -> Result<()> {
         if self.poisoned {
@@ -720,12 +916,30 @@ impl Engine {
         self.graph.as_ref().map_or(0, Graph::nodes)
     }
 
+    /// The compute capability (major, minor) of the device this engine runs on, as the driver
+    /// gave it: what picked the cubin, and what a measure pinned on one device is filed under
+    /// (the regression gate of tests/corpus_gate).
+    pub fn compute_capability(&self) -> (u32, u32) {
+        self.gpu.cc
+    }
+
     /// GPU name, cubin architecture, driver and cuBLAS versions, arena size, graph nodes, the
-    /// decode and prefill attention kernels, the feed-forward.
+    /// decode and prefill attention kernels, the feed-forward and a MoE engine's prefill route;
+    /// for Ministral 3, its preparation of q and k as well.
     pub fn describe(&self) -> String {
         let g = &self.gpu;
+        let qk = match self.qk {
+            QkPrep::NormRope => String::new(),
+            QkPrep::Rope {
+                attention_factor,
+                period,
+                blocks,
+            } => format!(
+                ", q and k without norm, RoPE attention factor {attention_factor}, query scale over {blocks} block(s) of {period} positions"
+            ),
+        };
         format!(
-            "{} (cc {}.{}, {} SMs, cubin {}), driver {}, cuBLAS {}, arena {} bytes, decode graph {} nodes, decode attention {}, prefill attention {}, feed-forward {}",
+            "{} (cc {}.{}, {} SMs, cubin {}), driver {}, cuBLAS {}, arena {} bytes, decode graph {} nodes, decode attention {}, prefill attention {}, feed-forward {}{qk}",
             g.name,
             g.cc.0,
             g.cc.1,
@@ -742,16 +956,23 @@ impl Engine {
                 ),
                 DecodeAttention::PerHead => "per head (E2)".to_string(),
             },
-            match (&self.moe, self.prefill) {
-                (Some(_), _) => "decode kernel, one row per pass",
-                (None, PrefillAttention::Scalar) => "scalar (E1, one row per warp)",
-                (None, PrefillAttention::Mma) => "mma (E4, tensor cores, 64-row by 64-key tiles)",
+            match (self.moe_prefill(), self.prefill) {
+                (Some(MoePrefill::Decode), _) => "decode kernel, one row per pass",
+                (_, PrefillAttention::Scalar) => "scalar (E1, one row per warp)",
+                (_, PrefillAttention::Mma) => "mma (E4, tensor cores, 64-row by 64-key tiles)",
             },
             match &self.moe {
                 None => "dense".to_string(),
                 Some(m) => format!(
-                    "MoE, {} experts of width {}, {} per token (prefill through the decode route)",
-                    m.num_experts, m.moe_intermediate_size, m.num_experts_per_tok
+                    "MoE, {} experts of width {}, {} per token, moe prefill: {}",
+                    m.num_experts,
+                    m.moe_intermediate_size,
+                    m.num_experts_per_tok,
+                    match self.moe_prefill {
+                        MoePrefill::Dense => "dense (every expert on every row, the chosen ones selected)",
+                        MoePrefill::Sparse => "sparse (the chosen experts' GEMVs on every row, test control)",
+                        MoePrefill::Decode => "decode route (one row per pass)",
+                    }
                 ),
             }
         )
@@ -762,9 +983,9 @@ impl Engine {
         self.moe.as_ref()
     }
 
-    /// GM1 diagnostic: the experts every layer chose at each position of `ids`, fed one token
-    /// per step through the eager decode route; `[position][layer][top_k]`, flattened. Empty for
-    /// a dense engine. Client bytes are zeroed afterwards.
+    /// GM1 diagnostic: the experts every layer chose at each position of `ids`, through the
+    /// engine's MoE prefill route (its passes, eager); `[position][layer][top_k]`, flattened.
+    /// Empty for a dense engine. Client bytes are zeroed afterwards.
     pub fn moe_routing(&mut self, ids: &[u32]) -> Result<Vec<u32>> {
         self.refuse_poisoned()?;
         self.check_ids(ids)?;
@@ -776,16 +997,30 @@ impl Engine {
             (Some(m), Some(mb)) => (m.num_experts_per_tok, mb.ids),
             _ => return Ok(Vec::new()),
         };
-        // chunk is 1 for a MoE engine: the ids slice is [layer][top_k].
-        let per = self.cfg.num_hidden_layers * k;
+        let layers = self.cfg.num_hidden_layers;
+        let per = layers * k;
         let mut out = Wiped::<u32>::zeroed(ids.len() * per);
-        for p in 0..ids.len() {
-            self.put_tokens(&ids[p..p + 1])?;
-            self.forward(p, 1, Attn::Decode, None)?;
+        // One layer's ids of one pass, [rows][top_k].
+        let mut part = Wiped::<u32>::zeroed(self.chunk * k);
+        let rows = self.prefill_rows();
+        let mut start = 0;
+        while start < ids.len() {
+            let n = rows.min(ids.len() - start);
+            self.put_tokens(&ids[start..start + n])?;
+            self.forward(start, n, self.prefill_attn(), None)?;
             self.gpu.sync()?;
-            self.arena
-                .read(slice, 0, as_bytes_mut(&mut out[p * per..(p + 1) * per]))?;
+            // The ids slice is [layer][chunk][top_k]: the first n rows of each layer.
+            for l in 0..layers {
+                let at = (l * self.chunk * k * 4) as u64;
+                self.arena
+                    .read(slice, at, as_bytes_mut(&mut part[..n * k]))?;
+                for r in 0..n {
+                    let o = (start + r) * per + l * k;
+                    out[o..o + k].copy_from_slice(&part[r * k..(r + 1) * k]);
+                }
+            }
             self.seam();
+            start += n;
         }
         Ok(out.into_vec())
     }
@@ -834,12 +1069,19 @@ impl Engine {
         Ok(())
     }
 
-    /// The attention of a prefill pass: the decode kernel for a MoE engine (one row per pass).
+    /// The attention of a prefill pass: the decode kernel on a MoE engine's decode route.
     fn prefill_attn(&self) -> Attn {
-        if self.moe.is_some() {
-            Attn::Decode
-        } else {
-            Attn::Prefill
+        match self.moe_prefill() {
+            Some(MoePrefill::Decode) => Attn::Decode,
+            _ => Attn::Prefill,
+        }
+    }
+
+    /// Rows of a prefill pass: one on a MoE engine's decode route, else a chunk.
+    fn prefill_rows(&self) -> usize {
+        match self.moe_prefill() {
+            Some(MoePrefill::Decode) => 1,
+            _ => self.chunk,
         }
     }
 
@@ -868,8 +1110,76 @@ impl Engine {
         self.step_launches(n, attn, logits)
     }
 
+    /// From now until `steps_end`, a timed event after each step of every prefill pass (decode
+    /// passes and the captured graph have none), `cap` events at most; the events are made here,
+    /// none while a request runs. `step-timing` only.
+    #[cfg(feature = "step-timing")]
+    pub fn steps_begin(&self, cap: usize) -> Result<()> {
+        let mut t = self.steps.borrow_mut();
+        while t.pool.len() < cap {
+            t.pool.push(self.gpu.timing_event()?);
+        }
+        t.names.clear();
+        t.overflow = 0;
+        t.on = true;
+        Ok(())
+    }
+
+    /// Waits for the stream, stops the events, and returns each step's name with the GPU
+    /// milliseconds from the event before it to its own; the first event only opens. More marks
+    /// than the `cap` of `steps_begin` is an error. `step-timing` only.
+    #[cfg(feature = "step-timing")]
+    pub fn steps_end(&self) -> Result<Vec<(&'static str, f64)>> {
+        self.gpu.sync()?;
+        let mut t = self.steps.borrow_mut();
+        if !t.on {
+            return format_err("steps_end without steps_begin");
+        }
+        t.on = false;
+        if t.overflow > 0 {
+            return format_err(format!(
+                "{} step marks past the {} events of steps_begin",
+                t.overflow,
+                t.pool.len()
+            ));
+        }
+        (1..t.names.len())
+            .map(|i| Ok((t.names[i], f64::from(t.pool[i - 1].elapsed_ms(&t.pool[i])?))))
+            .collect()
+    }
+
+    /// Records the next timed event after step `name` of a prefill pass, between `steps_begin`
+    /// and `steps_end`.
+    #[cfg(feature = "step-timing")]
+    fn step_mark(&self, attn: Attn, name: &'static str) -> Result<()> {
+        if attn != Attn::Prefill {
+            return Ok(());
+        }
+        let mut t = self.steps.borrow_mut();
+        if !t.on {
+            return Ok(());
+        }
+        let i = t.names.len();
+        if i < t.pool.len() {
+            t.pool[i].record()?;
+            t.names.push(name);
+        } else {
+            t.overflow += 1;
+        }
+        Ok(())
+    }
+
+    /// Without `step-timing`: nothing.
+    #[cfg(not(feature = "step-timing"))]
+    #[inline(always)]
+    fn step_mark(&self, _attn: Attn, _name: &'static str) -> Result<()> {
+        Ok(())
+    }
+
     /// The kernel and GEMM launches of one pass over `n` rows at the device's `pos`: no host
-    /// copy and no synchronization, so the sequence can be captured into a graph.
+    /// copy and no synchronization, so the sequence can be captured into a graph. A MoE layer
+    /// runs the dense block on a prefill pass under `MoePrefill::Dense`, the chosen experts'
+    /// GEMVs otherwise (every decode step, the captured one included).
     fn step_launches(&self, n: usize, attn: Attn, logits: Option<(usize, usize)>) -> Result<()> {
         let (c, g, a, b, w) = (&self.cfg, &self.gpu, &self.arena, &self.b, &self.w);
         let (h, qd, kvd, inter) = (c.hidden_size, c.q_dim(), c.kv_dim(), c.intermediate_size);
@@ -890,22 +1200,59 @@ impl Engine {
                 return format_err("forward: logits rows outside the pass");
             }
         }
+        let dense_ffn = attn == Attn::Prefill && self.moe_prefill == MoePrefill::Dense;
 
         // SAFETY: every address is a slice of `self.arena` that `plan_bufs` and the weight plan
         // sized for `chunk` rows, `max_ctx` positions and this config; n <= chunk and the logits
-        // rows lie in the pass (checked above). The arena outlives the launches: the engine
-        // synchronizes before it drops, and a replayed graph runs on the same arena.
+        // rows lie in the pass (checked above). Ministral 3's RoPE kernel reads `blocks` entries
+        // of `q_scale`, planned with that many, at least one, and a period that is not 0
+        // (`query_scales`). The arena outlives the launches: the engine
+        // synchronizes before it drops, and a replayed graph runs on the same arena. The dense
+        // MoE block: gate_up holds chunk x experts x 2 inter bf16 and act chunk x experts x
+        // inter, the [gate; up] weights experts x 2 inter rows of hidden, down experts x hidden
+        // x inter; a SwiGLU block of `rows` tokens from token t0 reads rows x experts pairs of 2
+        // inter from t0 x experts x 2 inter and writes as many rows of inter from t0 x experts x
+        // inter, t0 + rows <= n; batch e of the down GEMM reads W at e x hidden x inter and act at
+        // e x inter (rows of experts x inter), writes dense_y (chunk x experts x hidden f32) at e
+        // x hidden (rows of experts x hidden), n rows; the combination reads n rows of dense_y
+        // and of the layer's ids and weights (top_k <= 32) and writes n rows of delta.
         unsafe {
+            self.step_mark(attn, "between")?;
             launch!(g, g.f.embedding, (nn, 1), 128; a.ptr(w.embed)?, tokens, delta, u32_of(h), u32_of(c.vocab_size))?;
             g.memset_u32(residual, 0, n * h)?;
+            self.step_mark(attn, "embedding")?;
             for (l, ls) in w.layers.iter().enumerate() {
                 let kc = a.addr(b.kv, 2 * l as u64 * plane)?;
                 let vc = a.addr(b.kv, (2 * l as u64 + 1) * plane)?;
                 launch!(g, g.f.add_rmsnorm, (nn, 1), 256; residual, delta, a.ptr(ls.input_norm)?, normed, u32_of(h), eps)?;
+                self.step_mark(attn, "norm")?;
                 g.gemm(a.ptr(ls.qkv)?, c.qkv_rows(), h, normed, n, qkv, Out::Bf16)?;
-                launch!(g, g.f.qk_norm_rope_kv_write, (qh + kvh, nn), 64;
-                    qkv, a.ptr(ls.q_norm)?, a.ptr(ls.k_norm)?, a.ptr(b.inv_freq)?, q, kc, vc, pos, qh, kvh,
-                    u32_of(self.max_ctx), eps)?;
+                self.step_mark(attn, "qkv")?;
+                match (self.qk, ls.q_norm, ls.k_norm, b.q_scale) {
+                    (QkPrep::NormRope, Some(q_norm), Some(k_norm), None) => {
+                        launch!(g, g.f.qk_norm_rope_kv_write, (qh + kvh, nn), 64;
+                            qkv, a.ptr(q_norm)?, a.ptr(k_norm)?, a.ptr(b.inv_freq)?, q, kc, vc, pos, qh, kvh,
+                            u32_of(self.max_ctx), eps)?
+                    }
+                    (
+                        QkPrep::Rope {
+                            attention_factor,
+                            period,
+                            blocks,
+                        },
+                        None,
+                        None,
+                        Some(q_scale),
+                    ) => launch!(g, g.f.rope_kv_write, (qh + kvh, nn), 64;
+                            qkv, a.ptr(b.inv_freq)?, a.ptr(q_scale)?, q, kc, vc, pos, qh, kvh,
+                            u32_of(self.max_ctx), period, blocks, attention_factor)?,
+                    _ => {
+                        return Err(Error::Gpu(
+                            "the preparation of q and k and the weight plan disagree".into(),
+                        ))
+                    }
+                }
+                self.step_mark(attn, "qk_norm_rope")?;
                 match attn {
                     Attn::Decode => match self.attention {
                         DecodeAttention::PerHead => launch!(g, g.f.attention_decode, (qh, 1), 256;
@@ -942,8 +1289,11 @@ impl Engine {
                         scale,
                     )?,
                 }
+                self.step_mark(attn, "attention")?;
                 g.gemm(a.ptr(ls.o)?, h, qd, att, n, delta, Out::Bf16)?;
+                self.step_mark(attn, "o_proj")?;
                 launch!(g, g.f.add_rmsnorm, (nn, 1), 256; residual, delta, a.ptr(ls.post_norm)?, normed, u32_of(h), eps)?;
+                self.step_mark(attn, "norm")?;
                 match (&self.moe, &b.moe, ls.router) {
                     (None, _, _) => {
                         g.gemm(
@@ -955,8 +1305,11 @@ impl Engine {
                             gate_up,
                             Out::Bf16,
                         )?;
+                        self.step_mark(attn, "gate_up")?;
                         launch!(g, g.f.swiglu, (u32_of(inter.div_ceil(256)), nn), 256; gate_up, act, u32_of(inter))?;
+                        self.step_mark(attn, "swiglu")?;
                         g.gemm(a.ptr(ls.down)?, h, inter, act, n, delta, Out::Bf16)?;
+                        self.step_mark(attn, "down")?;
                     }
                     (Some(m), Some(mb), Some(router)) => {
                         let (ne, k, mi) = (
@@ -968,15 +1321,66 @@ impl Engine {
                         let logits_r = a.ptr(mb.router_logits)?;
                         let ids = a.addr(mb.ids, (l * self.chunk * k * 4) as u64)?;
                         let wts = a.addr(mb.weights, (l * self.chunk * k * 4) as u64)?;
-                        let y = a.ptr(mb.y)?;
                         g.gemm(a.ptr(router)?, ne, h, normed, n, logits_r, Out::F32)?;
+                        self.step_mark(attn, "router_gemm")?;
                         launch!(g, g.f.moe_route, (nn, 1), 128; logits_r, ne32, k32, ids, wts)?;
-                        launch!(g, g.f.moe_gemv_bf16, (u32_of((2 * mi).div_ceil(8)), slots), 256;
-                            a.ptr(ls.gate_up)?, ids, normed, gate_up, u32_of(2 * mi), u32_of(h), ne32, k32, u32_of(h))?;
-                        launch!(g, g.f.swiglu, (u32_of(mi.div_ceil(256)), slots), 256; gate_up, act, u32_of(mi))?;
-                        launch!(g, g.f.moe_gemv_f32, (u32_of(h.div_ceil(8)), slots), 256;
-                            a.ptr(ls.down)?, ids, act, y, u32_of(h), u32_of(mi), ne32, 1u32, u32_of(mi))?;
-                        launch!(g, g.f.moe_combine, (u32_of(h.div_ceil(256)), nn), 256; y, wts, delta, u32_of(h), k32)?;
+                        self.step_mark(attn, "route")?;
+                        if dense_ffn {
+                            // Every expert on every row: [gate; up] of all experts as one GEMM,
+                            // SwiGLU by blocks of tokens (tokens x experts blocks along y),
+                            // down as one GEMM of `ne` batches into dense_y, then the combination
+                            // selects each chosen expert's row. Nothing here reads the routing
+                            // but the combination's selection.
+                            let gu_rows = ne * 2 * mi;
+                            let dense_y = a.ptr(mb.dense_y)?;
+                            g.gemm(
+                                a.ptr(ls.gate_up)?,
+                                gu_rows,
+                                h,
+                                normed,
+                                n,
+                                gate_up,
+                                Out::Bf16,
+                            )?;
+                            self.step_mark(attn, "gate_up")?;
+                            for (t0, rows) in swiglu_blocks(n, dense_swiglu_tokens(ne)) {
+                                let src = a.addr(b.gate_up, (t0 * gu_rows * 2) as u64)?;
+                                let dst = a.addr(b.act, (t0 * ne * mi * 2) as u64)?;
+                                launch!(g, g.f.swiglu, (u32_of(mi.div_ceil(256)), u32_of(rows * ne)), 256; src, dst, u32_of(mi))?;
+                            }
+                            self.step_mark(attn, "swiglu")?;
+                            g.gemm_strided_batched(
+                                a.ptr(ls.down)?,
+                                h,
+                                mi,
+                                h * mi,
+                                act,
+                                ne * mi,
+                                mi,
+                                n,
+                                dense_y,
+                                ne * h,
+                                h,
+                                ne,
+                                Out::F32,
+                            )?;
+                            self.step_mark(attn, "down")?;
+                            launch!(g, g.f.moe_combine_dense, (u32_of(h.div_ceil(256)), nn), 256;
+                                dense_y, ids, wts, delta, u32_of(h), ne32, k32)?;
+                            self.step_mark(attn, "combine")?;
+                        } else {
+                            let y = a.ptr(mb.y)?;
+                            launch!(g, g.f.moe_gemv_bf16, (u32_of((2 * mi).div_ceil(8)), slots), 256;
+                                a.ptr(ls.gate_up)?, ids, normed, gate_up, u32_of(2 * mi), u32_of(h), ne32, k32, u32_of(h))?;
+                            self.step_mark(attn, "gate_up")?;
+                            launch!(g, g.f.swiglu, (u32_of(mi.div_ceil(256)), slots), 256; gate_up, act, u32_of(mi))?;
+                            self.step_mark(attn, "swiglu")?;
+                            launch!(g, g.f.moe_gemv_f32, (u32_of(h.div_ceil(8)), slots), 256;
+                                a.ptr(ls.down)?, ids, act, y, u32_of(h), u32_of(mi), ne32, 1u32, u32_of(mi))?;
+                            self.step_mark(attn, "down")?;
+                            launch!(g, g.f.moe_combine, (u32_of(h.div_ceil(256)), nn), 256; y, wts, delta, u32_of(h), k32)?;
+                            self.step_mark(attn, "combine")?;
+                        }
                     }
                     _ => {
                         return Err(Error::Gpu(
@@ -986,6 +1390,7 @@ impl Engine {
                 }
             }
             launch!(g, g.f.add_rmsnorm, (nn, 1), 256; residual, delta, a.ptr(w.final_norm)?, normed, u32_of(h), eps)?;
+            self.step_mark(attn, "final_norm")?;
             if let Some((first, count)) = logits {
                 let head = w.lm_head.unwrap_or(w.embed);
                 let x = a.addr(b.normed, (first * h * 2) as u64)?;
@@ -998,6 +1403,7 @@ impl Engine {
                     a.ptr(b.logits)?,
                     Out::F32,
                 )?;
+                self.step_mark(attn, "lm_head")?;
             }
         }
         Ok(())
@@ -1147,9 +1553,10 @@ impl Engine {
         let mut rows: Vec<Wiped<f32>> = keep.iter().map(|_| Wiped::zeroed(0)).collect();
         match route {
             Route::Prefill => {
+                let pass = self.prefill_rows();
                 let mut start = 0;
                 while start < ids.len() {
-                    let n = self.chunk.min(ids.len() - start);
+                    let n = pass.min(ids.len() - start);
                     self.put_tokens(&ids[start..start + n])?;
                     self.forward(start, n, self.prefill_attn(), Some((0, n)))?;
                     let am = self.argmax_rows(n, self.b.argmax)?;
@@ -1246,9 +1653,10 @@ impl Engine {
         let t0 = Instant::now();
         // The tokens are zeroed on the host if a later step fails.
         let (mut out, mut times) = (Wiped::<u32>::with_capacity(n), Vec::with_capacity(n));
+        let rows = self.prefill_rows();
         let mut start = 0;
         while start < prompt.len() {
-            let len = self.chunk.min(prompt.len() - start);
+            let len = rows.min(prompt.len() - start);
             self.put_tokens(&prompt[start..start + len])?;
             let last = start + len == prompt.len();
             self.forward(
@@ -1315,6 +1723,14 @@ impl Engine {
         }
         Ok((out.into_vec(), times))
     }
+}
+
+/// The SwiGLU launches of the dense MoE block over `n` token rows: (first token, tokens), at most
+/// `per` tokens each (`ops::dense_swiglu_tokens`). They depend on `n` and `per` only.
+fn swiglu_blocks(n: usize, per: usize) -> impl Iterator<Item = (usize, usize)> {
+    (0..n)
+        .step_by(per.max(1))
+        .map(move |t0| (t0, per.min(n - t0)))
 }
 
 /// `n` greedy tokens after a prompt of `prompt` tokens are the prefill's and `n - 1` decode
@@ -1566,6 +1982,7 @@ impl Drop for Session<'_> {
                 self.e.poisoned = true;
             }
         }
+        self.e.session_open = false;
     }
 }
 
@@ -1590,8 +2007,17 @@ mod tests {
     }
 
     fn plan(c: &Qwen3Config, moe: Option<&MoeConfig>) -> Result<Arena<Building>> {
+        plan_scaled(c, moe, None)
+    }
+
+    /// `plan` with a query scale table of `q_scales` entries (Ministral 3).
+    fn plan_scaled(
+        c: &Qwen3Config,
+        moe: Option<&MoeConfig>,
+        q_scales: Option<usize>,
+    ) -> Result<Arena<Building>> {
         let mut a = Arena::new();
-        plan_bufs(c, moe, 4096, 512, 4, &mut a)?;
+        plan_bufs(c, moe, q_scales, 4096, 512, 4, &mut a)?;
         Ok(a)
     }
 
@@ -1689,8 +2115,139 @@ mod tests {
             ("moe_ids", 36 * 512 * 8 * 4),
             ("moe_weights", 36 * 512 * 8 * 4),
             ("moe_y", 512 * 8 * 1024 * 4),
+            ("moe_dense_y", 512 * 128 * 1024 * 4),
         ];
-        want.extend(shared(512 * 8 * 2 * 2048 * 2, 512 * 8 * 2048 * 2));
+        // gate_up and act: every expert's rows, for the dense prefill.
+        want.extend(shared(512 * 128 * 2 * 2048 * 2, 512 * 128 * 2048 * 2));
         assert_eq!(sizes(&a), want, "MoE");
+
+        // Ministral 3: the query scale table right after the frequencies, nothing else moved.
+        let a = plan_scaled(&dense(36), None, Some(16)).unwrap();
+        let mut want = shared(512 * 2 * 3072 * 2, 512 * 3072 * 2);
+        want.insert(1, ("q_scale", 16 * 4));
+        assert_eq!(sizes(&a), want, "dense with a query scale table");
+        let weights = |a: &Arena<Building>| -> Vec<String> {
+            a.regions()
+                .iter()
+                .filter(|r| r.class == Class::Weights)
+                .map(|r| r.label.clone())
+                .collect()
+        };
+        // Public constants, not client data: a scrub leaves them, as it leaves the frequencies.
+        assert_eq!(weights(&a), ["inv_freq", "q_scale"]);
     }
+
+    fn ministral3(original: usize, beta: f64, attention_factor: Option<f64>) -> Ministral3Config {
+        let mut base = dense(2);
+        base.max_position_embeddings = 262_144;
+        base.rope_theta = 1e9;
+        Ministral3Config {
+            base,
+            rope: config::Ministral3Rope {
+                yarn: attention_factor.map(|a| config::Yarn {
+                    factor: 16.0,
+                    original_max_position_embeddings: original,
+                    beta_fast: 32.0,
+                    beta_slow: 1.0,
+                    attention_factor: a,
+                }),
+                llama_4_scaling_beta: beta,
+                original_max_position_embeddings: original,
+            },
+            prefix: "language_model.",
+        }
+    }
+
+    /// The tables a Ministral 3 engine uploads: YaRN's frequencies and factor or plain RoPE's,
+    /// and one query scale per block of positions below max_ctx, the first one exactly 1.
+    #[test]
+    fn rope_tables_follow_the_config_and_max_ctx() {
+        let t = RopeTables::of(&ministral3(16_384, 0.1, Some(1.0)), 4096).unwrap();
+        assert_eq!(
+            (t.inv_freq.len(), t.attention_factor, t.period),
+            (64, 1.0, 16_384)
+        );
+        assert_eq!(t.scales, [1.0]);
+        let y = ministral3(16_384, 0.1, Some(1.0)).rope.yarn.unwrap();
+        assert_eq!(t.inv_freq, yarn_inv_freq(128, 1e9, &y).unwrap());
+        assert_ne!(
+            t.inv_freq,
+            inv_freq(128, 1e9).unwrap(),
+            "YaRN's frequencies are not plain RoPE's"
+        );
+
+        let t = RopeTables::of(&ministral3(16_384, 0.1, Some(1.25)), 16_385).unwrap();
+        assert_eq!(t.attention_factor, 1.25);
+        assert_eq!(t.scales, [1.0, 1.0 + 0.1f32 * 2f32.ln()]);
+        let t = RopeTables::of(&ministral3(16_384, 0.1, Some(1.0)), 262_144).unwrap();
+        assert_eq!(t.scales.len(), 16);
+
+        // No YaRN: plain RoPE of theta, factor 1; the query scale stays.
+        let t = RopeTables::of(&ministral3(1000, 0.5, None), 2001).unwrap();
+        assert_eq!(
+            (t.inv_freq.clone(), t.attention_factor),
+            (inv_freq(128, 1e9).unwrap(), 1.0)
+        );
+        assert_eq!(t.scales.len(), 3);
+    }
+
+    /// A hand-built config whose attention factor is not a positive normal f32 is refused
+    /// before any device memory is taken, as the config reader refuses it.
+    #[test]
+    fn rope_tables_refuse_an_attention_factor_that_is_not_a_normal_f32() {
+        for bad in [0.0, -1.0, 1e100, 1e-100, 1e-40, f64::NAN, f64::INFINITY] {
+            let err = RopeTables::of(&ministral3(16_384, 0.1, Some(bad)), 4096)
+                .err()
+                .unwrap_or_else(|| panic!("attention factor {bad} accepted"));
+            assert!(err.to_string().contains("attention factor"), "{err}");
+        }
+        // A beta whose scales overflow f32 is refused as well.
+        let err = RopeTables::of(&ministral3(1, 1e39, Some(1.0)), 8)
+            .err()
+            .expect("a beta past f32 accepted");
+        assert!(err.to_string().contains("not finite"), "{err}");
+    }
+
+    /// The dense prefill's SwiGLU launches cover the rows once, in order, at most `per` tokens
+    /// each; for 128 experts `per` is 256 (256 x 128 = 32 768 blocks along y), so a full chunk
+    /// is two launches and 513 rows three.
+    #[test]
+    fn dense_swiglu_blocks_cover_the_rows() {
+        assert_eq!(crate::ops::dense_swiglu_tokens(128), 256);
+        assert_eq!(crate::ops::dense_swiglu_tokens(1024), 63);
+        for (n, want) in [
+            (1, vec![(0, 1)]),
+            (255, vec![(0, 255)]),
+            (256, vec![(0, 256)]),
+            (300, vec![(0, 256), (256, 44)]),
+            (511, vec![(0, 256), (256, 255)]),
+            (512, vec![(0, 256), (256, 256)]),
+            (513, vec![(0, 256), (256, 256), (512, 1)]),
+        ] {
+            assert_eq!(swiglu_blocks(n, 256).collect::<Vec<_>>(), want, "{n} rows");
+        }
+        for experts in [1, 64, 128, 160, 512, 1024] {
+            let per = crate::ops::dense_swiglu_tokens(experts);
+            assert!(
+                per >= 1 && per * experts <= 65_535,
+                "{experts} experts: {per}"
+            );
+            let mut next = 0;
+            for (t0, rows) in swiglu_blocks(512, per) {
+                assert!(t0 == next && (1..=per).contains(&rows), "{experts} experts");
+                next = t0 + rows;
+            }
+            assert_eq!(next, 512, "{experts} experts");
+        }
+    }
+}
+
+/// The timed events of `Engine::steps_begin`: `names[i]` is the step whose end `pool[i]` marks.
+#[cfg(feature = "step-timing")]
+#[derive(Default)]
+struct StepTimer {
+    pool: Vec<crate::gpu::Event>,
+    names: Vec<&'static str>,
+    on: bool,
+    overflow: usize,
 }

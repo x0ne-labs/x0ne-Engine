@@ -7,7 +7,7 @@ mod common;
 
 use common::{file_of, model_tensors, tiny, Rng, TempDir};
 use serde_json::{json, Value};
-use x0ne_core_runtime::config::{read_any, Qwen3Config, Qwen3MoeConfig};
+use x0ne_core_runtime::config::{read_any, read_model, Model, Qwen3Config, Qwen3MoeConfig};
 use x0ne_core_runtime::engine::{Engine, EngineOptions};
 use x0ne_core_runtime::st::SliceSource;
 use x0ne_core_runtime::Error;
@@ -473,6 +473,122 @@ fn read_any_tells_dense_from_moe_and_refuses_the_rest() {
         "a MoE without its fields"
     );
     assert!(read_any("").is_err() && read_any("[]").is_err());
+}
+
+/// mistralai/Ministral-3-14B-Instruct-2512-BF16 `config.json`, the file Engine's catalog pins
+/// for `ministral3:14b` and hands to this reader as written (`core_backend::core_config`).
+const MINISTRAL3_14B: &str = include_str!(concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../../x0ne-infer/tests/arch/real/ministral3-14b-instruct-2512.json"
+));
+
+/// The engine's reader takes the release's config as written: the text model inside its
+/// `mistral3` envelope, its tensors under `language_model.`, YaRN and the query scale where the
+/// release puts them. The reader of the blind batch does not take the family. What the family's
+/// strict reader refuses is refused, not read as another family: FP8 weights, a sliding
+/// window, a RoPE key it does not know, an attention factor that is no f32.
+#[test]
+fn read_model_takes_ministral3_as_the_release_writes_it() {
+    let Model::Ministral3(m) = read_model(MINISTRAL3_14B).expect("the release's config") else {
+        panic!("not read as Ministral 3");
+    };
+    let b = &m.base;
+    assert_eq!(
+        (b.num_hidden_layers, b.hidden_size, b.intermediate_size),
+        (40, 5120, 16_384)
+    );
+    assert_eq!(
+        (b.num_attention_heads, b.num_key_value_heads, b.head_dim),
+        (32, 8, 128)
+    );
+    assert_eq!(
+        (b.vocab_size, b.max_position_embeddings),
+        (131_072, 262_144)
+    );
+    assert_eq!((b.rope_theta, b.rms_norm_eps), (1e9, 1e-5));
+    assert!(!b.tie_word_embeddings);
+    assert_eq!(m.prefix, "language_model.");
+    let y = m.rope.yarn.as_ref().expect("YaRN");
+    assert_eq!(
+        (
+            y.factor,
+            y.original_max_position_embeddings,
+            y.attention_factor
+        ),
+        (16.0, 16_384, 1.0)
+    );
+    assert_eq!(
+        (
+            m.rope.llama_4_scaling_beta,
+            m.rope.original_max_position_embeddings
+        ),
+        (0.1, 16_384)
+    );
+    assert_eq!(b.kv_bytes_per_position(), 163_840);
+    assert!(
+        read_any(MINISTRAL3_14B).is_err(),
+        "the blind batch's reader"
+    );
+
+    let edited = |edit: &dyn Fn(&mut Value)| {
+        let mut v: Value = serde_json::from_str(MINISTRAL3_14B).unwrap();
+        edit(&mut v);
+        v.to_string()
+    };
+    for (what, bad) in [
+        (
+            "FP8 weights",
+            edited(&|v| v["quantization_config"] = json!({"quant_method": "fp8"})),
+        ),
+        (
+            "a sliding window",
+            edited(&|v| v["text_config"]["sliding_window"] = json!(4096)),
+        ),
+        (
+            "an unknown RoPE key",
+            edited(&|v| v["text_config"]["rope_parameters"]["partial_rotary_factor"] = json!(0.5)),
+        ),
+        (
+            "an attention factor past f32",
+            edited(&|v| v["text_config"]["rope_parameters"]["attention_factor"] = json!(1e100)),
+        ),
+        (
+            "another text model in the envelope",
+            edited(&|v| v["text_config"]["model_type"] = json!("qwen3")),
+        ),
+    ] {
+        assert!(
+            matches!(read_model(&bad), Err(Error::Format(_))),
+            "{what} was read"
+        );
+    }
+    // The two Qwen3 families are read as before.
+    assert!(matches!(
+        read_model(&dense().to_string()),
+        Ok(Model::Qwen3(_))
+    ));
+    assert!(matches!(
+        read_model(&moe().to_string()),
+        Ok(Model::Qwen3Moe(_))
+    ));
+}
+
+/// A Ministral 3 config with a checkpoint that is not its own is refused before any GPU is
+/// opened: here the tiny Qwen3 checkpoint, whose tensors are not under the envelope's prefix.
+#[test]
+fn a_ministral3_load_is_refused_on_another_checkpoint_before_the_gpu() {
+    let (_, file) = tiny_checkpoint();
+    let source = SliceSource::new(None, &[("model.safetensors", &file[..])]).unwrap();
+    let e = Engine::load_from(MINISTRAL3_14B, &source, EngineOptions { max_ctx: 4096 })
+        .err()
+        .expect("loaded");
+    assert!(matches!(e, Error::Format(_)), "{e}");
+    assert!(e.to_string().contains("unexpected tensor"), "{e}");
+    // And a context past the model's own.
+    let e = Engine::load_from(MINISTRAL3_14B, &source, EngineOptions { max_ctx: 262_145 })
+        .err()
+        .expect("loaded");
+    assert!(e.to_string().contains("max_ctx"), "{e}");
 }
 
 /// The checkpoint of the `tiny` model, and its config text.

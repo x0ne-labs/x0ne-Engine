@@ -231,6 +231,453 @@ fn a_prompt_leaves_no_copy_when_it_grows_or_is_dropped() {
     assert_eq!(hits, [0], "freed blocks that held the prompt");
 }
 
+/// SECURITY: the SDK's Binary HTTP request of a chat body,
+/// which holds the question and, toward a TD of the scope `sealed_caller`,
+/// the client session's batch secret (`x0ne.batch_secret`), leaves no copy
+/// of the body in a freed block: the body copied into the request, and the
+/// request encoded once to measure it, are wiped before they are freed;
+/// what the caller keeps is the caller's. A secret's own bytes, held by
+/// `BatchSecret`, live in no heap block. A failure is a client whose copies
+/// of its secret or its question outlive the request in freed memory.
+#[test]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "the scan of freed blocks is the C library's memmem, declared for Linux only"
+)]
+fn a_sealed_requests_body_leaves_no_copy_of_its_batch_secret() {
+    let _one = one_at_a_time();
+    const SECRET: &str = "5ec7e75ec7e75ec7e75ec7e75ec7e75ec7e75ec7e75ec7e75ec7e75ec7e75ec7";
+    const QUESTION: &str = "QUESTION-WITNESS-41c9";
+    let body = Zeroizing::new(
+        format!(
+            r#"{{"messages":[{{"role":"user","content":"{QUESTION}"}}],"x0ne":{{"batch_secret":"{SECRET}"}}}}"#
+        )
+        .into_bytes(),
+    );
+    let hits = freed_holding(&[SECRET.as_bytes(), QUESTION.as_bytes()], || {
+        for _ in 0..3 {
+            let request =
+                Zeroizing::new(x0ne_sdk::e2e::chat_request(&body, 1_800_000_000).unwrap());
+            assert!(request
+                .windows(SECRET.len())
+                .any(|w| w == SECRET.as_bytes()));
+        }
+        let secret = x0ne_sdk::e2e::BatchSecret::new(Zeroizing::new([0x5e; 32])).unwrap();
+        drop(secret);
+    });
+    assert_eq!(
+        hits,
+        [0, 0],
+        "freed blocks that held the secret, the question"
+    );
+}
+
+/// A batch secret's text and a question, as witnesses.
+const SECRET_HEX: &str = "5ec7e75ec7e75ec7e75ec7e75ec7e75ec7e75ec7e75ec7e75ec7e75ec7e75ec7";
+const ASKED: &str = "QUESTION-WITNESS-9d04";
+
+/// A chat body naming [`SECRET_HEX`] under `x0ne.batch_secret`, asking to
+/// stream or not.
+fn body_with_secret(stream: bool) -> Zeroizing<Vec<u8>> {
+    Zeroizing::new(
+        format!(
+            r#"{{"messages":[{{"role":"user","content":"{ASKED}"}}],"stream":{stream},"x0ne":{{"batch_secret":"{SECRET_HEX}"}}}}"#
+        )
+        .into_bytes(),
+    )
+}
+
+/// SECURITY: the TD's end of the sealed route, opening a
+/// request whose body seals a batch secret, whole or chunked, leaves no
+/// copy of the secret's text or of the question in a freed block: the
+/// check of the body (one JSON object of text whose `stream` is right)
+/// reads it without copying its strings, and the body is held in wiped
+/// memory from the moment it is decoded, a body the check refuses too. Then
+/// the TD's own reading of the opened body (`batch_secret::take`) wipes the
+/// secret's text it took out. A failure is a secret, or a question, left in
+/// freed memory by the opening of a sealed request.
+#[test]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "the scan of freed blocks is the C library's memmem, declared for Linux only"
+)]
+fn a_gateway_that_opens_a_batch_secret_leaves_no_copy_of_it() {
+    use x0ne_sdk::{e2e, ohttp};
+    let _one = one_at_a_time();
+    let gateway = e2e::Gateway::from_seed(&[0x29; 32]);
+    let config = ohttp::KeyConfig::parse(&gateway.key_config()).unwrap();
+    let now = 1_800_000_000;
+    let whole = |stream: bool| {
+        let inner = Zeroizing::new(e2e::chat_request(&body_with_secret(stream), now).unwrap());
+        ohttp::encapsulate_request(&config, &inner, &[0x31; 32])
+            .unwrap()
+            .0
+    };
+    let chunked = {
+        let inner = Zeroizing::new(e2e::chat_request(&body_with_secret(true), now).unwrap());
+        let chunks: Vec<&[u8]> = inner.chunks(ohttp::MAX_CHUNK_DATA).collect();
+        ohttp::encapsulate_chunked_request(&config, &chunks, &[0x32; 32])
+            .unwrap()
+            .0
+    };
+    let (sealed, refused) = (whole(false), whole(true));
+    let hits = freed_holding(&[SECRET_HEX.as_bytes(), ASKED.as_bytes()], || {
+        let (opened, _) = gateway.open(&sealed).unwrap();
+        assert!(opened.body.windows(64).any(|w| w == SECRET_HEX.as_bytes()));
+        drop(opened);
+        let (opened, _) = gateway.open_stream(&chunked).unwrap();
+        drop(opened);
+        // stream: true on the whole route: refused at the check.
+        assert!(gateway.open(&refused).is_err());
+    });
+    assert_eq!(
+        hits,
+        [0, 0],
+        "freed blocks that held the secret, the question"
+    );
+    let identity = x0ne_infer::binding::SessionIdentity::generate([0x41; 32], [0x42; 32]);
+    let boot = x0ne_infer::binding::BindingV2::of(&identity, [0x43; 32], [0x44; 32]);
+    let key = x0ne_infer::batch_secret::BootKey::draw().unwrap();
+    let (opened, _) = gateway.open(&sealed).unwrap();
+    let mut body: serde_json::Value = serde_json::from_slice(&opened.body).unwrap();
+    drop(opened);
+    let hits = freed_holding(&[SECRET_HEX.as_bytes()], || {
+        let taken = x0ne_infer::batch_secret::take(&key, &boot, &mut body);
+        assert!(matches!(taken, x0ne_infer::backend::BatchKey::Sealed(_)));
+    });
+    assert_eq!(hits, [0], "freed blocks that held the secret the TD took");
+}
+
+/// A second secret's text, a witness of its own.
+const SECOND_HEX: &str = "dd02dd02dd02dd02dd02dd02dd02dd02dd02dd02dd02dd02dd02dd02dd02dd02";
+
+/// SECURITY: a sealed body the gateway refuses
+/// leaves no copy of a secret in a freed block. One that names
+/// `x0ne.batch_secret` twice is refused at the opening, before any value of
+/// it is kept, so the TD's reading of the body (`batch_secret::take`, after
+/// `serde_json::Value`) never meets it: a key given twice anywhere in a
+/// sealed body is refused. One whose `stream` holds the secret's text in
+/// place of a boolean is refused with a message that quotes none of it. A
+/// failure is a secret left in freed memory by a duplicate the parse
+/// replaced, or by an error that quoted it.
+#[test]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "the scan of freed blocks is the C library's memmem, declared for Linux only"
+)]
+fn a_sealed_body_with_a_secret_twice_or_in_a_bad_field_leaves_no_copy_of_it() {
+    use x0ne_sdk::{e2e, ohttp};
+    let _one = one_at_a_time();
+    let gateway = e2e::Gateway::from_seed(&[0x2a; 32]);
+    let config = ohttp::KeyConfig::parse(&gateway.key_config()).unwrap();
+    let seal = |body: String| {
+        let body = Zeroizing::new(body.into_bytes());
+        let inner = Zeroizing::new(e2e::chat_request(&body, 1_800_000_000).unwrap());
+        ohttp::encapsulate_request(&config, &inner, &[0x33; 32])
+            .unwrap()
+            .0
+    };
+    let twice = seal(format!(
+        r#"{{"messages":[{{"role":"user","content":"{ASKED}"}}],"x0ne":{{"batch_secret":"{SECRET_HEX}","batch_secret":"{SECOND_HEX}"}}}}"#
+    ));
+    let nested_twice = seal(format!(
+        r#"{{"messages":[{{"role":"user","content":"{ASKED}","content":"{SECOND_HEX}"}}],"x0ne":{{"batch_secret":"{SECRET_HEX}"}}}}"#
+    ));
+    let in_stream = seal(format!(
+        r#"{{"messages":[{{"role":"user","content":"{ASKED}"}}],"stream":"{SECOND_HEX}"}}"#
+    ));
+    let identity = x0ne_infer::binding::SessionIdentity::generate([0x41; 32], [0x42; 32]);
+    let boot = x0ne_infer::binding::BindingV2::of(&identity, [0x43; 32], [0x44; 32]);
+    let key = x0ne_infer::batch_secret::BootKey::draw().unwrap();
+    let mut refused = Vec::new();
+    let hits = freed_holding(&[SECRET_HEX.as_bytes(), SECOND_HEX.as_bytes()], || {
+        for sealed in [&twice, &nested_twice, &in_stream] {
+            // As `e2e_gateway::answer` reads an opened body, when one opens.
+            match gateway.open(sealed) {
+                Ok((opened, _)) => {
+                    let mut body: serde_json::Value = serde_json::from_slice(&opened.body).unwrap();
+                    drop(opened);
+                    let _ = x0ne_infer::batch_secret::take(&key, &boot, &mut body);
+                    refused.push(false);
+                }
+                Err(e) => {
+                    let text = e.to_string();
+                    assert!(
+                        !text.contains(SECRET_HEX) && !text.contains(SECOND_HEX),
+                        "{text}"
+                    );
+                    refused.push(true);
+                }
+            }
+        }
+    });
+    assert_eq!(
+        refused,
+        [true, true, true],
+        "each body refused at the opening"
+    );
+    assert_eq!(
+        hits,
+        [0, 0],
+        "freed blocks that held the first secret, the second"
+    );
+}
+
+/// SECURITY: `x0ne.batch_secret`, when a
+/// sealed body names it, is a string of exactly 64 hex digits, or the body
+/// is refused at the opening, before the TD reads it into a `Value`: an
+/// array or an object holding the secret's text, a number, a boolean,
+/// `null`, a string of another length or of another alphabet. And
+/// `batch_secret::take`, the second wall, wipes whatever it takes out of a
+/// body, whatever its type. Neither leaves a copy of the secret's text in a
+/// freed block. A failure is a secret left in freed memory because it came
+/// in a shape the TD does not take.
+#[test]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "the scan of freed blocks is the C library's memmem, declared for Linux only"
+)]
+fn a_batch_secret_of_another_shape_is_refused_and_leaves_no_copy() {
+    use x0ne_sdk::{e2e, ohttp};
+    let _one = one_at_a_time();
+    let gateway = e2e::Gateway::from_seed(&[0x2b; 32]);
+    let config = ohttp::KeyConfig::parse(&gateway.key_config()).unwrap();
+    let body = |secret: String| {
+        format!(
+            r#"{{"messages":[{{"role":"user","content":"{ASKED}"}}],"x0ne":{{"batch_secret":{secret}}}}}"#
+        )
+    };
+    let seal = |text: String| {
+        let text = Zeroizing::new(text.into_bytes());
+        let inner = Zeroizing::new(e2e::chat_request(&text, 1_800_000_000).unwrap());
+        ohttp::encapsulate_request(&config, &inner, &[0x34; 32])
+            .unwrap()
+            .0
+    };
+    let shapes = [
+        format!(r#"["{SECRET_HEX}"]"#),
+        format!(r#"{{"a":"{SECRET_HEX}"}}"#),
+        format!(r#"[["{SECRET_HEX}"],{{"b":["{SECRET_HEX}"]}}]"#),
+        "123".into(),
+        "true".into(),
+        "null".into(),
+        format!(r#""{}""#, &SECRET_HEX[..63]),
+        format!(r#""{SECRET_HEX}0""#),
+        format!(r#""{}""#, "zz".repeat(32)),
+    ];
+    let sealed: Vec<Vec<u8>> = shapes.iter().map(|s| seal(body(s.clone()))).collect();
+    let mut refused = Vec::new();
+    let hits = freed_holding(&[SECRET_HEX.as_bytes()], || {
+        for s in &sealed {
+            refused.push(gateway.open(s).is_err());
+        }
+    });
+    assert_eq!(refused, [true; 9], "each shape refused at the opening");
+    assert_eq!(
+        hits,
+        [0],
+        "freed blocks that held the secret, at the opening"
+    );
+    // The second wall: `take` on bodies read before the scan, as the TD
+    // would read them had the opening let them through.
+    let identity = x0ne_infer::binding::SessionIdentity::generate([0x41; 32], [0x42; 32]);
+    let boot = x0ne_infer::binding::BindingV2::of(&identity, [0x43; 32], [0x44; 32]);
+    let key = x0ne_infer::batch_secret::BootKey::draw().unwrap();
+    let mut bodies: Vec<serde_json::Value> = shapes[..3]
+        .iter()
+        .map(|s| serde_json::from_str(&body(s.clone())).unwrap())
+        .collect();
+    let mut taken = Vec::new();
+    let hits = freed_holding(&[SECRET_HEX.as_bytes()], || {
+        for b in &mut bodies {
+            taken.push(x0ne_infer::batch_secret::take(&key, &boot, b));
+        }
+    });
+    for (t, b) in taken.iter().zip(&bodies) {
+        assert!(
+            matches!(t, x0ne_infer::backend::BatchKey::Alone(_)),
+            "{t:?}"
+        );
+        assert!(b["x0ne"].get("batch_secret").is_none(), "{b}");
+    }
+    assert_eq!(hits, [0], "freed blocks that held the secret, at take");
+}
+
+/// SECURITY: the TD reads an opened body once
+/// (`E2e::read_opened`), and right then takes `x0ne.batch_secret` out of it,
+/// wiped, on every gateway: one that batches by secret keys the request by
+/// it; one that does not leaves `null` in its place (the chat validator
+/// still refuses the field by its name) and keys nothing. Whatever refusal
+/// then drops the body (a carrier's reference the body contradicts, a
+/// sealing that fails, the validator), the body holds no secret: dropped
+/// here as those refusals drop it, it leaves no copy in a freed block. A
+/// failure is a secret sent to a node that does not batch by it, left in
+/// freed memory by a refusal.
+#[test]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "the scan of freed blocks is the C library's memmem, declared for Linux only"
+)]
+fn a_secret_read_by_a_gateway_is_wiped_whatever_it_batches_by() {
+    use x0ne_sdk::{e2e, ohttp};
+    let _one = one_at_a_time();
+    let now = 1_800_000_000;
+    let config = x0ne_infer::cloud_config::CloudConfig::new(
+        "qwen3:0.6b",
+        [0x52; 32],
+        [0x43; 32],
+        now + 3600,
+        "cpu",
+        443,
+        64,
+    )
+    .to_loaded()
+    .unwrap();
+    let identity = x0ne_infer::binding::SessionIdentity::generate([0x45; 32], [0x46; 32]);
+    let boot = x0ne_infer::binding::BindingV2::of(&identity, [0x47; 32], config.sha256);
+    let plain = x0ne_infer::e2e_gateway::E2e::from_seed(&[0x2c; 32], boot, &config.bytes).unwrap();
+    let batching = x0ne_infer::e2e_gateway::E2e::from_seed(&[0x2d; 32], boot, &config.bytes)
+        .unwrap()
+        .batching_by_secret()
+        .unwrap();
+    let seal = |gateway: &x0ne_infer::e2e_gateway::E2e, ikm: u8| {
+        let key = ohttp::KeyConfig::parse(&gateway.key_config()).unwrap();
+        let inner = Zeroizing::new(e2e::chat_request(&body_with_secret(false), now).unwrap());
+        ohttp::encapsulate_request(&key, &inner, &[ikm; 32])
+            .unwrap()
+            .0
+    };
+    let (to_plain, to_batching) = (seal(&plain, 0x35), seal(&batching, 0x36));
+    let mut keys = Vec::new();
+    let hits = freed_holding(&[SECRET_HEX.as_bytes()], || {
+        for (gateway, sealed) in [(&plain, &to_plain), (&batching, &to_batching)] {
+            let (opened, _) = gateway.admit(sealed, now).unwrap();
+            let (body, key) = gateway.read_opened(opened).unwrap();
+            let left = body["x0ne"].get("batch_secret").cloned();
+            keys.push((key.is_some(), left));
+            // As every refusal after the reading drops it.
+            drop(body);
+        }
+    });
+    assert_eq!(
+        keys,
+        [(false, Some(serde_json::Value::Null)), (true, None)],
+        "plain: no key, null in the field's place; batching: a key, the field gone"
+    );
+    assert_eq!(hits, [0], "freed blocks that held the secret");
+}
+
+/// SECURITY: the body a client seals (`e2e::sealed_body`, what
+/// `Client::seal_chat` puts inside the encryption): the caller's question
+/// read, the session's batch secret added, written once; then every copy it
+/// made of the question and of the secret is wiped, whether it seals or
+/// refuses (a body that names the field itself). A failure is a client that
+/// leaves its secret or its question in freed memory.
+#[test]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "the scan of freed blocks is the C library's memmem, declared for Linux only"
+)]
+fn a_clients_sealed_body_leaves_no_copy_of_its_secret_or_its_question() {
+    use x0ne_sdk::e2e;
+    let _one = one_at_a_time();
+    let secret = e2e::BatchSecret::new(Zeroizing::new([0x5e; 32])).unwrap();
+    let secret_hex = "5e".repeat(32);
+    let asked = Zeroizing::new(
+        format!(r#"{{"messages":[{{"role":"user","content":"{ASKED}"}}],"max_tokens":3}}"#)
+            .into_bytes(),
+    );
+    let named = body_with_secret(false);
+    let hits = freed_holding(&[secret_hex.as_bytes(), ASKED.as_bytes()], || {
+        for _ in 0..3 {
+            let sealed = e2e::sealed_body(&asked, Some(&secret)).unwrap();
+            assert!(sealed.windows(64).any(|w| w == secret_hex.as_bytes()));
+            drop(sealed);
+            drop(e2e::sealed_body(&asked, None).unwrap());
+        }
+        assert!(e2e::sealed_body(&named, Some(&secret)).is_err());
+        assert!(e2e::sealed_body(&named, None).is_err());
+    });
+    assert_eq!(
+        hits,
+        [0, 0],
+        "freed blocks that held the secret, the question"
+    );
+}
+
+/// SECURITY: the C ABI's copies of a caller's input leave
+/// nothing in a freed block. The batch secret handed to `OP_VERIFY_KEY`
+/// (`batch_secret_hex`) is decoded straight into wiped memory, whatever
+/// fails after it in the input (here a field missing); the body handed to
+/// `OP_SEAL_CHAT` is read and written into wiped memory, whatever fails
+/// after (here a key handle that names nothing). A failure is a secret or a
+/// question the ABI leaves behind in freed memory.
+#[test]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "the scan of freed blocks is the C library's memmem, declared for Linux only"
+)]
+fn the_c_abi_leaves_no_copy_of_a_batch_secret_or_a_body() {
+    use x0ne_sdk::abi::{call, OP_SEAL_CHAT, OP_VERIFY_KEY};
+    let _one = one_at_a_time();
+    let verify = Zeroizing::new(
+        format!(
+            r#"{{"batch_secret_hex":"{SECRET_HEX}","document":{{}},"client_nonce_hex":"{}"}}"#,
+            "00".repeat(32)
+        )
+        .into_bytes(),
+    );
+    // A body longer than any first buffer a writer starts with: a copy
+    // written into one that grows leaves the question behind it.
+    let seal = Zeroizing::new(
+        format!(
+            r#"{{"key":4000000000,"body":{{"messages":[{{"role":"user","content":"{ASKED}"}},{{"role":"user","content":"{}"}}]}},"ikm_hex":"{}","now":1800000000}}"#,
+            "padding ".repeat(64),
+            "11".repeat(32)
+        )
+        .into_bytes(),
+    );
+    // A key name given twice: refused, both copies wiped.
+    let twice = Zeroizing::new(
+        format!(
+            r#"{{"key":4000000000,"body":{{"messages":[],"{SECOND_HEX}":1,"{SECOND_HEX}":2}},"ikm_hex":"{}","now":1800000000}}"#,
+            "11".repeat(32)
+        )
+        .into_bytes(),
+    );
+    let mut outs = Vec::new();
+    let hits = freed_holding(
+        &[
+            SECRET_HEX.as_bytes(),
+            ASKED.as_bytes(),
+            SECOND_HEX.as_bytes(),
+        ],
+        || {
+            outs.push(call(OP_VERIFY_KEY, &verify));
+            outs.push(call(OP_SEAL_CHAT, &seal));
+            outs.push(call(OP_SEAL_CHAT, &twice));
+        },
+    );
+    for out in &outs {
+        assert_eq!(out["ok"], false, "{out}");
+        let text = out.to_string();
+        assert!(
+            !text.contains(SECRET_HEX) && !text.contains(ASKED) && !text.contains(SECOND_HEX),
+            "{text}"
+        );
+    }
+    assert!(
+        outs[2]["error"].as_str().unwrap().starts_with("input: "),
+        "{}",
+        outs[2]
+    );
+    assert_eq!(
+        hits,
+        [0, 0, 0],
+        "freed blocks that held the secret, the question, a key name given twice"
+    );
+}
+
 /// A word-level tokenizer over `tokens`, ids in order, without a decoder:
 /// its decode writes the tokens joined by spaces into the one string it
 /// returns. `fuse`: with the Fuse decoder, which `json_schema` needs.
@@ -468,6 +915,156 @@ fn the_sampler_leaves_no_copy_of_a_row() {
         [0, 0],
         "freed blocks that held probabilities, an order"
     );
+}
+
+/// A stand-in for a session engine of one lane
+/// (`session_batch::SessionStep`), for a request that picks its tokens on
+/// the host: at its prompt's last chunk, and at each token handed back, a
+/// row that is `base` everywhere but the next token of `script`,
+/// `base + 100`. Its own row is zeroed when dropped.
+struct ScriptedLane {
+    script: &'static [u32],
+    base: f32,
+    row: Zeroizing<Vec<f32>>,
+    word: [u32; 1],
+    held: bool,
+    at: usize,
+}
+
+impl ScriptedLane {
+    fn new(script: &'static [u32], vocab: usize, base: f32) -> Self {
+        Self {
+            script,
+            base,
+            row: Zeroizing::new(vec![base; vocab]),
+            word: [x0ne_infer::core_batch::DUMMY_WORD],
+            held: false,
+            at: 0,
+        }
+    }
+    /// Writes the row of the script's next token, and gives that token.
+    fn peak(&mut self) -> u32 {
+        let next = self.script[self.at.min(self.script.len() - 1)];
+        for (i, x) in self.row.iter_mut().enumerate() {
+            *x = if i == next as usize {
+                self.base + 100.0
+            } else {
+                self.base
+            };
+        }
+        next
+    }
+}
+
+impl x0ne_infer::session_batch::SessionStep for ScriptedLane {
+    fn shape(&self) -> x0ne_infer::session_batch::SessionShape {
+        x0ne_infer::session_batch::SessionShape {
+            lanes: 1,
+            max_ctx: 128,
+            pages: 1,
+            chunk: 64,
+        }
+    }
+    fn can_open(&self, _prompt: usize, _max_tokens: usize) -> Option<usize> {
+        (!self.held).then_some(0)
+    }
+    fn open(
+        &mut self,
+        _lane: usize,
+        _prompt: usize,
+        _max_tokens: usize,
+        _mode: x0ne_infer::core_batch::Mode,
+    ) -> anyhow::Result<()> {
+        self.held = true;
+        self.at = 0;
+        Ok(())
+    }
+    fn step(
+        &mut self,
+        ops: &[x0ne_infer::session_batch::LaneOp],
+        chunk: Option<x0ne_infer::session_batch::ChunkIn<'_>>,
+        launched: &mut dyn FnMut(),
+    ) -> anyhow::Result<&[u32]> {
+        use x0ne_infer::session_batch::LaneOp;
+        launched();
+        self.word[0] = x0ne_infer::core_batch::DUMMY_WORD;
+        match (ops[0], chunk) {
+            (LaneOp::Release, _) => self.held = false,
+            // The prompt's last chunk gives the first row.
+            (_, Some(c)) if c.last => self.word[0] = self.peak(),
+            (LaneOp::Next { .. }, None) => {
+                self.at += 1;
+                self.word[0] = self.peak();
+            }
+            _ => {}
+        }
+        Ok(&self.word)
+    }
+    fn row(&self, _lane: usize) -> Option<&[f32]> {
+        Some(&self.row)
+    }
+    fn lane_free(&self, _lane: usize) -> bool {
+        !self.held
+    }
+    fn pages(&self) -> (usize, usize) {
+        (1, usize::from(!self.held))
+    }
+    fn scrub_all(&mut self) -> anyhow::Result<()> {
+        self.held = false;
+        Ok(())
+    }
+}
+
+/// A session batch's copies of a row of logits (the
+/// adapter's sheet: the private outputs still owed to a request's reader
+/// are zeroed when dropped). The step thread hands a request that picks on
+/// the host each row in a buffer of its own, through the request's channel,
+/// and the request's session keeps the last one: twelve rows here, each
+/// with twenty values of the witness in a run.
+#[test]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "the scan of freed blocks is the C library's memmem, declared for Linux only"
+)]
+fn a_session_batch_leaves_no_copy_of_a_row() {
+    use x0ne_infer::backend::{GenerationParams, LoadedModel, Sampling};
+    let _one = one_at_a_time();
+    let tk = tokenizer(WORDS, false);
+    let base = 4321.5f32;
+    let row = le_f32(&[base; 8]);
+    let hits = freed_holding(&[row.as_slice()], || {
+        // Rows of 32 values: the twenty past the tokenizer's words are
+        // never the peak.
+        let model = x0ne_infer::session_batch::SessionBatchModel::over(
+            Box::new(ScriptedLane::new(&ANSWER, 32, base)),
+            tk,
+            vec![0],
+            "00".repeat(32),
+            "cpu".into(),
+        )
+        .unwrap();
+        let prompt = x0ne_infer::prompt::Prompt::text("a");
+        // Sampling: the tokens are picked on the host, from the rows.
+        let params = GenerationParams {
+            sampling: Some(Sampling {
+                temperature: 0.8,
+                top_p: 0.95,
+                seed: 7,
+            }),
+            ..GenerationParams::greedy(12)
+        };
+        let done = model.generate_with(&prompt, &params).unwrap();
+        assert_eq!(done.completion_tokens, 12);
+        assert!(
+            done.text.starts_with("kj yh qz dr vb lc "),
+            "{}",
+            &*done.text
+        );
+        drop(done);
+        drop(model);
+        drop((params, prompt));
+    });
+    assert_eq!(hits, [0], "freed blocks that held a row of logits");
 }
 
 /// The stream: the text the sink keeps, the events, the body's pending text

@@ -585,6 +585,7 @@ pub(crate) mod tests {
                 })
                 .collect(),
             signer_subject: "CN=test".into(),
+            signer_until_unix: u64::MAX,
         }
     }
 

@@ -108,7 +108,10 @@ fn checked_under(binding: &RecipientBinding, accepted: &wire::Accepted<'_>) -> b
 /// lowercase hex characters (the owner has it from sealing; the TD refuses
 /// a grant for another). `ikm_e`: 32 fresh random bytes, the caller's.
 ///
-/// Refused, and nothing wrapped: `recipient` 88, a binding checked under
+/// Refused, and nothing wrapped: `key-expired`
+/// [`crate::attest::CODE_KEY_EXPIRED`] (110), `now` at or past
+/// `verified.evidence_until_unix()`, the first second a proof the TD's key was
+/// verified on no longer holds; `recipient` 88, a binding checked under
 /// another key document than `verified`; `policy` 102, a policy file that
 /// does not parse or that says no; `grant` 102, a malformed `digest_hex`.
 pub fn release(
@@ -120,6 +123,17 @@ pub fn release(
     now: u64,
     ikm_e: &[u8; 32],
 ) -> Result<Wrapped, Refusal> {
+    let until = verified.evidence_until_unix();
+    if now >= until {
+        return Err(refused(
+            "key-expired",
+            crate::attest::CODE_KEY_EXPIRED,
+            format!(
+                "the evidence the TD's key was verified on holds until {until}, now is {now}: \
+                 the model key goes to no TD past it, verify its key again"
+            ),
+        ));
+    }
     if !checked_under(binding, &verified.accepted()) {
         return Err(refused(
             "recipient",

@@ -6,10 +6,19 @@ only with that key.
 **What that proves, precisely** — and the precision is the product: a
 verified verdict means *genuine confidential hardware answered THIS
 session's challenge*. It means *this exact image is running* only through a
-pin: the measurements published for the release (`measurements/<version>.json`,
-built into server and clients, pinned by default) or the client's own
-`--expect-measurement`. A release build with nothing to pin refuses to serve
-or to verify (exit 87). The files of 0.2.0-beta.7 and 0.2.0-beta.8 name the
+pin. In the cloud path the client's pin is the signed image reference: the
+relay the release ships, `x0ne-engine-proxy`, admits a reference only when
+the archive key it pins signed it and the transparency log shows it
+([cloud.md](cloud.md)), then holds the TD's event log to the reference's
+RTMR1 and RTMR2 digests and its RTMR0 policy. It carries no measurements
+file and takes no `--expect-measurement`, and neither do the other
+binaries of the release archive. The measurements published for a release
+(`measurements/<version>.json`) are those of `x0ne-infer`, the server in
+the VM image, which the release archive does not ship: it embeds the file
+of its version and pins it by default outside cloud mode, or the registers
+named with its own `--expect-measurement`, and a release build of it with
+nothing to pin refuses to serve (exit 87); in cloud mode it refuses those
+pins (95), the client's reference being the pin. The files of 0.2.0-beta.7, 0.2.0-beta.8 and 0.2.0-beta.9 name the
 RTMR1 and RTMR2
 that x0ne-cvm 0.2.4 (disk tar `03d53a41…`) quoted on GCE on 2026-10-25. That
 run's reference was signed by the TEST archive key, so each file's
@@ -92,6 +101,12 @@ Every completion returns a receipt signed by the attested session key:
   are a constant written in the code (`Isolation::NONE_OF_IT`), not a
   measurement taken per request; the KV-cache and logging claims are guarded
   by tests that read this crate's own source, not its dependencies,
+- **a batch of your own requests** (since 0.2.0-beta.9): a TD whose session
+  config names a batch signs `requests_batched_within_client: true`, the
+  requests of its one client served in steps together, never another
+  client's (`Isolation::WITHIN_ONE_CLIENT`); a receipt that signs
+  `requests_batched_across_clients: true` is refused by the relay and by
+  x0ne-sdk,
 - **on a turn of a conversation** (`x0ne.conversation`, since 2026-10-30),
   the first of those flags is `true`: the turn's keys and values stay in
   the TD for its conversation's next turn. Beside it, a signed `context`

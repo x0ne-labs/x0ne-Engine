@@ -11,7 +11,7 @@ publish = false
 cargo-fuzz = true
 
 # A workspace of its own, which the root neither lists nor excludes: its lock file
-# (libfuzzer-sys, arbitrary, jobserver besides the root's crates) and its builds stay
+# (libfuzzer-sys and arbitrary besides the root's crates) and its builds stay
 # apart from the workspace's (fuzz/README.md). Its crate table: fuzz/LICENSING.md.
 [workspace]
 resolver = "2"

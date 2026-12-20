@@ -197,6 +197,72 @@ caller                                 carrier(s)                          TD
   of them: a caller that expects a relay's key or a model compares these
   fields, and nothing here
   maps the model's name to the digest the caller pins (`LIMITATIONS`).
+- **Until when a key holds** (`VerifiedKey::evidence_until_unix()`, since
+  0.2.0-beta.9). Each check above judges the caller's `now`
+  and says from which second it would refuse the same bytes: the session's
+  end less the relay's minute; a certificate of the PCK chain, of Intel's
+  collateral chains (the `early` signer's among them under `transparent`,
+  as the root CA CRL check reads it), of Google's endorsement signer (the
+  pinned Google root's own window is not read, here as in the relay) or of
+  NRAS's `x5c`, the second after its notAfter (RFC 5280, section 4.1.2.5: a
+  certificate is valid through it); Intel's TCB info and QE
+  identity accepted on, the second after their nextUpdate or after their
+  issueDate plus the age limit; the PCK CRL the same, by its thisUpdate;
+  the root CA CRL, the second after its nextUpdate; each NRAS token, its
+  `exp` itself (RFC 7519, section 4.1.4: a token is used before its `exp`,
+  not at it; before 0.2.0-beta.9, the second after it); each certificate chain
+  NRAS judged for a GPU, the second after the date NRAS signed for it
+  (`x-nvidia-cert-expiration-date`; a chain NRAS did not date, a date that
+  cannot be read or one the calendar does not have, 31 February or 29
+  February of a common year, refuses the GPU: the date parser carries
+  nothing over to a day that exists); under `required`, a stapled `good`, the second
+  after its nextUpdate (RFC 6960, section 3.2: no clock skew past
+  it, 300 s before 0.2.0-beta.9), after its thisUpdate plus the age limit, or after the
+  notAfter of its delegated responder's certificate or of its issuer's
+  (CA 001 when a caller pins it); the reference's log admission, the
+  second after its quorum's
+  oldest counted cosignature plus the log's maximum age (in the
+  reference's provenance as `log.admitted_until_unix`; in Rust,
+  `key.evidence_deadline(attest::deadline::REFERENCE_LOG_ADMISSION)`), and
+  its signature's expiration time, the archive key's, that key's newest
+  self-signature's, the signing subkey's, its binding signature's or its
+  back-signature's (OpenPGP: refused from that second; the self-signature's
+  and the back-signature's since 0.2.0-beta.9). No clock skew extends any of these
+  ends. The key holds until the
+  first of them (`VerifiedKey::evidence_deadlines` names each, by the names
+  of `attest::deadline`), never later than the session's guard. The
+  deadline is read through a method and its field is private: a
+  caller that edits the public fields of a verified key does not move it.
+  `Client::seal_chat` and `seal_chat_stream` refuse from that second
+  (`E2eError::KeyExpired`, the deadline named), the ABI's summary carries
+  it (`evidence_until_unix`), what a page keeps a key by, and its
+  `OP_SEAL_CHAT` and `OP_SEAL_CHAT_STREAM` refuse with code 110, step
+  `key-expired` (`abi::CODE_KEY_EXPIRED`): a page matches that code, never
+  the message's text. `model_key::release` refuses with the same code from
+  the same second: the model key goes to no TD whose key no longer holds.
+  What the bench asserts: with each of the session, the TCB info's and the
+  QE identity's nextUpdate and age, the PCK CRL's nextUpdate and age, the
+  root CA CRL's nextUpdate, each of Intel's four certificates, Google's
+  signer, an NRAS token's `exp` and the log admission in turn the
+  earliest, the key holds until it; the same bytes verify a second before
+  it and are refused at it (the log admission: the reference is admitted a
+  second before it and refused at it, since a verified key does not admit
+  it again; NRAS: the verdict is refused at it); and the client seals a
+  second before it and refuses at it. Over 16 sets of deadlines drawn at
+  random (session, documents, CRLs, age limit), the key holds until the
+  earliest, never past any, verifies a second before it, is refused at it,
+  and seals nothing at it. The NRAS signing leaf, a GPU certificate chain's
+  date, a stapled OCSP `good`, its delegated responder's certificate and a
+  pinned CA 001, the archive key's expiry and its self-signature's, the
+  signature's own, the binding signature's and the back-signature's, and a
+  second signer of the root CA CRL are each held by a test of their own
+  check, a second before the end and at it. It proves that nothing is sealed on evidence the SDK's own checks
+  would no longer accept, on the caller's clock; it does not prove the
+  evidence still describes the TD at that second: a revocation published
+  before it and not relayed is seen only by a new key. Under `transparent`,
+  Intel's `early` answer ends the key only through its signer's
+  certificate: its own nextUpdate and age change what the disclosure
+  names, not what is accepted.
 - **Who calls NRAS: the TD** (since 2026-10-28). Once the key document's
   quote is taken, the TD sends the GPU evidence that quote bound to NRAS for
   the document's `gpu_nonce` (`TdEvidence::nras`, the call the TD makes for
@@ -226,6 +292,62 @@ caller                                 carrier(s)                          TD
   digest the caller names (`model_digest_hex`, required in the ABI and in
   `Pending::open_verified` since 2026-10-27), where the relay checks its
   catalogue's.
+- **Intel's documents against the caller's memory** (`collateral_memory.rs`,
+  since 0.2.0-beta.9). The model is The Update Framework's
+  rollback protection (TUF specification 1.0.37, sections 5.4.3 and 5.5.5:
+  a client refuses metadata of a lower version than the one it trusts, and
+  keeps what it trusts, 5.3.8 and 5.4.5). `verify_key_remembered` holds each
+  document to the newest the caller saw: per FMSPC and channel (`early`,
+  `standard`) the highest `tcbEvaluationDataNumber` and the latest
+  `issueDate` of a TCB info, per channel the same of a QE identity, per CA
+  the highest `cRLNumber` and the latest `thisUpdate` of a PCK CRL and of
+  the root CA CRL. An older one is refused under `strict` (76, at `tcb` or
+  `revocation`) and named under `transparent` (`collateral_rollback`); a
+  refused key leaves the memory as it was, a verified one raises it. A CRL
+  without a `cRLNumber` is not taken as newer for want of one:
+  where the memory or the floor holds a number under its name it is a
+  rollback, and where neither does it is held to its `thisUpdate`. A
+  fresh memory, and `verify_key`, start at a floor compiled into the
+  release, as TUF ships a trusted root with its client (section 5.2): the
+  highest numbers of Intel's documents in `x0ne-infer/tests/pcs_live/`
+  (0.2.0-beta.9: evaluation 22 on `early`, 20 on `standard`, root CA CRL
+  number 1), which `x0ne-sdk/tests/collateral_floor.rs` holds equal to the
+  fixtures' numbers, so a fixture with a higher number moves it; the floor
+  holds no date. The ABI takes the memory as `collateral_memory`
+  and returns what to keep (`verified.collateral_memory`). A memory it
+  cannot read is refused whole (76, at `collateral-memory`), an entry that
+  is not what its name's document carries and an explicit `null` included
+  (only a field left out is no memory), never read as
+  one that holds less; a memory holds at most 256 documents, and one too
+  full to keep every document of a key refuses that key with the same code
+  under both modes, so no key is accepted on a document the memory
+  then forgets: the caller clears it, or keeps one memory per service. The
+  JS loader keeps it in `localStorage` beside the log's checkpoint, and both
+  in the page's memory between `connect()` calls: a page that renews
+  its key hands the module what its last key kept, with or without a
+  `localStorage` it can use, and a write `localStorage` refused never lets
+  the older value it still holds replace the page's newer copy. Within a
+  page the memory never goes back: each `connect()` reads it after its last
+  network wait and stores what the module returns with nothing awaited in
+  between, so of two calls made at once the later is held to what the
+  earlier kept (the log's checkpoint the same way, its consistency proof
+  fetched again when the checkpoint moved meanwhile). Two tabs or contexts
+  of one origin share `localStorage` and not that order: one can store over
+  what the other stored a moment before, and a common order between
+  contexts is not built. The loader
+  refuses what it cannot parse there, and the JSON `null`, with the module's
+  code (76) and leaves it; `persistence` names which memory `localStorage`
+  refused. A loader
+  whose module returns a verified key without `evidence_until_unix` (a
+  module from before the deadlines) refuses the key and closes it.
+  It proves a caller
+  is not taken back past what it saw or what its release knew; it does not
+  prove a document is Intel's latest: a caller that never saw the newer
+  one, on a release older than it, takes the older one. Intel numbers every
+  PCK CRL 1 (measured on the CRLs of 2026-10-18 and 2026-10-22): theirs is
+  held by `thisUpdate`. The SDK opens no connection to Intel: a client that
+  fetched from Intel would tell Intel when and where x0ne is used, and a
+  page cannot.
 - **The image reference, admitted as the relay admits it** (since
   2026-10-28). The caller hands the reference's bytes, its detached
   signature and its transparency log proof (`attest::SignedReference`;
@@ -239,7 +361,18 @@ caller                                 carrier(s)                          TD
   with the image version floor (89). The verified key names what was
   admitted (`reference`: the file's digest, the signer's fingerprints and
   signing time, the log's origin, index, size and root, the memory's sizes
-  before and after). Differences from the
+  before and after). The policy keeps the admitted reference and its log
+  proof: `verify_key` and `verify_quote` refuse it, before anything else,
+  once the caller's clock is past `AdmittedReference::log_proof_expires_at()`,
+  the oldest cosignature of the proof's quorum plus the pinned log's
+  maximum age (604800 s for x0ne's log), where a new admission of the same
+  proof is refused as stale (`log-expired`, 100): to keep verifying, admit
+  the reference again on a fresh checkpoint before that date. Until
+  0.2.0-beta.8 a policy kept past that date still accepted new VMs (tests:
+  `real_quote_2026_10_18.rs`, the real quote one second before, at and after
+  the date; a unit test of `attest.rs` on the 604800 s of x0ne's log). The
+  C ABI and `js/x0ne-sdk.mjs` admit the reference at each call, on that
+  call's clock. Differences from the
   relay, each said in `LIMITATIONS`: the signature time and the checkpoint's
   age are judged on the caller's clock; no newer checkpoint is fetched, and
   the log's history is held to the caller's memory of it, not to a state
@@ -309,7 +442,12 @@ caller                                 carrier(s)                          TD
   or why it could not be, never judged; `strict` (`with_strict_tcb`,
   `"tcb":"strict"`): accepted on `early` alone (evaluation 22), refused with
   76 otherwise, and every receipt opened under that key must name Intel's
-  latest view (`Pending::open_verified`), as the relay holds its receipts.
+  latest view (`Pending::open_verified`), as the relay holds its receipts:
+  at the key's floor, judged within its age limit, and not more than 300 s
+  after the caller's clock (since 0.2.0-beta.9: before, a
+  view judged later than the clock counted as judged now, whatever the
+  distance; the 300 s is the one clock skew of the shared files,
+  `nras::CLOCK_SKEW_SECS`).
   `tcb::judge_live` decides both, one function for both builds. The verified
   key returns the relay's disclosure (`tcb`, `x0ne-infer/tcb-disclosure/v1`),
   which the application can show: which update it was accepted under, the
@@ -985,9 +1123,14 @@ after the first busy answer, then twice the wait before after each
 further one, at most 1 s apart. Each send still uploads the whole
 request; a large one is sent fewer times: at most five in its first 2 s,
 then once a second. A new connection to the TD that its quote limits
-refuse during that wait (429 "too many quotes", or their 503) is not
-passed on: the relay waits the refusal's `Retry-After`, 1 s when it names
-none, and sends again. A sealed request waits 60 s at most from its
+refuse for a sealed request (429 "too many quotes", or their 503) is not
+passed on, during that wait or before it (since 2026-12-11): the relay
+opens no new connection for it before the refusal's `Retry-After`, 1 s
+when it names none, and a connection given back to its pool meanwhile
+serves it (since 2026-12-11, round 4), once the requests that waited for
+one before it have theirs (since 2026-12-12: in the order they came). A
+sealed request waits
+60 s at most from its
 arrival at the relay (since 2026-11-24 its head's arrival, the time its
 sealed bytes take to come in included; until then, once they were in),
 its wait for a turn and these waits included (the relay's other requests
@@ -1008,7 +1151,7 @@ end of the wait does not cut a request whose first byte is written; the
 relay's call timeout of 15 minutes still ends it, and its caller then
 gets a 502 and nothing is sent again. So a sealed request's 60 s wait leaves 60 s of its
 120 s replay window. Any other refusal is carried after
-one attempt, and so is a quote refusal before the TD answered busy.
+one attempt.
 Tested in the lab at the production tick
 (T = 100 ms), the model held about 2 s by another caller: a whole sealed
 request in the 1 MiB bucket, carried to the TD at 4 MiB/s, is served and
@@ -1025,9 +1168,12 @@ each and those of a 1 MiB one 100, 200, 400, 800, 1000 and 1000 ms
 (`local_api::tests::streams::a_busy_request_waits_more_between_sends_the_larger_its_body`);
 with the clock paused, no send starts at or past the end of its wait
 (`local_api::tests::streams::a_busy_request_is_sent_again_at_its_pace_until_its_wait`),
-and a quote refusal is waited out for its `Retry-After`, or 1 s, within
-that wait
-(`local_api::tests::streams::a_quote_refused_during_a_busy_wait_is_waited_out_within_the_wait`);
+and a quote refusal is waited out for its `Retry-After`, or 1 s, never
+less than 100 ms (`remote_verify::tests::a_quote_refusal_is_waited_as_long_as_it_says_and_never_in_a_loop`),
+within that wait and not past it
+(`cloud_e2e_tests::a_td_that_refuses_every_session_quote_fails_a_caller_at_the_end_of_its_wait`),
+or ended by a connection given back
+(`cloud_e2e_tests::a_connection_given_back_ends_the_wait_of_a_refused_quote`);
 a send whose connection is not ready in time ends the wait, no send
 after it
 (`local_api::tests::streams::a_send_too_late_to_be_handed_over_ends_the_wait`);
@@ -1189,8 +1335,10 @@ relay's path: the relay reads its text, as `docs/cloud.md` says.
   Intel's standard collateral, `early` named in the disclosure and not
   judged; `strict` accepts on `early` alone and holds every receipt to it;
 - the collateral is relayed: genuine collateral up to a day old (shorter on
-  the caller's request), Intel's root CA CRL until it expires; a recovery or
-  a revocation published since is not seen until relayed;
+  the caller's request), Intel's root CA CRL until it expires, unless this
+  caller saw a newer document or its release knows one (refused under
+  `strict`, named under `transparent`); a recovery or a revocation published
+  since is not seen until relayed;
 - the model is the one whose digest the caller names;
 - the session config the quote binds names the model by its catalogue name,
   shown to the caller before sealing; nothing here maps that name to the

@@ -160,6 +160,13 @@ api!(Blas {
     set_workspace = "cublasSetWorkspace_v2": fn(CublasHandle, *mut c_void, usize) -> CublasStatus;
     set_math_mode = "cublasSetMathMode": fn(CublasHandle, c_int) -> CublasStatus;
     gemm_ex = "cublasGemmEx": fn(CublasHandle, c_int, c_int, c_int, c_int, c_int, *const c_void, *const c_void, c_int, c_int, *const c_void, c_int, c_int, *const c_void, *mut c_void, c_int, c_int, c_int, c_int) -> CublasStatus;
+    gemm_strided_batched_ex = "cublasGemmStridedBatchedEx": fn(CublasHandle, c_int, c_int, c_int, c_int, c_int, *const c_void, *const c_void, c_int, c_int, i64, *const c_void, c_int, c_int, i64, *const c_void, *mut c_void, c_int, c_int, i64, c_int, c_int, c_int) -> CublasStatus;
+});
+
+// The timing of events, for the `step-timing` feature only: the engine's own table stays as it is.
+#[cfg(feature = "step-timing")]
+api!(Timing {
+    event_elapsed = "cuEventElapsedTime": fn(*mut f32, CUevent, CUevent) -> CUresult;
 });
 
 /// libcuda comes from the driver (CDI in a container); libcublas from the CUDA 13 runtime.
@@ -172,6 +179,18 @@ static BLAS: OnceLock<std::result::Result<Blas, String>> = OnceLock::new();
 pub fn driver() -> Result<&'static Driver> {
     DRIVER
         .get_or_init(|| open(LIBCUDA).and_then(Driver::load))
+        .as_ref()
+        .map_err(|e| Error::Gpu(e.clone()))
+}
+
+#[cfg(feature = "step-timing")]
+static TIMING: OnceLock<std::result::Result<Timing, String>> = OnceLock::new();
+
+/// `cuEventElapsedTime` of libcuda (`step-timing` only).
+#[cfg(feature = "step-timing")]
+pub fn timing() -> Result<&'static Timing> {
+    TIMING
+        .get_or_init(|| open(LIBCUDA).and_then(Timing::load))
         .as_ref()
         .map_err(|e| Error::Gpu(e.clone()))
 }

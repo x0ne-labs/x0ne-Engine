@@ -68,11 +68,21 @@ pub enum Event {
     Started,
     /// Final text, never empty. Zeroed when dropped ([`crate::wiped`]).
     Delta(crate::wiped::Text),
+    /// Final reasoning text, never empty, on a stream that asked for thinking
+    /// ([`crate::reasoning`]): every one comes before the first `Delta`.
+    Reasoning(crate::wiped::Text),
     /// The signed end.
     Final(Box<Finale>),
     /// A refusal before `Started`: an HTTP status, or the last event of a
     /// body begun before it ([`SseBody::before_start`]).
     Failed(StatusCode, String),
+    /// A refusal before `Started` that a caller may send again as it is,
+    /// by its sentence: the model's own line is full, the request waited
+    /// in it past its bound, or the model left service before it opened it
+    /// (`crate::server::line_busy`). The server's busy
+    /// answer, 503 with `Retry-After`; in a body begun before the start,
+    /// its last event, as a `Failed` 503 is.
+    Busy(&'static str),
     /// A failure after `Started`, by its fixed message.
     Error(&'static str),
 }
@@ -116,6 +126,8 @@ pub struct ChannelSink {
     /// Zeroed when dropped and when it grows ([`crate::wiped`]).
     pub text: wiped::Text,
     pub started: bool,
+    /// Thinking asked: each delta split into reasoning and content first.
+    split: Option<crate::reasoning::ThinkSplit>,
 }
 
 impl ChannelSink {
@@ -124,7 +136,34 @@ impl ChannelSink {
             tx,
             text: wiped::Text::default(),
             started: false,
+            split: None,
         }
+    }
+
+    /// A sink whose deltas are split as thinking asks ([`crate::reasoning`]).
+    #[must_use]
+    pub fn thinking(mut self, on: bool) -> Self {
+        self.split = on.then(crate::reasoning::ThinkSplit::new);
+        self
+    }
+
+    /// The generation is over: what the split held back leaves, in order.
+    pub fn finish(&mut self) {
+        if let Some(mut split) = self.split.take() {
+            let (mut r, mut c) = (wiped::Text::default(), wiped::Text::default());
+            split.finish(&mut r, &mut c);
+            let _ = self.send_split(r, c);
+        }
+    }
+
+    fn send_split(&self, r: wiped::Text, c: wiped::Text) -> ControlFlow<()> {
+        if !r.is_empty() {
+            self.send(Event::Reasoning(r))?;
+        }
+        if !c.is_empty() {
+            self.send(Event::Delta(c))?;
+        }
+        ControlFlow::Continue(())
     }
 
     fn send(&self, event: Event) -> ControlFlow<()> {
@@ -142,7 +181,14 @@ impl TokenSink for ChannelSink {
     }
     fn delta(&mut self, text: &str) -> ControlFlow<()> {
         wiped::push_str(&mut self.text, text);
-        self.send(Event::Delta(wiped::text(text)))
+        match self.split.as_mut() {
+            None => self.send(Event::Delta(wiped::text(text))),
+            Some(split) => {
+                let (mut r, mut c) = (wiped::Text::default(), wiped::Text::default());
+                split.feed(text, &mut r, &mut c);
+                self.send_split(r, c)
+            }
+        }
     }
     fn alive(&self) -> bool {
         !self.tx.is_closed()
@@ -153,7 +199,8 @@ impl TokenSink for ChannelSink {
 /// or the event that ends it instead; `None` after a cancellation, when
 /// nobody reads. A completion is kept only past `Started` and equal to the
 /// text `streamed`. A failure before `Started` is an HTTP status
-/// ([`crate::server::generate_error`]); after it, a fixed message.
+/// ([`crate::server::generate_error`]; a model's busy refusal,
+/// [`Event::Busy`]); after it, a fixed message.
 pub fn outcome(
     ran: anyhow::Result<Completion>,
     started: bool,
@@ -162,10 +209,13 @@ pub fn outcome(
     match ran {
         Err(e) if e.downcast_ref::<Cancelled>().is_some() => None,
         Err(e) if started => Some(Err(Event::Error(failure_after_start(&e)))),
-        Err(e) => {
-            let (status, message) = crate::server::generate_error(e);
-            Some(Err(Event::Failed(status, message)))
-        }
+        Err(e) => match crate::server::line_busy(&e) {
+            Some(busy) => Some(Err(Event::Busy(busy))),
+            None => {
+                let (status, message) = crate::server::generate_error(e);
+                Some(Err(Event::Failed(status, message)))
+            }
+        },
         Ok(completion) if started && completion.text == streamed => Some(Ok(completion)),
         Ok(_) => Some(Err(Event::Error(GENERATION_FAILED))),
     }
@@ -259,6 +309,8 @@ pub struct SseBody<C: Cadence> {
     frames: Frames,
     /// Text not yet framed: zeroed when dropped and when it grows.
     pending: wiped::Text,
+    /// Bytes at the front of `pending` that are reasoning, not content.
+    reasoning_left: usize,
     role_sent: bool,
     finale: Option<Box<Finale>>,
     failure: Option<&'static str>,
@@ -286,6 +338,7 @@ impl<C: Cadence> SseBody<C> {
             cadence,
             frames: Frames::new(&shape),
             pending: wiped::Text::default(),
+            reasoning_left: 0,
             role_sent: false,
             finale: None,
             failure: None,
@@ -340,13 +393,27 @@ impl<C: Cadence> SseBody<C> {
                     self.heard = now;
                     match event {
                         Event::Delta(text) => wiped::push_str(&mut self.pending, &text),
+                        // Reasoning comes first: it is the front of `pending`.
+                        Event::Reasoning(text) if self.reasoning_left == self.pending.len() => {
+                            wiped::push_str(&mut self.pending, &text);
+                            self.reasoning_left = self.pending.len();
+                        }
                         Event::Final(finale) => self.finale = Some(finale),
                         Event::Error(message) => self.failure = Some(message),
                         Event::Started => self.started = true,
                         Event::Failed(status, message) if !self.started => {
                             self.refused = Some(ApiError::new(status, message));
                         }
-                        Event::Failed(..) => self.failure = Some(INTERNAL),
+                        Event::Busy(message) if !self.started => {
+                            self.refused = Some(
+                                ApiError::new(StatusCode::SERVICE_UNAVAILABLE, message)
+                                    .code(crate::server::retryable_code(message)),
+                            );
+                        }
+                        // Reasoning after the text began is a fault of the sink, as a late refusal is.
+                        Event::Reasoning(_) | Event::Failed(..) | Event::Busy(_) => {
+                            self.failure = Some(INTERNAL)
+                        }
                     }
                 }
                 Err(TryRecvError::Empty) => return,
@@ -420,9 +487,22 @@ impl<C: Cadence> SseBody<C> {
             } else if !self.role_sent {
                 self.role_sent = true;
                 self.frames.role()
+            } else if self.reasoning_left > 0 {
+                // The frame's size is the stream's, thinking or not: the
+                // longer key and the alias take their bytes from the text's
+                // room, which the two copies of the text share.
+                let room = (self.frames.text_room
+                    - (REASONING_OPEN.len() - CONTENT_OPEN.len())
+                    - REASONING_ALIAS.len()
+                    - 2)
+                    / 2;
+                let text = take_fitting_within(&mut self.pending, self.reasoning_left, room);
+                self.reasoning_left -= text.len();
+                self.frames
+                    .delta(REASONING_OPEN, &text, Some(REASONING_ALIAS))
             } else if !self.pending.is_empty() {
                 let text = take_fitting(&mut self.pending, self.frames.text_room);
-                self.frames.content(&text)
+                self.frames.delta(CONTENT_OPEN, &text, None)
             } else {
                 Some(self.frames.comment.clone())
             };
@@ -432,6 +512,7 @@ impl<C: Cadence> SseBody<C> {
             }
         }
         self.pending.clear();
+        self.reasoning_left = 0;
         self.finale = None;
         self.last = None;
         match self.failure {
@@ -495,6 +576,14 @@ pub(crate) fn take_fitting(pending: &mut wiped::Text, room: usize) -> wiped::Tex
     taken
 }
 
+/// [`take_fitting`] from the first `within` bytes of `pending` only.
+fn take_fitting_within(pending: &mut wiped::Text, within: usize, room: usize) -> wiped::Text {
+    let mut head = wiped::text(&pending[..within]);
+    let taken = take_fitting(&mut head, room);
+    pending.replace_range(..taken.len(), "");
+    taken
+}
+
 fn json(s: &str) -> Option<String> {
     serde_json::to_string(s).ok()
 }
@@ -510,6 +599,9 @@ fn padded(before: &str, after: &str, size: usize) -> Option<Bytes> {
 }
 
 const CONTENT_OPEN: &str = r#"{"content":"#;
+const REASONING_OPEN: &str = r#"{"reasoning_content":"#;
+/// vLLM's and OpenRouter's name for `reasoning_content`, the same text after it.
+const REASONING_ALIAS: &str = r#","reasoning":"#;
 const ROLE_DELTA: &str = r#"{"role":"assistant","content":""}"#;
 const OPEN_PAD: &str = r#","finish_reason":null}],"obfuscation":""#;
 const CLOSE_PAD: &str = "\"}\n\n";
@@ -560,11 +652,16 @@ impl Frames {
     /// SECURITY: written in one buffer of the frame's size, zeroed when the
     /// frame's last reference drops ([`crate::wiped`]). The copies hyper and
     /// TLS make of it are theirs.
-    fn content(&self, text: &str) -> Option<Bytes> {
+    /// `alias`: a second key that repeats `text`.
+    fn delta(&self, open: &str, text: &str, alias: Option<&str>) -> Option<Bytes> {
         let mut frame = wiped::Buf::new(Vec::with_capacity(self.size));
         wiped::extend(&mut frame, self.head.as_bytes());
-        wiped::extend(&mut frame, CONTENT_OPEN.as_bytes());
+        wiped::extend(&mut frame, open.as_bytes());
         serde_json::to_writer(wiped::Writer(&mut frame), text).ok()?;
+        if let Some(alias) = alias {
+            wiped::extend(&mut frame, alias.as_bytes());
+            serde_json::to_writer(wiped::Writer(&mut frame), text).ok()?;
+        }
         wiped::extend(&mut frame, b"}");
         wiped::extend(&mut frame, OPEN_PAD.as_bytes());
         let pad = self.size.checked_sub(frame.len() + CLOSE_PAD.len())?;
@@ -700,6 +797,26 @@ pub(crate) mod tests {
             unstarted,
             Some(Err(Event::Error(GENERATION_FAILED)))
         ));
+        // A model's busy refusal before the start is the busy event, by its
+        // sentence; after the start, an error like any other.
+        let busy: [(anyhow::Error, &str); 2] = [
+            (
+                crate::session_batch::LineFull.into(),
+                crate::server::BUSY_MESSAGE,
+            ),
+            (
+                crate::session_batch::LineWaitExpired.into(),
+                crate::server::LINE_WAIT_MESSAGE,
+            ),
+        ];
+        for (refused, sentence) in busy {
+            match outcome(Err(refused), false, "") {
+                Some(Err(Event::Busy(said))) => assert_eq!(said, sentence),
+                _ => panic!("a busy refusal before the start is the busy event"),
+            }
+        }
+        let late = outcome(Err(crate::session_batch::LineFull.into()), true, "a");
+        assert!(matches!(late, Some(Err(Event::Error(GENERATION_FAILED)))));
     }
 
     pub(crate) fn shape(model: &str, include_usage: bool) -> Shape {

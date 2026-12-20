@@ -683,9 +683,15 @@ fn the_td_side_has_no_development_fallback() {
         !cloud.contains("serve_with("),
         "cloud mode never falls back to the plain listener"
     );
+    // `server_config_with` is `server_config` with the operator's key
+    // exchange (`--tls-key-exchange`): the same verifier, one client SPKI.
     assert!(
-        cloud.contains("tls::server_config("),
+        cloud.contains("tls::server_config_with("),
         "mutual TLS is mandatory"
+    );
+    assert!(
+        cloud.contains("args.tls_key_exchange"),
+        "the listener takes the key exchange the operator named"
     );
     for flag in [
         "expect_measurement",
@@ -705,12 +711,32 @@ fn the_td_side_has_no_development_fallback() {
     // lanes: `chat_on_edges` takes the request's arrival before its body is
     // read, and the body is read and parsed from the tick edge after it, in
     // its turn (`server::chat_in_turn`). Without: `chat`, its body parsed by
-    // axum's extractor before it, as ever.
+    // axum's extractor before it, as ever. The route is chosen in one
+    // place, by `v1_on_edges`: whether the engine the config names has
+    // lanes, the lanes `load` gives the lease of that same engine
+    // (under the scope `sealed_caller` as under `client`).
     assert!(serve.contains(".route(\"/v1/chat/completions\", v1.layer(admitted))"));
     let flat = |s: &str| s.split_whitespace().collect::<String>();
     assert!(flat(&serve).contains(
-        "letv1=ifstate.config.config.batch.is_some(){post(chat_on_edges)}else{post(chat)};"
+        "letv1=ifv1_on_edges(&state.config.config){post(chat_on_edges)}else{post(chat)};"
     ));
+    assert_eq!(serve.matches("post(chat_on_edges)").count(), 1);
+    assert_eq!(serve.matches("post(chat)").count(), 1);
+    assert!(
+        flat(&serve).contains(
+            "pub(crate)fnv1_on_edges(config:&crate::cloud_config::CloudConfig)->bool{\
+             crate::core_backend::CoreEngine::of(config.batch.as_ref()).lanes().is_some()}"
+        ),
+        "v1_on_edges is not the lanes of the engine the config names"
+    );
+    assert!(
+        flat(&serve).contains(
+            "letengine=crate::core_backend::CoreEngine::of(st.config.config.batch.as_ref());"
+        ) && flat(&serve).contains(
+            "letlease=matchengine.lanes(){Some(lanes)=>lease.with_lanes(lanes),None=>lease,};"
+        ),
+        "the lease's lanes are not those of the engine the config names"
+    );
     let on_edges = &serve[serve
         .find("async fn chat_on_edges(")
         .expect("chat_on_edges")..];
@@ -1324,6 +1350,226 @@ fn the_cloud_td_keeps_no_queue_and_the_default_quote_limits() {
 }
 
 /// The section `[name]` of a manifest, to the next header.
+/// A test module in a file of its own (`tests.rs`, `*_tests.rs`, under
+/// `tests/` or `*_tests/`, `fixtures.rs`): its parent declares it under
+/// `#[cfg(test)]`, and no build that serves compiles it.
+fn test_module(rel: &str) -> bool {
+    rel.split('/').any(|part| {
+        let stem = part.trim_end_matches(".rs");
+        stem == "tests" || stem.ends_with("_tests") || stem == "fixtures"
+    })
+}
+
+/// SECURITY (invariants 4 and 6): the cloud TD keys its
+/// requests by the scope its config names, and by nothing else. `/v1`
+/// takes `CloudConfig::v1_batch_client`: the relay's key, but each request
+/// a key of its own under `sealed_caller` (`server.rs`,
+/// `under_the_sealed_caller_scope_v1_is_alone_never_the_relay`). The sealed
+/// route keys a request by the batch secret its body seals only when the
+/// config names `sealed_caller` (`E2e::batching_by_secret` under
+/// `CloudConfig::batches_by_secret`), and no other shipped code of
+/// x0ne-infer turns a gateway to it. A failure is a TD that groups sealed
+/// requests under another scope, or `/v1` beside them.
+#[test]
+fn the_cloud_td_batches_by_secret_under_the_sealed_caller_scope_alone() {
+    let main = shipped("main.rs");
+    let start = "\nasync fn run_cloud(";
+    let body = &main[main.find(start).unwrap_or_else(|| panic!("{start}"))..];
+    let body = &body[..body.find("\n}\n").unwrap()];
+    let flat = |s: &str| s.split_whitespace().collect::<String>();
+    let body = flat(body);
+    for line in [
+        "letbatch_client=loaded.config.v1_batch_client();",
+        "batch_client,},",
+        "ifloaded.config.batches_by_secret(){e2e.batching_by_secret().map_err(|e|(97,format!(\"e2egatewaybatchkey:{e}\")))?}else{e2e}",
+    ] {
+        assert!(body.contains(line), "run_cloud must say {line:?}");
+    }
+    assert!(
+        !body.contains("batch_client:Some("),
+        "/v1 keyed past the config"
+    );
+    let mut files = Vec::new();
+    sources(
+        &Path::new(env!("CARGO_MANIFEST_DIR")).join("src"),
+        "",
+        &mut files,
+    );
+    files.sort();
+    let calls: Vec<(String, usize)> = files
+        .iter()
+        .filter(|f| !test_module(f))
+        .map(|f| {
+            (
+                f.clone(),
+                shipped(f).matches(".batching_by_secret()").count(),
+            )
+        })
+        .filter(|(_, n)| *n > 0)
+        .collect();
+    assert_eq!(
+        calls,
+        [("main.rs".to_string(), 1)],
+        "who turns a gateway to it"
+    );
+}
+
+/// SECURITY: both sealed paths read an opened
+/// body through `E2e::read_opened` alone, which takes `x0ne.batch_secret`
+/// out of it, wiped, before anything can refuse it, whatever the gateway
+/// batches by; no other line of `e2e_gateway.rs` reads an opened body into
+/// a `Value`. A failure is a path that holds a secret in a `Value` a
+/// refusal can drop.
+#[test]
+fn the_sealed_paths_read_an_opened_body_through_read_opened_alone() {
+    let gateway = shipped("e2e_gateway.rs");
+    let flat: String = gateway.split_whitespace().collect();
+    assert_eq!(
+        flat.matches("e2e.read_opened(opened)").count(),
+        2,
+        "answer and answer_stream"
+    );
+    assert_eq!(
+        flat.matches("serde_json::from_slice::<serde_json::Value>(&opened.body)")
+            .count(),
+        1,
+        "read_opened alone"
+    );
+    // The first characters of each function, flattened, cut on a character.
+    let head = |from: &str, n: usize| -> String { from.chars().take(n).collect() };
+    let read = head(
+        &flat[flat.find("pubfnread_opened(").expect("read_opened")..],
+        600,
+    );
+    assert!(
+        read.contains("drop(opened);letkey=self.batch_key(&mutbody);"),
+        "{read}"
+    );
+    let key = head(&flat[flat.find("fnbatch_key(").expect("batch_key")..], 400);
+    assert!(
+        key.contains("None=>{crate::batch_secret::scrub(body);None}"),
+        "{key}"
+    );
+}
+
+/// SECURITY (stage 4a): a session config names a batch only
+/// when its relay is asked for one (`--session-batch`,
+/// `relay::Args::session_batch`), and no served caller of the relay in this
+/// tree asks: the lifecycle (x0ne-engine-cloud) names no batch and passes no
+/// such flag. A session config is written by the relay alone (`relay.rs`,
+/// `CloudConfig::new`), whose bytes the TD's quote must bind, byte for byte
+/// (`remote_verify.rs`). The relay writes a batch at one place, under that
+/// flag, and only of the scope `sealed_caller`; the flag's value is read
+/// into a shape at one place (`SessionBatch::from_flag`), its default none;
+/// no other shipped code of x0ne-infer calls `with_batch`, builds a session
+/// batch's shape or writes the scope; the flag as an argument, quoted
+/// whole, is in the relay's binary alone, where it is read, and its name in
+/// any other form in that binary, its parser's error text and the relay's
+/// documentation only. A failure is a served writer of a batch no flag
+/// asked for, the blind batch's scope written by the relay, or the
+/// lifecycle, or any shipped code, handing the flag to a relay.
+#[test]
+fn a_session_config_names_a_batch_only_when_its_relay_is_asked_for_one() {
+    let flat = |text: &str| -> String { text.chars().filter(|c| !c.is_whitespace()).collect() };
+    let relay = shipped("relay.rs");
+    assert_eq!(relay.matches(".with_batch(").count(), 1, "relay.rs");
+    assert!(
+        flat(&relay).contains(
+            "ifletSome(shape)=args.session_batch{config=config.with_batch(ScopedBatch::SealedCaller(shape));}"
+        ),
+        "the relay writes a batch only under its flag, of the scope sealed_caller"
+    );
+    assert!(!relay.contains("ScopedBatch::Client"), "relay.rs");
+    assert!(!relay.contains("\"sealed_caller\""), "relay.rs");
+    assert!(relay.contains("let mut config = CloudConfig::new("));
+    let proxy = shipped("bin/proxy.rs");
+    assert!(!proxy.contains(".with_batch("), "bin/proxy.rs");
+    assert!(
+        proxy.contains("let mut session_batch = None;"),
+        "bin/proxy.rs"
+    );
+    assert!(
+        flat(&proxy).contains(
+            "\"--session-batch\"=>{session_batch=Some(x0ne_infer::cloud_config::SessionBatch::from_flag(&value(\"--session-batch\",)?)?)}"
+        ),
+        "bin/proxy.rs reads --session-batch through SessionBatch::from_flag"
+    );
+    assert!(shipped("remote_verify.rs")
+        .contains("if doc.binding.config_sha256_hex != hex(&config.sha256) {"));
+    let crate_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let root = crate_dir.parent().unwrap();
+    let mut shipped_files = Vec::new();
+    rust_files(&crate_dir.join("src"), root, &mut shipped_files);
+    rust_files(
+        &root.join("x0ne-engine-cloud/src"),
+        root,
+        &mut shipped_files,
+    );
+    assert!(shipped_files.len() > 100, "{}", shipped_files.len());
+    let mut seen = Vec::new();
+    let mut flagged = Vec::new();
+    let mut quoted = Vec::new();
+    for (rel, text) in shipped_files.iter().filter(|(rel, _)| !test_module(rel)) {
+        let text = if rel.starts_with("x0ne-infer/src/") {
+            shipped(rel.trim_start_matches("x0ne-infer/src/"))
+        } else {
+            text.clone()
+        };
+        let calls = text.matches(".with_batch(").count();
+        let built = text.matches("SessionBatch {").count()
+            - text.matches("struct SessionBatch {").count()
+            - text.matches("impl SessionBatch {").count();
+        let written = text.matches("\"sealed_caller\"").count();
+        if calls + built + written > 0 {
+            seen.push((rel.clone(), calls, built, written));
+        }
+        if text.contains("session-batch") || text.contains("session_batch") {
+            flagged.push(rel.clone());
+        }
+        let as_an_argument = text.matches("\"--session-batch\"").count();
+        if as_an_argument > 0 {
+            quoted.push((rel.clone(), as_an_argument));
+        }
+    }
+    // The flag as an argument, quoted whole, is in the relay's binary alone:
+    // the arm that reads it and the name it gives its value. No shipped code
+    // hands it to a relay.
+    assert_eq!(quoted, [("x0ne-infer/src/bin/proxy.rs".to_string(), 2)]);
+    assert_eq!(
+        seen,
+        [
+            ("x0ne-infer/src/cloud_config.rs".to_string(), 0, 1, 0),
+            ("x0ne-infer/src/relay.rs".to_string(), 1, 0, 0),
+        ]
+    );
+    let from_flag = shipped("cloud_config.rs");
+    let from_flag = &from_flag[from_flag.find("pub fn from_flag(").expect("from_flag")..];
+    assert!(
+        from_flag[..from_flag.find("\n    }\n").unwrap()].contains("SessionBatch {"),
+        "the one shape cloud_config.rs builds is the flag's"
+    );
+    assert!(
+        flagged.iter().all(|rel| rel.starts_with("x0ne-infer/src/")),
+        "the lifecycle names a session batch: {flagged:?}"
+    );
+    // The flag's name in any other form: its reader, its parser's error
+    // text (`SessionBatch::from_flag`) and the relay's own documentation.
+    for rel in &flagged {
+        let text = shipped(rel.trim_start_matches("x0ne-infer/src/"));
+        if text.contains("session-batch") {
+            assert!(
+                [
+                    "x0ne-infer/src/bin/proxy.rs",
+                    "x0ne-infer/src/cloud_config.rs",
+                    "x0ne-infer/src/relay.rs",
+                ]
+                .contains(&rel.as_str()),
+                "{rel} names the relay's flag"
+            );
+        }
+    }
+}
+
 fn manifest_section(manifest: &str, name: &str) -> String {
     let start = manifest
         .find(&format!("\n[{name}]\n"))

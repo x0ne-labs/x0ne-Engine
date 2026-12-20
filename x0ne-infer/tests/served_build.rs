@@ -232,3 +232,110 @@ fn no_build_of_the_server_has_the_core_fault_hooks() {
         "core_backend.rs does not assert that the build has no fault hooks"
     );
 }
+
+/// SECURITY, invariant 0: the step thread's history of launches
+/// (`src/step_keys.rs`, the `step-keys` feature) is for test builds of the TD
+/// alone. The feature turns on nothing, no default and no other feature
+/// reaches it, the dev-dependency on this crate does not turn it on (the
+/// tests' release build, make ci's test-release, would then refuse to
+/// compile), and no manifest of the tree but this crate's names it. A build
+/// without debug assertions that turns it on does not compile: the module
+/// asserts it at compilation, under the feature's cfg, and make ci's step
+/// release-refusal builds the lib so and requires that refusal
+/// (`ci/inside.sh`). The module itself is compiled only for the tests or
+/// with the feature. A failure is a release build that can carry the hook,
+/// or a refusal nothing checks.
+#[test]
+fn no_release_build_has_the_step_keys_hook() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+    let text =
+        |p: &str| std::fs::read_to_string(root.join(p)).unwrap_or_else(|e| panic!("{p}: {e}"));
+    let squeezed = |p: &str| -> String { text(p).split_whitespace().collect() };
+    let m = manifest();
+    let features = m["features"].as_table().expect("[features]");
+    let hook = features
+        .get("step-keys")
+        .and_then(toml::Value::as_array)
+        .expect("x0ne-infer's step-keys feature");
+    assert!(hook.is_empty(), "step-keys turns on {hook:?}");
+    for name in features.keys().filter(|n| *n != "step-keys") {
+        let reached = closure(features, &[name]);
+        assert!(!reached.contains("step-keys"), "{name} reaches step-keys");
+    }
+    let me: Vec<&str> = m["dev-dependencies"]["x0ne-infer"]["features"]
+        .as_array()
+        .expect("the dev-dependency's features")
+        .iter()
+        .filter_map(toml::Value::as_str)
+        .collect();
+    assert!(
+        !closure(features, &me).contains("step-keys"),
+        "the tests' dev-dependency turns step-keys on: {me:?}"
+    );
+    let mut dirs = vec![root.clone()];
+    let mut manifests = 0;
+    while let Some(dir) = dirs.pop() {
+        for entry in std::fs::read_dir(&dir).unwrap_or_else(|e| panic!("{}: {e}", dir.display())) {
+            let path = entry.expect("entry").path();
+            let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            if path.is_dir() {
+                if !name.starts_with('.') && !["target", "out", "node_modules"].contains(&name) {
+                    dirs.push(path);
+                }
+            } else if name == "Cargo.toml" {
+                manifests += 1;
+                let rel = path.strip_prefix(&root).expect("under root");
+                if rel != Path::new("x0ne-infer/Cargo.toml") {
+                    let body = std::fs::read_to_string(&path).expect("manifest");
+                    assert!(
+                        !body.contains("step-keys"),
+                        "{} names step-keys",
+                        rel.display()
+                    );
+                }
+            }
+        }
+    }
+    assert!(manifests > 3, "{manifests} manifests");
+    assert!(
+        squeezed("x0ne-infer/src/lib.rs")
+            .contains(r#"#[cfg(any(test,feature="step-keys"))]pubmodstep_keys;"#),
+        "lib.rs declares step_keys outside its cfg"
+    );
+    assert!(
+        squeezed("x0ne-infer/src/step_keys.rs")
+            .contains(r#"#[cfg(feature="step-keys")]const_:()=assert!(cfg!(debug_assertions),"#),
+        "step_keys.rs does not refuse a build without debug assertions"
+    );
+    let inside = text("ci/inside.sh");
+    assert!(
+        inside.contains(
+            "cargo build --release --locked --offline -p x0ne-infer --lib --features step-keys"
+        ),
+        "make ci builds no release with step-keys"
+    );
+    assert!(
+        inside.contains(STEP_KEYS_REFUSAL),
+        "make ci does not require the refusal's text"
+    );
+    assert!(
+        text("x0ne-infer/src/step_keys.rs").contains(STEP_KEYS_REFUSAL),
+        "the refusal make ci requires is not step_keys.rs's"
+    );
+    // Stage 4a: the test binary of a build with the hook, whose
+    // answers name their request, is built by make ci, and its cross-process
+    // test, which joins answers to the history file, run from it.
+    assert!(
+        inside.contains(&format!(
+            "cargo test --locked --offline -p x0ne-infer --lib --features step-keys -- {CROSS_PROCESS} --exact"
+        )),
+        "make ci builds no test binary with step-keys, or does not run {CROSS_PROCESS} from it"
+    );
+}
+
+/// The test that joins a step-keys TD's answers to its history file from
+/// another process.
+const CROSS_PROCESS: &str = "session_batch::tests::keys::answers_name_their_request_and_another_process_joins_them_to_the_history";
+
+/// The text of the assertion that refuses a release build with `step-keys`.
+const STEP_KEYS_REFUSAL: &str = "the step-keys hook is for test builds";

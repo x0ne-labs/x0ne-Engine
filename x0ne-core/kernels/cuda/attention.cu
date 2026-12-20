@@ -78,7 +78,7 @@ extern "C" __global__ void x0ne_attention_decode_bf16(const bf16* __restrict__ q
             sum += wl[w] * f;
             a += wacc[w][threadIdx.x] * f;
         }
-        out[(size_t)h * HD + threadIdx.x] = f2bf(a / sum);
+        out[(size_t)h * HD + threadIdx.x] = f2bf(div_l(a, sum, inv_l(sum)));
     }
 }
 
@@ -155,8 +155,9 @@ extern "C" __global__ void x0ne_attention_prefill_bf16(const bf16* __restrict__ 
     }
     if (valid) {
         bf16* o = out + (size_t)r * q_dim + h * HD + lane * 4;
+        const float inv = inv_l(l);
 #pragma unroll
-        for (int d = 0; d < 4; ++d) o[d] = f2bf(acc[d] / l);
+        for (int d = 0; d < 4; ++d) o[d] = f2bf(div_l(acc[d], l, inv));
     }
 }
 
@@ -238,7 +239,9 @@ extern "C" __global__ void x0ne_attention_decode_split_bf16(const bf16* __restri
         for (int w = 0; w < SPLIT_WARPS; ++w) mx = fmaxf(mx, wm[w]);
         float sum = 0.f, a = 0.f;
         for (int w = 0; w < SPLIT_WARPS; ++w) {
-            if (wm[w] == -INFINITY) continue;  // warp saw no key
+            // A warp that saw no key (m = -inf, l = 0) is set aside; one whose scores were all NaN
+            // keeps m = -inf (fmaxf drops a NaN) but has l = NaN: kept, so the NaN reaches the output.
+            if (wm[w] == -INFINITY && wl[w] == 0.f) continue;
             const float f = expf(wm[w] - mx);
             sum += wl[w] * f;
             a += wacc[w][threadIdx.x] * f;
@@ -255,7 +258,7 @@ extern "C" __global__ void x0ne_attention_decode_split_bf16(const bf16* __restri
 // Merge of the split-K states of one q head, thread d owning dim d: reads the states of slices
 // 0..active-1 in that fixed order (through L2: other blocks wrote them); every active slice saw
 // at least one key, so each m is finite. FlashInfer's merge: M = max m_y, f_y = exp(m_y - M),
-// l = sum l_y f_y, o = sum o_y f_y; one rounding to bf16, of o / l.
+// l = sum l_y f_y, o = sum o_y f_y; one rounding to bf16, of o / l (div_l).
 __device__ __forceinline__ void merge_head(const float* __restrict__ s, bf16* __restrict__ out_h, uint32_t active,
                                            uint32_t d) {
     float mx = -INFINITY;
@@ -267,7 +270,7 @@ __device__ __forceinline__ void merge_head(const float* __restrict__ s, bf16* __
         l += __ldcg(st + 1) * f;
         o += __ldcg(st + 4 + d) * f;
     }
-    out_h[d] = f2bf(o / l);
+    out_h[d] = f2bf(div_l(o, l, inv_l(l)));
 }
 
 // Merge of the split-K states: grid (q_heads), block 128, active = min(P, ceil(ctx / 128)).
@@ -425,7 +428,8 @@ __device__ __forceinline__ void split_group(const bf16* __restrict__ q, const bf
             for (int w = 0; w < SPLIT_WARPS; ++w) mx = fmaxf(mx, wm[w][g]);
             float sum = 0.f, a = 0.f;
             for (int w = 0; w < SPLIT_WARPS; ++w) {
-                if (wm[w][g] == -INFINITY) continue;  // warp saw no key
+                // Set aside only a warp that saw no key (m = -inf, l = 0); all-NaN scores: l NaN, kept.
+                if (wm[w][g] == -INFINITY && wl[w][g] == 0.f) continue;
                 const float f = expf(wm[w][g] - mx);
                 sum += wl[w][g] * f;
                 a += wacc[w][g][threadIdx.x] * f;
@@ -744,6 +748,23 @@ extern "C" __global__ void x0ne_attention_merge_blind_bf16(const float* __restri
 #define MMA_KEYS 64   // keys per K and V tile
 #define MMA_PAD 8     // bf16 of padding per shared row: a 272-byte stride, ldmatrix without bank conflict
 
+// 2^x for every weight and alpha of the tensor-core prefill kernels: one ex2.approx.ftz.f32, a
+// result below 2^-126 is +0. exp2f runs the same MUFU.EX2 at and above -126, so the same bits,
+// but computes a smaller result as a subnormal, (2^(x/2))^2, through a test of x against -126
+// and two multiplies under that predicate: instructions run by the lanes whose score lies 126
+// below their row's maximum, which followed the prompt. A weight so
+// flushed is below 2^-126 where the row's largest is 1: the row sum, at least 1, keeps its
+// bits, and the contribution removed from O is at most (keys) x 2^-126 x max|V| in exact
+// arithmetic. That bounds what is removed, not the rounded output: a removed term can flip
+// roundings of the accumulation, so O may differ by more. -inf gives +0 (a masked key, the
+// first tile's alpha), NaN gives NaN. tests/attention_sass.rs reads the cubins back,
+// tests/prefill_exp2.rs this function and its callers.
+__device__ __forceinline__ float exp2_ftz(float x) {
+    float r;
+    asm("ex2.approx.ftz.f32 %0, %1;" : "=f"(r) : "f"(x));
+    return r;
+}
+
 __device__ __forceinline__ void cp_async_commit() { asm volatile("cp.async.commit_group;\n" ::: "memory"); }
 template <int N>
 __device__ __forceinline__ void cp_async_wait() {
@@ -800,9 +821,11 @@ __device__ __forceinline__ void mma_load_tile(bf16 (*dst)[X0NE_HEAD_DIM + MMA_PA
 // while the softmax and P V of tile t are). Per tile and warp: S = Q K^T (mma, f32), times
 // scale * log2(e); keys above a row's limit set to -inf, only on the tiles that cross the
 // block's first limit (the diagonal); the online softmax of FlashAttention-2 in f32 and base 2:
-// m' = max(m, max_j s_j), alpha = 2^(m - m'), p_j = 2^(s_j - m'), l = l alpha + sum_j p_j (from
-// the f32 p_j), O = O alpha + P V with P rounded to bf16 for the mma; at the end one division,
-// O / l, and one rounding to bf16. Each lane holds two rows; row max and l are reduced over the 4
+// m' = max(m, max_j s_j), alpha = 2^(m - m'), p_j = 2^(s_j - m'), each by exp2_ftz (+0 below
+// 2^-126, no path that depends on the values), l = l alpha + sum_j p_j (from
+// the f32 p_j), O = O alpha + P V with P rounded to bf16 for the mma; at the end one
+// reciprocal per row and O / l from it (inv_l, div_l: no path that depends on the values), and
+// one rounding to bf16. Each lane holds two rows; row max and l are reduced over the 4
 // lanes of a row by xor shuffles 1 then 2. Every reduction has a fixed order: a launch is
 // bit-reproducible. Rows past `rows` compute with q = 0 and the last row's limit, and are not
 // stored.
@@ -904,16 +927,16 @@ extern "C" __global__ void x0ne_attention_prefill_mma_bf16(const bf16* __restric
         mx1 = fmaxf(mx1, __shfl_xor_sync(0xffffffffu, mx1, 2));
         // Key 0 is in tile 0 and below every limit, so the new maxima are finite.
         const float mn0 = fmaxf(m0, mx0), mn1 = fmaxf(m1, mx1);
-        const float alpha0 = exp2f(m0 - mn0), alpha1 = exp2f(m1 - mn1);
+        const float alpha0 = exp2_ftz(m0 - mn0), alpha1 = exp2_ftz(m1 - mn1);
         m0 = mn0;
         m1 = mn1;
         float sum0 = 0.f, sum1 = 0.f;
 #pragma unroll
         for (uint32_t j = 0; j < MMA_KEYS / 8; ++j) {
-            s[j][0] = exp2f(s[j][0] - mn0);
-            s[j][1] = exp2f(s[j][1] - mn0);
-            s[j][2] = exp2f(s[j][2] - mn1);
-            s[j][3] = exp2f(s[j][3] - mn1);
+            s[j][0] = exp2_ftz(s[j][0] - mn0);
+            s[j][1] = exp2_ftz(s[j][1] - mn0);
+            s[j][2] = exp2_ftz(s[j][2] - mn1);
+            s[j][3] = exp2_ftz(s[j][3] - mn1);
             sum0 += s[j][0] + s[j][1];
             sum1 += s[j][2] + s[j][3];
         }
@@ -950,15 +973,16 @@ extern "C" __global__ void x0ne_attention_prefill_mma_bf16(const bf16* __restric
     l0 += __shfl_xor_sync(0xffffffffu, l0, 2);
     l1 += __shfl_xor_sync(0xffffffffu, l1, 1);
     l1 += __shfl_xor_sync(0xffffffffu, l1, 2);
+    const float inv0 = inv_l(l0), inv1 = inv_l(l1);
 #pragma unroll
     for (uint32_t d = 0; d < HD / 8; ++d) {
         const uint32_t col = h * HD + d * 8 + tq * 2;
         if (r0 < rows)
             *reinterpret_cast<__nv_bfloat162*>(out + (size_t)r0 * q_dim + col) =
-                __floats2bfloat162_rn(o[d][0] / l0, o[d][1] / l0);
+                __floats2bfloat162_rn(div_l(o[d][0], l0, inv0), div_l(o[d][1], l0, inv0));
         if (r1 < rows)
             *reinterpret_cast<__nv_bfloat162*>(out + (size_t)r1 * q_dim + col) =
-                __floats2bfloat162_rn(o[d][2] / l1, o[d][3] / l1);
+                __floats2bfloat162_rn(div_l(o[d][2], l1, inv1), div_l(o[d][3], l1, inv1));
     }
 }
 
@@ -1110,10 +1134,11 @@ __device__ __forceinline__ void prefill_mma(const bf16* __restrict__ q, const bf
         // Scale, mask, online softmax. Lane values: s[j][0..1] row r0, s[j][2..3] row r1, keys
         // t * 64 + j * 8 + tq * 2, +1.
         // BLIND: a key above its row's limit is set aside by selection, -inf for the maximum; its
-        // weight is computed with its exponent clamped to 0 or below, so exp2f never takes -inf
-        // nor a value above 0 (on the RTX 5090, at a fixed clock, a chunk of masked scores
-        // through exp2f ran measurably slower than a chunk of visible ones, and exp2f of an
-        // argument below -126 slower than above it); s keeps the weight of every key, the selection
+        // weight is computed with its exponent clamped to 0 or below, so the exponential never
+        // takes -inf nor a value above 0 (on the RTX 5090, at a fixed clock, a chunk of masked
+        // scores through exp2f ran measurably slower than a chunk of visible ones, and exp2f of an
+        // argument below -126 slower than above it: exp2_ftz has no path for that range); s
+        // keeps the weight of every key, the selection
         // between the kept and the discarded product is made in P V. The product is rounded as in
         // the other variant (__fmul_rn: never fused into the subtraction that follows), so the
         // weights of the visible keys are its bits.
@@ -1149,7 +1174,7 @@ __device__ __forceinline__ void prefill_mma(const bf16* __restrict__ q, const bf
         mx1 = fmaxf(mx1, __shfl_xor_sync(0xffffffffu, mx1, 2));
         // Key 0 is in tile 0 and below every limit, so the new maxima are finite.
         const float mn0 = fmaxf(m0, mx0), mn1 = fmaxf(m1, mx1);
-        const float alpha0 = exp2f(m0 - mn0), alpha1 = exp2f(m1 - mn1);
+        const float alpha0 = exp2_ftz(m0 - mn0), alpha1 = exp2_ftz(m1 - mn1);
         m0 = mn0;
         m1 = mn1;
         float sum0 = 0.f, sum1 = 0.f;
@@ -1168,7 +1193,7 @@ __device__ __forceinline__ void prefill_mma(const bf16* __restrict__ q, const bf
                     // fminf(x, seen ? NAN : 0.f) is folded back into it, and
                     // fminf(x, seen ? INFINITY : 0.f) turns a visible NaN into +inf, a weight
                     // that hides it. Its arithmetic: tests/blind_exponent.rs.
-                    s[j][e] = exp2f(x - (seen[j][e] ? 0.f : fmaxf(x, 0.f)));
+                    s[j][e] = exp2_ftz(x - (seen[j][e] ? 0.f : fmaxf(x, 0.f)));
                 }
                 const float k0 = seen[j][0] ? s[j][0] : 0.f, k1 = seen[j][1] ? s[j][1] : 0.f;
                 const float k2 = seen[j][2] ? s[j][2] : 0.f, k3 = seen[j][3] ? s[j][3] : 0.f;
@@ -1178,10 +1203,10 @@ __device__ __forceinline__ void prefill_mma(const bf16* __restrict__ q, const bf
                 sum1 += k2 + k3;
                 sd += (d0 + d1) + (d2 + d3);
             } else {
-                s[j][0] = exp2f(s[j][0] - mn0);
-                s[j][1] = exp2f(s[j][1] - mn0);
-                s[j][2] = exp2f(s[j][2] - mn1);
-                s[j][3] = exp2f(s[j][3] - mn1);
+                s[j][0] = exp2_ftz(s[j][0] - mn0);
+                s[j][1] = exp2_ftz(s[j][1] - mn0);
+                s[j][2] = exp2_ftz(s[j][2] - mn1);
+                s[j][3] = exp2_ftz(s[j][3] - mn1);
                 sum0 += s[j][0] + s[j][1];
                 sum1 += s[j][2] + s[j][3];
             }

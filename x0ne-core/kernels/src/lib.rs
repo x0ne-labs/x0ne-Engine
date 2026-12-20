@@ -71,6 +71,18 @@ pub const KERNEL_NAMES: &[&str] = &[
     "x0ne_batch_scrub_u32",
     "x0ne_batch_last_row_bf16",
     "x0ne_batch_outbox_f32",
+    "x0ne_moe_combine_dense_bf16",
+    "x0ne_session_feed_u32",
+    "x0ne_session_kv_write_bf16",
+    "x0ne_session_decode_g1_bf16",
+    "x0ne_session_decode_g2_bf16",
+    "x0ne_session_decode_g4_bf16",
+    "x0ne_session_decode_g5_bf16",
+    "x0ne_session_decode_g8_bf16",
+    "x0ne_session_prefill_bf16",
+    "x0ne_session_last_row_bf16",
+    "x0ne_session_out_u32",
+    "x0ne_rope_kv_write_bf16",
 ];
 
 /// C type of a kernel parameter in `cuda/x0ne_kernels.h`: a device pointer, `uint32_t` or
@@ -104,6 +116,12 @@ const BLIND_GROUP: &[Param] = &[Ptr, Ptr, Ptr, Ptr, U32, U32, U32, U32, F32];
 /// Parameters of the blind prefill kernels: q, kv, out or state, desc, then q_heads, kv_heads,
 /// class, slot_stride, slots, scale.
 const BLIND_PREFILL: &[Param] = &[Ptr, Ptr, Ptr, Ptr, U32, U32, U32, U32, U32, F32];
+
+/// Parameters of the session batch's decode kernels: q, kv, table, row_lane, row_pos, state,
+/// counter, out, then kv_heads, lanes, table_stride, page_stride, npages, splits, scale.
+const SESSION_DECODE: &[Param] = &[
+    Ptr, Ptr, Ptr, Ptr, Ptr, Ptr, Ptr, Ptr, U32, U32, U32, U32, U32, U32, F32,
+];
 
 /// Parameters of the MoE expert GEMVs: w, ids, x, y, then rows, cols, experts, x_group, x_stride.
 const MOE_GEMV: &[Param] = &[Ptr, Ptr, Ptr, Ptr, U32, U32, U32, U32, U32];
@@ -177,6 +195,40 @@ pub const KERNEL_PARAMS: &[(&str, &[Param])] = &[
         "x0ne_batch_outbox_f32",
         &[Ptr, Ptr, Ptr, Ptr, Ptr, U32, U32],
     ),
+    (
+        "x0ne_moe_combine_dense_bf16",
+        &[Ptr, Ptr, Ptr, Ptr, U32, U32, U32],
+    ),
+    (
+        "x0ne_session_feed_u32",
+        &[Ptr, Ptr, Ptr, Ptr, Ptr, Ptr, Ptr, Ptr, U32, U32, U32, U32],
+    ),
+    (
+        "x0ne_session_kv_write_bf16",
+        &[
+            Ptr, Ptr, Ptr, Ptr, Ptr, Ptr, Ptr, Ptr, Ptr, U32, U32, U32, U32, U32, U32, F32,
+        ],
+    ),
+    ("x0ne_session_decode_g1_bf16", SESSION_DECODE),
+    ("x0ne_session_decode_g2_bf16", SESSION_DECODE),
+    ("x0ne_session_decode_g4_bf16", SESSION_DECODE),
+    ("x0ne_session_decode_g5_bf16", SESSION_DECODE),
+    ("x0ne_session_decode_g8_bf16", SESSION_DECODE),
+    (
+        "x0ne_session_prefill_bf16",
+        &[Ptr, Ptr, Ptr, Ptr, Ptr, U32, U32, U32, U32, U32, U32, F32],
+    ),
+    ("x0ne_session_last_row_bf16", &[Ptr, Ptr, Ptr, U32, U32]),
+    (
+        "x0ne_session_out_u32",
+        &[Ptr, Ptr, Ptr, Ptr, Ptr, Ptr, U32, U32, U32, U32],
+    ),
+    (
+        "x0ne_rope_kv_write_bf16",
+        &[
+            Ptr, Ptr, Ptr, Ptr, Ptr, Ptr, Ptr, U32, U32, U32, U32, U32, F32,
+        ],
+    ),
 ];
 
 /// The declared parameters of kernel `name`.
@@ -214,6 +266,21 @@ pub const BLIND_SPARE: u32 = u32::MAX;
 /// (`X0NE_BATCH_DUMMY_WORD`, cuda/batch.cu).
 pub const BATCH_DUMMY_WORD: u32 = 0xFFFF_FFFE;
 
+/// Positions per K/V page of the session batch (`X0NE_SESSION_PAGE`): one tile of the split-K
+/// decode, two of the tensor-core prefill.
+pub const SESSION_PAGE: usize = 128;
+/// The page word that names no page (`X0NE_SESSION_NO_PAGE`): no session kernel reads or writes
+/// through it.
+pub const SESSION_NO_PAGE: u32 = u32::MAX;
+/// The lane of a row with no request (`X0NE_SESSION_NO_LANE`).
+pub const SESSION_NO_LANE: u32 = u32::MAX;
+/// The word of a session row with no request (`X0NE_SESSION_DUMMY_WORD`).
+pub const SESSION_DUMMY_WORD: u32 = 0xFFFF_FFFE;
+/// The op of a decode row in the session batch's input block (cuda/session.cu): no request, the
+/// next token from the device (the lane's last argmax), or from the host.
+pub const SESSION_OP_NONE: u32 = 0;
+pub const SESSION_OP_DEVICE: u32 = 1;
+pub const SESSION_OP_HOST: u32 = 2;
 /// The op of a slot in the blind batch's input block (cuda/batch.cu): no real row, the next
 /// token from the device (the slot's last argmax), or from the host.
 pub const BATCH_OP_NONE: u32 = 0;

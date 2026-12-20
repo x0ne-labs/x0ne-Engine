@@ -173,6 +173,12 @@ impl LoadedModel for FixedDigest {
         self.inner
             .generate_turn(prompt, &greedy, conversation, sink)
     }
+    fn try_thinking_prompt(
+        &self,
+        messages: &[crate::server::ChatMessage],
+    ) -> anyhow::Result<crate::prompt::Prompt> {
+        self.inner.try_thinking_prompt(messages)
+    }
     fn model_digest_hex(&self) -> String {
         self.digest.lock().unwrap().clone()
     }
@@ -188,6 +194,40 @@ impl LoadedModel for FixedDigest {
     fn prefill_chunk_for(&self, prompt_tokens: usize) -> Option<usize> {
         Some(((1usize << 20) / prompt_tokens.max(1)).clamp(64, 1024))
     }
+    fn reader_bound(&self) -> Option<Duration> {
+        self.inner.reader_bound()
+    }
+    fn out_of_service(&self) -> bool {
+        self.inner.out_of_service()
+    }
+}
+
+/// The simulated TD that `x0ne-service dev-node` runs serves this wrapper:
+/// it keeps the echo's thinking mode, so a page asking for it gets the
+/// echo's reasoning, not a 400 that says the model has none.
+#[test]
+fn the_fixed_digest_echo_keeps_the_thinking_mode() {
+    let key = crate::keys::test_released_key(vec![7u8; 32]);
+    let model = FixedDigest {
+        inner: crate::backend::EchoBackend.load(b"weights", &key).unwrap(),
+        digest: Arc::default(),
+        log: Arc::default(),
+        asked: Arc::default(),
+        prompts: Arc::default(),
+        fails: false,
+    };
+    let hi = [crate::server::ChatMessage {
+        role: "user".into(),
+        content: "hi".into(),
+    }];
+    let on = model
+        .try_thinking_prompt(&hi)
+        .expect("the echo's thinking prompt");
+    assert!(
+        on.as_str().ends_with("<|im_start|>assistant\n"),
+        "{}",
+        on.as_str()
+    );
 }
 
 /// FixedDigest's limits as /v2/ready reports them and the relay passes them on.
@@ -385,6 +425,7 @@ impl Lab {
             attest: attest.into(),
             td_port: 443,
             max_completion_tokens: 64,
+            session_batch: None,
         }
     }
 }
@@ -395,6 +436,8 @@ struct Relay {
     cmd: Option<DuplexStream>,
     events: tokio::io::Lines<BufReader<DuplexStream>>,
     task: tokio::task::JoinHandle<i32>,
+    /// The progress events [`Self::next_outcome`] went past, in order.
+    progress: Vec<Value>,
 }
 
 fn start_relay(args: Args, env: Env) -> Relay {
@@ -402,12 +445,13 @@ fn start_relay(args: Args, env: Env) -> Relay {
     let (ev_w, ev_r) = tokio::io::duplex(1 << 20);
     let task = tokio::spawn(async move {
         let mut ev_w = ev_w;
-        relay::run(args, env, BufReader::new(cmd_r), &mut ev_w).await
+        Box::pin(relay::run(args, env, BufReader::new(cmd_r), &mut ev_w)).await
     });
     Relay {
         cmd: Some(cmd_w),
         events: BufReader::new(ev_r).lines(),
         task,
+        progress: Vec::new(),
     }
 }
 
@@ -441,6 +485,7 @@ impl Relay {
                 let d = v["detail"].as_str().unwrap_or("");
                 assert!(d.contains("no question and no session key"), "{v}");
             }
+            self.progress.push(v);
         }
     }
 
@@ -535,9 +580,40 @@ struct TdOpts {
     egress_pcs: bool,
     /// The start-up timeline the TD marks, instead of a quiet one.
     timeline: Option<Arc<crate::startup::Timeline>>,
+    /// The key exchange of the TD's listener (`--tls-key-exchange`), the
+    /// hybrid group or X25519 by default, as `main.rs`.
+    key_exchange: crate::tls::KeyExchange,
+    /// The TD names this many lanes in its `/v2/ready` and admits as many
+    /// answers at once, as the TD of a batch does (`main.rs`:
+    /// `Admission::cloud_lanes`); its model still computes one at a time.
+    lanes: Option<usize>,
 }
 
 type Clock = Arc<dyn Fn() -> u64 + Send + Sync>;
+
+/// `/v2/ready` naming `lanes` lanes, the rest as the TD answers.
+async fn naming_lanes(
+    lanes: usize,
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    let ready = req.uri().path() == "/v2/ready";
+    let resp = next.run(req).await;
+    if !ready {
+        return resp;
+    }
+    let (mut parts, body) = resp.into_parts();
+    let bytes = axum::body::to_bytes(body, 1 << 20).await.unwrap();
+    let body = match serde_json::from_slice::<Value>(&bytes) {
+        Ok(Value::Object(mut fields)) => {
+            fields.insert("lanes".into(), json!(lanes));
+            Value::Object(fields).to_string().into()
+        }
+        _ => bytes,
+    };
+    parts.headers.remove(axum::http::header::CONTENT_LENGTH);
+    axum::response::Response::from_parts(parts, axum::body::Body::from(body))
+}
 
 /// `/v2/ready` with its `streaming` field removed, the rest as the TD answers.
 async fn without_streaming(
@@ -672,7 +748,7 @@ async fn start_td(
         .accept_client_spki
         .unwrap_or_else(|| config.config.client_spki());
     // As `main.rs`: no queue, a busy model is a 503 at once.
-    let mut admission = crate::server::Admission::cloud();
+    let mut admission = crate::server::Admission::cloud_lanes(opts.lanes);
     if let Some(secs) = opts.retry_after_seconds {
         admission.retry_after_seconds = secs;
     }
@@ -718,11 +794,18 @@ async fn start_td(
     });
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let endpoint = listener.local_addr().unwrap().to_string();
-    let tls_config = crate::tls::server_config(&tls, client_spki).unwrap();
+    let tls_config = crate::tls::server_config_with(&tls, client_spki, opts.key_exchange).unwrap();
     let serving = state.clone();
     let mut app = cloud_serve::router(state.clone());
     if opts.old_ready {
         app = app.layer(axum::middleware::from_fn(without_streaming));
+    }
+    if let Some(lanes) = opts.lanes {
+        app = app.layer(axum::middleware::from_fn(
+            move |req: axum::extract::Request, next: axum::middleware::Next| {
+                naming_lanes(lanes, req, next)
+            },
+        ));
     }
     if let Some(wrap) = opts.wrap_app {
         app = wrap(app);
@@ -1417,6 +1500,120 @@ async fn the_td_and_the_relay_both_verify_nras_under_a_p384_intermediate() {
     assert_eq!(up.relay.exit().await, 0);
 }
 
+/// The reference's log proof still fresh for ten minutes when the TD's
+/// document comes: verified, and the session serves, as with a proof that
+/// never expires. The relay refuses only past `expires_at` (the cases of
+/// `every_refusal_leaves_the_fake_td_without_a_question_or_a_key`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_reference_whose_log_proof_is_still_fresh_is_verified_and_serves() {
+    let lab = Lab::new().await.short_tick();
+    let mut env = lab.env();
+    let mut r = lab.reference();
+    r.logged.expires_at = now() + 600;
+    env.reference = crate::remote_verify::Pinned::Tdx(Box::new(r));
+    let mut up = bring_up_with(&lab, "cpu", env).await;
+    let resp = http()
+        .post(format!("http://{}/v1/chat/completions", up.listen))
+        .bearer_auth(&up.bearer)
+        .json(&chat_body())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    up.relay.send(json!({ "v": 1, "cmd": "stop" })).await;
+    assert_eq!(up.relay.next_outcome().await["event"], "stopped");
+    assert_eq!(up.relay.exit().await, 0);
+}
+
+/// SECURITY: no web page can use the relay's local endpoint. A browser sends
+/// `Origin` on every cross-origin request (a CORS preflight included) and
+/// on a POST; the CLI, x0ne-sdk run in Node, curl and reqwest send none.
+/// Every request that carries one is refused with 403 before its bearer is
+/// read: a foreign origin, `null` (a sandboxed frame, a `file:` page), the
+/// endpoint's own origin, with or without a bearer; the chat that carried it
+/// never reaches the TD, a preflight gets no CORS header. The same requests
+/// without `Origin` are served. A failure: a page that a user opens drives a
+/// session with a bearer it was given or read, or probes it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_request_that_carries_an_origin_is_refused_before_its_bearer() {
+    let lab = Lab::new().await.short_tick();
+    let mut up = bring_up(&lab, "cpu").await;
+    let models = format!("http://{}/v1/models", up.listen);
+    let chat_url = format!("http://{}/v1/chat/completions", up.listen);
+    let served = http()
+        .get(&models)
+        .bearer_auth(&up.bearer)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(served.status(), 200, "without Origin: served");
+    let own = format!("http://{}", up.listen);
+    for origin in ["https://evil.example", "null", own.as_str()] {
+        for bearer in [true, false] {
+            let mut ask = http().get(&models).header("origin", origin);
+            if bearer {
+                ask = ask.bearer_auth(&up.bearer);
+            }
+            let refused = ask.send().await.unwrap();
+            assert_eq!(
+                refused.status(),
+                403,
+                "Origin {origin:?}, bearer {bearer}: refused before the bearer is read"
+            );
+            assert!(refused.headers().get("www-authenticate").is_none());
+            let body: Value = refused.json().await.unwrap();
+            assert!(
+                body["error"]["message"]
+                    .as_str()
+                    .is_some_and(|m| m.contains("Origin")),
+                "{body}"
+            );
+        }
+    }
+    let asked = up.td.state.stats.chat_posts.load(SeqCst);
+    let refused = http()
+        .post(&chat_url)
+        .bearer_auth(&up.bearer)
+        .header("origin", "https://evil.example")
+        .json(&chat_body())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(refused.status(), 403);
+    assert_eq!(
+        up.td.state.stats.chat_posts.load(SeqCst),
+        asked,
+        "the chat that carried an Origin did not reach the TD"
+    );
+    let preflight = http()
+        .request(reqwest::Method::OPTIONS, &chat_url)
+        .header("origin", "https://evil.example")
+        .header("access-control-request-method", "POST")
+        .header(
+            "access-control-request-headers",
+            "authorization, content-type",
+        )
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(preflight.status(), 403, "a CORS preflight is refused");
+    assert!(preflight
+        .headers()
+        .get("access-control-allow-origin")
+        .is_none());
+    let served = http()
+        .post(&chat_url)
+        .bearer_auth(&up.bearer)
+        .json(&chat_body())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(served.status(), 200, "the same chat without Origin: served");
+    up.relay.send(json!({ "v": 1, "cmd": "stop" })).await;
+    assert_eq!(up.relay.next_outcome().await["event"], "stopped");
+    assert_eq!(up.relay.exit().await, 0);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_cpu_product_serves_without_a_gpu_document() {
     let lab = Lab::new().await.short_tick();
@@ -1683,6 +1880,8 @@ struct Scenario {
     td_opts: TdOpts,
     /// The relay talks to a man in the middle holding the TD's TLS key.
     mitm: bool,
+    /// The session batch the relay is asked for (`Args::session_batch`).
+    session_batch: Option<crate::cloud_config::SessionBatch>,
 }
 
 impl Scenario {
@@ -1698,6 +1897,7 @@ impl Scenario {
             served_digest: None,
             td_opts: TdOpts::default(),
             mitm: false,
+            session_batch: None,
         }
     }
 }
@@ -2015,6 +2215,33 @@ fn cases() -> Vec<Case> {
                 s
             },
         ),
+        // The reference was admitted when the relay started; its log proof
+        // expired before the TD's document came: refused first, with the
+        // log's code, as a new admission of that proof would be refused.
+        case(
+            "reference: its log proof expired since the relay admitted it",
+            100,
+            "log proof expired",
+            |lab| {
+                let mut s = Scenario::honest(lab);
+                let mut r = lab.reference();
+                r.logged.expires_at = now() - 1;
+                s.env.reference = crate::remote_verify::Pinned::Tdx(Box::new(r));
+                s
+            },
+        ),
+        case(
+            "SEV-SNP reference: its log proof expired since the relay admitted it",
+            100,
+            "log proof expired",
+            |lab| {
+                let mut s = Scenario::honest(lab);
+                let mut r = lab.snp_reference();
+                r.logged.expires_at = now() - 1;
+                s.env.reference = crate::remote_verify::Pinned::Snp(Box::new(r));
+                s
+            },
+        ),
     ]
 }
 
@@ -2024,7 +2251,9 @@ async fn refusal(lab: &Lab, mut s: Scenario) -> (Value, i32, Td) {
     if s.mitm {
         s.td_opts.accept_client_spki = Some(attacker.spki_sha256());
     }
-    let mut relay = start_relay(lab.args(s.attest), s.env);
+    let mut args = lab.args(s.attest);
+    args.session_batch = s.session_batch;
+    let mut relay = start_relay(args, s.env);
     let config = relay_config(&mut relay).await;
     let client_spki = config.config.client_spki();
     let td_config = match s.td_config {
@@ -2110,7 +2339,7 @@ async fn every_refusal_leaves_the_fake_td_without_a_question_or_a_key() {
         seen.push(c.name);
     }
     // The count is the list's length; a case added to `cases()` raises it here.
-    assert_eq!(seen.len(), 25);
+    assert_eq!(seen.len(), 27);
 }
 
 /// The verdict was clean and the key went out; the model the TD then loads
@@ -2264,6 +2493,56 @@ async fn a_failed_warm_up_is_a_load_failure_before_any_question() {
     assert_eq!(td.state.phase_name(), "failed");
 }
 
+/// A model that bounds its reader, as a session batch does, and answers as
+/// any other.
+struct BoundsItsReader;
+
+impl LoadedModel for BoundsItsReader {
+    fn generate(
+        &self,
+        _prompt: &crate::prompt::Prompt,
+        _max_tokens: usize,
+    ) -> anyhow::Result<(String, (u32, u32))> {
+        Ok(("ok".into(), (1, 1)))
+    }
+    fn model_digest_hex(&self) -> String {
+        "00".repeat(32)
+    }
+    fn compute_device(&self) -> String {
+        "cpu".into()
+    }
+    fn isolation(&self) -> crate::backend::Isolation {
+        crate::backend::Isolation::NONE_OF_IT
+    }
+    fn reader_bound(&self) -> Option<Duration> {
+        Some(Duration::from_secs(30))
+    }
+}
+
+/// A model that bounds its reader is not served by the cloud TD, whose TLS
+/// connections have no write delay to hold a reader to that bound
+/// (`cloud_serve::serves_within_the_write_delay`): 72 as it is loaded, before
+/// its warm-up and before any question. A failure is a session batch served
+/// on connections that wait on their reader without an end.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_model_that_bounds_its_reader_is_refused_at_its_load() {
+    let lab = Lab::new().await;
+    let mut s = Scenario::honest(&lab);
+    s.td_opts.model = Some(Box::new(|| -> Box<dyn LoadedModel> {
+        Box::new(BoundsItsReader)
+    }));
+    let (event, exit, td) = refusal(&lab, s).await;
+    assert_eq!(event["event"], "refused", "{event}");
+    assert_eq!(event["code"], 72, "{event}");
+    assert!(
+        event["reason"].as_str().unwrap().contains("write delay"),
+        "{event}"
+    );
+    assert_eq!(exit, 72);
+    assert_eq!(td.state.stats.chat_posts.load(SeqCst), 0);
+    assert_eq!(td.state.phase_name(), "failed");
+}
+
 // ── Without a client certificate, the handshake is where it ends ─────────────
 
 /// A client that trusts any server and presents no certificate: what a
@@ -2332,9 +2611,11 @@ async fn nothing_is_served_without_a_client_certificate() {
         TdOpts::default(),
     )
     .await;
-    let provider = rustls::crypto::ring::default_provider();
+    // The channel's own suites and groups: the missing certificate is all
+    // that sets this client apart from the relay.
+    let provider = crate::tls::provider();
     let algs = provider.signature_verification_algorithms;
-    let mut cfg = rustls::ClientConfig::builder_with_provider(Arc::new(provider))
+    let mut cfg = rustls::ClientConfig::builder_with_provider(provider)
         .with_protocol_versions(&[&rustls::version::TLS13])
         .unwrap()
         .dangerous()
@@ -2371,6 +2652,196 @@ async fn nothing_is_served_without_a_client_certificate() {
         0,
         "no route ran without a client certificate"
     );
+}
+
+// ── Key exchange: the hybrid group, as each end reports it ──────────────────
+
+/// A TD for `relay_tls` with the listener's key exchange `key_exchange`, and
+/// the config it booted with.
+async fn td_taking(
+    lab: &Lab,
+    relay_tls: &TlsIdentity,
+    key_exchange: crate::tls::KeyExchange,
+) -> (Td, Loaded) {
+    let config = CloudConfig::new(
+        MODEL,
+        relay_tls.spki_sha256(),
+        test_random(),
+        now() + 3600,
+        "cpu",
+        443,
+        64,
+    )
+    .to_loaded()
+    .unwrap();
+    let td = start_td(
+        lab,
+        config.clone(),
+        FakeTd::honest(lab.intel.clone(), lab.nvidia.clone(), now()),
+        model_report(),
+        None,
+        Box::new(|_, _| {}),
+        None,
+        TdOpts {
+            key_exchange,
+            ..TdOpts::default()
+        },
+    )
+    .await;
+    (td, config)
+}
+
+/// `GET /v2/attestation` on a connection of its own under `cfg`: the group
+/// the client computed its keys with and the status line, or why not.
+async fn get_attestation_under(
+    cfg: rustls::ClientConfig,
+    endpoint: &str,
+) -> Result<(Option<rustls::NamedGroup>, String), String> {
+    let tcp = tokio::net::TcpStream::connect(endpoint)
+        .await
+        .map_err(|e| format!("connect: {e}"))?;
+    let name = rustls::pki_types::ServerName::try_from("127.0.0.1").unwrap();
+    let mut tls = tokio_rustls::TlsConnector::from(Arc::new(cfg))
+        .connect(name, tcp)
+        .await
+        .map_err(|e| format!("handshake: {e}"))?;
+    let group = crate::tls::negotiated_group(tls.get_ref().1);
+    tls.write_all(b"GET /v2/attestation HTTP/1.1\r\nHost: td\r\nConnection: close\r\n\r\n")
+        .await
+        .map_err(|e| format!("write: {e}"))?;
+    let mut reply = Vec::new();
+    tokio::time::timeout(Duration::from_secs(10), tls.read_to_end(&mut reply))
+        .await
+        .map_err(|_| "read: timeout".to_string())?
+        .map_err(|e| format!("read: {e}"))?;
+    let status = String::from_utf8_lossy(&reply)
+        .lines()
+        .next()
+        .unwrap_or_default()
+        .to_string();
+    Ok((group, status))
+}
+
+/// The relay and the TD of this build: the relay's `verifying` line names
+/// the hybrid group of its connection, the TD counts every handshake of the
+/// session as hybrid and none as classical, and the session is served.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn both_ends_report_the_hybrid_key_exchange_of_a_session() {
+    let lab = Lab::new().await;
+    let mut relay = start_relay(lab.args("cpu"), lab.env());
+    let config = relay_config(&mut relay).await;
+    let td = start_td(
+        &lab,
+        config,
+        FakeTd::honest(lab.intel.clone(), lab.nvidia.clone(), now()),
+        model_report(),
+        None,
+        Box::new(|_, _| {}),
+        None,
+        TdOpts::default(),
+    )
+    .await;
+    relay
+        .send(json!({ "v": 1, "cmd": "connect", "endpoint": td.endpoint, "boot_deadline_unix": now() + 600 }))
+        .await;
+    let verifying = loop {
+        let event = relay.next().await;
+        assert_eq!(event["event"], "progress", "{event}");
+        if event["stage"] == "verifying" {
+            break event;
+        }
+    };
+    assert_eq!(
+        verifying["detail"],
+        "attestation document received (TLS 1.3, key exchange X25519MLKEM768); checking it on this machine, no question and no session key sent yet",
+        "{verifying}"
+    );
+    let verified = relay.next_outcome().await;
+    assert_eq!(verified["event"], "verified", "{verified}");
+    let stats = &td.state.stats;
+    let handshakes = stats.handshakes.load(SeqCst);
+    assert!(handshakes >= 1, "{handshakes} handshakes");
+    assert_eq!(stats.hybrid_handshakes.load(SeqCst), handshakes);
+    assert_eq!(stats.classical_handshakes.load(SeqCst), 0);
+    relay.send(json!({ "v": 1, "cmd": "stop" })).await;
+    loop {
+        let event = relay.next_outcome().await;
+        if event["event"] == "stopped" {
+            break;
+        }
+    }
+    assert_eq!(relay.exit().await, 0);
+}
+
+/// Phase 1 at the TD: it serves the relay of this build with the hybrid
+/// group and a relay built before with X25519, and counts each apart. The
+/// relay's own client says which group its connection has.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_td_serves_a_relay_of_before_and_counts_its_handshake_apart() {
+    let lab = Lab::new().await;
+    let relay_tls = TlsIdentity::generate("relay").unwrap();
+    let (td, config) = td_taking(&lab, &relay_tls, crate::tls::KeyExchange::HybridFirst).await;
+    let stats = &td.state.stats;
+    let counts = || {
+        (
+            stats.handshakes.load(SeqCst),
+            stats.hybrid_handshakes.load(SeqCst),
+            stats.classical_handshakes.load(SeqCst),
+        )
+    };
+
+    let client = TdClient::new(&relay_tls, &td.endpoint, config.config.nonce()).unwrap();
+    assert_eq!(client.key_exchange_group(), None, "no handshake yet");
+    client.attestation().await.unwrap();
+    assert_eq!(client.key_exchange_group(), Some(crate::tls::HYBRID_GROUP));
+    assert_eq!(counts(), (1, 1, 0));
+
+    let before = crate::tls::before::client_config(&relay_tls, crate::tls::ServerPin::new());
+    let (group, status) = get_attestation_under(before, &td.endpoint)
+        .await
+        .expect("a relay of before is served");
+    assert_eq!(group, Some(rustls::NamedGroup::X25519));
+    assert_eq!(status, "HTTP/1.1 200 OK");
+    eventually("the classical handshake counted", || counts() == (2, 1, 1)).await;
+
+    // Control: this build's own config on a raw connection is hybrid again.
+    let ours = crate::tls::client_config(&relay_tls, crate::tls::ServerPin::new()).unwrap();
+    let (group, status) = get_attestation_under(ours, &td.endpoint)
+        .await
+        .expect("served");
+    assert_eq!(group, Some(crate::tls::HYBRID_GROUP));
+    assert_eq!(status, "HTTP/1.1 200 OK");
+    eventually("the hybrid handshake counted", || counts() == (3, 2, 1)).await;
+}
+
+/// SECURITY (hybrid-only, the whole TD): told to take the hybrid group
+/// alone, the TD gives a relay built before no session, at the handshake,
+/// before any route runs and before anything is counted; the relay of this
+/// build gets its document, with the hybrid group.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_hybrid_only_td_gives_a_relay_of_before_no_session() {
+    let lab = Lab::new().await;
+    let relay_tls = TlsIdentity::generate("relay").unwrap();
+    let (td, config) = td_taking(&lab, &relay_tls, crate::tls::KeyExchange::HybridOnly).await;
+    let stats = &td.state.stats;
+
+    let before = crate::tls::before::client_config(&relay_tls, crate::tls::ServerPin::new());
+    let err = get_attestation_under(before, &td.endpoint)
+        .await
+        .expect_err("a session without the hybrid group");
+    assert!(err.starts_with("handshake: "), "{err}");
+    assert!(err.contains("HandshakeFailure"), "{err}");
+    assert_eq!(stats.attestation_gets.load(SeqCst), 0, "a route ran");
+    assert_eq!(stats.handshakes.load(SeqCst), 0);
+    assert_eq!(stats.classical_handshakes.load(SeqCst), 0);
+
+    let client = TdClient::new(&relay_tls, &td.endpoint, config.config.nonce()).unwrap();
+    client.attestation().await.unwrap();
+    assert_eq!(client.key_exchange_group(), Some(crate::tls::HYBRID_GROUP));
+    assert_eq!(stats.attestation_gets.load(SeqCst), 1);
+    assert_eq!(stats.handshakes.load(SeqCst), 1);
+    assert_eq!(stats.hybrid_handshakes.load(SeqCst), 1);
+    assert_eq!(stats.classical_handshakes.load(SeqCst), 0);
 }
 
 // ── Per-connection binding: the TLS exporter in the quote ────────────────────
@@ -2581,6 +3052,8 @@ async fn every_new_connection_is_checked_and_a_replayed_quote_stops_the_session(
             clock: None,
             egress_pcs: false,
             timeline: None,
+            key_exchange: crate::tls::KeyExchange::default(),
+            lanes: None,
         },
     )
     .await;
@@ -2729,6 +3202,49 @@ async fn session_quote_cost() {
     );
 }
 
+/// The time from a streamed request to its first text, through the relay and
+/// the attested channel, on the simulated TD: one caller, eight requests for
+/// each of two prompt lengths, each once the model is free again. No real
+/// model: the TD's is [`Words`], so a prompt's length is its size on the wire
+/// and nothing else, and the production tick of the padding sets when a
+/// frame leaves. What it can show is the channel's own part. No handshake is
+/// in it after the first request: the relay keeps its connections.
+/// `cargo test -p x0ne-infer --lib first_text_through_the_attested_channel -- --ignored --nocapture`
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "measurement, prints timings"]
+async fn first_text_through_the_attested_channel() {
+    let lab = Lab::new().await;
+    let mut up = bring_up_words(&lab, &Words::default(), TdOpts::default(), false).await;
+    for prompt_words in [60usize, 3600] {
+        let mut body = stream_body(8);
+        body["messages"] =
+            json!([{ "role": "user", "content": vec!["word"; prompt_words].join(" ") }]);
+        let mut millis = Vec::new();
+        for _ in 0..8 {
+            model_free(&up).await;
+            let asked = std::time::Instant::now();
+            let mut stream = Events::open(&up, &body).await;
+            stream.text().await;
+            millis.push((asked.elapsed().as_secs_f64() * 1e5).round() / 100.0);
+            let (_, end) = stream.rest().await;
+            assert_eq!(end, BodyEnd::Clean);
+        }
+        let mut sorted = millis.clone();
+        sorted.sort_by(f64::total_cmp);
+        println!(
+            "{{\"run\": \"first-text\", \"prompt_words\": {prompt_words}, \"n\": {}, \
+             \"median_ms\": {:.2}, \"min_ms\": {:.2}, \"max_ms\": {:.2}, \"all_ms\": {millis:?}}}",
+            sorted.len(),
+            f64::midpoint(sorted[3], sorted[4]),
+            sorted[0],
+            sorted[7],
+        );
+    }
+    up.relay.send(json!({ "v": 1, "cmd": "stop" })).await;
+    assert_eq!(up.relay.next_outcome().await["event"], "stopped");
+    assert_eq!(up.relay.exit().await, 0);
+}
+
 // ── Quote admission: one in flight, bounded, no detail ──────────────────────
 
 /// Honest quotes, each held `delay`, counting how many run at once.
@@ -2835,6 +3351,8 @@ async fn quoting_td_for(
             clock: None,
             egress_pcs: false,
             timeline: None,
+            key_exchange: crate::tls::KeyExchange::default(),
+            lanes: None,
         },
     )
     .await
@@ -13011,6 +13529,674 @@ async fn request_while_busy_within(
     m
 }
 
+// ── The relay's lanes against the TD's quote limits, and its line ───────────
+
+/// What reaches the TD's `/v2/attestation/session`, before its quote limits:
+/// how many came, how many were in flight at once at most, each from its
+/// arrival to its answer. Once `refuse` is set, each is answered there as
+/// the TD's quote limits answer an empty bucket, 429 "too many quotes" and
+/// `Retry-After: 1` (or `retry_after_secs` when set), the TD's routes not
+/// asked; `refused` holds when. One
+/// that is not refused reaches the TD's routes `delay_ms` later: a slow
+/// attestation of a new connection.
+#[derive(Clone, Default)]
+struct SessionQuotesAsked {
+    came: Arc<AtomicUsize>,
+    in_flight: Arc<AtomicUsize>,
+    most: Arc<AtomicUsize>,
+    refuse: Arc<std::sync::atomic::AtomicBool>,
+    refused: Arc<std::sync::Mutex<Vec<tokio::time::Instant>>>,
+    delay_ms: Arc<std::sync::atomic::AtomicU64>,
+    /// The refusals' `Retry-After`, in seconds; 0 is 1.
+    retry_after_secs: Arc<std::sync::atomic::AtomicU64>,
+}
+
+impl SessionQuotesAsked {
+    /// The layer that counts and refuses, for [`TdOpts::wrap_app`].
+    fn layer(&self) -> Box<dyn FnOnce(axum::Router) -> axum::Router + Send> {
+        use axum::response::IntoResponse as _;
+        let seen = self.clone();
+        Box::new(move |app: axum::Router| {
+            app.layer(axum::middleware::from_fn(
+                move |req: axum::extract::Request, next: axum::middleware::Next| {
+                    let seen = seen.clone();
+                    async move {
+                        if req.uri().path() != "/v2/attestation/session" {
+                            return next.run(req).await;
+                        }
+                        seen.came.fetch_add(1, SeqCst);
+                        let now = seen.in_flight.fetch_add(1, SeqCst) + 1;
+                        seen.most.fetch_max(now, SeqCst);
+                        let _in_flight = InFlight(seen.in_flight.clone());
+                        if !seen.refuse.load(SeqCst) {
+                            let delay = Duration::from_millis(seen.delay_ms.load(SeqCst));
+                            tokio::time::sleep(delay).await;
+                            return next.run(req).await;
+                        }
+                        seen.refused
+                            .lock()
+                            .unwrap()
+                            .push(tokio::time::Instant::now());
+                        let retry_after = seen.retry_after_secs.load(SeqCst).max(1).to_string();
+                        (
+                            axum::http::StatusCode::TOO_MANY_REQUESTS,
+                            [(axum::http::header::RETRY_AFTER, retry_after)],
+                            axum::Json(json!({ "error": "too many quotes" })),
+                        )
+                            .into_response()
+                    }
+                },
+            ))
+        })
+    }
+
+    fn came(&self) -> usize {
+        self.came.load(SeqCst)
+    }
+
+    fn most_in_flight(&self) -> usize {
+        self.most.load(SeqCst)
+    }
+}
+
+/// `body` asked of the relay in a task of its own: the status, the
+/// `Retry-After` and the body's text, and how long the answer took.
+fn ask_timed(
+    up: &Up,
+    body: Value,
+) -> tokio::task::JoinHandle<(u16, Option<String>, String, Duration)> {
+    let (listen, bearer) = (up.listen.clone(), up.bearer.clone());
+    tokio::spawn(async move {
+        let began = tokio::time::Instant::now();
+        let resp = http()
+            .post(format!("http://{listen}/v1/chat/completions"))
+            .bearer_auth(&bearer)
+            .json(&body)
+            .send()
+            .await
+            .unwrap();
+        let status = resp.status().as_u16();
+        let retry_after = resp
+            .headers()
+            .get("retry-after")
+            .map(|v| v.to_str().unwrap().to_string());
+        let text = resp.text().await.unwrap_or_default();
+        (status, retry_after, text, began.elapsed())
+    })
+}
+
+/// Whether `text` is the relay's busy 503 body: `code: "busy"` and the
+/// TD's own sentence.
+fn says_busy(text: &str) -> bool {
+    serde_json::from_str::<Value>(text).is_ok_and(|said| {
+        said["error"]["code"] == crate::server::BUSY_CODE
+            && said["error"]["message"] == crate::server::BUSY_MESSAGE
+    })
+}
+
+/// SECURITY (availability, the first burst of a relay with lanes): a relay
+/// whose TD names 16 lanes sends its first 16 requests at once, and 15 of
+/// them need a new connection to the TD, each with its own session quote,
+/// while the TD's quote limits are the production ones: 10 quotes back to
+/// back, then one a second, one in flight and 8 waiting behind it. The
+/// model is held until the 16 requests are at the TD, each on a connection
+/// of its own. No caller is told of a quote the TD refused: the 16 are
+/// answered 200 with a receipt the relay verified. The TD never had two
+/// session quotes asked of it at once, it took one for each of the 15 new
+/// connections, and its limits did refuse some, which the relay waited
+/// out. A failure is a caller answered 503 in the first second of a
+/// session, for a limit that guards the TD's quoting hardware and that a
+/// second of patience satisfies; until 2026-12-11 the relay opened its
+/// lanes' connections all at once and passed a first refusal on, and a
+/// first burst of 16 lost about 6 answers.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_first_burst_wider_than_the_tds_quote_bucket_reaches_no_caller() {
+    const LANES: usize = 16;
+    let limits = cloud_serve::QuoteLimits::default();
+    assert_eq!(
+        (limits.burst, limits.waiting, limits.refill_every),
+        (10, 8, Duration::from_secs(1)),
+        "the TD's quote limits, as it serves"
+    );
+    let lab = Lab::new().await.short_tick();
+    let hold = Latch::default();
+    let _open = hold.guard();
+    let words = Words {
+        hold_whole: Some(hold.clone()),
+        ..Words::default()
+    };
+    let quotes = SessionQuotesAsked::default();
+    let opts = TdOpts {
+        lanes: Some(LANES),
+        wrap_app: Some(quotes.layer()),
+        ..TdOpts::default()
+    };
+    let up = bring_up_words(&lab, &words, opts, false).await;
+    // The session's own quote is paid back: the bucket is full again.
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    let stats = &up.td.state.stats;
+    let before = (
+        stats.session_quotes.load(SeqCst),
+        stats.session_refused.load(SeqCst),
+        stats.handshakes.load(SeqCst),
+    );
+    let mut body = chat_body();
+    body["max_tokens"] = json!(2);
+    let began = tokio::time::Instant::now();
+    let callers: Vec<_> = (0..LANES).map(|_| ask_timed(&up, body.clone())).collect();
+    // Held at the model until every lane has its request at the TD, or a
+    // caller was answered without it.
+    let at_the_td = || usize::try_from(stats.chat_posts.load(SeqCst)).unwrap();
+    while at_the_td() < LANES && began.elapsed() < Duration::from_secs(40) {
+        if callers.iter().any(tokio::task::JoinHandle::is_finished) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let (reached, burst) = (at_the_td(), began.elapsed());
+    hold.open();
+    let mut answers = Vec::new();
+    for caller in callers {
+        let answer = tokio::time::timeout(Duration::from_secs(60), caller)
+            .await
+            .expect("answered within 60 s")
+            .unwrap();
+        answers.push(answer);
+    }
+    let refused = stats.session_refused.load(SeqCst) - before.1;
+    let taken = stats.session_quotes.load(SeqCst) - before.0;
+    let handshakes = stats.handshakes.load(SeqCst) - before.2;
+    let cost = format!(
+        "{reached} requests at the TD after {burst:?}: {taken} session quotes taken, {refused} \
+         refused, {handshakes} handshakes, {} session quotes asked since the TD's start, {} in \
+         flight at once at most",
+        quotes.came(),
+        quotes.most_in_flight()
+    );
+    eprintln!("MEASURE first burst of {LANES}: {cost}");
+    for (status, _, text, took) in &answers {
+        assert_eq!(*status, 200, "after {took:?}: {text}; {cost}");
+        assert!(text.contains("\"receipt_verified\":true"), "{text}");
+    }
+    assert_eq!(reached, LANES, "{cost}");
+    assert_eq!(
+        quotes.most_in_flight(),
+        1,
+        "two session quotes asked of the TD at once; {cost}"
+    );
+    assert_eq!(
+        taken,
+        u64::try_from(LANES - 1).unwrap(),
+        "one session quote for each new connection; {cost}"
+    );
+    assert!(
+        (1..=u64::try_from(LANES).unwrap()).contains(&refused),
+        "the bucket of 10 refused {refused} of 15 quotes asked back to back; {cost}"
+    );
+    assert_eq!(relay_state(&up).await, "serving");
+    stop(up).await;
+}
+
+/// SECURITY (the bound on what the relay holds): a TD whose
+/// `/v2/ready` names 256 lanes gets 32 at the relay, its most
+/// (`local_api::MAX_TD_LANES`), and the relay says so once, as it starts
+/// serving: a progress event, which `x0ne-engine cloud` prints, and the
+/// same line on the relay's standard error unless quiet. Two requests
+/// after it are answered and add no such line. The turns and places given
+/// are checked by `local_api`'s `a_td_that_names_more_lanes_than_32_gets_32`.
+/// A failure is a TD's announcement passed on unsaid, or said at each
+/// request.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_td_naming_256_lanes_gets_32_and_the_relay_says_so_once() {
+    let lab = Lab::new().await;
+    let words = Words::default();
+    let opts = TdOpts {
+        lanes: Some(256),
+        ..TdOpts::default()
+    };
+    let mut up = bring_up_words(&lab, &words, opts, false).await;
+    let said = "the TD names 256 lanes; the relay gives it 32 at once, its most";
+    let saying = |up: &Up| {
+        up.relay
+            .progress
+            .iter()
+            .filter(|v| v["detail"].as_str().is_some_and(|d| d.contains(said)))
+            .cloned()
+            .collect::<Vec<_>>()
+    };
+    let once = saying(&up);
+    assert_eq!(once.len(), 1, "{:?}", up.relay.progress);
+    assert_eq!(once[0]["stage"], "loading", "{}", once[0]);
+    let mut body = chat_body();
+    body["max_tokens"] = json!(2);
+    for _ in 0..2 {
+        let (status, _, text, _) = ask_timed(&up, body.clone()).await.unwrap();
+        assert_eq!(status, 200, "{text}");
+    }
+    up.relay.send(json!({ "v": 1, "cmd": "stop" })).await;
+    assert_eq!(up.relay.next_outcome().await["event"], "stopped");
+    assert_eq!(saying(&up).len(), 1, "{:?}", up.relay.progress);
+    assert_eq!(up.relay.exit().await, 0);
+}
+
+/// A TD that refuses every session quote does not hold a caller for ever,
+/// and does not fail it early: a relay of two lanes whose requests wait
+/// 2.5 s at most. The first caller's request is held at the TD's model, on
+/// the connection the session was verified on. The second needs a new
+/// connection, and from then on the TD refuses every session quote as its
+/// limits do, 429 "too many quotes" and `Retry-After: 1`. The relay asks
+/// again a second after each refusal, one quote in flight at most, and at
+/// the end of the caller's own wait, not before and not later than 500 ms
+/// after, answers it the relay's busy 503 (`Retry-After: 5`, `code:
+/// "busy"`): the answer of a request whose connection is not ready by
+/// then. The first caller is then answered, and the session serves. A
+/// failure is a refusal passed on in the first second, as until
+/// 2026-12-11, or a caller that waits on a TD's refusals without an end.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_td_that_refuses_every_session_quote_fails_a_caller_at_the_end_of_its_wait() {
+    let lab = Lab::new().await.short_tick();
+    let hold = Latch::default();
+    let _open = hold.guard();
+    let words = Words {
+        hold_whole: Some(hold.clone()),
+        ..Words::default()
+    };
+    let quotes = SessionQuotesAsked::default();
+    let wait = Duration::from_millis(2500);
+    let mut env = lab.env();
+    env.busy_wait_at_most = wait;
+    let opts = TdOpts {
+        lanes: Some(2),
+        wrap_app: Some(quotes.layer()),
+        ..TdOpts::default()
+    };
+    let up = bring_up_words_on(&lab, env, &words, opts, false).await;
+    let mut body = chat_body();
+    body["max_tokens"] = json!(2);
+    let first = ask_timed(&up, body.clone());
+    eventually("the first request at the TD's model", || {
+        words.whole.load(SeqCst) == 1
+    })
+    .await;
+    quotes.refuse.store(true, SeqCst);
+    let asked = tokio::time::Instant::now();
+    let second = ask_timed(&up, body);
+    let (status, retry_after, text, took) =
+        tokio::time::timeout(wait + Duration::from_secs(10), second)
+            .await
+            .expect("a caller still waits on the TD's refusals 10 s after the end of its wait")
+            .unwrap();
+    let refused: Vec<Duration> = quotes
+        .refused
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|at| at.saturating_duration_since(asked))
+        .collect();
+    let cost = format!("answered {status} after {took:?}, quotes refused at {refused:?}: {text}");
+    assert_eq!(status, 503, "{cost}");
+    assert!(says_busy(&text), "{cost}");
+    assert_eq!(retry_after.as_deref(), Some("5"), "{cost}");
+    assert!(took >= wait, "answered before the end of its wait; {cost}");
+    assert!(
+        took < wait + Duration::from_millis(500),
+        "answered long after the end of its wait; {cost}"
+    );
+    assert!(
+        (2..=4).contains(&refused.len()),
+        "a quote asked again a second after each refusal, within 2.5 s; {cost}"
+    );
+    for pair in refused.windows(2) {
+        assert!(
+            pair[1].saturating_sub(pair[0]) >= Duration::from_millis(950),
+            "asked again sooner than the TD's Retry-After; {cost}"
+        );
+    }
+    assert_eq!(quotes.most_in_flight(), 1, "{cost}");
+    assert!(!first.is_finished(), "the first caller is still held");
+    quotes.refuse.store(false, SeqCst);
+    hold.open();
+    let (status, _, text, _) = tokio::time::timeout(Duration::from_secs(30), first)
+        .await
+        .expect("answered within 30 s")
+        .unwrap();
+    assert_eq!(status, 200, "{text}");
+    assert!(text.contains("\"receipt_verified\":true"), "{text}");
+    assert_eq!(relay_state(&up).await, "serving");
+    stop(up).await;
+}
+
+/// A connection given back ends the wait of a request whose new connection
+/// the TD's quote limits refused: a relay of two lanes whose requests wait
+/// 30 s at most. The first caller's request is held at the TD's model, on
+/// the connection the session was verified on. The second needs a new
+/// connection, and the TD refuses its session quote with `Retry-After: 120`,
+/// and keeps refusing. A second later the first caller's answer ends and
+/// its connection goes back to the relay's pool: the second caller is
+/// answered 200, its receipt verified, within 2 s of that, on that
+/// connection (the TD asked no other session quote), and never two session
+/// quotes at once. A failure is a request that waits the refusal out, 120 s
+/// or its own 30 s, beside a connection it could take, with the requests
+/// that need a connection waiting behind it, as until 2026-12-11 (round 4).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_connection_given_back_ends_the_wait_of_a_refused_quote() {
+    let lab = Lab::new().await.short_tick();
+    let hold = Latch::default();
+    let _open = hold.guard();
+    let words = Words {
+        hold_whole: Some(hold.clone()),
+        ..Words::default()
+    };
+    let quotes = SessionQuotesAsked::default();
+    quotes.retry_after_secs.store(120, SeqCst);
+    let wait = Duration::from_secs(30);
+    let mut env = lab.env();
+    env.busy_wait_at_most = wait;
+    let opts = TdOpts {
+        lanes: Some(2),
+        wrap_app: Some(quotes.layer()),
+        ..TdOpts::default()
+    };
+    let up = bring_up_words_on(&lab, env, &words, opts, false).await;
+    let mut body = chat_body();
+    body["max_tokens"] = json!(2);
+    let first = ask_timed(&up, body.clone());
+    eventually("the first request at the TD's model", || {
+        words.whole.load(SeqCst) == 1
+    })
+    .await;
+    quotes.refuse.store(true, SeqCst);
+    let asked_before = quotes.came();
+    let second = ask_timed(&up, body);
+    eventually("the second request's session quote refused", || {
+        !quotes.refused.lock().unwrap().is_empty()
+    })
+    .await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let given_back = tokio::time::Instant::now();
+    hold.open();
+    let (status, _, text, _) = tokio::time::timeout(Duration::from_secs(10), first)
+        .await
+        .expect("the first caller answered within 10 s")
+        .unwrap();
+    assert_eq!(status, 200, "the first caller: {text}");
+    let (status, _, text, took) = tokio::time::timeout(wait + Duration::from_secs(10), second)
+        .await
+        .expect("the second caller answered within its wait and 10 s")
+        .unwrap();
+    let since = given_back.elapsed();
+    let cost = format!(
+        "answered {status} after {took:?}, {since:?} after a connection came back, {} session \
+         quotes asked since the refusals began, {} refused: {text}",
+        quotes.came() - asked_before,
+        quotes.refused.lock().unwrap().len()
+    );
+    assert_eq!(status, 200, "{cost}");
+    assert!(text.contains("\"receipt_verified\":true"), "{cost}");
+    assert!(since < Duration::from_secs(2), "{cost}");
+    assert_eq!(
+        quotes.came(),
+        asked_before + 1,
+        "a session quote asked again while the refusal said to wait; {cost}"
+    );
+    assert_eq!(quotes.most_in_flight(), 1, "{cost}");
+    assert_eq!(relay_state(&up).await, "serving");
+    stop(up).await;
+}
+
+/// A new connection that fails takes the requests behind it with it: the
+/// relay opens its connections to the TD one at a time, and on a TD that is
+/// gone each request would otherwise take its turn at the same timeouts.
+/// A relay of three lanes behind a wire. The first caller's request is held
+/// at the TD's model; the second's needs a new connection, whose session
+/// quote the TD answers 3 s late; the third waits behind it for its turn to
+/// open one. The wire is cut: the second caller's connection breaks and it
+/// is answered 502, the session lost; the third is answered 502 with it,
+/// within 2 s of the cut and without a connection of its own, the TD asked
+/// no further session quote; the first, whose connection was cut too, gets
+/// its 502. Opened together, as before 2026-12-11, the three would have
+/// failed together.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn callers_behind_a_new_connection_that_fails_fail_with_it() {
+    let lab = Lab::new().await.short_tick();
+    let hold = Latch::default();
+    let _open = hold.guard();
+    let words = Words {
+        hold_whole: Some(hold.clone()),
+        ..Words::default()
+    };
+    let quotes = SessionQuotesAsked::default();
+    let opts = TdOpts {
+        lanes: Some(3),
+        wrap_app: Some(quotes.layer()),
+        ..TdOpts::default()
+    };
+    let up = bring_up_words(&lab, &words, opts, true).await;
+    let mut body = chat_body();
+    body["max_tokens"] = json!(2);
+    let first = ask_timed(&up, body.clone());
+    eventually("the first request at the TD's model", || {
+        words.whole.load(SeqCst) == 1
+    })
+    .await;
+    let asked_before = quotes.came();
+    quotes.delay_ms.store(3000, SeqCst);
+    let second = ask_timed(&up, body.clone());
+    eventually(
+        "the session quote of the second caller's connection",
+        || quotes.came() == asked_before + 1,
+    )
+    .await;
+    let third = ask_timed(&up, body);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(
+        !second.is_finished() && !third.is_finished(),
+        "both wait: one for its quote, one behind it"
+    );
+    let cut = tokio::time::Instant::now();
+    let open = up.wire.as_ref().expect("a wire").cut();
+    assert!(
+        open >= 2,
+        "{open} connections cut: the first caller's and the new one"
+    );
+    for (who, caller) in [("second", second), ("third", third), ("first", first)] {
+        let (status, _, text, _) = tokio::time::timeout(Duration::from_secs(5), caller)
+            .await
+            .unwrap_or_else(|_| panic!("the {who} caller still waits 5 s after the cut"))
+            .unwrap();
+        assert_eq!(status, 502, "the {who} caller: {text}");
+    }
+    let after = cut.elapsed();
+    assert!(
+        after < Duration::from_secs(2),
+        "the three were answered {after:?} after the cut"
+    );
+    assert_eq!(
+        quotes.came(),
+        asked_before + 1,
+        "the third caller opened a connection of its own on a TD that had just failed"
+    );
+    assert_eq!(relay_state(&up).await, "lost");
+    stop(up).await;
+}
+
+/// SECURITY (the session's stop, through the relay and its lanes): a
+/// session quote the relay's check refuses stops the session for every
+/// caller. A relay of three lanes. The first caller's request is held at
+/// the TD's model, on the connection the session was verified on. The
+/// second's needs a new connection, whose session quote the TD answers a
+/// second late, and with the quote of the first connection, replayed; the
+/// third waits behind it for its turn to open one. The check refuses the
+/// quote (88): the second and the third callers are answered 502, the
+/// refusal named and the session being stopped, within 5 s; the TD's chat
+/// handler ran the first caller's request and no other, and took no session
+/// quote for the third; the relay says `refused` with 88 and exits 88. A
+/// failure is a caller's request sent to a TD whose session had just
+/// refused it, or a caller left waiting on it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_replayed_session_quote_stops_every_caller_of_a_relay_with_lanes() {
+    let lab = Lab::new().await.short_tick();
+    let hold = Latch::default();
+    let _open = hold.guard();
+    let words = Words {
+        hold_whole: Some(hold.clone()),
+        ..Words::default()
+    };
+    let quotes = SessionQuotesAsked::default();
+    // The quote of the connection the session is verified on is honest; any
+    // later one is that quote again.
+    let replay = Arc::new(ReplayAfter {
+        inner: FakeTd::honest(lab.intel.clone(), lab.nvidia.clone(), now()),
+        honest: 1,
+        calls: std::sync::atomic::AtomicU64::default(),
+        first: std::sync::Mutex::default(),
+    });
+    let opts = TdOpts {
+        lanes: Some(3),
+        wrap_app: Some(quotes.layer()),
+        session_source: Some(Box::new(move |_| {
+            replay as Arc<dyn crate::attest_v2::TdEvidence>
+        })),
+        ..TdOpts::default()
+    };
+    let mut up = bring_up_words(&lab, &words, opts, false).await;
+    let td = up.td.state.clone();
+    let mut body = chat_body();
+    body["max_tokens"] = json!(2);
+    let first = ask_timed(&up, body.clone());
+    eventually("the first request at the TD's model", || {
+        words.whole.load(SeqCst) == 1
+    })
+    .await;
+    let asked_before = quotes.came();
+    quotes.delay_ms.store(1000, SeqCst);
+    let second = ask_timed(&up, body.clone());
+    eventually(
+        "the session quote of the second caller's connection",
+        || quotes.came() == asked_before + 1,
+    )
+    .await;
+    let third = ask_timed(&up, body);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(
+        !second.is_finished() && !third.is_finished(),
+        "both wait: one for its quote, one behind it"
+    );
+    for (who, caller) in [("second", second), ("third", third)] {
+        let (status, _, text, _) = tokio::time::timeout(Duration::from_secs(5), caller)
+            .await
+            .unwrap_or_else(|_| panic!("the {who} caller still waits 5 s after the refusal"))
+            .unwrap();
+        assert_eq!(status, 502, "the {who} caller: {text}");
+        assert!(
+            text.contains("exit 88") && text.contains("the session is being stopped"),
+            "the {who} caller: {text}"
+        );
+    }
+    assert_eq!(
+        quotes.came(),
+        asked_before + 1,
+        "a session quote asked of the TD after the session had refused one"
+    );
+    assert_eq!(
+        td.stats.chat_posts.load(SeqCst),
+        1,
+        "a request reached the TD's chat handler after the refusal"
+    );
+    let event = up.relay.next_outcome().await;
+    assert_eq!(
+        (&event["event"], &event["code"]),
+        (&json!("refused"), &json!(88)),
+        "{event}"
+    );
+    hold.open();
+    assert_eq!(up.relay.exit().await, 88);
+    assert_eq!(td.stats.chat_posts.load(SeqCst), 1);
+    first.abort();
+}
+
+/// Over the real endpoint, the relay's line has an end: one lane, its
+/// request held at the TD's model, then 84 more callers at once. 64 wait
+/// in line; 20 are told busy at once, all of them while the model is
+/// still held, with the relay's busy 503 (`Retry-After: 5`, `code:
+/// "busy"`, the TD's text), and nothing of them reaches the TD. Once the
+/// model is free, the first caller and the 64 of the line are answered
+/// 200 with a receipt the relay verified, the TD's chat handler ran 65
+/// requests, and the session serves. A failure is a line that takes every
+/// request with its body for 120 s (until 2026-12-11), or one that refuses
+/// a request it had room for.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_flood_past_the_relays_line_is_told_busy_at_once_and_the_line_is_served() {
+    const LINE: usize = 64;
+    const PAST: usize = 20;
+    let lab = Lab::new().await.short_tick();
+    let hold = Latch::default();
+    let _open = hold.guard();
+    let words = Words {
+        hold_whole: Some(hold.clone()),
+        ..Words::default()
+    };
+    let up = bring_up_words(&lab, &words, TdOpts::default(), false).await;
+    let mut body = chat_body();
+    body["max_tokens"] = json!(2);
+    let first = ask_timed(&up, body.clone());
+    eventually("the first request at the TD's model", || {
+        words.whole.load(SeqCst) == 1
+    })
+    .await;
+    let flood: Vec<_> = (0..LINE + PAST)
+        .map(|_| ask_timed(&up, body.clone()))
+        .collect();
+    let told = || flood.iter().filter(|caller| caller.is_finished()).count();
+    let began = tokio::time::Instant::now();
+    while told() < PAST && began.elapsed() < Duration::from_secs(5) {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(
+        told(),
+        PAST,
+        "callers answered while the model is held, of {} past a line of {LINE}",
+        LINE + PAST
+    );
+    assert!(!first.is_finished(), "the first caller is still held");
+    assert_eq!(
+        up.td.state.stats.chat_posts.load(SeqCst),
+        1,
+        "a request of the flood reached the TD before its turn"
+    );
+    hold.open();
+    let (mut answered, mut busy) = (0usize, 0usize);
+    for caller in flood.into_iter().chain([first]) {
+        let (status, retry_after, text, took) =
+            tokio::time::timeout(Duration::from_secs(60), caller)
+                .await
+                .expect("answered within 60 s")
+                .unwrap();
+        if status == 200 {
+            assert!(text.contains("\"receipt_verified\":true"), "{text}");
+            answered += 1;
+        } else {
+            assert_eq!(status, 503, "{text}");
+            assert!(says_busy(&text), "{text}");
+            assert_eq!(retry_after.as_deref(), Some("5"), "{text}");
+            assert!(
+                took < Duration::from_secs(6),
+                "told busy after {took:?}: not while the model was held"
+            );
+            busy += 1;
+        }
+    }
+    assert_eq!((answered, busy), (LINE + 1, PAST));
+    assert_eq!(
+        up.td.state.stats.chat_posts.load(SeqCst),
+        u64::try_from(LINE + 1).unwrap(),
+        "the TD's chat handler ran the first request and the line's"
+    );
+    assert_eq!(relay_state(&up).await, "serving");
+    stop(up).await;
+}
+
 /// Whole-system scenarios: the platform, the TD and the relay as three
 /// processes, a crowd of clients, the adversarial middle, two verifiers on
 /// one corpus. A child module: it stands on the lab and the fakes above.
@@ -13021,3 +14207,8 @@ mod system;
 /// a proxy in front of the lab's fakes.
 #[path = "collateral_abreast_tests.rs"]
 mod collateral_abreast;
+
+/// Stage 4a: the session batch as the relay asks for it and
+/// the TD serves it.
+#[path = "session_served_tests.rs"]
+mod session_served;

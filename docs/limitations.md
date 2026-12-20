@@ -106,6 +106,54 @@ documentation that can drift. It does not carry all of the list below. Today:
     relay does. Its floor and age limit are this build's: a caller can
     shorten the age, neither lower the floor nor lengthen the age (since
     2026-10-28; until then the SDK judged `early` alone, as `strict`).
+    Under `strict` it refuses a receipt whose view of Intel's latest
+    collateral is dated more than 300 s after the caller's clock (since
+    0.2.0-beta.9); within those 300 s the view counts as judged now.
+  - The SDK keeps no key past its evidence (since 0.2.0-beta.9). A key it
+    verified holds until `evidence_until_unix`, the first second at which
+    one of its own checks would refuse the same bytes: the session's end
+    less the relay's minute, a certificate past its notAfter (PCK chain,
+    Intel's collateral signer, Google's endorsement signer, NRAS's `x5c`, a
+    delegated OCSP responder, a pinned CA 001), Intel's TCB info, QE
+    identity or PCK CRL past its nextUpdate or its age limit, the root CA
+    CRL past its nextUpdate, an NRAS token at its `exp`, a GPU certificate
+    chain past the date NRAS signed for it, a stapled OCSP `good` past its
+    nextUpdate or its age limit under `required`, the reference's log
+    admission past the age of its quorum, its signature at an OpenPGP
+    expiration time (its own, the archive key's and its self-signature's,
+    the subkey's, its binding's and its back-signature's). No clock skew
+    extends any of these ends, and no caller moves the deadline: it is read,
+    not written. It seals nothing from then on (the C ABI refuses with
+    code 110, `key-expired`), and releases no model key to that TD. A chain
+    NRAS does not date, or dates with a day the calendar does not have,
+    refuses the GPU. The certificate chain inside the GPU's evidence is not
+    read for an end of its own: NRAS's verdict on it holds until its token's
+    `exp`, an hour on the runs measured. This holds on the
+    caller's clock, and says nothing of what changed at the TD or at Intel
+    before that second: a revocation published and not relayed is seen
+    only by a new key.
+  - The SDK holds Intel's documents to the caller's memory of the newest it
+    saw (since 0.2.0-beta.9, on the model of The Update Framework's
+    rollback protection, specification 1.0.37 sections 5.4.3 and 5.5.5):
+    a TCB info of a lower evaluation or an older issueDate for its FMSPC
+    and channel, a QE identity the same, a PCK CRL or the root CA CRL of a
+    lower number or an older thisUpdate, is refused under `strict` and
+    named under `transparent`; a CRL without a number is not taken where
+    one is known. A memory that cannot be read (an explicit `null` is
+    one), or too full (256 documents)
+    to keep the documents of a key, refuses the key (76) and is never
+    cleared or trimmed by the SDK or its JS loader. In a page the loader's
+    memory never goes back, two `connect()` calls at once included; between
+    two tabs of one origin nothing orders their writes to `localStorage`.
+    A fresh memory starts at a floor compiled
+    into the release from Intel's documents in the repository (0.2.0-beta.9:
+    evaluation 22 `early`, 20 `standard`, root CA CRL number 1), which a
+    test moves with each release. It does not make a document Intel's
+    latest: a caller that never saw the newer one, on a release older than
+    it, takes the older one; the memory is the caller's to keep, one lost
+    starts over at the floor, and whoever writes it can put an older one
+    back. The SDK opens no connection to Intel: a client fetching there
+    would tell Intel when and where x0ne is used.
   - Neither mode sees a vulnerability Intel has not yet put in its
     collateral, or a recovery newer than the day's `early` answer.
     A PCS cache in front of the TD (a PCCS behind `x0ne-infer --pcs-url`)
@@ -186,8 +234,8 @@ documentation that can drift. It does not carry all of the list below. Today:
 - **The published measurements (`measurements/*.json`) are measured once
   and not signed** — see
   [Pinning an image](pinning.md). The published file is the default pin and a release
-  refuses without one (exit 87). `measurements/0.2.0-beta.7.json` and
-  `measurements/0.2.0-beta.8.json` name the
+  refuses without one (exit 87). `measurements/0.2.0-beta.7.json`,
+  `measurements/0.2.0-beta.8.json` and `measurements/0.2.0-beta.9.json` name the
   RTMR1 and RTMR2 of one GCE boot of x0ne-cvm 0.2.4 (2026-10-25), equal to
   what the same predictor computed for that image, with TEST provenance: a
   release build refuses them (exit 87). `measurements/0.2.0-beta.6.json` names
@@ -337,10 +385,10 @@ documentation that can drift. It does not carry all of the list below. Today:
     root", where the same command outside the namespace prints the
     catalog. `x0ne-engine catalog`, typed by its own name, printed the
     catalog in both namespaces, and as root from the user's install;
-  - `install.sh` run as root with `HOME` kept, over a binaries' directory
-    the user already has, stops before it writes anything there: the
-    directory belongs to another account than the one installing
-    (`ci/tests/installer.sh`, case `bdir-foreign`, which runs as root).
+  - `install.sh` run as root with the user's `HOME` kept stops before it
+    writes anything: that `HOME` belongs to another account than the one
+    installing (`ci/tests/installer.sh`, case `home-foreign`, which runs as
+    root).
 
 ### A whole answer's time is not padded
 
@@ -371,9 +419,9 @@ token left after 1.002 s with the wait and leaves after 0.015 s without
   in 0.051 and 0.067 s (medians of 20, two runs); each left after 1.00 s
   with the wait. A failure of the generation leaves when it happens
   (tested on a paused clock, not measured on a GPU).
-- **With lanes** (the batch of several clients' requests, which no build
-  serves yet (a config that names one is refused at start), and no session
-  config written by the CLI asks for), a whole answer's turn still begins
+- **With lanes** (the batch of one client's requests, `batch` in the
+  session config, which no session config written by the CLI asks for yet),
+  a whole answer's turn still begins
   on the 100 ms tick edge after the request arrived; the answer leaves when
   it is ready after that edge, or once its request is read when that is
   later, so on the caller-sealed route the time to open the request shows
@@ -390,6 +438,185 @@ stream. Not measured: an H100, the route through TLS and the relay, and the
 caller-sealed route. The
 [threat model](../x0ne-infer/THREAT_MODEL.md) has the row "Network, host or
 another caller of the same TD timing a whole answer", not countered.
+
+### A batch tells the host how many of the client's requests run
+
+A TD whose session config names a `batch` (scope `client`)
+serves the requests of its one client in steps together: up to `slots` of
+them share each forward pass, never two clients' (a step holds requests of
+one batch key; a caller-sealed request is a key of its own). What the host
+of the VM can learn of that client from it:
+
+- **How many of its requests are in flight.** The relay sends the TD as
+  many requests at once as the TD's lanes, 32 at most, each on a
+  connection of its own:
+  the host counts them on the network, as it counted them before the batch
+  [deduced from the relay's code, `local_api::td_lanes`].
+- **The same count from the GPU's time, with the session engine.** The
+  engine this build steps is x0ne Core's blind batch: every step does the
+  same work whatever its slots hold, and the time of a decode step did not
+  tell 1 live slot from 16 on an RTX 5090 (x0ne Core's README, "The blind
+  batch's timing", measured there, not on an H100; the time of a prefill
+  step still follows the position of its chunk). The engine that is to
+  replace it for throughput (phase B, decided on 2026-12-11)
+  computes only the live requests: its steps take longer as more of the
+  client's requests run, and the host, who sees each step's transfers and
+  the GPU's power, can read how many run [deduced, not measured]. A batch of
+  constant shape that hides the count is research, not built.
+- **Not what a request says, nor another client's.** The count is of one
+  client's requests; the frames of each stream stay on the 100 ms grid and
+  padded, and a batch never computes two clients' requests in one step.
+
+A request whose prompt and answer do not fit a slot (`class` tokens) is
+refused (413) before the batch hears of it, where one request at a time
+holds the model's whole context. x0ne-sdk still refuses a TD whose session
+config names a batch, so the caller-sealed path does not reach one.
+
+### What a local caller can still hold at the relay
+
+Since 2026-12-11 the relay bounds its line and takes back the lane of a
+reader that stops ([api.md](api.md#what-the-api-honours-and-what-it-refuses)).
+What stays:
+
+- **A lane to the end of its padded turn.** A stream's turn at the TD ends
+  a Padme size of ticks after it began, not with its last byte: the
+  padding is a timing defence, and it is kept. A request the relay sends
+  in a lane it has free can so meet a lane the TD still holds; it is
+  answered busy and sent again 100 ms later. Measured on an RTX 5090 on
+  2026-12-11, 16 callers on the 16 lanes of a batch for ten minutes:
+  183 such answers for 488 answers, none lost.
+- **A lane until the socket is full.** The relay closes the connection of a
+  reader that stops 30 s after that connection last took a byte of the
+  answer, and a loopback socket takes many before it is full: the relay
+  had read 2.6 MB of each answer from the TD (43 chunks of 60 kB) when its
+  writes stalled in the test (Linux 6.12, the reader's receive buffer set
+  to 4 KiB; more with the default one). An answer shorter than that is
+  written whole into the socket, and its lane is free when the TD's stream
+  ends, read or not. On a longer one, a reader that stops holds its lane
+  until the socket is full and 30 s more, or until the stream's own end.
+  The 30 s run between two writes the connection takes, as the tests
+  establish them: a write that takes any byte starts them again, so the
+  time a whole answer takes to deliver is not bounded, and a reader that
+  takes some bytes within each 30 s keeps its lane
+  (`server::tests::a_stalled_writes_wait_is_between_two_bytes_taken`). How
+  often a slow reader's socket takes a write is the kernel's, and is not
+  measured.
+- **What the places hold, and one decoding.** Every chat request the
+  relay holds, and every request of a model owner's routes (the key's post
+  and the recipient document), takes a place at its head, before a byte of
+  its body is read (since 2026-12-13, the key's post and the
+  recipient document that day too):
+  `P = lanes + max(4 * lanes, 64)`
+  places, 65 behind a TD of one lane, 80 behind 16, 160 behind 32, the
+  most lanes the relay gives a TD whatever it names
+  (`local_api::MAX_TD_LANES`: a TD that names more gets 32, and the relay
+  says so once as it starts serving); a request past them is told busy at
+  once,
+  its body unread, and a body not whole 30 s after its head is cut, 408
+  (`local_api::BODY_WITHIN`, the TD's own bound for a body). Through all
+  its waits a place holds at most its route's body, `L`: 2 MiB on
+  `/v1/chat/completions` (`local_api::MAX_CHAT_REQUEST`), 4 199 460 bytes
+  sealed (`x0ne_sdk::e2e::MAX_SEALED_STREAM_REQUEST`), in one buffer of its
+  own whatever the parts it comes in (below); a chat body as the
+  bytes that go to the TD, written once from its decoded form, which differ
+  from those that came by at most 40 bytes for a stream, whose usage the
+  relay always asks, and the numbers of the request and of a
+  `response_format` schema as the serialiser writes them, the schema's at
+  most 16 KiB (its canonical form, which the relay compiles); with it, of a
+  schema, its canonical bytes, at most 16 KiB (`local_api::HeldAsk`). One
+  chat body is decoded at a time, for the whole relay
+  (`local_api::DECODED_AT_ONCE`), in a step that waits for nothing: what its
+  decoded form will take is counted before it is built, and a body past
+  64 MiB of it is answered 413 (`local_api::DECODED_AT_MOST`). That step
+  holds the body (`L`), the decoder's scratch for a string (`2 L` at most),
+  the decoded form (64 MiB at most), the bytes for the TD (`L` at most)
+  and the typed request the server's rules read from it. The bytes for the
+  TD are written into room for the body and 16 448 bytes (a schema's
+  16 KiB and 64), never more than the `L` the TD takes, and no further
+  (`local_api::for_td_room`: a body that would pass it is answered 413 by
+  the relay), and a schema's canonical form is built only
+  once its size is counted within 16 KiB (`json_schema::compact_len`,
+  since 2026-12-13): the serialiser writes a number its own way (`9e15`,
+  four bytes, in eighteen), and until then a body of such numbers that the
+  rules do not take was first written whole. By the allocator's count, the
+  check of 2 MiB of them held at its most 5.6 MiB more than their decoding
+  alone does, 17.6 MiB more when they were a schema; it now holds no more
+  than that decoding (`x0ne-infer/tests/relay_decode_bound.rs`). So the
+  requests
+  hold at most `P × (L + 33 KiB)` and the one step beside them: 133 MiB
+  for 65 chat requests and 263 MiB for 65 sealed ones behind a TD of one
+  lane, 163 MiB and 323 MiB behind 16, 326 MiB and 646 MiB behind 32, the
+  most whatever the TD names; before 2026-12-13 a budget
+  of 256 MiB of announced bytes stood for this, and the decoded form of one
+  body was not bounded (a first `messages` of 300 000 objects `{"":0}`,
+  replaced by a second, took 194.6 MiB). A body is read part by part into
+  one buffer, each part let go once it is copied (`local_api::whole`, since
+  2026-12-13): the buffer's rooms are the halves, each
+  rounded up, of the largest it may take (`L`, or the length the request
+  announces), from the smallest of them that is at least 8 KiB and holds
+  the body's first part on. So, that part small, it starts between 8 KiB
+  and 16 KiB (8 192 bytes on the chat route, 8 203 on the sealed route,
+  whose `L` is not a power of two, 9 375 for an announced length of
+  300 000), or at the announced length when that is under 16 KiB; each
+  next room is twice the last or one byte less; and it ends at `L` or at
+  the announced length, never past either. A body that
+  announces none is held in the last room its buffer took: at most twice
+  its bytes, or the first room when that is more, and `L` at most
+  (45 bytes: 8 192; 1 MiB and 45 bytes: 2 MiB).
+  For the instant it is copied to its next size the old one and the new
+  one are both held: half of `L` more at most for that body, for as many
+  bodies at once as the relay has threads, one a processor [by reading
+  `x0ne-infer/src/bin/proxy.rs`: tokio's default runtime]. Until then a
+  body was kept as the list of its parts until it ended, each with a
+  descriptor of 32 bytes and the read buffer it came in: a body of 1 MiB
+  in HTTP chunks of one byte, not ended, held 38.5 MiB, and
+  51.3 MiB at most, where a place was stated to hold `L`.
+  Measured on 2026-12-13
+  (`x0ne-infer/tests/relay_body_memory.rs`,
+  `x0ne-infer/tests/relay_decode_bound.rs`, the allocator's count, which is
+  what is asked of it, not the allocator's own overhead): the densest body
+  the rules take, 2 MiB of messages `{"role":"","content":""}`, counted
+  59.1 MiB and held 55.4 MiB beyond its bytes while checked; 2 MiB of
+  one-character messages decoded in 23.6 times its bytes; 65 bodies of
+  2 MiB at once, 134.0 MiB in all; a request asking a schema of 15.6 kB held
+  in 15 586 bytes beyond its body as it waits (46 771 before); shapes the
+  rules do not take, answered before they are built, nothing decoded; over
+  400 drawn shapes, never more than what was counted and the decoder's
+  scratch; a chat body of 1 MiB sent to the endpoint in HTTP chunks of one
+  byte and not ended, held in 1 548 328 bytes with its connection's
+  buffers, 2 072 616 at most while it came, and read apart from the
+  HTTP stack in 1 048 576 bytes, 1 572 864 at most
+  (`x0ne-infer/tests/relay_body_intake.rs`). One at a time costs a
+  request the time the bodies before it
+  take to decode: about 0.3 ms for the 22 kB body of a 3 604-token prompt,
+  about 200 ms for the densest 2 MiB (that test, its debug build).
+  What this does not count:
+  - The part of a body that is being copied is held with the buffer for
+    that instant: it is a piece of its connection's read buffer, counted
+    with that connection's buffers, below, not with the place. A
+    connection whose body came in chunks of one byte held 499 752 bytes
+    beside the body (the measure above: 1 548 328 less the body).
+  - The head of a request, the buffers of its connection and the answers
+    are not counted: the TD's answer to a whole chat is read whole, 64 MiB
+    at most (`remote_verify::MAX_BODY_BYTES`), and decoded, for each
+    request in its turn, and a JSON schema is compiled again for its
+    receipt's check [by reading `remote_verify::TdClient::chat_bytes` and
+    `local_api::verify_answer`; not measured]. Nothing bounds how many
+    connections are open on the endpoint.
+
+  A request told busy at once while it still writes its body may see its
+  connection closed before it reads the 503, as hyper closes a connection
+  whose body is left unread [not measured]. A body whose last bytes reach
+  the relay's socket within its 30 s is still cut if the relay reads them
+  after: what counts is when the relay finds the body whole
+  (`local_api::tests::streams::a_body_whose_last_bytes_come_after_its_time_is_cut`).
+  The local endpoint is its user's own, loopback and behind its bearer.
+- **A first burst that takes seconds.** The relay opens its connections to
+  the TD one at a time, and the TD takes 10 session quotes back to back,
+  then one a second. 16 first requests sent at once to a TD of 16 lanes
+  were all at the TD 5.1 s after the first (lab, T = 5 ms, a
+  synthetic TD whose quotes take no time; a real one adds each quote's
+  own time, the first 10 included).
 
 ### The prompt's content changes the GPU's speed
 

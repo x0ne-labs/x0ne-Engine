@@ -462,6 +462,10 @@ mod tests {
             tcb_evaluation: 22,
             qe_evaluation: 22,
             issued_unix: NOW,
+            tcb_issued_unix: NOW,
+            qe_issued_unix: NOW,
+            tcb_until_unix: u64::MAX,
+            qe_until_unix: u64::MAX,
             platform: level(TcbStatus::UpToDate),
             tdx_module: tcb::TdxModule {
                 id: "tdxModule".into(),

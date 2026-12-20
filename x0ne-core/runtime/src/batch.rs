@@ -45,8 +45,8 @@ use crate::error::{format_err, Error, Result};
 use crate::gpu::{DeviceBacking, Gpu, Graph, HostFloats, Out, SplitPlan};
 use crate::launch;
 use crate::ops::{
-    as_bytes, inv_freq, launch_decode_blind, launch_kv_write_rows, launch_prefill_blind,
-    split_state_bytes, Heads, CUBLAS_WORKSPACE,
+    as_bytes, decode_blind_args, inv_freq, kv_rows_args, launch_decode_blind, launch_kv_write_rows,
+    launch_prefill_blind, prefill_blind_args, split_state_bytes, Heads, CUBLAS_WORKSPACE,
 };
 #[cfg(feature = "fault-hooks")]
 use crate::ops::{attn_scale, launch_prefill, launch_split, PrefillAttention, SplitMerge};
@@ -568,7 +568,7 @@ impl BatchEngine {
         arena.write(
             b.inv_freq,
             0,
-            as_bytes(&inv_freq(cfg.head_dim, cfg.rope_theta as f32)),
+            as_bytes(&inv_freq(cfg.head_dim, cfg.rope_theta as f32)?),
         )?;
         arena.write(b.spare_in, 0, &vec![0xffu8; b.spare_in.len() as usize])?;
         arena.scrub_client_data()?;
@@ -1683,22 +1683,24 @@ impl BatchEngine {
                 let kv = a.addr(b.kv, li as u64 * layer)?;
                 launch!(g, g.f.add_rmsnorm, (nn, 1), 256; residual, delta, a.ptr(ls.input_norm)?, normed, u32_of(h), eps)?;
                 g.gemm(a.ptr(ls.qkv)?, c.qkv_rows(), h, normed, n, qkv, Out::Bf16)?;
+                // `weights::plan` gives a Qwen3 layer its q and k norms; the batch takes no
+                // family without them (`build`).
+                let (Some(q_norm), Some(k_norm)) = (ls.q_norm, ls.k_norm) else {
+                    return Err(Error::Gpu(
+                        "the blind batch: a layer without q and k norms".into(),
+                    ));
+                };
                 launch_kv_write_rows(
                     g,
                     qkv,
-                    a.ptr(ls.q_norm)?,
-                    a.ptr(ls.k_norm)?,
+                    a.ptr(q_norm)?,
+                    a.ptr(k_norm)?,
                     a.ptr(b.inv_freq)?,
                     q,
                     kv,
                     row_slot,
                     row_pos,
-                    n,
-                    heads,
-                    sh.slots,
-                    sh.class,
-                    slot_stride,
-                    spare_base,
+                    &kv_rows_args(n, heads, sh.slots, sh.class, slot_stride, spare_base)?,
                     eps,
                 )?;
                 // A step of `free_kernels(true)` runs today's attention kernels instead.
@@ -1717,26 +1719,19 @@ impl BatchEngine {
                         g,
                         q,
                         kv,
-                        slot_stride,
                         a.ptr(b.attn_state)?,
                         att,
                         row_pos,
-                        sh.slots,
-                        sh.class,
-                        self.plan,
+                        &decode_blind_args(g, self.plan, sh.slots, sh.class, slot_stride)?,
                     )?;
                 } else if blind {
                     launch_prefill_blind(
                         g,
                         q,
                         kv,
-                        slot_stride,
                         att,
                         desc,
-                        sh.chunk,
-                        heads,
-                        sh.slots,
-                        sh.class,
+                        &prefill_blind_args(sh.chunk, heads, sh.slots, sh.class, slot_stride)?,
                     )?;
                 }
                 g.gemm(a.ptr(ls.o)?, h, qd, att, n, delta, Out::Bf16)?;

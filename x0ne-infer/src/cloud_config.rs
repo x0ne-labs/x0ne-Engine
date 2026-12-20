@@ -15,7 +15,8 @@ pub use crate::hex::{hex_array, hex_bytes, unhex};
 
 // The types moved to cloud_config_types.rs (2026-10-30): x0ne-sdk compiles that file.
 pub use crate::cloud_config_types::{
-    Batch, CloudConfig, E2eStream, SealedSource, SealedWeights, ATTEST_VALUES, MAX_BYTES, SCHEMA,
+    Batch, BatchScope, CloudConfig, E2eStream, ScopedBatch, SealedSource, SealedWeights,
+    SessionBatch, ATTEST_VALUES, MAX_BYTES, SCHEMA,
 };
 
 /// Per-completion ceiling a config may ask for (the TD clamps requests to it).
@@ -65,11 +66,33 @@ impl CloudConfig {
         self.sealed.is_some()
     }
 
-    /// The same session, its requests served in the blind batch of `batch`.
+    /// The same session, its requests served in `batch`: the blind batch
+    /// of its one client, or the session batch of its sealed callers, by
+    /// its scope. The relay calls it under `--session-batch` alone, with the
+    /// scope `sealed_caller`; nothing in this tree passes
+    /// that flag.
     #[must_use]
-    pub fn with_batch(mut self, batch: Batch) -> Self {
+    pub fn with_batch(mut self, batch: ScopedBatch) -> Self {
         self.batch = Some(batch);
         self
+    }
+
+    /// SECURITY: whether the TD's sealed route keys each
+    /// request by the batch secret its sealed body names
+    /// (`crate::e2e_gateway::E2e::batching_by_secret`): under the scope
+    /// `sealed_caller` alone.
+    pub fn batches_by_secret(&self) -> bool {
+        matches!(self.batch, Some(ScopedBatch::SealedCaller(_)))
+    }
+
+    /// SECURITY (invariant 4): the batch key of every `/v1`
+    /// request (`crate::server::Serving::batch_client`): the one client the
+    /// TD's mutual TLS accepts, except under the scope `sealed_caller`,
+    /// where `/v1` carries no batch secret and the relay's key is every
+    /// caller's behind a gateway: none, so each `/v1` request is a key of
+    /// its own, never beside a sealed request or another `/v1` request.
+    pub fn v1_batch_client(&self) -> Option<[u8; 32]> {
+        (!self.batches_by_secret()).then(|| self.client_spki())
     }
 
     /// Everything a parser cannot judge: schema, hex shapes, enumerations,
@@ -150,6 +173,37 @@ impl CloudConfig {
     }
     pub fn nonce(&self) -> [u8; 32] {
         unhex32(&self.client_nonce).expect("validated")
+    }
+}
+
+impl SessionBatch {
+    /// SECURITY: the relay's `--session-batch` value,
+    /// `LANES,MAX_CTX,CHUNK[,PAGES]`, whole numbers (`PAGES` 0 when not
+    /// given: as many as the device holds), held to x0ne Core's session
+    /// engine's bounds ([`SessionBatch::check`]). A refusal names the flag,
+    /// and the field when the shape is out of bounds.
+    pub fn from_flag(value: &str) -> Result<SessionBatch, String> {
+        let shape =
+            || format!("--session-batch {value:?}: LANES,MAX_CTX,CHUNK[,PAGES], whole numbers");
+        let numbers = value
+            .split(',')
+            .map(|n| n.parse::<u32>().map_err(|_| shape()))
+            .collect::<Result<Vec<u32>, String>>()?;
+        let (lanes, max_ctx, chunk, pages) = match numbers[..] {
+            [lanes, max_ctx, chunk] => (lanes, max_ctx, chunk, 0),
+            [lanes, max_ctx, chunk, pages] => (lanes, max_ctx, chunk, pages),
+            _ => return Err(shape()),
+        };
+        let batch = SessionBatch {
+            lanes,
+            max_ctx,
+            chunk,
+            pages,
+        };
+        batch
+            .check()
+            .map_err(|e| format!("--session-batch {value:?}: {e}"))?;
+        Ok(batch)
     }
 }
 
@@ -241,7 +295,7 @@ mod tests {
         assert_eq!(parse(&l.bytes).unwrap().config.batch, None);
     }
 
-    fn batch() -> Batch {
+    fn blind() -> Batch {
         Batch {
             slots: 4,
             class: 4096,
@@ -249,6 +303,21 @@ mod tests {
             cadence: 4,
             host_rows: 4,
             host_window_ms: 3,
+        }
+    }
+
+    fn batch() -> ScopedBatch {
+        ScopedBatch::Client(blind())
+    }
+
+    /// x0ne Core's session batch at the shape measured on an H100 on
+    /// 2026-12-16 (32 lanes, 16 384 positions, chunks of 512, every page).
+    fn session() -> SessionBatch {
+        SessionBatch {
+            lanes: 32,
+            max_ctx: 16384,
+            chunk: 512,
+            pages: 0,
         }
     }
 
@@ -262,7 +331,7 @@ mod tests {
         let text = String::from_utf8(l.bytes.clone()).unwrap();
         assert!(
             text.ends_with(
-                r#""max_completion_tokens":4096,"batch":{"slots":4,"class":4096,"chunk":512,"cadence":4,"host_rows":4,"host_window_ms":3}}"#
+                r#""max_completion_tokens":4096,"batch":{"scope":"client","slots":4,"class":4096,"chunk":512,"cadence":4,"host_rows":4,"host_window_ms":3}}"#
             ),
             "{text}"
         );
@@ -280,6 +349,30 @@ mod tests {
             .contains("unknown field"));
     }
 
+    /// SECURITY: a batch names its scope, and only `client` parses: the
+    /// requests of the one client the TD authenticates. A batch across
+    /// clients, a scope left out, or one of another spelling is no config.
+    /// A failure is a cross-client batch a quote could bind, or a batch whose
+    /// scope the TD would read as a default.
+    #[test]
+    fn a_batch_serves_one_client_and_names_it() {
+        let l = sample().with_batch(batch()).to_loaded().unwrap();
+        let text = String::from_utf8(l.bytes.clone()).unwrap();
+        assert!(text.contains(r#""batch":{"scope":"client","#), "{text}");
+        for scope in ["clients", "Client", "session", "", "any"] {
+            let other = text.replace(r#""scope":"client""#, &format!(r#""scope":"{scope}""#));
+            let e = parse(other.as_bytes()).unwrap_err();
+            assert!(e.contains("unknown variant"), "{scope}: {e}");
+        }
+        let none = text.replace(r#""scope":"client","#, "");
+        assert!(
+            parse(none.as_bytes())
+                .unwrap_err()
+                .contains("missing field `scope`"),
+            "{none}"
+        );
+    }
+
     /// Each bound of a batch, one past it: refused, the field named. At
     /// each bound: taken. A failure is a shape the batched engine refuses
     /// that the config let through, or a field the refusal does not name.
@@ -295,9 +388,12 @@ mod tests {
             ("batch.host_window_ms", Box::new(|b| b.host_window_ms = 0)),
         ];
         for (field, mutate) in cases {
-            let mut b = batch();
+            let mut b = blind();
             mutate(&mut b);
-            let err = sample().with_batch(b).validate().expect_err(field);
+            let err = sample()
+                .with_batch(ScopedBatch::Client(b))
+                .validate()
+                .expect_err(field);
             assert!(err.starts_with(field), "{field}: {err}");
         }
         let least = Batch {
@@ -308,12 +404,180 @@ mod tests {
             host_rows: 1,
             host_window_ms: 1,
         };
-        sample().with_batch(least).validate().unwrap();
+        sample()
+            .with_batch(ScopedBatch::Client(least))
+            .validate()
+            .unwrap();
         let tight = Batch {
             class: 516,
-            ..batch()
+            ..blind()
         };
-        sample().with_batch(tight).validate().unwrap();
+        sample()
+            .with_batch(ScopedBatch::Client(tight))
+            .validate()
+            .unwrap();
+    }
+
+    /// SECURITY (invariant 7): the scope `sealed_caller` names
+    /// x0ne Core's session batch and its shape, every field of it: it travels
+    /// last, after the scope, and is read back as sent. Its fields and the
+    /// blind batch's never mix under one scope, half a shape or a field it
+    /// does not know is no config, the scope given twice is no config, and
+    /// no other spelling of it parses. A failure is a session batch the TD
+    /// reads with a default, a blind batch's field taken under the session's
+    /// scope (or the other way round), or a scope a quote could bind that
+    /// the TD reads otherwise.
+    #[test]
+    fn the_sealed_caller_scope_names_the_session_batch_whole() {
+        let l = sample()
+            .with_batch(ScopedBatch::SealedCaller(session()))
+            .to_loaded()
+            .unwrap();
+        let text = String::from_utf8(l.bytes.clone()).unwrap();
+        assert!(
+            text.ends_with(
+                r#""max_completion_tokens":4096,"batch":{"scope":"sealed_caller","lanes":32,"max_ctx":16384,"chunk":512,"pages":0}}"#
+            ),
+            "{text}"
+        );
+        let back = parse(&l.bytes).unwrap().config.batch;
+        assert_eq!(back, Some(ScopedBatch::SealedCaller(session())));
+        assert_eq!(back.map(|b| b.scope()), Some(BatchScope::SealedCaller));
+        assert_eq!(batch().scope(), BatchScope::Client);
+        for field in ["lanes", "max_ctx", "chunk", "pages"] {
+            let at = text.find(&format!(r#""{field}":"#)).unwrap();
+            let end = at + text[at..].find([',', '}']).unwrap();
+            let cut = if text.as_bytes()[end] == b',' {
+                format!("{}{}", &text[..at], &text[end + 1..])
+            } else {
+                format!("{}{}", &text[..at - 1], &text[end..])
+            };
+            let e = parse(cut.as_bytes()).unwrap_err();
+            assert!(
+                e.contains(&format!("missing field `{field}`")),
+                "{cut}: {e}"
+            );
+        }
+        // A field of the blind batch under the session's scope, and the
+        // session's under the client's: neither is a config.
+        let more = text.replace(r#""lanes":32,"#, r#""lanes":32,"slots":32,"#);
+        assert!(parse(more.as_bytes())
+            .unwrap_err()
+            .contains("unknown field"));
+        let blind_text =
+            String::from_utf8(sample().with_batch(batch()).to_loaded().unwrap().bytes).unwrap();
+        let swapped = text.replace(r#""scope":"sealed_caller""#, r#""scope":"client""#);
+        assert!(parse(swapped.as_bytes()).is_err(), "{swapped}");
+        let swapped = blind_text.replace(r#""scope":"client""#, r#""scope":"sealed_caller""#);
+        assert!(parse(swapped.as_bytes()).is_err(), "{swapped}");
+        let twice = text.replace(
+            r#""scope":"sealed_caller","#,
+            r#""scope":"sealed_caller","scope":"sealed_caller","#,
+        );
+        assert!(parse(twice.as_bytes()).is_err(), "{twice}");
+        for scope in [
+            "sealed",
+            "sealed-caller",
+            "Sealed_caller",
+            "sealedCaller",
+            "sealed_callers",
+            "caller",
+            "session",
+        ] {
+            let other = text.replace(
+                r#""scope":"sealed_caller""#,
+                &format!(r#""scope":"{scope}""#),
+            );
+            let e = parse(other.as_bytes()).unwrap_err();
+            assert!(e.contains("unknown variant"), "{scope}: {e}");
+        }
+        assert_ne!(
+            l.sha256,
+            sample().with_batch(batch()).to_loaded().unwrap().sha256
+        );
+    }
+
+    /// Each bound of the session batch, one past it: refused, the field
+    /// named; at each bound, taken; `pages` takes any count (0: every page
+    /// the device holds). The bounds are those of x0ne Core's session engine
+    /// (`session_batch::SessionShape::check`), held to it here over a grid
+    /// of values: the config takes a shape exactly when the engine does. A
+    /// failure is a shape the session engine refuses that the config let
+    /// through, the other way round, or a refusal that does not name its
+    /// field.
+    #[test]
+    fn every_invalid_session_batch_field_is_named_and_the_engine_agrees() {
+        let cases: Vec<(&str, Box<dyn Fn(&mut SessionBatch)>)> = vec![
+            ("batch.lanes", Box::new(|s| s.lanes = 0)),
+            ("batch.lanes", Box::new(|s| s.lanes = 33)),
+            ("batch.max_ctx", Box::new(|s| s.max_ctx = 0)),
+            ("batch.max_ctx", Box::new(|s| s.max_ctx = 127)),
+            ("batch.max_ctx", Box::new(|s| s.max_ctx = 16_383)),
+            ("batch.chunk", Box::new(|s| s.chunk = 0)),
+            ("batch.chunk", Box::new(|s| s.chunk = 32)),
+            ("batch.chunk", Box::new(|s| s.chunk = 192)),
+            ("batch.chunk", Box::new(|s| s.chunk = 8192)),
+        ];
+        for (field, mutate) in cases {
+            let mut s = session();
+            mutate(&mut s);
+            let err = sample()
+                .with_batch(ScopedBatch::SealedCaller(s))
+                .validate()
+                .expect_err(field);
+            assert!(err.starts_with(field), "{field}: {err}");
+        }
+        for s in [
+            SessionBatch {
+                lanes: 1,
+                max_ctx: 128,
+                chunk: 64,
+                pages: 1,
+            },
+            SessionBatch {
+                lanes: 32,
+                max_ctx: 128,
+                chunk: 4096,
+                pages: u32::MAX,
+            },
+        ] {
+            sample()
+                .with_batch(ScopedBatch::SealedCaller(s))
+                .validate()
+                .unwrap_or_else(|e| panic!("{s:?}: {e}"));
+        }
+        let mut seen = [0usize; 2];
+        for lanes in [0, 1, 2, 31, 32, 33, 64] {
+            for max_ctx in [0, 64, 127, 128, 129, 256, 4096, 16_383, 16_384, 16_385] {
+                for chunk in [
+                    0, 1, 32, 63, 64, 96, 128, 192, 256, 512, 4096, 4097, 6144, 8192,
+                ] {
+                    for pages in [0, 7] {
+                        let s = SessionBatch {
+                            lanes,
+                            max_ctx,
+                            chunk,
+                            pages,
+                        };
+                        let shape = crate::session_batch::SessionShape {
+                            lanes: lanes as usize,
+                            max_ctx: max_ctx as usize,
+                            pages: pages as usize,
+                            chunk: chunk as usize,
+                        };
+                        let config = sample().with_batch(ScopedBatch::SealedCaller(s)).validate();
+                        let engine = shape.check();
+                        assert_eq!(
+                            config.is_ok(),
+                            engine.is_ok(),
+                            "{s:?}: config {config:?}, engine {engine:?}"
+                        );
+                        seen[usize::from(config.is_ok())] += 1;
+                    }
+                }
+            }
+        }
+        assert!(seen[0] > 0 && seen[1] > 0, "{seen:?}");
     }
 
     /// SECURITY: the hash is over the bytes as sent. A re-serialization

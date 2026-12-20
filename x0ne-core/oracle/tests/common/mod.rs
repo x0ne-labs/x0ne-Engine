@@ -222,7 +222,7 @@ pub fn model_tensors(c: &Config, rng: &mut Rng) -> Vec<Tensor> {
 
 /// The reference model over `tensors`, with the inverse frequencies the host gives the device.
 pub fn reference(c: &Config, tensors: &[Tensor]) -> Model {
-    let inv = x0ne_core_runtime::ops::inv_freq(c.head_dim, c.rope_theta);
+    let inv = x0ne_core_runtime::ops::inv_freq(c.head_dim, c.rope_theta).expect("inv_freq");
     Model::new(c.clone(), inv, |name| {
         bf16::from_bytes(&get(tensors, name).data)
     })

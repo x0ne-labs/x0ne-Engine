@@ -155,21 +155,19 @@ fn a_document_of_another_schema_is_refused_at_schema() {
 /// read the field, or fills in what it lacks.
 #[test]
 fn a_session_config_with_a_batch_is_read() {
-    let batch = x0ne_sdk::attest::Batch {
-        slots: 4,
-        class: 4096,
-        chunk: 512,
-        cadence: 4,
-        host_rows: 4,
-        host_window_ms: 3,
-    };
-    let mut config: CloudConfig = serde_json::from_slice(&session_config()).unwrap();
-    config.batch = Some(batch);
-    let bytes = serde_json::to_vec(&config).unwrap();
+    let batch = json!({ "scope": "client", "slots": 4, "class": 4096, "chunk": 512,
+        "cadence": 4, "host_rows": 4, "host_window_ms": 3 });
+    let mut config: Value = serde_json::from_slice(&session_config()).unwrap();
+    config["batch"] = batch.clone();
+    let back: CloudConfig = serde_json::from_value(config).unwrap();
+    assert_eq!(serde_json::to_value(back.batch).unwrap(), batch);
+    // As the relay writes it: the scope first, `host_window_ms` last.
+    let bytes = serde_json::to_vec(&back).unwrap();
     let text = String::from_utf8(bytes.clone()).unwrap();
-    assert!(text.ends_with(r#""host_window_ms":3}}"#), "{text}");
-    let back: CloudConfig = serde_json::from_slice(&bytes).unwrap();
-    assert_eq!(back.batch, Some(batch));
+    assert!(
+        text.ends_with(r#""batch":{"scope":"client","slots":4,"class":4096,"chunk":512,"cadence":4,"host_rows":4,"host_window_ms":3}}"#),
+        "{text}"
+    );
     let mut doc = document(KEY_SCHEMA, &a_point());
     doc["session_config_b64"] = json!(b64(&bytes));
     let out = verify(doc, policy());
@@ -182,6 +180,88 @@ fn a_session_config_with_a_batch_is_read() {
         error(&out).starts_with("refused at key: session_config_b64: not a session config"),
         "{out}"
     );
+}
+
+/// The session batch under the scope `sealed_caller` is read
+/// by this SDK as the relay wrote it, every field: the document gets past
+/// `key` to `quote`. Half its shape, a blind batch's field under its scope,
+/// or another spelling of the scope is no session config: refused at
+/// `key`. A failure is an SDK that cannot read the scope, or takes a shape
+/// the TD would read otherwise.
+#[test]
+fn a_session_config_under_the_sealed_caller_scope_is_read() {
+    let batch = json!({ "scope": "sealed_caller", "lanes": 32, "max_ctx": 16384,
+        "chunk": 512, "pages": 0 });
+    let mut config: Value = serde_json::from_slice(&session_config()).unwrap();
+    config["batch"] = batch.clone();
+    let text = serde_json::to_string(&config).unwrap();
+    assert!(
+        text.contains(r#""pages":0,"scope":"sealed_caller"}"#),
+        "{text}"
+    );
+    let back: CloudConfig = serde_json::from_str(&text).unwrap();
+    assert_eq!(serde_json::to_value(back.batch).unwrap(), batch);
+    let read = |text: &str| {
+        let mut doc = document(KEY_SCHEMA, &a_point());
+        doc["session_config_b64"] = json!(b64(text.as_bytes()));
+        verify(doc, policy())
+    };
+    let out = read(&text);
+    assert!(error(&out).starts_with("refused at quote:"), "{out}");
+    for (what, other) in [
+        ("half", text.replace(r#""pages":0,"#, "")),
+        (
+            "a slot",
+            text.replace(r#""lanes":32"#, r#""lanes":32,"slots":32"#),
+        ),
+        (
+            "another scope",
+            text.replace("sealed_caller", "sealed-caller"),
+        ),
+    ] {
+        let out = read(&other);
+        assert!(
+            error(&out).starts_with("refused at key: session_config_b64: not a session config"),
+            "{what}: {out}"
+        );
+    }
+}
+
+/// SECURITY: [`OP_VERIFY_KEY`] takes the caller's batch
+/// secret for the key it returns (`batch_secret_hex`, 64 lowercase hex
+/// digits, drawn by the page once per key): one so written goes on to the
+/// verdict (here `quote`, as without it), one that is not, or 32 zero
+/// bytes, is refused before anything is read, the field named and its value
+/// quoted nowhere. A failure is a secret the module takes in another form,
+/// or one it hands back in an error.
+#[test]
+fn the_batch_secret_of_a_key_is_taken_in_one_form_and_never_quoted() {
+    let with = |secret: &str| {
+        call(
+            OP_VERIFY_KEY,
+            json!({ "document": document(KEY_SCHEMA, &a_point()),
+                "collateral": empty_collateral(), "policy": policy(),
+                "client_nonce_hex": "00".repeat(32), "now": NOW,
+                "batch_secret_hex": secret }),
+        )
+    };
+    let good = "3c".repeat(32);
+    let out = with(&good);
+    assert!(error(&out).starts_with("refused at quote:"), "{out}");
+    assert!(!out.to_string().contains(&good), "{out}");
+    for bad in [
+        "3c".repeat(31),
+        "3c".repeat(33),
+        "3C".repeat(32),
+        "zz".repeat(32),
+        "00".repeat(32),
+        String::new(),
+    ] {
+        let out = with(&bad);
+        let e = error(&out);
+        assert!(e.starts_with("batch_secret_hex: "), "{bad}: {out}");
+        assert!(bad.is_empty() || !out.to_string().contains(&bad), "{out}");
+    }
 }
 
 /// SECURITY: a valid key configuration next to a receipt key
@@ -734,6 +814,43 @@ fn the_test_nras_pin_is_behind_the_test_anchor_feature_alone() {
         error(&out).starts_with("nras_intermediate_der_b64:"),
         "{out}"
     );
+}
+
+/// SECURITY: what ends a verified key is no field a caller
+/// can write. `VerifiedKey` declares its deadline and the list it is the
+/// earliest of without `pub`; they are read through `evidence_until_unix()`
+/// and `evidence_deadlines()`, and what decides on the deadline (the
+/// client's seal, the model key's release, the C ABI's summary) reads it
+/// through the method.
+#[test]
+fn the_verified_deadline_is_no_public_field() {
+    let attest = include_str!("../src/attest.rs");
+    let from = attest
+        .find("pub struct VerifiedKey {")
+        .expect("VerifiedKey");
+    let len = attest[from..].find("\n}\n").expect("the struct's end");
+    let body = &attest[from..from + len];
+    for field in ["evidence_until_unix", "deadlines"] {
+        assert!(
+            body.contains(&format!("\n    {field}: ")),
+            "{field} is not a private field of VerifiedKey"
+        );
+        assert!(
+            !body.contains(&format!("pub {field}")) && !body.contains(&format!(") {field}: ")),
+            "{field} is visible outside its module"
+        );
+    }
+    assert!(attest.contains("pub fn evidence_until_unix(&self) -> u64 {"));
+    for (name, src) in [
+        ("e2e.rs", include_str!("../src/e2e.rs")),
+        ("model_key.rs", include_str!("../src/model_key.rs")),
+        ("abi.rs", include_str!("../src/abi.rs")),
+    ] {
+        assert!(
+            src.contains(".evidence_until_unix()"),
+            "{name} does not read the deadline through its method"
+        );
+    }
 }
 
 /// Op 5: the body a carrier POSTs to NRAS, over the document's GPU nonce

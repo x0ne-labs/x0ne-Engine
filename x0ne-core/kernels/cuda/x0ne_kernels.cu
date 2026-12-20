@@ -9,3 +9,4 @@
 #include "advance.cu"
 #include "moe.cu"
 #include "batch.cu"
+#include "session.cu"

@@ -1211,6 +1211,86 @@ fn a_promise_is_caught_in_every_spelling() {
     }
 }
 
+/// The names of the hybrid groups and KEMs are that promise too, in every
+/// spelling a reader meets: the group of RFC 10024 as one word, in any case,
+/// its KEM alone, X-Wing with or without its dash, "quantum-ready".
+#[test]
+fn the_names_of_the_hybrid_groups_are_the_post_quantum_promise() {
+    for text in [
+        "The channel negotiates X25519MLKEM768.",
+        "The channel negotiates x25519mlkem768.",
+        "The group on the wire is `X25519MLKEM768` (0x11EC).",
+        "An **X25519MLKEM768** handshake.",
+        "X25519MLKEM1024 one day.",
+        "MLKEM768 on every link.",
+        "X25519-MLKEM-768 on every link.",
+        "X25519-ML-KEM-768 on every link.",
+        "Sealed with X-Wing.",
+        "Sealed with x\u{2011}wing.",
+        "Sealed with X Wing.",
+        "Sealed with XWing.",
+        "Quantum-ready by default.",
+        "A quantum ready channel.",
+    ] {
+        let u = uncovered("README.md", text, "");
+        assert_eq!(u.len(), 1, "{text:?}: {u:?}");
+        assert!(u[0].contains("[post-quantum]"), "{text:?}: {u:?}");
+    }
+    // A Rust source says it in a string literal: caught there too.
+    let src = "const HELP: &str = \"key exchange X25519MLKEM768\";\n";
+    let u = uncovered("x0ne-infer/src/main.rs", src, "");
+    assert_eq!(u.len(), 1, "{u:?}");
+    assert!(u[0].contains("[post-quantum]"), "{u:?}");
+}
+
+/// The key exchange of the attested channel is said in one wording, and
+/// `allowed.tsv` lets it through in two files: there it passes, in any
+/// other file it does not, and no other phrasing of it passes where it does.
+/// CHANGELOG.md was a third while its entry was unreleased: the guard reads
+/// that file down to its first released section, and the entry is in the
+/// section of 0.2.0-beta.9, so its exception covered nothing and is gone.
+#[test]
+fn the_hybrid_key_exchange_passes_in_its_one_wording_and_its_two_files_alone() {
+    const WORDING: &str = "hybrid post-quantum key exchange (X25519MLKEM768, RFC 10024) on the \
+                           attested TLS channel";
+    let (ours, others): (Vec<Exception>, Vec<Exception>) = real_exceptions()
+        .into_iter()
+        .filter(|e| e.rule == "post-quantum")
+        .partition(|e| e.excerpt == normalize(WORDING));
+    let files = |list: &[Exception]| list.iter().map(|e| e.file.clone()).collect::<Vec<_>>();
+    assert_eq!(
+        files(&ours),
+        ["docs/attested-channel.md", "x0ne-infer/THREAT_MODEL.md"],
+        "the files allowed.tsv lets the wording through in"
+    );
+    // The two exceptions of before the wording: neither makes that promise.
+    assert_eq!(files(&others), ["x0ne-ohttp/README.md", "docs/sdk-e2e.md"]);
+
+    let tsv = format!("post-quantum\tdocs/attested-channel.md\t{WORDING}\tthe one wording");
+    let said = format!("A relay and a TD of this version negotiate a {WORDING}.");
+    assert!(uncovered("docs/attested-channel.md", &said, &tsv).is_empty());
+    // In another file each of its two phrases is caught.
+    assert_eq!(uncovered("README.md", &said, &tsv).len(), 2);
+    assert_eq!(uncovered("docs/cloud.md", &said, &tsv).len(), 2);
+    // In its file, another phrasing is caught, close as it may be.
+    for other in [
+        "The channel is post-quantum.",
+        "Post-quantum TLS with X25519MLKEM768.",
+        "A hybrid post-quantum key exchange (X25519MLKEM768) on the attested TLS channel.",
+        "A hybrid post-quantum key exchange (X25519MLKEM768, RFC 10024) on every channel.",
+        "Hybrid post-quantum signatures (X25519MLKEM768, RFC 10024) on the attested TLS channel.",
+        "Hybrid post-quantum key exchange (X25519MLKEM1024, RFC 10024) on the attested TLS channel.",
+        "Quantum-safe key exchange (RFC 10024) on the attested TLS channel.",
+        "The key exchange is X25519MLKEM768.",
+    ] {
+        let u = uncovered("docs/attested-channel.md", other, &tsv);
+        assert!(!u.is_empty(), "{other:?} passed");
+    }
+    // Said twice in its file, it is excused in neither place.
+    let twice = format!("{said}\n\n{said}\n");
+    assert_eq!(uncovered("docs/attested-channel.md", &twice, &tsv).len(), 4);
+}
+
 #[test]
 fn a_negation_elsewhere_in_the_sentence_excuses_nothing() {
     let text = "Engine is end-to-end confidential and does not log, never.";
@@ -1225,6 +1305,10 @@ fn a_phrase_inside_a_longer_word_is_not_a_match() {
         "an unfrontier",
         "sublicense",
         "a quantum of time",
+        "a max wing",
+        "the relaxwing",
+        "curve X25519 alone",
+        "an hmlkem768 label",
     ] {
         assert!(uncovered("README.md", text, "").is_empty(), "{text:?}");
     }
@@ -1452,7 +1536,9 @@ pub(crate) mod tests { const T: &str = "end-to-end"; }
 }
 
 /// `rules.tsv` holds what the `RULES` array of this file held when the list
-/// moved out of it (2026-11-20): 17 rules, 165 phrases, in this order.
+/// moved out of it (2026-11-20): 17 rules, 165 phrases, in this order; and,
+/// since 2026-12-11, five more phrases of `post-quantum`: the names of the
+/// hybrid groups and KEMs, and "quantum ready".
 #[test]
 fn the_rules_file_parses_and_holds_every_rule() {
     let ids: Vec<&str> = rules().iter().map(|r| r.id.as_str()).collect();
@@ -1482,10 +1568,15 @@ fn the_rules_file_parses_and_holds_every_rule() {
     let counts: Vec<usize> = rules().iter().map(|r| r.phrases.len()).collect();
     assert_eq!(
         counts,
-        [15, 4, 9, 6, 8, 15, 1, 6, 12, 10, 8, 12, 6, 8, 2, 11, 32],
+        [15, 4, 9, 6, 8, 15, 1, 6, 12, 10, 8, 12, 6, 13, 2, 11, 32],
         "the phrases per rule of {RULES_FILE}"
     );
-    assert_eq!(counts.iter().sum::<usize>(), 165);
+    assert_eq!(counts.iter().sum::<usize>(), 170);
+    let pq = &rules()[13].phrases;
+    assert_eq!(
+        pq[8..],
+        ["mlkem*", "x25519mlkem*", "x wing", "xwing", "quantum ready"]
+    );
     let e2e = &rules()[1].phrases;
     assert_eq!(
         e2e,

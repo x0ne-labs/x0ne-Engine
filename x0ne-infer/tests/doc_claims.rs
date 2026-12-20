@@ -576,7 +576,7 @@ fn the_api_doc_names_the_open_webui_setting_while_tools_are_refused() {
     };
     let relay = read("x0ne-infer/src/local_api.rs");
     assert!(
-        relay.contains("crate::server::parse_chat_request(body.clone())"),
+        relay.contains("crate::server::parse_chat_request(decoded)"),
         "the relay no longer applies the server's rule to a chat: update docs/api.md and this test"
     );
     let api = read("docs/api.md");

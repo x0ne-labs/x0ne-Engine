@@ -1305,3 +1305,108 @@ fn pins_refuses_as_a_session_would_in_a_release_build() {
         }
     }
 }
+
+/// SECURITY: `--session-batch` is judged before anything runs:
+/// a value that is not three or four whole numbers, or a shape x0ne Core's
+/// session engine does not take (lanes past 32, a context not a whole number
+/// of pages of 128, a chunk not 64 times a power of two), is a usage error
+/// (2) that names the flag; nothing is created, no config announced.
+#[test]
+fn a_session_batch_flag_out_of_shape_is_a_usage_error() {
+    let dir = tempfile::tempdir().unwrap();
+    for (value, says) in [
+        ("32,16384", "--session-batch"),
+        ("32,16384,512,0,1", "--session-batch"),
+        ("32,16384,x", "--session-batch"),
+        ("", "--session-batch"),
+        ("33,16384,512", "batch.lanes"),
+        ("0,16384,512", "batch.lanes"),
+        ("32,16300,512", "batch.max_ctx"),
+        ("32,16384,500", "batch.chunk"),
+        ("32,16384,8192", "batch.chunk"),
+    ] {
+        let mut args = valid_args("/nonexistent/x0ne-cvm.json", "127.0.0.1:0");
+        args.extend(["--session-batch", value].map(String::from));
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        let (code, out, err) = run(&args, Stdio::null(), dir.path());
+        assert_eq!(code, 2, "{value:?}: {out}{err}");
+        assert!(err.contains(says), "{value:?}: {err}");
+        assert!(out.is_empty(), "{value:?}: {out}");
+    }
+    assert!(!dir.path().join("run").exists() && !dir.path().join("state").exists());
+}
+
+/// SECURITY (invariants 7 and 8): `--session-batch
+/// LANES,MAX_CTX,CHUNK[,PAGES]` writes the scope `sealed_caller` and that
+/// shape into the config the relay announces (`pages` 0 when not given);
+/// without it the config names no batch. For a model x0ne Core's session
+/// engine does not take (Ministral 3), the relay refuses with 96 before the
+/// config, which the lifecycle waits for before it creates a VM.
+#[cfg(debug_assertions)]
+#[test]
+fn the_session_batch_flag_writes_the_scope_and_is_refused_for_ministral_before_the_config() {
+    let dir = tempfile::tempdir().unwrap();
+    let reference = reference_file(dir.path());
+    let config_of = |flags: &[&str], model: &str| {
+        let mut args = valid_args(reference.to_str().unwrap(), "127.0.0.1:0");
+        let at = args.iter().position(|a| a == "qwen3:0.6b").unwrap();
+        args[at] = model.to_string();
+        args.extend(flags.iter().map(|s| s.to_string()));
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        let (code, out, err) = run(&args, Stdio::null(), dir.path());
+        let event: serde_json::Value = serde_json::from_str(out.lines().next().unwrap())
+            .unwrap_or_else(|e| panic!("{flags:?} {model}: {e}: {out}{err}"));
+        (code, event)
+    };
+    let batch_of = |event: &serde_json::Value| {
+        let bytes = {
+            use base64::Engine as _;
+            base64::engine::general_purpose::STANDARD
+                .decode(event["config_b64"].as_str().unwrap())
+                .unwrap()
+        };
+        x0ne_infer::cloud_config::parse(&bytes)
+            .expect("a valid config")
+            .config
+            .batch
+    };
+    let (code, event) = config_of(&[], "qwen3:0.6b");
+    assert_eq!(
+        (code, &event["event"]),
+        (2, &serde_json::json!("config")),
+        "{event}"
+    );
+    assert_eq!(batch_of(&event), None);
+    for (flag, pages) in [("32,16384,512", 0), ("4,4096,256,96", 96)] {
+        let (code, event) = config_of(&["--session-batch", flag], "qwen3:0.6b");
+        assert_eq!(code, 2, "stdin closed after the config: {event}");
+        assert_eq!(event["event"], "config", "{event}");
+        let shape: Vec<u32> = flag.split(',').map(|n| n.parse().unwrap()).collect();
+        assert_eq!(
+            batch_of(&event),
+            Some(x0ne_infer::cloud_config::ScopedBatch::SealedCaller(
+                x0ne_infer::cloud_config::SessionBatch {
+                    lanes: shape[0],
+                    max_ctx: shape[1],
+                    chunk: shape[2],
+                    pages,
+                }
+            ))
+        );
+    }
+    let (code, event) = config_of(&["--session-batch", "32,16384,512"], "ministral3:14b");
+    assert_eq!(code, 96, "{event}");
+    assert_eq!(event["event"], "refused", "{event}");
+    let reason = event["reason"].as_str().unwrap();
+    assert!(
+        reason.contains("Ministral 3") && reason.contains("nothing was created"),
+        "{reason}"
+    );
+    // The same model without the flag gets its config.
+    let (code, event) = config_of(&[], "ministral3:14b");
+    assert_eq!(
+        (code, &event["event"]),
+        (2, &serde_json::json!("config")),
+        "{event}"
+    );
+}

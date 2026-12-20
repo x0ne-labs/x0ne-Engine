@@ -1653,9 +1653,876 @@ fn a_session_about_to_end_is_refused_before_anything_is_sealed() {
         .seal_chat(&question(), &[0x65; 32], edge - 1)
         .expect("a second before the edge");
     match client.seal_chat(&question(), &[0x66; 32], edge) {
-        Err(E2eError::Refused(why)) => assert!(why.contains("expires at"), "{why}"),
+        Err(E2eError::KeyExpired(why)) => {
+            assert!(why.contains("first to end: session"), "{why}")
+        }
         other => panic!("sealed at the edge: {:?}", other.map(|_| ())),
     }
+}
+
+// ── The SDK seals nothing past the first deadline of its proofs ──
+
+const DAY: u64 = 86_400;
+
+/// The bench's TD under a session config ending at `ends`.
+fn td_ending(intel: &Arc<FakeIntel>, ends: u64) -> Td {
+    let config = CloudConfig::new(MODEL, RELAY_SPKI, [0x43; 32], ends, "cpu", 443, 64)
+        .to_loaded()
+        .unwrap();
+    Td::under(
+        intel.clone(),
+        5,
+        &SessionIdentity::generate([7; 32], [9; 32]),
+        Lie::None,
+        &config,
+    )
+}
+
+/// [`reference_json`], signed at `signed_at` and shown in the TEST log under
+/// a checkpoint cosigned at `logged_at`, admitted at `now`.
+fn admitted_at(signed_at: u64, logged_at: u64, now: u64) -> attest::AdmittedReference {
+    admit_at(signed_at, logged_at, now).expect("the bench's reference, signed and logged")
+}
+
+/// The admission [`admitted_at`] makes, or its refusal.
+fn admit_at(
+    signed_at: u64,
+    logged_at: u64,
+    now: u64,
+) -> Result<attest::AdmittedReference, attest::Refusal> {
+    let json = reference_json();
+    let (signature, _) = signed(json.as_bytes(), signed_at);
+    let mut log = attest::TestLog::new();
+    log.append(json.as_bytes());
+    let tlog_proof = log.proof(0, logged_at);
+    attest::admit_reference_under_test_keys(
+        &attest::SignedReference {
+            json: json.as_bytes(),
+            signature: &signature,
+            tlog_proof: &tlog_proof,
+        },
+        &mut attest::LogMemory::new(),
+        None,
+        now,
+    )
+}
+
+/// When each piece of the bench's evidence ends, the caller's clock at `t0`.
+#[derive(Clone, Copy, Debug)]
+struct Ends {
+    t0: u64,
+    session_ends: u64,
+    /// `standard` TCB info and QE identity, what `transparent` accepts on:
+    /// (issueDate, nextUpdate).
+    tcb: (u64, u64),
+    qe: (u64, u64),
+    /// (thisUpdate, nextUpdate).
+    pck_crl: (u64, u64),
+    root_crl: (u64, u64),
+    max_age: u64,
+    /// When the reference's checkpoint was cosigned.
+    logged_at: u64,
+}
+
+impl Ends {
+    /// Every deadline far from `t0`: the first is the collateral's age, a
+    /// day after its issue a minute before `t0`.
+    fn far(t0: u64) -> Self {
+        let month = (t0 - 60, t0 + 30 * DAY);
+        Self {
+            t0,
+            session_ends: t0 + 30 * DAY,
+            tcb: month,
+            qe: month,
+            pck_crl: month,
+            root_crl: month,
+            max_age: DAY,
+            logged_at: t0,
+        }
+    }
+
+    /// The deadline each of these sets, as the SDK must compute it.
+    fn expected(&self) -> u64 {
+        let age = |issued: u64| issued + self.max_age + 1;
+        [
+            self.session_ends - attest::SESSION_EXPIRY_GUARD_SECS,
+            self.tcb.1 + 1,
+            age(self.tcb.0),
+            self.qe.1 + 1,
+            age(self.qe.0),
+            self.pck_crl.1 + 1,
+            age(self.pck_crl.0),
+            self.root_crl.1 + 1,
+            self.logged_at + crate::transparency::test_log::MAX_AGE_S + 1,
+        ]
+        .into_iter()
+        .min()
+        .unwrap()
+    }
+}
+
+/// One TD's key document, the collateral and the caller's policy, each
+/// piece ending as `e` says, under `intel`.
+struct EndsCase {
+    doc: KeyDocument,
+    collateral: Collateral,
+    policy: Policy,
+    nonce: [u8; 32],
+    t0: u64,
+    logged_at: u64,
+}
+
+impl EndsCase {
+    fn new(intel: &Arc<FakeIntel>, e: &Ends) -> Self {
+        let nonce = [0x7a; 32];
+        let doc = td_ending(intel, e.session_ends).key_document(&nonce);
+        let early = e.t0 - 60;
+        let collateral = Collateral {
+            tcb_info: intel.tcb_info(early),
+            tcb_info_chain_pem: intel.collateral_chain_pem(),
+            qe_identity: intel.qe_identity(early),
+            qe_identity_chain_pem: intel.collateral_chain_pem(),
+            tcb_info_standard: intel.tcb_info_window(
+                e.tcb.0,
+                e.tcb.1,
+                STANDARD_EVALUATION,
+                "UpToDate",
+            ),
+            tcb_info_standard_chain_pem: intel.collateral_chain_pem(),
+            qe_identity_standard: intel.qe_identity_window(e.qe.0, e.qe.1, STANDARD_EVALUATION),
+            qe_identity_standard_chain_pem: intel.collateral_chain_pem(),
+            pck_crl_der_b64: b64(&intel.pck_crl(&[], e.pck_crl)),
+            root_ca_crl_der_b64: b64(&intel.root_crl(&[], e.root_crl)),
+            gce_endorsement_b64: b64(&endorsement()),
+            gce_firmware_b64: b64(crate::tdvf::tests::synthetic()),
+            ..Collateral::default()
+        };
+        let policy = Policy {
+            anchor: x0ne_sdk::TrustAnchor::RootDer(intel.root_der.clone()),
+            gce_root_der: google_root(),
+            attest: x0ne_sdk::attest::Attest::Cpu,
+            ..Policy::production(admitted_at(e.t0, e.logged_at, e.t0), MACHINE)
+        }
+        .with_max_collateral_age(e.max_age)
+        .expect("at most a day");
+        Self {
+            doc,
+            collateral,
+            policy,
+            nonce,
+            t0: e.t0,
+            logged_at: e.logged_at,
+        }
+    }
+
+    fn verify(&self, now: u64) -> Result<attest::VerifiedKey, attest::Refusal> {
+        attest::verify_key(&self.doc, &self.collateral, &self.policy, &self.nonce, now)
+    }
+
+    /// The key verified at `t0` holds until `until`, first ended by `name`:
+    /// the deadline is the earliest of all and never later than any; the
+    /// same bytes verify a second before it and, unless `name` is checked
+    /// before the key (the reference's admission), not at it; the client
+    /// seals a second before it, and refuses at it, naming it.
+    #[track_caller]
+    fn holds_until(&self, until: u64, name: &str) {
+        let key = self.verify(self.t0).expect(name);
+        assert_eq!(
+            key.evidence_until_unix(),
+            until,
+            "{name}: {:?}",
+            key.evidence_deadlines()
+        );
+        assert!(
+            key.evidence_deadlines()
+                .iter()
+                .any(|(n, t)| *n == name && *t == until),
+            "{name}: {:?}",
+            key.evidence_deadlines()
+        );
+        for (n, t) in key.evidence_deadlines() {
+            assert!(key.evidence_until_unix() <= *t, "{name}: after {n} {t}");
+        }
+        self.verify(until - 1)
+            .unwrap_or_else(|e| panic!("{name}: a second before {until}: {e}"));
+        if name == attest::deadline::REFERENCE_LOG_ADMISSION {
+            // A verified key does not admit its reference again: the same
+            // reference is admitted a second before and refused at it.
+            admit_at(self.t0, self.logged_at, until - 1)
+                .unwrap_or_else(|e| panic!("{name}: admitted a second before: {e}"));
+            let e = admit_at(self.t0, self.logged_at, until).expect_err("admitted at its end");
+            assert_eq!(e.code, 100, "{e}");
+        } else {
+            assert!(self.verify(until).is_err(), "{name}: verified at {until}");
+        }
+        sealed_until(key, until, name);
+    }
+}
+
+/// The client seals to `key` a second before `until` and refuses at it,
+/// [`E2eError::KeyExpired`] naming `name`, the deadline that ends first.
+#[track_caller]
+fn sealed_until(key: attest::VerifiedKey, until: u64, name: &str) {
+    let client = Client::new(key);
+    client
+        .seal_chat(&question(), &[0x7b; 32], until - 1)
+        .unwrap_or_else(|e| panic!("{name}: sealing a second before: {e:?}"));
+    match client.seal_chat(&question(), &[0x7c; 32], until) {
+        Err(E2eError::KeyExpired(why)) => {
+            assert!(
+                why.contains(&format!("first to end: {name}")),
+                "{name}: {why}"
+            );
+        }
+        other => panic!("{name}: sealed at {until}: {:?}", other.map(|_| ())),
+    }
+    // The streamed seal goes through the same check: no `KeyExpired` a
+    // second before (its own session check may still refuse it), and
+    // `KeyExpired` at the deadline.
+    let mut body = serde_json::from_slice::<Value>(&question()).unwrap();
+    body["stream"] = json!(true);
+    let body = serde_json::to_vec(&body).unwrap();
+    let before = client.seal_chat_stream(&body, &[0x7e; 32], until - 1);
+    assert!(
+        !matches!(before, Err(E2eError::KeyExpired(_))),
+        "{name}: a stream a second before {until}"
+    );
+    match client.seal_chat_stream(&body, &[0x7f; 32], until) {
+        Err(E2eError::KeyExpired(why)) => {
+            assert!(
+                why.contains(&format!("first to end: {name}")),
+                "{name}: {why}"
+            );
+        }
+        other => panic!(
+            "{name}: a stream sealed at {until}: {:?}",
+            other.map(|_| ())
+        ),
+    }
+}
+
+/// SECURITY: a key's evidence ended before its session did,
+/// and the SDK kept sealing to it: past the PCK CRL's nextUpdate here,
+/// which a carrier could stop renewing. The key holds until the first
+/// second a proof it was verified on no longer holds, the reference's log
+/// admission among them, which the reference's provenance publishes.
+#[test]
+fn a_key_seals_nothing_past_the_first_deadline_of_its_evidence() {
+    let nonce = [0x72; 32];
+    let t = now();
+    let intel = Arc::new(FakeIntel::new());
+    let doc = td_ending(&intel, t + 3600).key_document(&nonce);
+    let mut col = collateral(&intel, &[]);
+    col.pck_crl_der_b64 = b64(&intel.pck_crl(&[], (t - 3600, t + 600)));
+    let key = attest::verify_key(&doc, &col, &policy(&intel), &nonce, t).expect("verified");
+    let logged = key.reference["log"].clone();
+    let cosigned_at = logged["cosigned_by"][0][1].as_u64().unwrap();
+    // The Rust route to the log admission's deadline: the one the
+    // provenance publishes.
+    assert_eq!(
+        key.evidence_deadline(attest::deadline::REFERENCE_LOG_ADMISSION),
+        logged["admitted_until_unix"].as_u64()
+    );
+    assert_eq!(key.evidence_deadline(attest::deadline::NRAS_VERDICT), None);
+    let client = Client::new(key);
+    client
+        .seal_chat(&question(), &[0x73; 32], t + 600)
+        .expect("the CRL's last second");
+    match client.seal_chat(&question(), &[0x74; 32], t + 601) {
+        Err(E2eError::KeyExpired(why)) => {
+            assert!(
+                why.contains("PCK CRL") && why.contains(&format!("{}", t + 601)),
+                "{why}"
+            )
+        }
+        other => panic!("sealed past the CRL: {:?}", other.map(|_| ())),
+    }
+    assert_eq!(
+        logged["admitted_until_unix"],
+        json!(cosigned_at + crate::transparency::test_log::MAX_AGE_S + 1),
+        "{logged}"
+    );
+}
+
+/// SECURITY: each deadline in turn the earliest, the key
+/// holds until it and not a second more: the session (less the relay's
+/// guard), the TCB info and the QE identity (nextUpdate, age), the CRLs
+/// (nextUpdate, the PCK CRL's age), each certificate of Intel's (PCK, PCK
+/// CA, root, TCB signer), the reference's log admission, Google's signer,
+/// NVIDIA's verdict.
+#[test]
+fn each_deadline_of_the_evidence_in_turn_ends_the_key() {
+    let t0 = now();
+    let intel = Arc::new(FakeIntel::new());
+    let far = Ends::far(t0);
+    let rows: [(&str, Ends); 9] = [
+        (
+            "session",
+            Ends {
+                session_ends: t0 + 1000,
+                ..far
+            },
+        ),
+        (
+            "TCB info",
+            Ends {
+                tcb: (t0 - 60, t0 + 500),
+                ..far
+            },
+        ),
+        (
+            "TCB info",
+            Ends {
+                tcb: (t0 - 50_000, t0 + 30 * DAY),
+                ..far
+            },
+        ),
+        (
+            "QE identity",
+            Ends {
+                qe: (t0 - 60, t0 + 700),
+                ..far
+            },
+        ),
+        (
+            "QE identity",
+            Ends {
+                qe: (t0 - 50_000, t0 + 30 * DAY),
+                ..far
+            },
+        ),
+        (
+            "PCK CRL",
+            Ends {
+                pck_crl: (t0 - 60, t0 + 800),
+                ..far
+            },
+        ),
+        (
+            "PCK CRL",
+            Ends {
+                pck_crl: (t0 - 50_000, t0 + 30 * DAY),
+                ..far
+            },
+        ),
+        (
+            "root CA CRL",
+            Ends {
+                root_crl: (t0 - 60, t0 + 900),
+                ..far
+            },
+        ),
+        (
+            "reference log admission",
+            Ends {
+                logged_at: t0 - crate::transparency::test_log::MAX_AGE_S + 1500,
+                ..far
+            },
+        ),
+    ];
+    for (name, ends) in &rows {
+        let until = ends.expected();
+        assert!(until < far.expected(), "{name}: not the earliest");
+        EndsCase::new(&intel, ends).holds_until(until, name);
+    }
+    // Each certificate of Intel's, the one to end first: the TCB signer's
+    // signs both documents and is read against the root CA's CRL too.
+    use crate::attest_v2::fixtures::IntelCert;
+    for (cert, name) in [
+        (IntelCert::Pck, "PCK chain"),
+        (IntelCert::PckCa, "PCK chain"),
+        (IntelCert::Root, "PCK chain"),
+        (IntelCert::TcbSigning, "TCB info"),
+    ] {
+        let expiring = Arc::new(FakeIntel::expiring(cert, t0 + 1100));
+        EndsCase::new(&expiring, &far).holds_until(t0 + 1101, name);
+    }
+    // Google's signer: valid through 2049-12-31T23:59:59Z.
+    let late = 2_524_608_000 - 2000;
+    EndsCase::new(&intel, &Ends::far(late)).holds_until(2_524_608_000, "Google endorsement");
+    // NVIDIA's verdict: tokens minted 2000 s ago, valid an hour, refused at
+    // their `exp` (RFC 7519, section 4.1.4), accepted the second before.
+    let mut gpu = gpu_case(GpuLie::None, NrasLie::None);
+    let asked = attest::nras_request(&gpu.doc, &gpu.nonce).unwrap();
+    gpu.collateral.nras_answer = NVIDIA.answer(&asked, t0 - 2000, NrasLie::None).to_string();
+    let key = attest::verify_key(&gpu.doc, &gpu.collateral, &gpu.policy, &gpu.nonce, t0)
+        .expect("the GPU TD's key");
+    let until = t0 - 2000 + 3600;
+    assert_eq!(
+        key.evidence_until_unix(),
+        until,
+        "{:?}",
+        key.evidence_deadlines()
+    );
+    assert!(key.evidence_deadlines().contains(&("NRAS verdict", until)));
+    let at = |now| attest::verify_key(&gpu.doc, &gpu.collateral, &gpu.policy, &gpu.nonce, now);
+    at(until - 1).expect("a second before");
+    refused_at(at(until), "gpu", "expired");
+    sealed_until(key, until, attest::deadline::NRAS_VERDICT);
+}
+
+/// SECURITY, as a property: over deadlines drawn at random,
+/// the key holds until the earliest of them, never later than any one, the
+/// same bytes verify a second before it and not at it, and the client
+/// refuses to seal from it.
+#[test]
+fn the_key_never_holds_past_any_one_deadline() {
+    let t0 = now();
+    let intel = Arc::new(FakeIntel::new());
+    let mut seed = 0x1662_u64;
+    let mut draw = |n: u64| {
+        seed = seed
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        (seed >> 33) % n
+    };
+    for case in 0..16 {
+        let max_age = 3600 + draw(DAY - 3600);
+        let session_ends = t0 + 61 + draw(2 * DAY);
+        // Issued within the age limit, next updated after `t0`.
+        let mut window = || (t0 - draw(max_age), t0 + 1 + draw(2 * DAY));
+        let ends = Ends {
+            t0,
+            session_ends,
+            tcb: window(),
+            qe: window(),
+            pck_crl: window(),
+            root_crl: window(),
+            max_age,
+            logged_at: t0,
+        };
+        let c = EndsCase::new(&intel, &ends);
+        let key = c.verify(t0).unwrap_or_else(|e| panic!("case {case}: {e}"));
+        let until = ends.expected();
+        assert_eq!(key.evidence_until_unix(), until, "case {case}: {ends:?}");
+        for (name, t) in key.evidence_deadlines() {
+            assert!(until <= *t, "case {case}: {name} at {t}, before {until}");
+        }
+        c.verify(until - 1)
+            .unwrap_or_else(|e| panic!("case {case}: a second before: {e}"));
+        assert!(c.verify(until).is_err(), "case {case}: verified at {until}");
+        assert!(matches!(
+            Client::new(key).seal_chat(&question(), &[0x7d; 32], until),
+            Err(E2eError::KeyExpired(_))
+        ));
+    }
+}
+
+/// SECURITY: the C ABI's summary carries the first second
+/// the key no longer holds, the field a page keeps its key by, and
+/// OP_SEAL_CHAT and OP_SEAL_CHAT_STREAM refuse from that second with the
+/// code a page matches, 110 at step `key-expired`, whatever the text.
+#[test]
+fn the_c_abi_says_until_when_a_key_holds_and_seals_nothing_after() {
+    use x0ne_sdk::abi::{call, OP_SEAL_CHAT, OP_SEAL_CHAT_STREAM, OP_VERIFY_KEY};
+    let nonce = [0x76; 32];
+    let t = now();
+    let intel = Arc::new(FakeIntel::new());
+    let doc = td_ending(&intel, t + 3600).key_document(&nonce);
+    let mut col = collateral(&intel, &[]);
+    col.pck_crl_der_b64 = b64(&intel.pck_crl(&[], (t - 3600, t + 600)));
+    let pol = abi_policy(json!({
+        "machine_type": MACHINE,
+        "model_digest_hex": hex(&[0xab; 32]),
+        "root_der_b64": b64(&intel.root_der),
+        "gce_root_der_b64": b64(&google_root()),
+        "attest": "cpu",
+    }));
+    let run = |op: u32, v: Value| call(op, &serde_json::to_vec(&v).unwrap());
+    let v = run(
+        OP_VERIFY_KEY,
+        json!({ "document": doc, "collateral": col, "policy": pol,
+                "client_nonce_hex": hex(&nonce), "now": t }),
+    );
+    assert_eq!(v["ok"], true, "{v}");
+    assert_eq!(v["verified"]["evidence_until_unix"], json!(t + 601), "{v}");
+    let seal = |now: u64, ikm: u8| {
+        run(
+            OP_SEAL_CHAT,
+            json!({ "key": v["key"], "body": serde_json::from_slice::<Value>(&question()).unwrap(),
+                    "ikm_hex": hex(&[ikm; 32]), "now": now }),
+        )
+    };
+    assert_eq!(seal(t + 600, 0x77)["ok"], true);
+    let refused = seal(t + 601, 0x78);
+    assert_eq!(refused["ok"], false, "{refused}");
+    assert_eq!(
+        (&refused["code"], &refused["step"]),
+        (&json!(110), &json!("key-expired")),
+        "{refused}"
+    );
+    assert!(
+        refused["error"].as_str().unwrap().contains("PCK CRL"),
+        "{refused}"
+    );
+    let stream = |now: u64, ikm: u8| {
+        let mut body = serde_json::from_slice::<Value>(&question()).unwrap();
+        body["stream"] = json!(true);
+        run(
+            OP_SEAL_CHAT_STREAM,
+            json!({ "key": v["key"], "body": body, "ikm_hex": hex(&[ikm; 32]), "now": now }),
+        )
+    };
+    assert_eq!(stream(t + 600, 0x79)["ok"], true);
+    let refused = stream(t + 601, 0x7a);
+    assert_eq!(
+        (&refused["ok"], &refused["code"], &refused["step"]),
+        (&json!(false), &json!(110), &json!("key-expired")),
+        "{refused}"
+    );
+}
+
+/// SECURITY: the end of a verified key is not the caller's to
+/// move. The deadline is read through a method, its field private; a caller
+/// that edits every public field of the key that says a time (the session's
+/// end, the log admission's end in the reference's provenance) changes
+/// neither the deadline nor the second the client stops sealing at.
+#[test]
+fn what_a_caller_edits_in_a_verified_key_does_not_move_its_deadline() {
+    let t0 = now();
+    let intel = Arc::new(FakeIntel::new());
+    let ends = Ends {
+        pck_crl: (t0 - 60, t0 + 800),
+        ..Ends::far(t0)
+    };
+    let mut key = EndsCase::new(&intel, &ends).verify(t0).expect("verified");
+    let until = key.evidence_until_unix();
+    assert_eq!(until, t0 + 801, "{:?}", key.evidence_deadlines());
+    key.session_config.expires_at_unix = u64::MAX;
+    key.reference["log"]["admitted_until_unix"] = json!(u64::MAX);
+    assert_eq!(key.evidence_until_unix(), until);
+    assert_eq!(
+        key.evidence_deadline(attest::deadline::PCK_CRL),
+        Some(until)
+    );
+    sealed_until(key, until, attest::deadline::PCK_CRL);
+}
+
+/// SECURITY: the model owner's SDK wraps its key only to a
+/// TD whose key still holds: at the key's `evidence_until_unix` the release
+/// is refused (`key-expired`, 110) and nothing is wrapped; a second before,
+/// it is wrapped.
+#[tokio::test]
+async fn the_model_key_goes_to_no_td_past_its_evidence() {
+    let r = key_bench(5, RecipientLie::None).await;
+    let (verified, binding) = owner_recipient_checked(&r).await;
+    let until = verified.evidence_until_unix();
+    let release = |now: u64| {
+        sdk_key::release(
+            &verified,
+            &binding,
+            &OWNER_KEY,
+            &owner_policy(),
+            &served_digest(),
+            now,
+            &[0x63; 32],
+        )
+    };
+    release(until - 1).expect("a second before the key's end");
+    let e = release(until).expect_err("wrapped at the key's end");
+    assert_eq!((e.step, e.code), ("key-expired", 110), "{e}");
+}
+
+// ── Intel's documents older than the newest seen ──
+
+/// SECURITY: Intel's genuine documents verify whatever
+/// replaced them since. Held to the caller's memory: a root CA CRL of
+/// thisUpdate T kept, one of T - 1 is refused under `strict` and named
+/// under `transparent`; the same for a PCK CRL; an `early` TCB info of
+/// evaluation 23 kept, 22 is refused under `strict` though it meets the
+/// policy's floor, 21 too. What a refusal leaves, the memory keeps as it was.
+#[test]
+fn intels_documents_older_than_the_newest_seen_are_refused_under_strict_and_named_under_transparent(
+) {
+    use x0ne_sdk::collateral_memory::CollateralMemory;
+    let t = now();
+    let nonce = [0x79; 32];
+    let intel = Arc::new(FakeIntel::new());
+    let doc = td_ending(&intel, t + 3600).key_document(&nonce);
+    let base = collateral(&intel, &[]);
+    let transparent = policy(&intel);
+    let strict = policy(&intel).with_strict_tcb();
+    let check = |col: &Collateral, p: &Policy, m: &mut CollateralMemory| {
+        attest::verify_key_remembered(&doc, col, p, &nonce, t, m)
+    };
+    let root = |this: u64| Collateral {
+        root_ca_crl_der_b64: b64(&intel.root_crl(&[], (this, t + 30 * DAY))),
+        ..base.clone()
+    };
+    let mut memory = CollateralMemory::new();
+    check(&root(t - 100), &strict, &mut memory).expect("thisUpdate T");
+    let kept = memory.clone();
+    let e = check(&root(t - 101), &strict, &mut memory).unwrap_err();
+    assert_eq!((e.step, e.code), ("revocation", 76), "{e}");
+    assert!(
+        e.reason.contains("root CA CRL") && e.reason.contains("rollback"),
+        "{e}"
+    );
+    assert_eq!(memory, kept, "a refusal changes nothing kept");
+    let key = check(&root(t - 101), &transparent, &mut memory).expect("named, not refused");
+    assert!(
+        key.collateral_rollback
+            .iter()
+            .any(|l| l.contains("root CA CRL")),
+        "{:?}",
+        key.collateral_rollback
+    );
+    // Nor does a document named older lower the memory: T - 1 is refused still.
+    assert!(check(&root(t - 101), &strict, &mut memory).is_err());
+    // The PCK CRL, by its thisUpdate (Intel numbers every one 1).
+    let pck = |this: u64| Collateral {
+        pck_crl_der_b64: b64(&intel.pck_crl(&[], (this, t + 30 * DAY))),
+        ..base.clone()
+    };
+    let mut memory = CollateralMemory::new();
+    check(&pck(t - 100), &strict, &mut memory).expect("thisUpdate T");
+    let e = check(&pck(t - 101), &strict, &mut memory).unwrap_err();
+    assert_eq!((e.step, e.code), ("revocation", 76), "{e}");
+    assert!(e.reason.contains("PCK platform CA CRL"), "{e}");
+    // Intel's `early` TCB info: 23 seen, then 22 and 21 relayed.
+    let early = |evaluation: u64| Collateral {
+        tcb_info: intel.tcb_info_with(t - 60, evaluation, "UpToDate"),
+        ..base.clone()
+    };
+    let mut memory = CollateralMemory::new();
+    check(&early(23), &strict, &mut memory).expect("evaluation 23");
+    for older in [22, 21] {
+        let e = check(&early(older), &strict, &mut memory).unwrap_err();
+        assert_eq!((e.step, e.code), ("tcb", 76), "{e}");
+    }
+    let e = check(&early(22), &strict, &mut memory).unwrap_err();
+    assert!(e.reason.contains("TCB evaluation 22, below 23"), "{e}");
+    // Under `transparent`, `early` is named, the key verified.
+    let key = check(&early(22), &transparent, &mut memory).expect("named");
+    assert!(
+        key.collateral_rollback
+            .iter()
+            .any(|l| l.contains("early TCB info") && l.contains("below 23")),
+        "{:?}",
+        key.collateral_rollback
+    );
+    // What a caller keeps reads back, and still refuses.
+    let mut reread = CollateralMemory::from_json(&memory.to_json()).unwrap();
+    assert!(check(&early(22), &strict, &mut reread).is_err());
+    // The same evaluation, an older issueDate: Intel's earlier edition.
+    let early_at = |issued: u64| Collateral {
+        tcb_info: intel.tcb_info_with(issued, 22, "UpToDate"),
+        ..base.clone()
+    };
+    let mut memory = CollateralMemory::new();
+    check(&early_at(t - 60), &strict, &mut memory).expect("issued at T");
+    let e = check(&early_at(t - 61), &strict, &mut memory).unwrap_err();
+    assert_eq!((e.step, e.code), ("tcb", 76), "{e}");
+    assert!(
+        e.reason.contains("early TCB info") && e.reason.contains("issued at"),
+        "{e}"
+    );
+    // The QE identity, by its evaluation then by its issueDate.
+    let qe = |issued: u64, evaluation: u64| Collateral {
+        qe_identity: intel.qe_identity_with(issued, evaluation),
+        ..base.clone()
+    };
+    let mut memory = CollateralMemory::new();
+    check(&qe(t - 60, 23), &strict, &mut memory).expect("QE evaluation 23");
+    for older in [qe(t - 60, 22), qe(t - 61, 23)] {
+        let e = check(&older, &strict, &mut memory).unwrap_err();
+        assert_eq!((e.step, e.code), ("tcb", 76), "{e}");
+        assert!(e.reason.contains("early QE identity"), "{e}");
+    }
+    let key = check(&qe(t - 60, 22), &transparent, &mut memory).expect("named");
+    assert!(
+        key.collateral_rollback
+            .iter()
+            .any(|l| l.contains("early QE identity") && l.contains("below 23")),
+        "{:?}",
+        key.collateral_rollback
+    );
+}
+
+/// SECURITY: a client that never saw Intel's current
+/// documents holds them to the floor compiled into its release: a root CA
+/// CRL numbered below it is refused under `strict` and named under
+/// `transparent`, by a fresh `verify_key`.
+#[test]
+fn a_document_below_the_release_floor_is_a_rollback_on_a_fresh_client() {
+    let t = now();
+    let nonce = [0x7e; 32];
+    let intel = Arc::new(FakeIntel::new());
+    let doc = td_ending(&intel, t + 3600).key_document(&nonce);
+    let col = Collateral {
+        root_ca_crl_der_b64: b64(
+            &intel.root_crl_with(intel.root_key_der(), &[], fresh(t), |p| {
+                p.crl_number = rcgen::SerialNumber::from(0u64)
+            }),
+        ),
+        ..collateral(&intel, &[])
+    };
+    let strict = policy(&intel).with_strict_tcb();
+    let e = attest::verify_key(&doc, &col, &strict, &nonce, t).unwrap_err();
+    assert_eq!((e.step, e.code), ("revocation", 76), "{e}");
+    assert!(e.reason.contains("cRLNumber 00, below 01"), "{e}");
+    let key = attest::verify_key(&doc, &col, &policy(&intel), &nonce, t).expect("named");
+    assert_eq!(
+        key.collateral_rollback.len(),
+        1,
+        "{:?}",
+        key.collateral_rollback
+    );
+}
+
+/// The C ABI keeps no memory: it takes the caller's (`collateral_memory`)
+/// and returns what to keep; a root CA CRL older than the one kept is then
+/// refused under `strict`, and a memory it cannot read is refused by name.
+#[test]
+fn the_c_abi_takes_and_returns_the_callers_memory_of_intels_documents() {
+    use x0ne_sdk::abi::{call, OP_VERIFY_KEY};
+    let nonce = [0x7f; 32];
+    let t = now();
+    let intel = Arc::new(FakeIntel::new());
+    let doc = td_ending(&intel, t + 3600).key_document(&nonce);
+    let col = |this: u64| Collateral {
+        root_ca_crl_der_b64: b64(&intel.root_crl(&[], (this, t + 30 * DAY))),
+        ..collateral(&intel, &[])
+    };
+    let pol = abi_policy(json!({
+        "machine_type": MACHINE,
+        "model_digest_hex": hex(&[0xab; 32]),
+        "root_der_b64": b64(&intel.root_der),
+        "gce_root_der_b64": b64(&google_root()),
+        "attest": "cpu",
+        "tcb": "strict",
+    }));
+    // `memory`: the field as the caller writes it; `None` leaves it out.
+    let verify_with = |c: Collateral, memory: Option<Value>| {
+        let mut input = json!({ "document": doc, "collateral": c, "policy": pol,
+            "client_nonce_hex": hex(&nonce), "now": t });
+        if let Some(memory) = memory {
+            input["collateral_memory"] = memory;
+        }
+        call(OP_VERIFY_KEY, &serde_json::to_vec(&input).unwrap())
+    };
+    let verify = |c: Collateral, memory: Value| verify_with(c, Some(memory));
+    let first = verify_with(col(t - 100), None);
+    assert_eq!(first["ok"], true, "{first}");
+    let kept = first["verified"]["collateral_memory"].clone();
+    assert_eq!(kept["schema"], "x0ne-sdk/collateral-memory/v1", "{first}");
+    assert_eq!(
+        verify_with(col(t - 101), None)["ok"],
+        true,
+        "no memory: the field left out"
+    );
+    // An explicit `null` is not a field left out: a store
+    // that holds `null` holds a memory that cannot be read, and taking it
+    // for none would start over at the floor and write over it.
+    let null = verify(col(t - 101), Value::Null);
+    assert_eq!(
+        (&null["ok"], &null["step"], &null["code"]),
+        (&json!(false), &json!("collateral-memory"), &json!(76)),
+        "{null}"
+    );
+    let refused = verify(col(t - 101), kept.clone());
+    assert_eq!(
+        (&refused["ok"], &refused["step"], &refused["code"]),
+        (&json!(false), &json!("revocation"), &json!(76)),
+        "{refused}"
+    );
+    let unreadable = verify(col(t - 100), json!({"schema": "other"}));
+    assert_eq!(
+        (&unreadable["ok"], &unreadable["step"], &unreadable["code"]),
+        (&json!(false), &json!("collateral-memory"), &json!(76)),
+        "{unreadable}"
+    );
+    // An entry that is not its document's (a QE identity without its
+    // evaluation) is a memory that cannot be read, not one that holds less.
+    let broken = verify(
+        col(t - 100),
+        json!({"schema": "x0ne-sdk/collateral-memory/v1",
+               "seen": {"qe_identity/early": {"issued_unix": 1}}}),
+    );
+    assert_eq!(
+        (&broken["ok"], &broken["step"], &broken["code"]),
+        (&json!(false), &json!("collateral-memory"), &json!(76)),
+        "{broken}"
+    );
+}
+
+/// SECURITY: a memory holds a bounded number of documents.
+/// One that is full and cannot keep every document a key was verified on
+/// refuses the key (76, at `collateral-memory`), under `strict` and under
+/// `transparent`: a key is never accepted on a document the memory then
+/// forgets, which a later, older one could replace unseen. All or nothing:
+/// room for some of them is no room. A memory with room keeps them all, and
+/// a full one that already names every document of the key verifies.
+#[test]
+fn a_full_memory_refuses_the_key_whose_documents_it_cannot_keep() {
+    use x0ne_sdk::abi::{call, OP_VERIFY_KEY};
+    use x0ne_sdk::collateral_memory::MAX_ENTRIES;
+    let nonce = [0x81; 32];
+    let t = now();
+    let intel = Arc::new(FakeIntel::new());
+    let doc = td_ending(&intel, t + 3600).key_document(&nonce);
+    let col = collateral(&intel, &[]);
+    // `memory`: the field as the caller writes it; `None` leaves it out.
+    let verify_with = |tcb: &str, memory: Option<Value>| {
+        let pol = abi_policy(json!({
+            "machine_type": MACHINE,
+            "model_digest_hex": hex(&[0xab; 32]),
+            "root_der_b64": b64(&intel.root_der),
+            "gce_root_der_b64": b64(&google_root()),
+            "attest": "cpu",
+            "tcb": tcb,
+        }));
+        let mut input = json!({ "document": doc, "collateral": col, "policy": pol,
+            "client_nonce_hex": hex(&nonce), "now": t });
+        if let Some(memory) = memory {
+            input["collateral_memory"] = memory;
+        }
+        call(OP_VERIFY_KEY, &serde_json::to_vec(&input).unwrap())
+    };
+    let verify = |tcb: &str, memory: Value| verify_with(tcb, Some(memory));
+    // Other platforms' documents, `taken` of them.
+    let others = |taken: usize| {
+        let seen: serde_json::Map<String, Value> = (0..taken)
+            .map(|i| {
+                (
+                    format!("tcb_info/early/ffff{i:08x}"),
+                    json!({"evaluation": 22, "issued_unix": 1}),
+                )
+            })
+            .collect();
+        json!({"schema": "x0ne-sdk/collateral-memory/v1", "seen": seen})
+    };
+    let names = |v: &Value| {
+        v["verified"]["collateral_memory"]["seen"]
+            .as_object()
+            .map(serde_json::Map::len)
+    };
+    let fresh = verify_with("transparent", None);
+    let own = names(&fresh).expect("a first key's documents");
+    assert!(own >= 4, "{fresh}");
+    for tcb in ["strict", "transparent"] {
+        for taken in [MAX_ENTRIES, MAX_ENTRIES - 1] {
+            let refused = verify(tcb, others(taken));
+            assert_eq!(
+                (&refused["ok"], &refused["step"], &refused["code"]),
+                (&json!(false), &json!("collateral-memory"), &json!(76)),
+                "{tcb}, {taken} taken: {refused}"
+            );
+            assert!(
+                refused["error"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .contains("full"),
+                "{tcb}: {refused}"
+            );
+        }
+    }
+    let kept = verify("transparent", others(MAX_ENTRIES - own));
+    assert_eq!(kept["ok"], true, "{kept}");
+    assert_eq!(names(&kept), Some(MAX_ENTRIES), "{kept}");
+    let again = verify("transparent", kept["verified"]["collateral_memory"].clone());
+    assert_eq!(again["ok"], true, "{again}");
+    assert_eq!(names(&again), Some(MAX_ENTRIES), "{again}");
 }
 
 /// The session config the quote bound asks for what the policy attests: a
@@ -1681,20 +2548,441 @@ fn a_session_config_with_a_batch_stops_at_session() {
     let (doc, col, p) = session_case(&config.to_loaded().unwrap(), nonce);
     attest::verify_key(&doc, &col, &p, &nonce, now()).expect("control");
     let batched = CloudConfig {
-        batch: Some(crate::cloud_config::Batch {
-            slots: 4,
-            class: 4096,
-            chunk: 512,
-            cadence: 4,
-            host_rows: 4,
-            host_window_ms: 3,
-        }),
+        batch: Some(crate::cloud_config::ScopedBatch::Client(
+            crate::cloud_config::Batch {
+                slots: 4,
+                class: 4096,
+                chunk: 512,
+                cadence: 4,
+                host_rows: 4,
+                host_window_ms: 3,
+            },
+        )),
         ..config
     };
     let (doc, col, p) = session_case(&batched.to_loaded().unwrap(), nonce);
     let e = attest::verify_key(&doc, &col, &p, &nonce, now()).unwrap_err();
     assert_eq!((e.step, e.code), ("session", 88), "{e}");
     assert!(e.reason.contains("`batch`"), "{e}");
+}
+
+/// The session config of a TD that batches by secret: the
+/// bench's, under the scope `sealed_caller`.
+fn sealed_caller_config() -> Loaded {
+    CloudConfig::new(MODEL, RELAY_SPKI, [0x43; 32], now() + 3600, "cpu", 443, 64)
+        .with_batch(crate::cloud_config::ScopedBatch::SealedCaller(
+            crate::cloud_config::SessionBatch {
+                lanes: 4,
+                max_ctx: 4096,
+                chunk: 512,
+                pages: 0,
+            },
+        ))
+        .to_loaded()
+        .unwrap()
+}
+
+/// A batch secret of the bytes `b`, as a caller hands one over.
+fn secret(b: u8) -> e2e::BatchSecret {
+    e2e::BatchSecret::new(zeroize::Zeroizing::new([b; 32])).unwrap()
+}
+
+/// SECURITY (invariant 6): a TD whose quote binds a session
+/// config under the scope `sealed_caller` verifies, the batch read back as
+/// the relay wrote it; the scope `client` still stops at `session`. A
+/// failure is a caller that cannot reach a TD that batches by secret, or
+/// one that reaches a TD that batches by the relay's key.
+#[test]
+fn a_session_config_under_the_sealed_caller_scope_verifies() {
+    let nonce = [0x64; 32];
+    let served = sealed_caller_config();
+    let (doc, col, p) = session_case(&served, nonce);
+    let key = attest::verify_key(&doc, &col, &p, &nonce, now()).expect("sealed_caller");
+    assert_eq!(
+        serde_json::to_value(&key.session_config).unwrap(),
+        serde_json::to_value(&served.config).unwrap()
+    );
+    assert_eq!(
+        key.session_config.batch.map(|b| b.scope()),
+        Some(x0ne_sdk::attest::BatchScope::SealedCaller)
+    );
+}
+
+/// What a TD opens of `sealed` with the gateway key of [`session_case`]'s
+/// TD: the body as JSON, and the whole inner request.
+fn opened_by_the_td(sealed: &[u8], stream: bool) -> Value {
+    let td = Gateway::from_seed(&[5; 32]);
+    let opened = if stream {
+        td.open_stream(sealed).map(|(o, _)| o)
+    } else {
+        td.open(sealed).map(|(o, _)| o)
+    };
+    serde_json::from_slice(&opened.expect("the TD opens it").body).unwrap()
+}
+
+/// SECURITY (the SDK's half of option A): a client session's
+/// batch secret, the 32 bytes its caller drew, travels inside each request
+/// it seals to a TD whose verified config names the scope `sealed_caller`,
+/// as `x0ne.batch_secret` (64 lowercase hex digits), whole and streamed,
+/// the caller's body kept; the same secret in every request of the
+/// session, another session's its own; a client with none seals none.
+/// Toward a TD of another config the secret goes nowhere: neither in the
+/// sealed bytes nor in what the TD opens. Taken through the TD's own
+/// derivation (`batch_secret::take`, under a boot key and the TD's boot
+/// binding), one session's requests are one batch key, two sessions two,
+/// a client without a secret a key per request. A body that names the
+/// field itself is not sealed, and no error of a client quotes its
+/// secret; 32 zero bytes are no secret. A failure is a secret that leaves
+/// the sealed request, reaches a TD that does not batch by it, changes
+/// within a session, or is taken from the caller's body.
+#[test]
+fn a_client_seals_its_batch_secret_to_a_sealed_caller_td_and_to_no_other() {
+    let nonce = [0x65; 32];
+    let served = sealed_caller_config();
+    let (doc, col, p) = session_case(&served, nonce);
+    let key = attest::verify_key(&doc, &col, &p, &nonce, now()).unwrap();
+    let a = Client::with_batch_secret(key.clone(), secret(0x5a));
+    let b = Client::with_batch_secret(key.clone(), secret(0xa5));
+    let none = Client::new(key);
+    assert!(a.seals_a_batch_secret() && b.seals_a_batch_secret());
+    assert!(!none.seals_a_batch_secret());
+    let streamed = |words: &str| {
+        serde_json::to_vec(&json!({
+            "messages": [{ "role": "user", "content": words }],
+            "stream": true,
+            "x0ne": {},
+        }))
+        .unwrap()
+    };
+    let field = |v: &Value| v["x0ne"].get("batch_secret").cloned();
+    let mut bodies = Vec::new();
+    for (client, want) in [
+        (&a, Some(0x5a)),
+        (&a, Some(0x5a)),
+        (&b, Some(0xa5)),
+        (&none, None),
+    ] {
+        let (sealed, _) = client.seal_chat(&question(), &[0x11; 32], now()).unwrap();
+        let whole = opened_by_the_td(&sealed, false);
+        let (sealed, _) = client
+            .seal_chat_stream(&streamed("one two"), &[0x12; 32], now())
+            .unwrap();
+        let stream = opened_by_the_td(&sealed, true);
+        for body in [&whole, &stream] {
+            assert_eq!(
+                field(body),
+                want.map(|w: u8| json!(hex(&[w; 32]))),
+                "{body}"
+            );
+        }
+        assert_eq!(whole["messages"][0]["content"], QUESTION, "{whole}");
+        assert_eq!(stream["messages"][0]["content"], "one two", "{stream}");
+        assert_eq!(stream["stream"], true, "{stream}");
+        bodies.push(whole);
+    }
+    // The TD's derivation of what the SDK sealed.
+    let identity = SessionIdentity::generate([7; 32], [9; 32]);
+    let boot = BindingV2::of(&identity, TD_TLS_SPKI, served.sha256);
+    let boot_key = crate::batch_secret::BootKey::draw().unwrap();
+    let keys: Vec<crate::backend::BatchKey> = bodies
+        .iter_mut()
+        .map(|body| crate::batch_secret::take(&boot_key, &boot, body))
+        .collect();
+    assert!(
+        matches!(keys[0], crate::backend::BatchKey::Sealed(_)),
+        "{keys:?}"
+    );
+    assert_eq!(keys[0], keys[1], "one session, one key");
+    assert!(
+        matches!(keys[2], crate::backend::BatchKey::Sealed(_)),
+        "{keys:?}"
+    );
+    assert_ne!(keys[2], keys[0], "two sessions, two keys");
+    assert!(
+        matches!(keys[3], crate::backend::BatchKey::Alone(_)),
+        "{keys:?}"
+    );
+    // Toward a TD of another config: nowhere.
+    let plain_nonce = [0x66; 32];
+    let (doc, col, p) = session_case(&session_config("cpu"), plain_nonce);
+    let plain = attest::verify_key(&doc, &col, &p, &plain_nonce, now()).unwrap();
+    let c = Client::with_batch_secret(plain, secret(0x5a));
+    assert!(!c.seals_a_batch_secret());
+    let td = Gateway::from_seed(&[5; 32]);
+    for stream in [false, true] {
+        let sealed = if stream {
+            c.seal_chat_stream(&streamed("one two"), &[0x13; 32], now())
+                .unwrap()
+                .0
+        } else {
+            c.seal_chat(&question(), &[0x14; 32], now()).unwrap().0
+        };
+        let body = opened_by_the_td(&sealed, stream);
+        assert_eq!(field(&body), None, "{body}");
+        let inner = if stream {
+            td.open_stream(&sealed).map(|(o, _)| o.body)
+        } else {
+            td.open(&sealed).map(|(o, _)| o.body)
+        }
+        .unwrap();
+        for hay in [&sealed[..], &inner[..]] {
+            assert!(!contains(hay, &[0x5a; 32]), "the secret's bytes");
+            assert!(
+                !contains(hay, hex(&[0x5a; 32]).as_bytes()),
+                "the secret's text"
+            );
+            assert!(!contains(hay, b"batch_secret"), "the field");
+        }
+    }
+    // A body that names the field itself is not sealed, its value unquoted.
+    for client in [&a, &none, &c] {
+        let mine = serde_json::to_vec(&json!({
+            "messages": [{ "role": "user", "content": "hi" }],
+            "x0ne": { "batch_secret": hex(&[0x77; 32]) },
+        }))
+        .unwrap();
+        let e = client
+            .seal_chat(&mine, &[0x15; 32], now())
+            .map(|_| ())
+            .unwrap_err();
+        let text = e.to_string();
+        assert!(text.contains("x0ne.batch_secret"), "{text}");
+        assert!(!text.contains(&hex(&[0x77; 32])), "{text}");
+    }
+    // No error of a client quotes its secret.
+    let errors = [
+        a.seal_chat(&question(), &[0x16; 32], u64::MAX)
+            .map(|_| ())
+            .unwrap_err(),
+        a.seal_chat(b"not json", &[0x17; 32], now())
+            .map(|_| ())
+            .unwrap_err(),
+        a.seal_chat(&streamed("x"), &[0x18; 32], now())
+            .map(|_| ())
+            .unwrap_err(),
+        a.seal_chat_stream(&question(), &[0x19; 32], now())
+            .map(|_| ())
+            .unwrap_err(),
+    ];
+    for e in errors {
+        let text = format!("{e} {e:?}");
+        assert!(!text.contains(&hex(&[0x5a; 32])), "{text}");
+        assert!(!text.to_lowercase().contains(&"5a".repeat(8)), "{text}");
+    }
+    assert!(e2e::BatchSecret::new(zeroize::Zeroizing::new([0; 32])).is_err());
+}
+
+/// SECURITY: whether a client seals its secret follows the
+/// session config its key was verified on, not the copy a caller can edit
+/// (`VerifiedKey::session_config` is public): a key verified on a TD of no
+/// batch, its public view then edited to name the scope `sealed_caller`,
+/// seals no secret; one verified on a TD of that scope, its view edited to
+/// name no batch, still seals it. A failure is a secret an application
+/// sends, by a local edit, to a TD that never announced the scope.
+#[test]
+fn a_clients_secret_follows_the_config_verified_not_its_public_copy() {
+    let nonce = [0x6c; 32];
+    let (doc, col, p) = session_case(&session_config("cpu"), nonce);
+    let mut plain = attest::verify_key(&doc, &col, &p, &nonce, now()).unwrap();
+    // The SDK's copy of the type (one source, two builds).
+    plain.session_config.batch = Some(x0ne_sdk::attest::ScopedBatch::SealedCaller(
+        x0ne_sdk::attest::SessionBatch {
+            lanes: 4,
+            max_ctx: 4096,
+            chunk: 512,
+            pages: 0,
+        },
+    ));
+    let c = Client::with_batch_secret(plain, secret(0x5a));
+    assert!(
+        !c.seals_a_batch_secret(),
+        "an edited view turned the secret on"
+    );
+    let (sealed, _) = c.seal_chat(&question(), &[0x1a; 32], now()).unwrap();
+    let body = opened_by_the_td(&sealed, false);
+    assert!(
+        body.get("x0ne")
+            .and_then(|x| x.get("batch_secret"))
+            .is_none(),
+        "{body}"
+    );
+    let nonce = [0x6d; 32];
+    let (doc, col, p) = session_case(&sealed_caller_config(), nonce);
+    let mut announced = attest::verify_key(&doc, &col, &p, &nonce, now()).unwrap();
+    announced.session_config.batch = None;
+    let c = Client::with_batch_secret(announced, secret(0x5a));
+    assert!(c.seals_a_batch_secret());
+    let (sealed, _) = c.seal_chat(&question(), &[0x1b; 32], now()).unwrap();
+    assert_eq!(
+        opened_by_the_td(&sealed, false)["x0ne"]["batch_secret"],
+        json!(hex(&[0x5a; 32]))
+    );
+}
+
+/// SECURITY, from the client's seal to the receipt: a TD booted under the scope
+/// `sealed_caller` (its gateway batching by secret, as the cloud start-up
+/// builds it) answers a client session's sealed questions, whole and with
+/// no secret, and each answer's receipt checks under the bound key for the
+/// question the caller asked: the secret, taken out of the body before the
+/// chat reads it, changes nothing the receipt signs. Nothing the carrier
+/// sees or the answer holds names the secret. A failure is a TD that
+/// refuses the field it was built to take, or a receipt the secret moved.
+#[tokio::test]
+async fn a_sealed_caller_td_answers_a_session_that_seals_its_secret() {
+    let intel = Arc::new(FakeIntel::new());
+    let bound = SessionIdentity::generate([7; 32], [9; 32]);
+    let config = sealed_caller_config();
+    let (chat_state, digest) = chat_server_with(bound.clone(), None);
+    let bench = Arc::new(Bench {
+        td: Td {
+            intel: intel.clone(),
+            e2e: gateway([5; 32], &bound, &config)
+                .batching_by_secret()
+                .expect("a boot key"),
+            lie: Lie::None,
+        },
+        collateral: collateral(&intel, &[]),
+        chat: chat_state,
+        served: digest.clone(),
+        carried: Mutex::new(Vec::new()),
+        nonces: AtomicU64::new(1),
+    });
+    let app = Router::new()
+        .route("/v2/e2e/chat", post(chat))
+        .with_state(bench.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    let r = Running {
+        url: format!("http://{addr}"),
+        bench: bench.clone(),
+        intel: intel.clone(),
+        digest,
+    };
+    let nonce = [0x6b; 32];
+    let doc = bench.td.key_document(&nonce);
+    let key = attest::verify_key(&doc, &bench.collateral, &policy(&intel), &nonce, now())
+        .expect("sealed_caller");
+    let drawn = [0x4d; 32];
+    // A fresh ephemeral key for each request: the TD's replay memory holds
+    // each one it opened.
+    let mut ikm = 0x70u8;
+    for client in [
+        Client::with_batch_secret(key.clone(), secret(0x4d)),
+        Client::new(key),
+    ] {
+        for _ in 0..2 {
+            ikm += 1;
+            let (request, pending) = client.seal_chat(&question(), &[ikm; 32], now()).unwrap();
+            let (status, response) = send_sealed(&r, request).await;
+            assert_eq!(status, 200, "{}", String::from_utf8_lossy(&response));
+            let (answer, checked) = pending
+                .open_verified(&response, &r.digest, now())
+                .expect("the receipt checks for the question asked");
+            let checked = checked.expect("a 200 carries a receipt");
+            assert!(checked.text.contains("Lyon-Perrache"), "{}", checked.text);
+            for needle in [&drawn[..], hex(&drawn).as_bytes(), b"batch_secret"] {
+                assert!(
+                    !contains(&answer.body, needle),
+                    "the answer names the secret"
+                );
+            }
+        }
+    }
+    for bytes in bench.carried.lock().unwrap().iter() {
+        assert!(!contains(bytes, &drawn) && !contains(bytes, hex(&drawn).as_bytes()));
+        assert!(!contains(bytes, NEEDLE), "the carrier read the question");
+    }
+}
+
+/// SECURITY, through the C ABI (the page's wasm module): the
+/// page draws the secret once per verified key and hands it over as
+/// `batch_secret_hex`, which the key's handle keeps; each request sealed
+/// with that handle to a TD of the scope `sealed_caller` carries it, and
+/// nothing the ABI returns quotes it. Toward a TD of another config it is
+/// sealed in no request. A secret that is not 64 lowercase hex digits, or
+/// that is 32 zero bytes, is not taken, unquoted. A failure is a secret
+/// the ABI drops, sends to the wrong TD, or hands back.
+#[test]
+fn the_c_abi_seals_the_secret_of_its_key_handle_to_a_sealed_caller_td_alone() {
+    use x0ne_sdk::abi::{call, OP_SEAL_CHAT, OP_VERIFY_KEY};
+    let drawn = hex(&[0x3c; 32]);
+    let run = |config: &Loaded, nonce: [u8; 32], secret: Option<&str>| -> (Value, Option<Value>) {
+        let intel = Arc::new(FakeIntel::new());
+        let identity = SessionIdentity::generate([7; 32], [9; 32]);
+        let td = Td::under(intel.clone(), 5, &identity, Lie::None, config);
+        let pol = abi_policy(json!({
+            "machine_type": MACHINE,
+            "model_digest_hex": hex(&[0xab; 32]),
+            "root_der_b64": b64(&intel.root_der),
+            "gce_root_der_b64": b64(&google_root()),
+            "attest": "cpu",
+        }));
+        let mut input = json!({ "document": td.key_document(&nonce),
+            "collateral": collateral(&intel, &[]), "policy": pol,
+            "client_nonce_hex": hex(&nonce), "now": now() });
+        if let Some(s) = secret {
+            input["batch_secret_hex"] = json!(s);
+        }
+        let verified = call(OP_VERIFY_KEY, &serde_json::to_vec(&input).unwrap());
+        if verified["ok"] != true {
+            return (verified, None);
+        }
+        let sealed = call(
+            OP_SEAL_CHAT,
+            &serde_json::to_vec(&json!({ "key": verified["key"],
+                "body": { "messages": [{ "role": "user", "content": "hi" }] },
+                "ikm_hex": hex(&[0x21; 32]), "now": now() }))
+            .unwrap(),
+        );
+        assert_eq!(sealed["ok"], true, "{sealed}");
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(sealed["request_b64"].as_str().unwrap())
+            .unwrap();
+        let body = opened_by_the_td(&bytes, false);
+        assert!(!sealed.to_string().contains(&drawn), "{sealed}");
+        (verified, Some(body))
+    };
+    let (verified, body) = run(&sealed_caller_config(), [0x67; 32], Some(drawn.as_str()));
+    assert_eq!(verified["ok"], true, "{verified}");
+    assert!(
+        !verified.to_string().contains(&drawn),
+        "the verdict quotes it"
+    );
+    assert_eq!(body.unwrap()["x0ne"]["batch_secret"], json!(drawn));
+    let (verified, body) = run(&session_config("cpu"), [0x68; 32], Some(drawn.as_str()));
+    assert_eq!(verified["ok"], true, "{verified}");
+    let body = body.unwrap();
+    assert!(
+        body.get("x0ne")
+            .and_then(|x| x.get("batch_secret"))
+            .is_none(),
+        "{body}"
+    );
+    let (_, body) = run(&sealed_caller_config(), [0x69; 32], None);
+    let body = body.unwrap();
+    assert!(
+        body.get("x0ne")
+            .and_then(|x| x.get("batch_secret"))
+            .is_none(),
+        "{body}"
+    );
+    for bad in [
+        "3c".repeat(31),
+        "3c".repeat(33),
+        "3C".repeat(32),
+        "zz".repeat(32),
+        "00".repeat(32),
+    ] {
+        let (out, body) = run(&sealed_caller_config(), [0x6a; 32], Some(bad.as_str()));
+        assert_eq!(out["ok"], false, "{bad}: {out}");
+        assert!(body.is_none());
+        let error = out["error"].as_str().unwrap();
+        assert!(error.contains("batch_secret_hex"), "{error}");
+        assert!(!error.contains(&bad), "{error}");
+    }
 }
 
 #[tokio::test]
@@ -3299,6 +4587,21 @@ fn node_with(
     policy: Value,
     env: &[(&str, &str)],
 ) -> Result<Value, String> {
+    let (ok, v) = node_out(wasm, r, policy, env)?;
+    if ok {
+        Ok(v)
+    } else {
+        Err(v["error"].as_str().unwrap_or("").to_string())
+    }
+}
+
+/// [`node_with`], the JSON the script printed whether it succeeded or not.
+fn node_out(
+    wasm: &str,
+    r: &Running,
+    policy: Value,
+    env: &[(&str, &str)],
+) -> Result<(bool, Value), String> {
     let node = std::env::var("X0NE_NODE").unwrap_or_else(|_| "node".into());
     let script = concat!(env!("CARGO_MANIFEST_DIR"), "/../x0ne-sdk/js/smoke.mjs");
     let out = std::process::Command::new(node)
@@ -3313,11 +4616,7 @@ fn node_with(
     let stdout = String::from_utf8_lossy(&out.stdout).to_string();
     let v: Value = serde_json::from_str(stdout.trim())
         .map_err(|e| format!("{e}: {stdout} {}", String::from_utf8_lossy(&out.stderr)))?;
-    if out.status.success() {
-        Ok(v)
-    } else {
-        Err(v["error"].as_str().unwrap_or("").to_string())
-    }
+    Ok((out.status.success(), v))
 }
 
 fn wasm_policy(r: &Running) -> Value {
@@ -3442,6 +4741,394 @@ async fn wasm_in_node_keeps_the_logs_checkpoint_between_runs() {
         kept2,
         "the memory moved on a refusal"
     );
+}
+
+/// A page whose `localStorage` refuses access (SecurityError) or every write
+/// (QuotaExceededError) still verifies and talks: `connect()` goes on, both
+/// memories kept for the page only, and its result says so once
+/// (`persistence`), naming each memory that was not stored and no other: a
+/// storage that took the log's checkpoint and refused Intel's documents is
+/// said to have refused those alone. In Node, which has no `localStorage`,
+/// there is nothing to say. A store of the integrator's whose save throws:
+/// its error leaves `connect()`, the key verified before it closed first, no
+/// handle left.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs the wasm32 build and Node: scripts/sdk-wasm.sh"]
+async fn wasm_in_node_goes_on_without_local_storage_and_leaks_no_key() {
+    let r = bench(Lie::None, &[]).await;
+    let run = |mode: &'static str| {
+        let run = Running {
+            url: r.url.clone(),
+            bench: r.bench.clone(),
+            intel: r.intel.clone(),
+            digest: r.digest.clone(),
+        };
+        let pol = wasm_policy(&r);
+        tokio::task::spawn_blocking(move || {
+            node_out(&wasm_bench(), &run, pol, &[("X0NE_SMOKE_STORAGE", mode)])
+        })
+    };
+    for (mode, says) in [("refused", "SecurityError"), ("full", "QuotaExceededError")] {
+        let (ok, v) = run(mode).await.unwrap().expect("node");
+        assert!(ok, "{mode}: {v}");
+        assert_eq!(v["receipt"]["checked"], true, "{mode}: {v}");
+        let said = v["persistence"].as_str().unwrap_or_default();
+        assert!(
+            said.contains(says) && said.contains("this page only"),
+            "{mode}: {v}"
+        );
+        assert!(
+            said.contains("the log's checkpoint") && said.contains("Intel's documents"),
+            "{mode}: {v}"
+        );
+    }
+    // The checkpoint stored, Intel's documents refused: those alone are named.
+    let (ok, v) = run("full-collateral").await.unwrap().expect("node");
+    assert!(ok, "{v}");
+    let said = v["persistence"].as_str().unwrap_or_default();
+    assert!(
+        said.contains("Intel's documents (QuotaExceededError")
+            && said.contains("this page only")
+            && !said.contains("the log's checkpoint"),
+        "{v}"
+    );
+    let (ok, v) = run("").await.unwrap().expect("node");
+    assert!(ok, "{v}");
+    assert_eq!(v["persistence"], Value::Null, "{v}");
+    let (ok, v) = run("throwing-store").await.unwrap().expect("node");
+    assert!(!ok, "{v}");
+    assert!(
+        v["error"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("the integrator's store failed"),
+        "{v}"
+    );
+    assert_eq!(v["key_closed"], true, "{v}");
+}
+
+/// The environment of one run of the smoke script.
+type SmokeEnv = &'static [(&'static str, &'static str)];
+
+/// One run of the smoke script against `r` under `env`, whatever it printed.
+async fn smoke(r: &Running, env: SmokeEnv) -> (bool, Value) {
+    let run = Running {
+        url: r.url.clone(),
+        bench: r.bench.clone(),
+        intel: r.intel.clone(),
+        digest: r.digest.clone(),
+    };
+    let pol = wasm_policy(r);
+    tokio::task::spawn_blocking(move || node_out(&wasm_bench(), &run, pol, env))
+        .await
+        .unwrap()
+        .expect("node")
+}
+
+/// SECURITY: a page that renews its key calls `connect()`
+/// again. Without a `localStorage` it can use (Node, access refused), or
+/// with one that refuses every write, the loader's own copy of both memories
+/// lasts the page: the second call hands the module the log's checkpoint and
+/// Intel's documents the first one kept, so a log gone back or an older
+/// document is still refused. A storage that refused the write still holds
+/// what it held before: that older value does not replace the newer copy.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs the wasm32 build and Node: scripts/sdk-wasm.sh"]
+async fn wasm_in_node_keeps_both_memories_for_the_page_across_connects() {
+    let r = bench(Lie::None, &[]).await;
+    let cases: [(&str, SmokeEnv); 3] = [
+        ("no storage", &[("X0NE_SMOKE_RECONNECT", "1")]),
+        (
+            "refused",
+            &[
+                ("X0NE_SMOKE_RECONNECT", "1"),
+                ("X0NE_SMOKE_STORAGE", "refused"),
+            ],
+        ),
+        (
+            "stale-full",
+            &[
+                ("X0NE_SMOKE_RECONNECT", "1"),
+                ("X0NE_SMOKE_STORAGE", "stale-full"),
+            ],
+        ),
+    ];
+    for (mode, env) in cases {
+        let (ok, v) = smoke(&r, env).await;
+        assert!(ok, "{mode}: {v}");
+        let handed = &v["reconnect"]["handed"];
+        assert_eq!(handed.as_array().map(Vec::len), Some(2), "{mode}: {v}");
+        assert_eq!(handed[0]["tlog"], false, "{mode}: {v}");
+        // An older memory already stored is what the first call hands over.
+        let first = if mode == "stale-full" {
+            json!(0)
+        } else {
+            Value::Null
+        };
+        assert_eq!(handed[0]["collateral_documents"], first, "{mode}: {v}");
+        assert_eq!(handed[1]["tlog"], true, "{mode}: {v}");
+        assert!(
+            handed[1]["collateral_documents"].as_u64().unwrap_or(0) >= 4,
+            "{mode}: {v}"
+        );
+        assert!(
+            v["reconnect"]["tlog_before"].as_u64().is_some(),
+            "{mode}: {v}"
+        );
+        // SECURITY: each connect() draws a batch secret of its
+        // own for the key it verifies: 64 lowercase hex digits, not zero, a
+        // new one each time. And every buffer the loader encoded an input
+        // into (the secret's among them) is zero once its call returned.
+        for h in handed.as_array().unwrap() {
+            assert_eq!(h["batch_secret"], true, "{mode}: {v}");
+            assert_eq!(h["batch_secret_new"], true, "{mode}: {v}");
+        }
+        assert_eq!(v["inputs_wiped"], json!([true, true]), "{mode}: {v}");
+    }
+}
+
+/// SECURITY: a memory of Intel's documents the loader cannot
+/// read is not an empty one: text cut short in `localStorage`, or the JSON
+/// `null` stored in its place. `connect()` refuses either with the module's
+/// code for it (76, at `collateral-memory`) before anything is verified,
+/// and leaves what the storage holds: clearing it is the integrator's
+/// decision, never the loader's.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs the wasm32 build and Node: scripts/sdk-wasm.sh"]
+async fn wasm_in_node_refuses_a_stored_memory_it_cannot_read_and_leaves_it() {
+    let r = bench(Lie::None, &[]).await;
+    let cases: [(SmokeEnv, &str); 2] = [
+        (
+            &[("X0NE_SMOKE_STORAGE", "corrupt")],
+            "{\"schema\":\"x0ne-sdk/collateral-memory/v1\",\"seen\":{\"tcb_info/ea",
+        ),
+        (&[("X0NE_SMOKE_STORAGE", "null")], "null"),
+    ];
+    for (env, stored) in cases {
+        let (ok, v) = smoke(&r, env).await;
+        assert!(!ok, "{env:?}: {v}");
+        assert_eq!(
+            (&v["code"], &v["step"]),
+            (&json!(76), &json!("collateral-memory")),
+            "{env:?}: {v}"
+        );
+        assert_eq!(v["stored"], stored, "{env:?}: {v}");
+        assert!(
+            r.bench.carried.lock().unwrap().is_empty(),
+            "nothing was sealed"
+        );
+    }
+}
+
+/// SECURITY: the memory of a page never goes back. Two
+/// `connect()` calls at once: the one that started first is still waiting
+/// for its collateral when the other verifies on Intel's current root CA
+/// CRL and keeps it; the first is then relayed an older genuine CRL. It
+/// reads the memory after its last wait, so it is held to what the other
+/// kept: refused under `strict` (76, at `revocation`), named under
+/// `transparent`, and under both the storage still holds the newer date.
+/// Read before the wait, the memory was empty, the older CRL was accepted
+/// unseen and its date stored over the newer one.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs the wasm32 build and Node: scripts/sdk-wasm.sh"]
+async fn wasm_in_node_two_connects_at_once_never_take_the_memory_back() {
+    let r = bench(Lie::None, &[]).await;
+    // Genuine, inside its window, and twenty days older than the bench's.
+    let older_this_update = now() - 20 * DAY;
+    let older = Collateral {
+        root_ca_crl_der_b64: b64(&r.intel.root_crl(&[], (older_this_update, now() + 30 * DAY))),
+        ..collateral(&r.intel, &[])
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("older-collateral.json");
+    std::fs::write(&file, serde_json::to_vec(&older).unwrap()).unwrap();
+    for tcb in ["transparent", "strict"] {
+        let mut pol = wasm_policy(&r);
+        pol["tcb"] = json!(tcb);
+        let run = Running {
+            url: r.url.clone(),
+            bench: r.bench.clone(),
+            intel: r.intel.clone(),
+            digest: r.digest.clone(),
+        };
+        let file_s = file.to_str().unwrap().to_string();
+        let (ok, v) = tokio::task::spawn_blocking(move || {
+            node_out(
+                &wasm_bench(),
+                &run,
+                pol,
+                &[
+                    ("X0NE_SMOKE_INTERLEAVE", &file_s),
+                    ("X0NE_SMOKE_STORAGE", "working"),
+                ],
+            )
+        })
+        .await
+        .unwrap()
+        .expect("node");
+        assert!(ok, "{tcb}: {v}");
+        let i = &v["interleaved"];
+        let kept = i["kept_by_first"]
+            .as_u64()
+            .unwrap_or_else(|| panic!("{tcb}: no root CA CRL kept: {v}"));
+        assert!(kept > older_this_update, "{tcb}: {v}");
+        assert_eq!(
+            i["stored_after"],
+            json!(kept),
+            "{tcb}: the memory went back: {v}"
+        );
+        // The held call handed the module what the other had kept.
+        assert!(
+            i["handed"][1]["collateral_documents"].as_u64().unwrap_or(0) >= 4,
+            "{tcb}: {v}"
+        );
+        let second = &i["second"];
+        if tcb == "strict" {
+            assert_eq!(
+                (&second["ok"], &second["code"], &second["step"]),
+                (&json!(false), &json!(76), &json!("revocation")),
+                "{v}"
+            );
+        } else {
+            assert_eq!(second["ok"], true, "{v}");
+            let named = second["rollback"].as_array().is_some_and(|lines| {
+                lines
+                    .iter()
+                    .any(|l| l.as_str().is_some_and(|l| l.contains("root CA CRL")))
+            });
+            assert!(named, "the older CRL is not named: {v}");
+            assert_eq!(second["kept"], json!(kept), "{v}");
+        }
+    }
+}
+
+/// SECURITY: the log's checkpoint is read after the last
+/// wait too. `connect()` awaits the integrator's consistency proof from the
+/// size it remembers; when another `connect()` of the page stores a newer
+/// checkpoint meanwhile, it asks again from that one and hands the module
+/// the checkpoint the storage holds with the proof that goes with it, never
+/// the older pair. A checkpoint that moves at every fetch ends the call
+/// with an error, no key verified. Run against a stand-in module: the
+/// loader's ordering is what is tested, no proof is real.
+#[test]
+#[ignore = "needs Node: scripts/sdk-wasm.sh"]
+fn wasm_loader_fetches_the_logs_proof_again_when_its_checkpoint_moved() {
+    let node = std::env::var("X0NE_NODE").unwrap_or_else(|_| "node".into());
+    let script = concat!(env!("CARGO_MANIFEST_DIR"), "/../x0ne-sdk/js/stand-in.mjs");
+    let run = |mode: &str| {
+        let out = std::process::Command::new(&node)
+            .arg(script)
+            .arg(mode)
+            .output()
+            .expect("node runs");
+        let stdout = String::from_utf8_lossy(&out.stdout).to_string();
+        serde_json::from_str::<Value>(stdout.trim())
+            .unwrap_or_else(|e| panic!("{e}: {stdout} {}", String::from_utf8_lossy(&out.stderr)))
+    };
+    let v = run("moved");
+    assert_eq!(v["error"], Value::Null, "{v}");
+    assert_eq!(v["asked"], json!([1, 2]), "{v}");
+    assert_eq!(
+        v["handed"],
+        json!([{"checkpoint_size": 2, "consistency": "proof from 2", "memory_documents": null}]),
+        "{v}"
+    );
+    let v = run("restless");
+    assert!(
+        v["error"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("kept changing"),
+        "{v}"
+    );
+    assert_eq!(v["handed"], json!([]), "nothing was verified: {v}");
+}
+
+/// SECURITY: what a page read from its storage is not lost
+/// when the next read fails. `connect()` reads each memory more than once;
+/// here every key of the storage is read once and each later read throws,
+/// before anything is verified. The module is still handed the checkpoint
+/// and the memory of Intel's documents the first read returned, with the
+/// proof that goes with that checkpoint: not an empty memory, which would
+/// hold the key to the release's floor alone. Run against a stand-in
+/// module: the loader's fallback is what is tested.
+#[test]
+#[ignore = "needs Node: scripts/sdk-wasm.sh"]
+fn wasm_loader_keeps_what_it_read_when_the_next_read_fails() {
+    let node = std::env::var("X0NE_NODE").unwrap_or_else(|_| "node".into());
+    let script = concat!(env!("CARGO_MANIFEST_DIR"), "/../x0ne-sdk/js/stand-in.mjs");
+    let out = std::process::Command::new(&node)
+        .arg(script)
+        .arg("read-fails")
+        .output()
+        .expect("node runs");
+    let stdout = String::from_utf8_lossy(&out.stdout).to_string();
+    let v = serde_json::from_str::<Value>(stdout.trim())
+        .unwrap_or_else(|e| panic!("{e}: {stdout} {}", String::from_utf8_lossy(&out.stderr)));
+    assert_eq!(v["error"], Value::Null, "{v}");
+    assert_eq!(v["asked"], json!([1]), "{v}");
+    assert_eq!(
+        v["handed"],
+        json!([{"checkpoint_size": 1, "consistency": "proof from 1", "memory_documents": 1}]),
+        "{v}"
+    );
+}
+
+/// SECURITY: the same with the module itself. The page's
+/// storage holds a memory whose root CA CRL is dated later than the one the
+/// carrier relays; it is read once, when `connect()` starts, and every later
+/// read throws. The key is still verified on that memory: the relayed CRL
+/// is named older than the newest seen. Falling back to an empty memory,
+/// the module would have seen no rollback.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs the wasm32 build and Node: scripts/sdk-wasm.sh"]
+async fn wasm_in_node_verifies_on_the_memory_it_read_when_the_next_read_fails() {
+    let r = bench(Lie::None, &[]).await;
+    let (ok, v) = smoke(&r, &[("X0NE_SMOKE_STORAGE", "read-once")]).await;
+    assert!(ok, "{v}");
+    let named = v["verified"]["collateral_rollback"]
+        .as_array()
+        .is_some_and(|lines| {
+            lines.iter().any(|l| {
+                l.as_str()
+                    .is_some_and(|l| l.contains("root CA CRL") && l.contains("4102444800"))
+            })
+        });
+    assert!(
+        named,
+        "the memory read first was not the one verified on: {v}"
+    );
+}
+
+/// SECURITY: the loader keeps no key whose module said no
+/// deadline. A module from before the deadlines returns a verified key
+/// without `evidence_until_unix`; one that returns anything but a second
+/// count is no better. `connect()` refuses either, naming the field, the key
+/// closed first: a page never seals under a module that would not stop it.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs the wasm32 build and Node: scripts/sdk-wasm.sh"]
+async fn wasm_in_node_refuses_a_module_that_returns_no_deadline() {
+    let r = bench(Lie::None, &[]).await;
+    let cases: [SmokeEnv; 2] = [
+        &[("X0NE_SMOKE_MODULE", "old")],
+        &[("X0NE_SMOKE_MODULE", "odd")],
+    ];
+    for env in cases {
+        let (ok, v) = smoke(&r, env).await;
+        assert!(!ok, "{env:?}: {v}");
+        assert!(
+            v["error"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("evidence_until_unix"),
+            "{env:?}: {v}"
+        );
+        assert_eq!(v["key_closed"], true, "{env:?}: {v}");
+        assert!(
+            r.bench.carried.lock().unwrap().is_empty(),
+            "nothing was sealed"
+        );
+    }
 }
 
 /// The wasm32 build refuses as the native one does.

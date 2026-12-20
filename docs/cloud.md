@@ -336,7 +336,9 @@ After "yes":
 10. `[5/5]` The API is served on `--listen`. Under that line, `Context: N
     tokens, prompt and answer together.` gives the TD's bound: the model's
     context, cut to what fits in the GPU memory left once the weights are
-    loaded (`/v2/ready`; absent from a TD before 0.2.0-beta.6). A prompt of N tokens or more is refused (413) and a
+    loaded, and for Ministral 3 on x0ne Core to 16,384 tokens whatever the
+    memory (`core_backend::core_context`; `/v2/ready`; absent from a TD
+    before 0.2.0-beta.6). A prompt of N tokens or more is refused (413) and a
     completion stops at N; `/x0ne/v1/status` carries it as
     `model.context_tokens`. It serves until one of these: Ctrl-C,
     Ctrl-\ (SIGQUIT), SIGTERM, SIGHUP or another signal that would end the
@@ -465,8 +467,9 @@ chat in the terminal at step `[5/5]`.
   is absent, or present without a pinned served-model digest ("no served
   digest pinned yet"), is refused (exit 2): nothing is asked, nothing is
   created. The message lists the models the catalog pins with a served
-  digest: `qwen3:0.6b`, `qwen3:1.7b`, `qwen3:8b`, `qwen3:14b` and `qwen3:32b`
-  in this version, Qwen3 only ([docs/models.md](models.md)). On hardware,
+  digest: `qwen3:0.6b`, `qwen3:1.7b`, `qwen3:8b`, `qwen3:14b`, `qwen3:32b`
+  and `ministral3:14b` in this version, Qwen3 and Ministral 3
+  ([docs/models.md](models.md)). On hardware,
   this Engine on x0ne Core has served `qwen3:8b` only, in one TEST run on
   2026-11-04 ([hardware-runs.md](hardware-runs.md)).
 - **In the TD**, `x0ne-infer --cloud-config` pulls the model and checks every
@@ -1147,6 +1150,22 @@ stops being accepted alone once that age has passed, so a copy next to the
 reference that nothing renews is refused from then on: a gateway whose timer
 renews the proof elsewhere passes that file with `--tlog-proof`.
 `x0ne-engine-tlog verify` takes the same option.
+
+**A reference kept past its date.** The relay admits the reference when
+it starts; the TD's document comes later, once the VM is created and has
+booted. If it comes after `expires_at` (below), the relay refuses it with
+100 before judging anything of it (`remote_verify::verify_document`,
+`verify_snp_document`), naming the reference and the date, as a new
+admission of that proof would be refused: start the session again, which
+admits the reference anew. Until 0.2.0-beta.8 the relay verified such a
+document. The window is the time between the relay's start and the TD's
+first answer, minutes; the VM exists by then, so a session about to start on
+a proof that expires within the hour (`check-reference` prints its
+`expires_at`) is better started on a renewed proof (`--tlog-proof`), or
+once that proof is past its date, when the relay admits the log's current
+checkpoint instead. A relay verifies one TD, once:
+the session quotes it checks on each connection afterwards are that TD's
+and do not read the reference again.
 
 **Checking a reference before a session.** `x0ne-engine-proxy
 check-reference [--reference <file>] [--tlog-proof <proof>] [--offline]`

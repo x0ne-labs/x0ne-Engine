@@ -72,8 +72,9 @@ pub const EXIT_NOT_LOGGED: i32 = 100;
 pub const ENTRY_HEADER: &str = "x0ne-engine/image-reference/v1";
 pub const PROOF_SUFFIX: &str = ".tlog-proof";
 pub const MAX_PROOF_BYTES: u64 = (tlog::MAX_NOTE_BYTES + 4096) as u64;
-/// A cosignature dated more than this ahead of the local clock is not counted.
-pub const FUTURE_SKEW_S: u64 = 300;
+/// A cosignature dated more than this ahead of the local clock is not
+/// counted: the crate's one clock skew ([`crate::nras::CLOCK_SKEW_SECS`]).
+pub const FUTURE_SKEW_S: u64 = crate::nras::CLOCK_SKEW_SECS;
 const MAX_TILE_BYTES: u64 = tlog::TILE_WIDTH * 32;
 
 /// The logged entry of a reference: what the inclusion proof must lead from.
@@ -402,6 +403,44 @@ pub struct Logged {
     /// proof file alone was already past its date, and from this date on
     /// the log's checkpoint must be read again, or the proof renewed.
     pub expires_at: u64,
+}
+
+impl Logged {
+    /// Ok while `now` is at most [`Logged::expires_at`], that second
+    /// included; past it, why. The same proof admitted anew is then refused
+    /// as stale ([`check_offline`]), so whoever keeps an admitted reference
+    /// asks this at each use and refuses past it: an SDK policy kept between
+    /// verifications (`x0ne-sdk` `attest::verify_key`, `verify_quote`), a
+    /// relay whose TD's document comes after the proof expired
+    /// (`remote_verify::verify_document`, `verify_snp_document`). The remedy
+    /// is a new admission, on a fresh checkpoint.
+    pub fn fresh_at(&self, now: u64) -> Result<(), String> {
+        if now <= self.expires_at {
+            return Ok(());
+        }
+        let t = self.expires_at;
+        Err(format!(
+            "the reference's log proof expired at {t} ({}T{:02}:{:02}:{:02}Z), {} s before now: \
+             the checkpoint it was admitted on has no fresh quorum of cosignatures any more; \
+             admit the reference again, with a fresh checkpoint",
+            crate::openpgp::utc_date(t),
+            t % 86_400 / 3_600,
+            t % 3_600 / 60,
+            t % 60,
+            now - t
+        ))
+    }
+
+    /// The first second at which this admission no longer holds: the
+    /// `quorum`-th newest of the cosignatures it counted plus `max_age_s`,
+    /// plus one ([`Logged::expires_at`] is the last second accepted). A
+    /// cosignature dated within the skew ahead of the clock only lasts
+    /// longer as the clock moves, so the count never drops before then. A
+    /// verdict built on this admission holds no longer
+    /// (`x0ne-sdk`'s `VerifiedKey::evidence_until_unix`).
+    pub fn admitted_until_unix(&self) -> u64 {
+        self.expires_at.saturating_add(1)
+    }
 }
 
 /// The log's files in a directory. Paths are the log's own, nothing else.
@@ -3273,6 +3312,106 @@ pub(crate) mod tests {
             day().expires_at(&near, NOW),
             Some(NOW + FUTURE_SKEW_S + DAY)
         );
+    }
+
+    /// `Logged::fresh_at`, which every keeper of an admitted reference asks
+    /// at each use: Ok up to `expires_at`, that second included, refused
+    /// from the next, the date named in UTC with the remedy. On a TEST proof
+    /// under a one-day policy it agrees, second by second around the date,
+    /// with a new admission of the same proof (`check_offline`). A failure
+    /// is a kept reference that outlives what a new admission accepts, or
+    /// one refused a second early.
+    #[test]
+    fn a_kept_proof_is_fresh_to_its_expiry_included_as_a_new_admission_is() {
+        let logged = |expires_at| Logged {
+            origin: ORIGIN.into(),
+            index: 0,
+            size: 1,
+            root_hex: "00".repeat(32),
+            cosigned_by: vec![],
+            refreshed: false,
+            expires_at,
+        };
+        let l = logged(NOW);
+        assert_eq!(l.fresh_at(NOW - 1), Ok(()));
+        assert_eq!(l.fresh_at(NOW), Ok(()));
+        let e = l.fresh_at(NOW + 1).unwrap_err();
+        assert!(
+            e.contains("log proof expired at 1792627200 (2026-10-22T00:00:00Z), 1 s before now")
+                && e.contains("admit the reference again, with a fresh checkpoint"),
+            "{e}"
+        );
+        assert!(l.fresh_at(u64::MAX).unwrap_err().contains("s before now"));
+        assert_eq!(logged(u64::MAX).fresh_at(u64::MAX), Ok(()));
+        let reference = br#"{"schema":"TEST reference of fresh_at"}"#;
+        let proof = proof_of_one(reference, NOW);
+        let admitted = check_offline(reference, &proof, &day(), NOW).unwrap();
+        assert_eq!(admitted.expires_at, NOW + DAY);
+        for at in [
+            NOW + 1,
+            NOW + DAY - 1,
+            NOW + DAY,
+            NOW + DAY + 1,
+            NOW + 2 * DAY,
+        ] {
+            assert_eq!(
+                admitted.fresh_at(at).is_ok(),
+                check_offline(reference, &proof, &day(), at).is_ok(),
+                "at NOW + {}",
+                at - NOW
+            );
+        }
+        assert!(admitted.fresh_at(NOW + DAY).is_ok());
+        assert!(admitted.fresh_at(NOW + DAY + 1).is_err());
+    }
+
+    /// SECURITY: an admission ends where the cosignatures it
+    /// counted no longer make its quorum, and a verdict built on it ends
+    /// there too: the `quorum`-th newest counted cosignature plus the
+    /// maximum age, plus one. Replayed at that second the proof is refused,
+    /// a second before it is admitted.
+    #[test]
+    fn an_admission_ends_where_the_cosignatures_it_counted_no_longer_make_its_quorum() {
+        let reference = b"{\"reference\": 1662}";
+        let mut log = MemoryLog::new();
+        log.append(reference);
+        let proof = log.proof(0, NOW - 1000);
+        let second = NoteKey::new(
+            "test.invalid/x0ne-engine/witness-2",
+            KeyKind::CosignatureV1,
+            secret("witness-2").verifying_key().to_bytes(),
+        )
+        .unwrap();
+        let text = tlog::parse_note(&tlog::parse_tlog_proof(&proof).unwrap().checkpoint)
+            .unwrap()
+            .text;
+        let both = format!(
+            "{proof}{}",
+            tlog::sign_line(&text, &second, &secret("witness-2"), NOW - 800)
+        );
+        let of = |quorum| Policy {
+            witnesses: vec![witness_key(), second.clone()],
+            quorum,
+            max_age_s: 1100,
+            ..policy()
+        };
+        let at = |quorum, now| check_offline(reference, &both, &of(quorum), now);
+        // Quorum 2: the older cosignature, NOW - 1000 + 1100, plus one.
+        let two = at(2, NOW).unwrap();
+        assert_eq!(two.admitted_until_unix(), NOW + 101, "{two:?}");
+        assert_eq!(at(2, NOW + 100).unwrap().admitted_until_unix(), NOW + 101);
+        assert!(at(2, NOW + 101).unwrap_err().contains("checkpoint stale"));
+        // Quorum 1: the newer one, NOW - 800 + 1100, plus one.
+        let one = at(1, NOW).unwrap();
+        assert_eq!(one.admitted_until_unix(), NOW + 301, "{one:?}");
+        at(1, NOW + 300).unwrap();
+        assert!(at(1, NOW + 301).unwrap_err().contains("checkpoint stale"));
+        // At the last second u64 holds, no addition wraps.
+        let last = Logged {
+            expires_at: u64::MAX,
+            ..two
+        };
+        assert_eq!(last.admitted_until_unix(), u64::MAX);
     }
 
     /// A proof the log refreshed is dated by the checkpoint admitted, the

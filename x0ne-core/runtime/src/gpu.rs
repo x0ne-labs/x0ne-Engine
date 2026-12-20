@@ -20,6 +20,13 @@
 //! ```
 //!
 //! ```compile_fail
+//! use x0ne_core_runtime::gpu::{Gpu, Out};
+//! fn f(g: &Gpu) -> x0ne_core_runtime::Result<()> {
+//!     g.gemm_strided_batched(0x1000, 2048, 768, 1 << 20, 0x2000, 8, 768, 512, 0x3000, 8, 2048, 128, Out::F32)
+//! }
+//! ```
+//!
+//! ```compile_fail
 //! fn f(g: &x0ne_core_runtime::gpu::Gpu) -> x0ne_core_runtime::Result<()> {
 //!     g.memset_u32(0x1000, 0, 1 << 30)
 //! }
@@ -62,6 +69,7 @@
 //!     unsafe {
 //!         x0ne_core_runtime::launch!(g, g.f.advance, (1, 1), 32; 0x1000u64)?;
 //!         g.gemm(0x1000, 4096, 4096, 0x2000, 512, 0x3000, Out::F32)?;
+//!         g.gemm_strided_batched(0x1000, 2048, 768, 1 << 20, 0x2000, 8, 768, 512, 0x3000, 8, 2048, 128, Out::F32)?;
 //!         g.memset_u32(0x1000, 0, 1 << 30)?;
 //!         g.copy_to_host_async((&mut word as *mut u32).cast(), 0x1000, 64)?;
 //!         g.copy_to_device_async(0x1000, (&word as *const u32).cast(), 64)?;
@@ -77,6 +85,7 @@ use crate::cuda::{
     CUgraphExec, CUmodule, CUstream,
 };
 use crate::error::{Error, Result};
+use crate::sizes;
 use std::ffi::{c_int, c_void, CString};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -645,6 +654,8 @@ pub struct Funcs {
     pub qk_norm_rope_kv_write: Kernel,
     /// The blind batch's K/V write: each row at its own slot and position, dummy rows in the spare.
     pub qk_norm_rope_kv_write_rows: Kernel,
+    /// Ministral 3's K/V write: no q/k norm, YaRN's attention factor, the query scale.
+    pub rope_kv_write: Kernel,
     pub attention_decode: Kernel,
     pub attention_decode_split: Kernel,
     /// The split-K kernel with one block per (kv head, slice), for GQA groups of 1, 2, 4, 8.
@@ -675,6 +686,16 @@ pub struct Funcs {
     pub batch_scrub: Kernel,
     pub batch_last_row: Kernel,
     pub batch_outbox: Kernel,
+    pub moe_combine_dense: Kernel,
+    /// The session batch's kernels (cuda/session.cu): the feed of a step's rows, the K/V write
+    /// into pages, the decode attention of every row over its own pages (GQA groups of 1, 2, 4,
+    /// 5, 8), the prefill attention of one chunk, the chunk's last row, the words of a step.
+    pub session_feed: Kernel,
+    pub session_kv_write: Kernel,
+    pub session_decode_group: [(u32, Kernel); 5],
+    pub session_prefill: Kernel,
+    pub session_last_row: Kernel,
+    pub session_out: Kernel,
 }
 
 /// A captured launch sequence, instantiated once, replayed with `Gpu::launch_graph`.
@@ -735,6 +756,22 @@ impl Event {
             "cuEventRecord",
         )
     }
+    /// Milliseconds from this event to `later`, two timed events (`Gpu::timing_event`) of
+    /// this context whose work is done (`step-timing` only).
+    #[cfg(feature = "step-timing")]
+    pub fn elapsed_ms(&self, later: &Event) -> Result<f32> {
+        let t = cuda::timing()?;
+        let c = &self.core;
+        c.bind()?;
+        let mut ms = 0f32;
+        check(
+            // SAFETY: two events of this context and a live local; the call reads their timestamps.
+            unsafe { (t.event_elapsed)(&mut ms, self.ev, later.ev) },
+            "cuEventElapsedTime",
+        )?;
+        Ok(ms)
+    }
+
     /// Blocks until the recorded work is done. Not counted as a stream synchronization.
     pub fn wait(&self) -> Result<()> {
         let c = &self.core;
@@ -1266,6 +1303,7 @@ impl Gpu {
             add_rmsnorm: get("x0ne_add_rmsnorm_bf16")?,
             qk_norm_rope_kv_write: get("x0ne_qk_norm_rope_kv_write_bf16")?,
             qk_norm_rope_kv_write_rows: get("x0ne_qk_norm_rope_kv_write_rows_bf16")?,
+            rope_kv_write: get("x0ne_rope_kv_write_bf16")?,
             attention_decode: get("x0ne_attention_decode_bf16")?,
             attention_decode_split: get("x0ne_attention_decode_split_bf16")?,
             attention_decode_split_group: [
@@ -1298,6 +1336,19 @@ impl Gpu {
             batch_scrub: get("x0ne_batch_scrub_u32")?,
             batch_last_row: get("x0ne_batch_last_row_bf16")?,
             batch_outbox: get("x0ne_batch_outbox_f32")?,
+            moe_combine_dense: get("x0ne_moe_combine_dense_bf16")?,
+            session_feed: get("x0ne_session_feed_u32")?,
+            session_kv_write: get("x0ne_session_kv_write_bf16")?,
+            session_decode_group: [
+                (1, get("x0ne_session_decode_g1_bf16")?),
+                (2, get("x0ne_session_decode_g2_bf16")?),
+                (4, get("x0ne_session_decode_g4_bf16")?),
+                (5, get("x0ne_session_decode_g5_bf16")?),
+                (8, get("x0ne_session_decode_g8_bf16")?),
+            ],
+            session_prefill: get("x0ne_session_prefill_bf16")?,
+            session_last_row: get("x0ne_session_last_row_bf16")?,
+            session_out: get("x0ne_session_out_u32")?,
         };
 
         let b = cuda::blas()?;
@@ -1442,6 +1493,42 @@ impl Gpu {
             grouped: false,
             per_sm,
             // grid_x is slots times kv heads, both not 0 (checked above).
+            splits: (self.sms.saturating_mul(per_sm) / grid_x).max(1),
+        })
+    }
+
+    /// The session batch's decode attention for a geometry (`x0ne_session_decode_g*`): a block
+    /// serves the G q heads of one kv head of one row (grid rows * kv_heads x P), for the GQA
+    /// groups with a compiled kernel (1, 2, 4, 5, 8). P is one wave of that kernel over the GPU
+    /// for one row (SMs times blocks per SM over the kv heads, at least 1): fixed per GPU and
+    /// geometry, never a function of the rows of a step, so that a row's keys are split the same
+    /// way whatever runs beside it. Refused: what `split_plan` refuses, a group without a kernel.
+    pub fn session_plan(&self, q_heads: usize, kv_heads: usize) -> Result<SplitPlan> {
+        if q_heads == 0 || kv_heads == 0 || !q_heads.is_multiple_of(kv_heads) {
+            return Err(Error::Gpu(format!(
+                "{q_heads} q heads for {kv_heads} kv heads"
+            )));
+        }
+        let group = q_heads / kv_heads;
+        let Some(&(g, kernel)) = self
+            .f
+            .session_decode_group
+            .iter()
+            .find(|(g, _)| *g as usize == group)
+        else {
+            return Err(Error::Gpu(format!(
+                "session decode: no kernel for a GQA group of {group}"
+            )));
+        };
+        let grid_x =
+            u32::try_from(kv_heads).map_err(|_| Error::Gpu("head count exceeds u32".into()))?;
+        let per_sm = self.blocks_per_sm(kernel, x0ne_core_kernels::SPLIT_BLOCK)?;
+        Ok(SplitPlan {
+            kernel,
+            grid_x,
+            group: g,
+            grouped: true,
+            per_sm,
             splits: (self.sms.saturating_mul(per_sm) / grid_x).max(1),
         })
     }
@@ -1629,6 +1716,94 @@ impl Gpu {
         )
     }
 
+    /// `batch` GEMMs of `gemm` in one cuBLAS call: for b < batch, `Y_b[n][rows] = X_b[n][cols]
+    /// W_b^T`, where W_b `[rows][cols]` starts `b * w_stride` values after `w`, row i of X_b
+    /// `i * x_ld + b * x_stride` values after `x`, row i of Y_b `i * y_ld + b * y_stride` after
+    /// `y`. bf16 in, f32 accumulation, the types and computation of `gemm`. Sizes and strides
+    /// in values. Counts as one GEMM.
+    ///
+    /// # Safety
+    ///
+    /// For every b < batch, the `rows * cols` bf16 of W_b, the `n` rows of `cols` bf16 of X_b
+    /// and the `n` rows of `rows` values of `out` of Y_b are device memory of this context; no
+    /// Y_b overlaps another Y_b, a W_b or an X_b; all of it stays allocated until the GEMM is done
+    /// on the stream. The workspace was set (`set_cublas_workspace`).
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn gemm_strided_batched(
+        &self,
+        w: u64,
+        rows: usize,
+        cols: usize,
+        w_stride: usize,
+        x: u64,
+        x_ld: usize,
+        x_stride: usize,
+        n: usize,
+        y: u64,
+        y_ld: usize,
+        y_stride: usize,
+        batch: usize,
+        out: Out,
+    ) -> Result<()> {
+        let i = |v: usize| {
+            i32::try_from(v)
+                .map_err(|_| Error::Gpu(format!("batched gemm dimension {v} exceeds i32")))
+        };
+        let l = |v: usize| {
+            i64::try_from(v).map_err(|_| Error::Gpu(format!("batched gemm stride {v} exceeds i64")))
+        };
+        let (m, nn, k, ldb, ldc, count) =
+            (i(rows)?, i(n)?, i(cols)?, i(x_ld)?, i(y_ld)?, i(batch)?);
+        let (sa, sb, sc) = (l(w_stride)?, l(x_stride)?, l(y_stride)?);
+        if x_ld < cols || y_ld < rows {
+            return Err(Error::Gpu(format!(
+                "batched gemm: rows of {x_ld} inputs for {cols} columns, of {y_ld} outputs for {rows} rows"
+            )));
+        }
+        let (alpha, beta) = (1f32, 0f32);
+        let ctype = match out {
+            Out::Bf16 => cuda::CUDA_R_16BF,
+            Out::F32 => cuda::CUDA_R_32F,
+        };
+        self.core.bind()?;
+        bump(&self.core.tally.gemms);
+        let b = cuda::blas()?;
+        // Column-major view, per batch: C_b (m x n, ldc y_ld) = A_b^T (A_b = W_b as cols x rows,
+        // lda cols) * B_b (cols x n, ldb x_ld).
+        check_blas(
+            // SAFETY: alpha and beta live across the call (host pointer mode); the matrices are
+            // the caller's contract.
+            unsafe {
+                (b.gemm_strided_batched_ex)(
+                    self.blas,
+                    cuda::CUBLAS_OP_T,
+                    cuda::CUBLAS_OP_N,
+                    m,
+                    nn,
+                    k,
+                    (&alpha as *const f32).cast(),
+                    w as *const c_void,
+                    cuda::CUDA_R_16BF,
+                    k,
+                    sa,
+                    x as *const c_void,
+                    cuda::CUDA_R_16BF,
+                    ldb,
+                    sb,
+                    (&beta as *const f32).cast(),
+                    y as *mut c_void,
+                    ctype,
+                    ldc,
+                    sc,
+                    count,
+                    cuda::CUBLAS_COMPUTE_32F,
+                    cuda::CUBLAS_GEMM_DEFAULT,
+                )
+            },
+            "cublasGemmStridedBatchedEx",
+        )
+    }
+
     /// Fills `count` u32 words at `ptr` with `value`, on the stream.
     ///
     /// # Safety
@@ -1718,6 +1893,24 @@ impl Gpu {
         )
     }
 
+    /// An event that keeps the time it is reached at, for `Event::elapsed_ms` (`step-timing`
+    /// only; `event` makes the engine's, without timing).
+    #[cfg(feature = "step-timing")]
+    pub fn timing_event(&self) -> Result<Event> {
+        let c = &self.core;
+        c.bind()?;
+        let mut ev: CUevent = std::ptr::null_mut();
+        check(
+            // SAFETY: `ev` is a live local; destroyed by `Event::drop`.
+            unsafe { (c.drv.event_create)(&mut ev, 0) },
+            "cuEventCreate",
+        )?;
+        Ok(Event {
+            core: self.core.clone(),
+            ev,
+        })
+    }
+
     pub fn event(&self) -> Result<Event> {
         let c = &self.core;
         c.bind()?;
@@ -1733,15 +1926,23 @@ impl Gpu {
         })
     }
 
-    /// `n` page-locked host words, zeroed, each with its event.
+    /// `n` page-locked host words, zeroed, each with its event. Refused before any driver call
+    /// (an event, the allocation) when their bytes, or the vector of their events, do not fit or
+    /// cannot be reserved (the product wrapped, and the words were zeroed past the
+    /// allocation; the events of 2^59 words were created one by one for a vector of
+    /// 2^63 bytes).
     pub fn host_words(&self, n: usize) -> Result<HostWords> {
-        let events = (0..n).map(|_| self.event()).collect::<Result<Vec<_>>>()?;
+        let bytes = sizes::buf("host_words", "words", &[("n", n.max(1))], 4)?.len;
+        let mut events = sizes::host_vec::<Event>("host_words: events", "n", n)?;
+        for _ in 0..n {
+            events.push(self.event()?);
+        }
         let c = &self.core;
         c.bind()?;
         let mut p: *mut c_void = std::ptr::null_mut();
         check(
             // SAFETY: `p` is a live local; the allocation is freed by `HostWords::drop`.
-            unsafe { (c.drv.mem_host_alloc)(&mut p, n.max(1) * 4, 0) },
+            unsafe { (c.drv.mem_host_alloc)(&mut p, bytes, 0) },
             "cuMemHostAlloc",
         )?;
         let ptr: *mut u32 = p.cast();
@@ -1775,15 +1976,18 @@ impl Gpu {
         )
     }
 
-    /// `n` page-locked host f32 values, zeroed, with their event.
+    /// `n` page-locked host f32 values, zeroed, with their event. Refused before any driver call
+    /// (the event, the allocation) when their bytes do not fit (the product wrapped,
+    /// and the values were zeroed past the allocation).
     pub fn host_floats(&self, n: usize) -> Result<HostFloats> {
+        let bytes = sizes::buf("host_floats", "values", &[("n", n.max(1))], 4)?.len;
         let event = self.event()?;
         let c = &self.core;
         c.bind()?;
         let mut p: *mut c_void = std::ptr::null_mut();
         check(
             // SAFETY: `p` is a live local; the allocation is freed by `HostFloats::drop`.
-            unsafe { (c.drv.mem_host_alloc)(&mut p, n.max(1) * 4, 0) },
+            unsafe { (c.drv.mem_host_alloc)(&mut p, bytes, 0) },
             "cuMemHostAlloc",
         )?;
         let ptr: *mut f32 = p.cast();

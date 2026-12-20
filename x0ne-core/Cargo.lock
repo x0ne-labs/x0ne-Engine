@@ -372,9 +372,11 @@ version = "0.0.1"
 dependencies = [
  "half",
  "memmap2",
+ "proc-macro2",
  "safetensors",
  "serde_json",
  "sha2",
+ "syn 2.0.119",
  "x0ne-core-kernels",
  "x0ne-core-oracle",
  "x0ne-core-runtime",

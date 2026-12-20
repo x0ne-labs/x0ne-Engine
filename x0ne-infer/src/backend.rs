@@ -152,12 +152,16 @@ pub struct JsonSchemaUnsupported(pub String);
 #[error("x0ne.conversation: this model keeps no conversation between requests; refused rather than ignored")]
 pub struct ConversationUnsupported;
 
-/// Messages in an order the model's own chat template raises on (a
-/// conversation that starts with an assistant message, for one): a 400, not a
-/// prompt the model was never trained on.
+/// Messages in an order the model's own chat template raises on (a single
+/// assistant message, for one; an empty assistant turn): a 400, not a prompt
+/// the model was never trained on.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[error("messages: {0}; refused rather than rendered into a prompt the model was not trained on")]
 pub struct ChatRefused(pub String);
+
+/// Why a model without a thinking mode refuses `enable_thinking: true`.
+pub const NO_THINKING: &str =
+    "chat_template_kwargs.enable_thinking: this model has no thinking mode";
 
 /// `text` up to the earliest stop sequence it contains, and whether one was.
 pub fn cut_at_stop(text: &str, stop: &[String]) -> (String, bool) {
@@ -272,8 +276,34 @@ fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
 
 /// What a generation hands out as it goes. `Break`, or `alive()` false: the
 /// reader is gone, and the generation ends in [`Cancelled`].
+///
+/// A call returns once the text is handed over: a sink does not wait on its
+/// reader. The sinks of the servers hand over to a queue and return at once
+/// (`crate::stream::ChannelSink`) or take no text (`crate::server::Caller`);
+/// what bounds their reader is the connection's write delay
+/// (`crate::server::write_stall`). A model that keeps a line of its own
+/// holds every call to its reader's bound all the same
+/// (`crate::session_batch::READER_WAIT_AT_MOST`): it decides each answer on
+/// a thread of its own, and a call not returned by the bound is a reader
+/// that took nothing: the delivery is closed, and what the generation held
+/// of the request is dropped, zeroed, whatever the call does after
+/// ([`crate::session_batch::ReaderStalled`]). A model of one request at a
+/// time waits for the call on the caller's own thread.
+///
+/// SECURITY: what a call is handed (the piece of text of a `delta`) is the
+/// sink's, and so its caller's, from the hand-over. A call is synchronous
+/// and no model interrupts it: for as long as it does not return, the
+/// thread that makes it keeps that one piece, and the public call the sink
+/// was passed to does not return either. Past the reader's bound that
+/// piece is all that is left of the request in a model that keeps a line:
+/// its session and the outputs it had not taken, its prepared prompt, the
+/// text and the ids so far belong to the generation's own thread and are
+/// dropped there. A sink that may block on its reader keeps what it was
+/// handed for as long; none of the servers' does.
 pub trait TokenSink {
-    /// Every refusal is past (budget, sampling, lease, model lock held).
+    /// Every refusal is past (budget, sampling, lease, model lock held;
+    /// over a model that keeps a line of its own, the request's place in
+    /// it: [`LoadedModel::keeps_a_line`]).
     fn started(&mut self) -> ControlFlow<()>;
     /// Final text, never empty: never retracted, never cut later by a stop.
     fn delta(&mut self, text: &str) -> ControlFlow<()>;
@@ -408,11 +438,46 @@ pub trait LoadedModel: Send + Sync {
         }
         self.generate_streaming(prompt, params, sink)
     }
+    /// [`Self::generate_turn`] for a request of `key`: an engine that
+    /// batches serves it in steps with requests of that key only. This
+    /// default ignores the key: an engine of one request at a time shares a
+    /// step with nobody. A wrapper that does not pass it on loses nothing
+    /// but batching: the engine's own default for a request without a key
+    /// is [`BatchKey::alone`].
+    fn generate_turn_as(
+        &self,
+        key: BatchKey,
+        prompt: &Prompt,
+        params: &GenerationParams,
+        conversation: Option<&crate::conversation::Turn>,
+        sink: &mut dyn TokenSink,
+    ) -> anyhow::Result<Completion> {
+        let _ = key;
+        self.generate_turn(prompt, params, conversation, sink)
+    }
     /// The prompt this model was trained to answer. Qwen3's by default; a
     /// model of another family answers with its own template. The messages
     /// are text in it, never control tokens ([`crate::prompt`]).
     fn chat_prompt(&self, messages: &[crate::server::ChatMessage]) -> Prompt {
         crate::server::chat_prompt(messages)
+    }
+    /// [`Self::chat_prompt`], or why the model's own template refuses the
+    /// messages: a [`ChatRefused`], which the servers answer 400 before the
+    /// model runs. The default refuses nothing; x0ne Core refuses what
+    /// Ministral 3's template refuses (`core_backend::core_try_chat_prompt`).
+    fn try_chat_prompt(&self, messages: &[crate::server::ChatMessage]) -> anyhow::Result<Prompt> {
+        Ok(self.chat_prompt(messages))
+    }
+    /// [`Self::try_chat_prompt`] with the model's thinking mode on
+    /// (`chat_template_kwargs.enable_thinking`, [`crate::reasoning`]). This
+    /// default refuses: a model whose template has no such switch says so
+    /// with a 400 rather than answering without it.
+    fn try_thinking_prompt(
+        &self,
+        messages: &[crate::server::ChatMessage],
+    ) -> anyhow::Result<Prompt> {
+        let _ = messages;
+        Err(ChatRefused(NO_THINKING.into()).into())
     }
     /// A digest of the weights as loaded — goes into every receipt.
     fn model_digest_hex(&self) -> String;
@@ -445,6 +510,44 @@ pub trait LoadedModel: Send + Sync {
     /// it per request (`candle_backend::request_chunk`).
     fn prefill_chunk_for(&self, _prompt_tokens: usize) -> Option<usize> {
         None
+    }
+    /// Whether the model's own line of waiting requests is full now, so that
+    /// the server answers busy (503, `Retry-After`) before reading the
+    /// request: a session batch's ([`crate::session_batch::LineFull`]). A
+    /// look only: the model takes the place, or refuses it, when the request
+    /// joins ([`Self::keeps_a_line`]).
+    fn line_full(&self) -> bool {
+        false
+    }
+    /// Whether the model keeps a line of its own, where a request the server
+    /// let in waits for its place and may be refused (a session batch's:
+    /// [`crate::session_batch::LineFull`],
+    /// [`crate::session_batch::LineWaitExpired`]). Such a model calls
+    /// [`TokenSink::started`] only once the request holds its place, and the
+    /// server sends a stream's 200 no sooner: every refusal before it is an
+    /// HTTP status.
+    fn keeps_a_line(&self) -> bool {
+        false
+    }
+    /// How long a reader of this model's answers may take nothing before
+    /// the model closes its delivery, when the model bounds it (a session
+    /// batch's `crate::session_batch::Line::reader`). A server holds the
+    /// connections it serves such a model on to the same bound
+    /// (`crate::server::write_stall`). None by default: a model of one
+    /// request at a time waits for its reader, and holds nothing of
+    /// another request while it does.
+    fn reader_bound(&self) -> Option<std::time::Duration> {
+        None
+    }
+    /// SECURITY (invariant 9): whether the model left service
+    /// for good: a session batch whose step failed, or whose step thread
+    /// stopped, serves nothing more. A server of such a model answers every
+    /// new request with a 503 its caller may send to another node, before
+    /// anything of it reaches the model (`crate::server::out_of_service`),
+    /// and the cloud TD says so on `/v2/ready`. False by default: a model of
+    /// one request at a time fails a request, never its service.
+    fn out_of_service(&self) -> bool {
+        false
     }
 }
 
@@ -479,6 +582,14 @@ pub struct Isolation {
     pub requests_batched_across_clients: bool,
     /// Any fragment of prompt or completion reaching a log.
     pub prompt_text_logged: bool,
+    /// Requests of one client, the one the TD authenticates ([`BatchKey`]),
+    /// may share a forward pass with each other: "batched within your
+    /// session". Never another client's: that is
+    /// `requests_batched_across_clients`, which stays false. Absent from a
+    /// receipt that says false, so a receipt of an engine that serves one
+    /// request at a time keeps the signed bytes it had before the field.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub requests_batched_within_client: bool,
 }
 
 impl Isolation {
@@ -490,7 +601,46 @@ impl Isolation {
         prefix_cache_shared_between_sessions: false,
         requests_batched_across_clients: false,
         prompt_text_logged: false,
+        requests_batched_within_client: false,
     };
+
+    /// An engine that batches the requests of one client together, and
+    /// nothing else: none of the four, and the requests of one batch key in
+    /// a step ([`BatchKey`]).
+    pub const WITHIN_ONE_CLIENT: Self = Self {
+        requests_batched_within_client: true,
+        ..Self::NONE_OF_IT
+    };
+}
+
+/// Whose request this is, as far as the server can prove it: what a batch
+/// may serve in one step. A batch serves the requests of one key at a time
+/// (`core_batch`): requests of two keys never share a step.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum BatchKey {
+    /// The one client the TD's mutual TLS accepts (`tls::server_config`):
+    /// the SHA-256 of its certificate's SubjectPublicKeyInfo, the session
+    /// config's `client_spki_sha256`.
+    Client([u8; 32]),
+    /// A caller-sealed request whose sealed body named a batch secret, on a
+    /// gateway that batches by secret: the key derived from that secret
+    /// under this boot's binding (`crate::batch_secret::derive`). Requests
+    /// of one secret to one boot have it; it names no account.
+    Sealed([u8; 32]),
+    /// A request that names no client the server authenticated (a
+    /// caller-sealed request with no valid batch secret, a server without a
+    /// pinned client): a key of its own, equal to no other request's, so it
+    /// shares a step with none.
+    Alone(u64),
+}
+
+impl BatchKey {
+    /// A key no other request has: [`BatchKey::Alone`], counted from 0 for
+    /// the life of the process.
+    pub fn alone() -> Self {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        Self::Alone(NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
+    }
 }
 
 /// Open weights as files: the shard index when there is one, then every
@@ -534,6 +684,21 @@ pub struct EchoModel {
 impl LoadedModel for EchoModel {
     fn generate(&self, prompt: &Prompt, max_tokens: usize) -> anyhow::Result<(String, (u32, u32))> {
         let words: Vec<&str> = prompt.split_whitespace().collect();
+        // Qwen3's thinking prompt ends on the generation prompt alone; the
+        // other one closes an empty block (server::thinking_prompt).
+        if prompt.ends_with("<|im_start|>assistant\n") {
+            let budget = max_tokens.max(1);
+            let thought = &words[..words.len().min(budget)];
+            let mut text = format!("<think>\n{}", thought.join(" "));
+            let room = budget - thought.len();
+            if thought.len() == words.len() && room > 0 {
+                let answer: Vec<&str> = words.iter().rev().copied().take(room).collect();
+                text.push_str(&format!("\n</think>\n\n{}", answer.join(" ")));
+                let used = thought.len() + answer.len();
+                return Ok((text, (words.len() as u32, used as u32)));
+            }
+            return Ok((text, (words.len() as u32, thought.len() as u32)));
+        }
         let out: Vec<&str> = words
             .iter()
             .rev()
@@ -541,6 +706,13 @@ impl LoadedModel for EchoModel {
             .take(max_tokens.max(1))
             .collect();
         Ok((out.join(" "), (words.len() as u32, out.len() as u32)))
+    }
+    /// Qwen3's thinking prompt: the echo thinks aloud (see `generate`).
+    fn try_thinking_prompt(
+        &self,
+        messages: &[crate::server::ChatMessage],
+    ) -> anyhow::Result<Prompt> {
+        Ok(crate::server::thinking_prompt(messages))
     }
     fn model_digest_hex(&self) -> String {
         self.digest.clone()
@@ -743,6 +915,40 @@ mod digest_tests {
         let (status, message) = crate::server::generate_error(e);
         assert_eq!(status, axum::http::StatusCode::BAD_REQUEST, "{message}");
         assert!(message.contains("temperature"), "{message}");
+    }
+
+    /// The echo backend has a thinking mode, for the simulated TDs that
+    /// show one: on, its reasoning is the prompt's words in order and its
+    /// answer the same words reversed, both inside the one token budget, a
+    /// block cut by the budget left open; off, the echo is what it was.
+    #[test]
+    fn the_echo_backend_thinks_aloud_when_asked() {
+        let key = crate::keys::test_released_key(vec![7u8; 32]);
+        let echo = EchoBackend.load(b"w", &key).unwrap();
+        let hi = [crate::server::ChatMessage {
+            role: "user".into(),
+            content: "two words".into(),
+        }];
+        let on = echo.try_thinking_prompt(&hi).unwrap();
+        let words: Vec<&str> = on.split_whitespace().collect();
+        let n = words.len();
+        let reversed: Vec<&str> = words.iter().rev().copied().collect();
+        let (text, (prompt_tokens, completion)) = echo.generate(&on, 64).unwrap();
+        assert_eq!(
+            text,
+            format!(
+                "<think>\n{}\n</think>\n\n{}",
+                words.join(" "),
+                reversed.join(" ")
+            )
+        );
+        assert_eq!((prompt_tokens, completion), (n as u32, 2 * n as u32));
+        let (cut, (_, used)) = echo.generate(&on, 3).unwrap();
+        assert_eq!(cut, format!("<think>\n{}", words[..3].join(" ")));
+        assert_eq!(used, 3);
+        let off = echo.chat_prompt(&hi);
+        let plain: Vec<&str> = off.split_whitespace().rev().collect();
+        assert_eq!(echo.generate(&off, 64).unwrap().0, plain.join(" "));
     }
 
     /// Messages the model's template refuses are the caller's error, a 400

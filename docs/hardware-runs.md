@@ -60,8 +60,10 @@
 These are not the same claim, and the difference is usually where products
 lie. The runs up to 2026-11-01 served their model on the engine before x0ne
 Core, which this version replaces, and `ministral3:14b`, served from
-2026-10-28 to 2026-11-01, is no longer in the catalog
-([CHANGELOG](../CHANGELOG.md), 2026-11-04). Each item below is the account
+2026-10-28 to 2026-11-01 on that engine, left the catalog on 2026-11-04
+([CHANGELOG](../CHANGELOG.md)); it is in the catalog again since
+2026-12-12, on x0ne Core, where no run on hardware has served it
+([models](models.md#ministral-3-14b)). Each item below is the account
 of a run as its operator observed it. An item names the files of the run
 that are in this repository; nothing else of a run is published, so what an
 item says without naming a file rests on this account alone:

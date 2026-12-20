@@ -25,6 +25,9 @@ pub struct ChatRequest {
     pub stream: bool,
     /// `stream_options.include_usage`: a usage chunk before `[DONE]`.
     pub include_usage: bool,
+    /// `chat_template_kwargs.enable_thinking`: Qwen3's thinking mode, off when
+    /// absent ([`crate::reasoning`]).
+    pub thinking: bool,
     /// The non-OpenAI part of the request: the conversation, and an adapter
     /// every server refuses by name (`server::admit_chat`).
     pub x0ne: ChatRequestOptions,
@@ -121,6 +124,7 @@ pub const HONOURED_FIELDS: &[&str] = &[
     "response_format",
     "stream",
     "stream_options",
+    "chat_template_kwargs",
     "x0ne",
 ];
 
@@ -169,6 +173,29 @@ fn flag(
         Some(serde_json::Value::Bool(b)) => Ok(*b),
         Some(_) => Err(refusal(name, "must be true, false or null")),
     }
+}
+
+/// `chat_template_kwargs`: absent, `null`, or an object of `enable_thinking`
+/// alone, a boolean or `null` (vLLM's and SGLang's field for Qwen3's
+/// thinking mode). Whether it is on ([`crate::reasoning`]).
+fn thinking(value: Option<&serde_json::Value>) -> Result<bool, (StatusCode, String)> {
+    use serde_json::Value;
+    let kwargs = match value {
+        None | Some(Value::Null) => return Ok(false),
+        Some(Value::Object(kwargs)) => kwargs,
+        Some(_) => return Err(refusal("chat_template_kwargs", "must be an object or null")),
+    };
+    if let Some(name) = kwargs.keys().find(|k| *k != "enable_thinking") {
+        return Err(refusal(
+            &format!("chat_template_kwargs.{}", quoted(name)),
+            "not supported (chat_template_kwargs takes enable_thinking)",
+        ));
+    }
+    flag(
+        kwargs,
+        "enable_thinking",
+        "chat_template_kwargs.enable_thinking",
+    )
 }
 
 /// Why `top_p` below 1, or `seed`, is refused with an absent or 0 `temperature`.
@@ -313,7 +340,7 @@ pub fn parse_chat_request(body: serde_json::Value) -> Result<ChatRequest, (Statu
                 quoted(name).to_string(),
                 "not supported by this server (supported: model, messages, \
                  max_completion_tokens or max_tokens, temperature, top_p, seed, stop, \
-                 response_format, stream, stream_options, and n 1)",
+                 response_format, stream, stream_options, chat_template_kwargs, and n 1)",
             );
         };
         let honoured = match value {
@@ -406,6 +433,13 @@ pub fn parse_chat_request(body: serde_json::Value) -> Result<ChatRequest, (Statu
             "not with response_format json_schema (a stop sequence would cut the document)",
         );
     }
+    let thinking = thinking(fields.get("chat_template_kwargs"))?;
+    if thinking && json_schema.is_some() {
+        return refuse(
+            "chat_template_kwargs.enable_thinking".into(),
+            "not with response_format json_schema (the schema would mask the reasoning too)",
+        );
+    }
     let stream = flag(fields, "stream", "stream")?;
     let include_usage = match fields.get("stream_options") {
         None | Some(Value::Null) => false,
@@ -457,6 +491,7 @@ pub fn parse_chat_request(body: serde_json::Value) -> Result<ChatRequest, (Statu
         json_schema,
         stream,
         include_usage,
+        thinking,
         x0ne: wire.x0ne,
     })
 }

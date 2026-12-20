@@ -48,6 +48,9 @@ pub struct Endorsement {
     pub tdx_svn: u32,
     pub tdx_measurements: Vec<TdxMeasurement>,
     pub signer_subject: String,
+    /// The first second at which the signer certificate leaves its window,
+    /// and [`verify`] refuses the same bytes: its notAfter plus one.
+    pub signer_until_unix: u64,
 }
 
 impl Endorsement {
@@ -226,11 +229,12 @@ fn require_pss_sha256(cert: &X509Certificate<'_>) -> Result<(), String> {
     Ok(())
 }
 
+/// The signer's key, its subject, and the first second its window refuses.
 fn verify_signer(
     cert_der: &[u8],
     root_der: &[u8],
     now_unix: u64,
-) -> Result<(RsaPublicKey, String), String> {
+) -> Result<(RsaPublicKey, String, u64), String> {
     let (_, root) = X509Certificate::from_der(root_der).map_err(|e| format!("pinned root: {e}"))?;
     let (_, cert) =
         X509Certificate::from_der(cert_der).map_err(|e| format!("signer certificate: {e}"))?;
@@ -282,7 +286,11 @@ fn verify_signer(
     }
     let key = RsaPublicKey::from_public_key_der(cert.public_key().raw)
         .map_err(|e| format!("signer key: {e}"))?;
-    Ok((key, cert.subject().to_string()))
+    Ok((
+        key,
+        cert.subject().to_string(),
+        crate::pcs::valid_until(&cert),
+    ))
 }
 
 /// Verify a `.binarypb` under `root_der` at `now_unix`. Returns what it endorses.
@@ -301,7 +309,8 @@ pub fn verify(blob: &[u8], root_der: &[u8], now_unix: u64) -> Result<Endorsement
     let cert_der = bytes_field(&g, 4).ok_or("golden measurement without signer certificate")?;
     // Signer first, then the signature: a valid signature under an unknown
     // key proves nothing.
-    let (signer_key, signer_subject) = verify_signer(cert_der, root_der, now_unix)?;
+    let (signer_key, signer_subject, signer_until_unix) =
+        verify_signer(cert_der, root_der, now_unix)?;
     pss_verify(&signer_key, golden, signature, "endorsement")?;
 
     let timestamp_unix = match bytes_field(&g, 1) {
@@ -326,6 +335,7 @@ pub fn verify(blob: &[u8], root_der: &[u8], now_unix: u64) -> Result<Endorsement
         tdx_svn,
         tdx_measurements,
         signer_subject,
+        signer_until_unix,
     })
 }
 

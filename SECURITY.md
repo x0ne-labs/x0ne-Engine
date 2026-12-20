@@ -7,8 +7,8 @@ are the highest-value contribution this project can receive.
 
 ## Supported versions
 
-Security fixes go to the latest release only, 0.2.0-beta.8. 0.2.0-beta.7,
-the first version published, gets none.
+Security fixes go to the latest release only, 0.2.0-beta.9. 0.2.0-beta.7
+and 0.2.0-beta.8, the versions published before it, get none.
 
 ## Reporting
 
@@ -22,26 +22,31 @@ ships.
 ## Known advisories
 
 `cargo audit` is the first command many readers run, so here is what it said
-and why. Last recorded run: 2026-12-05 (cargo-audit 0.22.2, 1617 advisories,
-382 crates; RustSec database at its commit 7720381 of 2026-12-05, cloned
+and why. Last recorded run: 2026-12-18 (cargo-audit 0.22.2, 1659 advisories,
+388 crates; RustSec database at its commit f609dda of 2026-12-18, cloned
 that day, no fetch and no network during the run), on the root's lock and
 with nothing ignored (`.cargo/audit.toml` ignores nothing): no
 vulnerability, one warning (`paste`, below). The same run on x0ne Core's
 lock (46 crates): no vulnerability, no warning; on the fuzz targets' lock
-(`fuzz/Cargo.lock`, 331 crates): no vulnerability, one warning (`paste`).
+(`fuzz/Cargo.lock`, 336 crates): no vulnerability, one warning (`paste`).
 Without the network the run could not read the crates.io index, so it says
 nothing about yanked crates. `cargo deny check` (cargo-deny 0.20.2, online:
-it read the crates.io index and fetched the database, still at its commit
-7720381; policy in `deny.toml`: advisories, licenses, bans, sources, with
+it read the crates.io index and fetched the database, at the same commit
+f609dda; policy in `deny.toml`: advisories, licenses, bans, sources, with
 the one ignore described below, `paste`) passed the same day on the root's
 workspace, run as the `Security` workflow runs it
 (`cargo deny --locked --workspace check`): advisories, bans, licenses and
 sources ok, 17 duplicate-version warnings, no yanked crate. The run before
-this one was of 2026-11-26 (cargo-audit 0.22.2, 1568 advisories, 381
-crates; database at its commit c9f6c91 of 2026-11-26, no network during the
+this one was of 2026-12-05 (cargo-audit 0.22.2, 1617 advisories, 382
+crates; database at its commit 7720381 of 2026-12-05, no network during the
 run), on the root's lock and with nothing ignored: no vulnerability, one
-warning (`paste`); `cargo deny check`, offline against the vendored crates,
-passed that day. The one before was of 2026-11-17
+warning (`paste`); `cargo deny check`, online, passed that day on the
+root's workspace. The one before that was of 2026-11-26 (cargo-audit
+0.22.2, 1568 advisories, 381 crates; database at its commit c9f6c91 of
+2026-11-26, no network during the run), on the root's lock and with
+nothing ignored: no vulnerability, one warning (`paste`); `cargo deny
+check`, offline against the vendored crates, passed that day. The one
+before was of 2026-11-17
 (cargo-audit 0.22.2, 1509 advisories, 380 crates; database at its commit
 02e2517 of 2026-11-15, no fetch during the run), on the lock with
 `rsa` 0.10.0 and with nothing ignored: no vulnerability, one warning
@@ -94,6 +99,57 @@ Yanked crates are refused (`deny.toml`, `yanked = "deny"`): `yoke-derive`
 0.8.3, yanked on crates.io on 2026-09-15, sat in `Cargo.lock` until
 2026-10-05, when the lock moved to 0.8.4; `crypto-bigint` 0.7.6, found
 yanked on 2026-11-03, left it that day for 0.7.10.
+
+**CVE-2026-85670 — `tokenizers`, process abort while loading a crafted
+`tokenizer.json`: present; no client request supplies the file.** Published on
+2026-09-04 (CNA VulnCheck, CWE-787, CVSS 4.0 availability only;
+https://osv.dev/vulnerability/CVE-2026-85670, upstream issue
+huggingface/tokenizers#2094). `BpeBuilder::build` sizes a scratch buffer
+to the longest vocabulary key, then writes each merge's concatenation into
+it: a merge longer than every key panics while the file loads, before any
+text is encoded. The lock holds `tokenizers` 0.23.2, which the OSV record gave
+on 2026-12-18 as the last affected version. Reproduced on 2026-12-18: a `tokenizer.json`
+with the vocabulary `a`, `b` and the merge `a b` panics in
+`Tokenizer::from_bytes` ("range end index 2 out of range for slice of
+length 1", `model.rs:267`). On 2026-12-18 no 0.23 release fixed it, and the
+upstream issue had been closed on 2026-10-31 without a fix. `tokenizers`
+1.0.0 (2026-12-15) is a rewrite on new crates (`tk-encode`, `tk-serialize`)
+whose BPE builder has no such buffer, with a new API; this tree does not
+move to it here. On 2026-12-18 the RustSec database had no entry for it, so
+neither `cargo audit` nor `cargo deny` reported it, and OSV's crates.io
+query for `tokenizers` 0.23.2 returned none.
+
+Who can hand this tree a `tokenizer.json`: no client request, as of 2026-12-18.
+No request field is parsed as a tokenizer file: outside the tests,
+`Tokenizer::from_bytes` is called only where a model loads, in
+`core_backend.rs` and `candle_backend.rs` for the server and in local
+mode's loader (not in this export); a request's text is
+encoded by the tokenizer already loaded. In cloud mode the file is the
+catalog's: `registry::pull_served` compares the SHA-256 of every file to the
+catalog entry, then the served digest, which covers `tokenizer.json`, to the
+entry's pin (77), and hands the backend the bytes it hashed. For sealed
+weights, `cloud_fetch::pull_base` checks each base file against the catalog
+as it is pulled, then the TD reads `config.json` and `tokenizer.json` again
+from its model store (`main.rs`) and parses them. Only Ministral 3's
+`tokenizer.json` is compared first, on Core, to the release's SHA-256
+(`core_tokenizer_check`); for any other model a write to that store between
+the pull and the read reaches the parser. Local mode
+reads `tokenizer.json` once, hashes those bytes against its catalog entry and
+parses the same bytes. The server's
+catalog is compiled into the binary (`registry/catalog.rs`, `EMBEDDED`): the
+pins ship in the binary, not beside the files. `x0ne-infer --model-dir`
+reads the operator's own files: without `--expected-model-digest` the operator
+pins no digest of the model, and only Core's check of Ministral 3's
+`tokenizer.json` applies; with it, plaintext weights are compared to it before any backend
+parses them (77), sealed ones only on the model loaded. There, a crafted file
+stops the operator's process at start. The sealed branch's second read above
+is the other read whose bytes, Ministral 3's tokenizer aside, meet no pin
+before they are parsed. A pinned file that panicked under the
+locked `tokenizers` would stop every load of that model, on every TD alike,
+not one client's request; the fuzz targets leave tokenizer files out for
+the same reason (`fuzz/README.md`). What would make it reachable by a client: a
+request that supplies a `tokenizer.json`, or a write to a store that a
+client controls.
 
 **RUSTSEC-2026-0662 — `p521`, private key recovery through prehash
 signing: fixed, not ignored.** On 2026-12-10 `make ci` refused `p521`
@@ -200,6 +256,45 @@ What would make this live again: an advisory that reports a vulnerability in
 `paste`, which is another id and is not ignored, or `paste` becoming code a
 binary links. If you are adding either, remove the ignore rather than
 reasoning about whether it still applies.
+
+## What the SBOMs list
+
+Each release carries CycloneDX files (`*.cdx.json`), and each of its four
+binaries carries the dependency list `cargo auditable` embeds (`cargo audit
+bin <file>` reads it). Both lists come from `cargo metadata`, which unifies
+features as Cargo's first resolver did ([RFC 2957](https://rust-lang.github.io/rfcs/2957-cargo-features2.html)):
+a feature that a dev-dependency of the workspace turns on counts as on,
+among them `candle-reference` and `test-archive-key`, which `x0ne-infer`'s
+tests turn on through a dev-dependency on itself. So the lists name crates
+that no release binary is built with. Measured on 2026-12-11, on the lock
+of this tree: from the three crates of the binaries (`x0ne-infer`,
+`x0ne-engine-cloud`, `x0ne-cli`, host target, normal dependencies),
+`cargo metadata` reaches 308 packages, the resolver that builds them 259;
+the 49 more are the candle crates (`candle-core`, `candle-nn`,
+`candle-transformers`), the `gemm` crates, `quinn`, `quinn-proto` and
+`quinn-udp`, `zip`, `rand_distr` and 35 others. Nothing is missing:
+every crate a binary is built with is in both lists. A scanner that reads
+them (`cargo audit bin`, or an SBOM tool) will report an advisory in one of
+those 49 against binaries that do not contain it. What the binaries are
+built from:
+
+```sh
+cargo tree -e normal --target x86_64-unknown-linux-gnu \
+  -p x0ne-infer -p x0ne-engine-cloud -p x0ne-cli
+```
+
+Not fixed in the release build. `x0ne-infer`'s dev-dependency on itself
+accounts for 36 of the 49 (without it `cargo metadata` reaches 272); the
+features other dev-dependencies turn on account for the 13 others, `quinn`,
+`quinn-proto` and `quinn-udp` among them (measured the same day). Taking
+that dev-dependency out changes `Cargo.lock` (the line that records it),
+which the release build's `--locked` refuses. `cargo auditable` can take its list
+from Cargo's own SBOM output instead, which follows the build: an unstable
+Cargo feature, which a stable toolchain enables only under
+`RUSTC_BOOTSTRAP` ([cargo-auditable issue 128](https://github.com/rust-secure-code/cargo-auditable/issues/128)),
+and the release build does not set it. `THIRD_PARTY_LICENSES.html` lists
+every crate of the lock, all features, by design: it is the attribution,
+not an inventory.
 
 ## Scope notes for researchers
 

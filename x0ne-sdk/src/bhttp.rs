@@ -220,7 +220,7 @@ impl Request {
 
     pub fn decode(bytes: &[u8]) -> Result<Self, BhttpError> {
         let (mut head, at) = Self::decode_head(bytes)?;
-        head.content = Self::decode_content(bytes, at)?;
+        head.content = std::mem::take(&mut *Self::decode_content(bytes, at)?);
         Ok(head)
     }
 
@@ -251,9 +251,13 @@ impl Request {
 
     /// The content that starts at `at` ([`Self::decode_head`]'s), no
     /// trailers, zeros to the end.
-    pub(crate) fn decode_content(bytes: &[u8], at: usize) -> Result<Vec<u8>, BhttpError> {
+    pub(crate) fn decode_content(
+        bytes: &[u8],
+        at: usize,
+    ) -> Result<zeroize::Zeroizing<Vec<u8>>, BhttpError> {
         let mut r = Reader { b: bytes, at };
-        let content = r.content()?;
+        // Wiped as it drops, the padding refused below included.
+        let content = zeroize::Zeroizing::new(r.content()?);
         r.finish()?;
         Ok(content)
     }

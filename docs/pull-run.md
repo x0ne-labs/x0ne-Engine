@@ -46,6 +46,7 @@ qwen3:1.7b       Qwen/Qwen3-1.7B                         3.8 GiB  qwen3    Apach
 qwen3:8b         Qwen/Qwen3-8B                          15.3 GiB  qwen3    Apache-2.0
 qwen3:14b        Qwen/Qwen3-14B                         27.5 GiB  qwen3    Apache-2.0
 qwen3:32b        Qwen/Qwen3-32B                         61.0 GiB  qwen3    Apache-2.0
+ministral3:14b   mistralai/Ministral-3-14B-Instruct-2512-BF16   26.0 GiB  ministral3 Apache-2.0
 $ x0ne pull qwen3:0.6b
 x0ne-engine: qwen3:0.6b = Qwen/Qwen3-0.6B@c1899de289a0 (qwen3, Apache-2.0, 1.4 GiB)
   LICENSE                               11.1 KiB 100%
@@ -67,8 +68,8 @@ Captured on 2026-12-03 from a release build of this tree, after the tag
 v0.2.0-beta.7 (its crates then carried the version 0.2.0-beta.7), in
 containers, as an ordinary user with an empty home, the binaries laid out as
 `install.sh` lays them out; `pull` had the network, the other commands none;
-each download line shows its final state. The `catalog` lines are the same
-from a build of 2026-12-09.
+each download line shows its final state. The `catalog` lines are from a
+build of 2026-12-12, which added the last one.
 
 `x0ne ls` is `x0ne list`. `x0ne run` and `x0ne code` start two other
 programs, `x0ne-run` and `x0ne-code`, which are not in this repository nor in
@@ -87,7 +88,7 @@ schema = 1
 name = "qwen3:0.6b"
 repo = "Qwen/Qwen3-0.6B"
 revision = "c1899de289a04d12100db370d81485cdf75e47ca"   # a commit, never a branch
-architecture = "qwen3"                                   # qwen3, the one architecture served
+architecture = "qwen3"                                   # qwen3 or ministral3 (registry::catalog::ARCHITECTURES)
 license = "Apache-2.0"
 openness = "open-weights"        # optional; tested against src/openness.rs
 measured = "2026-10-10"          # optional; when the digests were taken
@@ -111,9 +112,11 @@ Refused at parse time, with the entry's name and the reason:
 - an architecture the engine does not serve, a malformed name or repository,
   duplicate names or paths, unknown keys, a schema other than 1.
 
-Entries (added 2026-10-10, 2026-10-16 for the three large Qwen3). Since
-2026-11-04 the catalog serves Qwen3 only; `olmo2:1b`, `ministral3:14b` and
-`ministral3:8b` left it ([CHANGELOG](../CHANGELOG.md)):
+Entries (added 2026-10-10, 2026-10-16 for the three large Qwen3). On
+2026-11-04 `olmo2:1b`, `ministral3:14b` and `ministral3:8b` left the
+catalog, which served Qwen3 only; `ministral3:14b` is in it again since
+2026-12-12, served by x0ne Core ([CHANGELOG](../CHANGELOG.md),
+[models](models.md#ministral-3-14b)):
 
 | name | source (revision) | size | how the digests were measured |
 |---|---|---|---|
@@ -122,6 +125,7 @@ Entries (added 2026-10-10, 2026-10-16 for the three large Qwen3). Since
 | `qwen3:8b` | Qwen/Qwen3-8B (`b968826d`) | 15.3 GiB, 5 shards | Hub API tree at the commit: shards and tokenizer = LFS sha256; `config.json`, index and `LICENSE` downloaded, matched to their git blob id; then all 9 files downloaded at the commit and hashed: equal |
 | `qwen3:14b` | Qwen/Qwen3-14B (`40c06982`) | 27.5 GiB, 8 shards | same method as `qwen3:8b` |
 | `qwen3:32b` | Qwen/Qwen3-32B (`9216db57`) | 61.0 GiB, 17 shards | same method as `qwen3:8b` |
+| `ministral3:14b` | mistralai/Ministral-3-14B-Instruct-2512-BF16 (`e4cc0348`) | 26.0 GiB, 6 shards | all 9 files downloaded at the commit on 2026-12-10 and held to the Hub API tree (shards and tokenizer = LFS sha256, the three small files matched to their git blob id), hashed again on 2026-12-12: equal; the repository has no `LICENSE` file |
 
 Each entry also pins its served-model digest (`digest_sha256`, version 2,
 [docs/cloud.md](cloud.md#the-served-model-digest)). It follows from the
@@ -173,6 +177,16 @@ tokens, or not at all. Through this Engine on an H100, `qwen3:8b` loaded
 with its 40,960 tokens on 2026-11-04, a TEST measurement
 ([hardware runs](hardware-runs.md)); whether `qwen3:14b` and `qwen3:32b`
 fit is not measured.
+
+`ministral3:14b` is the one entry not served with its whole context
+(`core_backend::core_context`, test `ministral3_14b_is_pinned_and_served_by_core`):
+16,384 tokens of the 262,144 its `config.json` states
+([models](models.md#ministral-3-14b)). Its shards hold 25.97 GiB, the
+vision tower included; x0ne Core loads the text model, 25.16 GiB. Its KV
+cache is 160 KiB per token (40 layers, 8 KV heads, head_dim 128), 2.50 GiB
+at 16,384 tokens. Measured on an RTX 5090 of 32 GB on 2026-12-12, not on an
+H100: the arena x0ne Core reserves at load is 30,085,189,408 bytes
+(28.02 GiB).
 
 On the host side of a TD (`a3-highgpu-1g`, 234 GiB), the CVM image mounts the
 model store as a tmpfs of half the memory (117 GiB). Until 0.2.0-beta.6,

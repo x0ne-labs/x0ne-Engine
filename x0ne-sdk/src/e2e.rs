@@ -31,7 +31,7 @@ use sha2::{Digest, Sha256, Sha512};
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 /// Domain of [`key_binding`]: no other x0ne `report_data` starts with it.
 /// v2 since 2026-10-30, when the binding took in the TD's [`Boot`]; a quote
@@ -86,6 +86,12 @@ pub enum E2eError {
     Receipt(String),
     #[error("stream: {0}")]
     Stream(String),
+    /// The key no longer holds: past
+    /// [`crate::attest::VerifiedKey::evidence_until_unix`] or within the
+    /// session's guard. Nothing is sealed to it; verify a new key. The C ABI
+    /// returns it with code [`crate::attest::CODE_KEY_EXPIRED`].
+    #[error("key expired: {0}")]
+    KeyExpired(String),
 }
 
 /// What the TD's boot binding names besides the receipt key (x0ne-infer's
@@ -312,21 +318,16 @@ pub fn parse_http_date(s: &str) -> Option<u64> {
 /// the chunked path, absent or `false` on the whole one. Every string in it
 /// is text: a lone surrogate (`\ud800`), which the grammar allows and the
 /// TD's chat cannot read, is refused here, by the caller before sending and
-/// by the gateway at opening. A refusal leaves the TD in clear: it names no
-/// byte of the body.
+/// by the gateway at opening. No object in it names a key twice. A refusal
+/// leaves the TD in clear: it names no byte of the body.
 fn check_chat_body(body: &[u8], streamed: bool) -> Result<(), E2eError> {
-    #[derive(serde::Deserialize)]
-    struct ChatBody {
-        #[serde(default)]
-        stream: Option<bool>,
-    }
     let object = body.iter().find(|c| !c.is_ascii_whitespace()) == Some(&b'{');
-    // `Value` decodes every string, as the TD's chat handler does; the typed
-    // parse refuses a `stream` given twice.
-    let text = serde_json::from_slice::<serde_json::Value>(body).is_ok();
+    // One pass, `ChatBody`: every string decoded, as the TD's chat handler
+    // does, and none kept or quoted, a key given twice refused before its
+    // value is read (a body may seal a batch secret).
     let parsed = serde_json::from_slice::<ChatBody>(body)
         .ok()
-        .filter(|_| object && text);
+        .filter(|_| object);
     match parsed {
         None => Err(E2eError::Refused(
             "the body is not one JSON object with a boolean stream".into(),
@@ -346,9 +347,430 @@ fn check_chat_body(body: &[u8], streamed: bool) -> Result<(), E2eError> {
 /// What `body` asks of the decoding, read as the TD reads it; else why not
 /// (the TD refuses such a body, so no 200 is checked against it).
 pub(crate) fn asked_of(body: &[u8]) -> Result<crate::decoding::Asked, String> {
-    serde_json::from_slice::<serde_json::Value>(body)
+    serde_json::from_slice::<Wiped>(body)
         .map_err(|e| e.to_string())
-        .and_then(|v| crate::decoding::Asked::from_body(&v))
+        .and_then(|v| crate::decoding::Asked::from_body(&v.0))
+}
+
+/// Any JSON value, every string in it decoded (a lone surrogate fails, as
+/// with `serde_json::Value`), and none of it kept: a string the parser can
+/// lend (one with no escape) is not copied at all.
+struct Text;
+
+impl<'de> serde::Deserialize<'de> for Text {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        d.deserialize_any(TextVisitor)
+    }
+}
+
+struct TextVisitor;
+
+impl<'de> serde::de::Visitor<'de> for TextVisitor {
+    type Value = Text;
+
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("a JSON value")
+    }
+    fn visit_bool<E>(self, _: bool) -> Result<Text, E> {
+        Ok(Text)
+    }
+    fn visit_i64<E>(self, _: i64) -> Result<Text, E> {
+        Ok(Text)
+    }
+    fn visit_u64<E>(self, _: u64) -> Result<Text, E> {
+        Ok(Text)
+    }
+    fn visit_f64<E>(self, _: f64) -> Result<Text, E> {
+        Ok(Text)
+    }
+    fn visit_str<E>(self, _: &str) -> Result<Text, E> {
+        Ok(Text)
+    }
+    fn visit_unit<E>(self) -> Result<Text, E> {
+        Ok(Text)
+    }
+    fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<Text, A::Error> {
+        while seq.next_element::<Text>()?.is_some() {}
+        Ok(Text)
+    }
+    fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Text, A::Error> {
+        let mut keys = Keys::default();
+        while let Some(key) = map.next_key::<Key<'de>>()? {
+            keys.first(key)?;
+            map.next_value::<Text>()?;
+        }
+        Ok(Text)
+    }
+}
+
+/// What every failed parse of a body says: none of the body.
+const NOT_ONE_OBJECT: &str = "not one JSON object of text, each key once, a boolean stream";
+
+/// A chat body's top: one JSON object, its `stream` a boolean or `null`
+/// if it has one, every other value [`Text`], no key twice.
+struct ChatBody {
+    stream: Option<bool>,
+}
+
+impl<'de> serde::Deserialize<'de> for ChatBody {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct Top;
+        impl<'de> serde::de::Visitor<'de> for Top {
+            type Value = ChatBody;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a JSON object")
+            }
+            fn visit_bool<E: serde::de::Error>(self, _: bool) -> Result<ChatBody, E> {
+                Err(E::custom(NOT_ONE_OBJECT))
+            }
+            fn visit_i64<E: serde::de::Error>(self, _: i64) -> Result<ChatBody, E> {
+                Err(E::custom(NOT_ONE_OBJECT))
+            }
+            fn visit_u64<E: serde::de::Error>(self, _: u64) -> Result<ChatBody, E> {
+                Err(E::custom(NOT_ONE_OBJECT))
+            }
+            fn visit_f64<E: serde::de::Error>(self, _: f64) -> Result<ChatBody, E> {
+                Err(E::custom(NOT_ONE_OBJECT))
+            }
+            fn visit_str<E: serde::de::Error>(self, _: &str) -> Result<ChatBody, E> {
+                Err(E::custom(NOT_ONE_OBJECT))
+            }
+            fn visit_unit<E: serde::de::Error>(self) -> Result<ChatBody, E> {
+                Err(E::custom(NOT_ONE_OBJECT))
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(self, _: A) -> Result<ChatBody, A::Error> {
+                Err(serde::de::Error::custom(NOT_ONE_OBJECT))
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<ChatBody, A::Error> {
+                let mut keys = Keys::default();
+                let mut stream = None;
+                while let Some(key) = map.next_key::<Key<'de>>()? {
+                    let (is_stream, is_x0ne) = (key.text() == "stream", key.text() == "x0ne");
+                    keys.first(key)?;
+                    if is_stream {
+                        stream = map.next_value::<Stream>()?.0;
+                    } else if is_x0ne {
+                        map.next_value::<X0ne>()?;
+                    } else {
+                        map.next_value::<Text>()?;
+                    }
+                }
+                Ok(ChatBody { stream })
+            }
+        }
+        d.deserialize_any(Top)
+    }
+}
+
+/// A chat body's `stream`: a boolean, or `null` (none); any other value
+/// fails the parse with a message that quotes none of it.
+struct Stream(Option<bool>);
+
+impl<'de> serde::Deserialize<'de> for Stream {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct Read;
+        impl<'de> serde::de::Visitor<'de> for Read {
+            type Value = Stream;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a boolean")
+            }
+            fn visit_bool<E: serde::de::Error>(self, b: bool) -> Result<Stream, E> {
+                Ok(Stream(Some(b)))
+            }
+            fn visit_unit<E: serde::de::Error>(self) -> Result<Stream, E> {
+                Ok(Stream(None))
+            }
+            fn visit_i64<E: serde::de::Error>(self, _: i64) -> Result<Stream, E> {
+                Err(E::custom(NOT_ONE_OBJECT))
+            }
+            fn visit_u64<E: serde::de::Error>(self, _: u64) -> Result<Stream, E> {
+                Err(E::custom(NOT_ONE_OBJECT))
+            }
+            fn visit_f64<E: serde::de::Error>(self, _: f64) -> Result<Stream, E> {
+                Err(E::custom(NOT_ONE_OBJECT))
+            }
+            fn visit_str<E: serde::de::Error>(self, _: &str) -> Result<Stream, E> {
+                Err(E::custom(NOT_ONE_OBJECT))
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(self, _: A) -> Result<Stream, A::Error> {
+                Err(serde::de::Error::custom(NOT_ONE_OBJECT))
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(self, _: A) -> Result<Stream, A::Error> {
+                Err(serde::de::Error::custom(NOT_ONE_OBJECT))
+            }
+        }
+        d.deserialize_any(Read)
+    }
+}
+
+/// A chat body's `x0ne` options, as [`Text`], but for `batch_secret` when
+/// they are an object that names it: [`SecretText`].
+struct X0ne;
+
+impl<'de> serde::Deserialize<'de> for X0ne {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct Read;
+        impl<'de> serde::de::Visitor<'de> for Read {
+            type Value = X0ne;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a JSON value")
+            }
+            fn visit_bool<E>(self, _: bool) -> Result<X0ne, E> {
+                Ok(X0ne)
+            }
+            fn visit_i64<E>(self, _: i64) -> Result<X0ne, E> {
+                Ok(X0ne)
+            }
+            fn visit_u64<E>(self, _: u64) -> Result<X0ne, E> {
+                Ok(X0ne)
+            }
+            fn visit_f64<E>(self, _: f64) -> Result<X0ne, E> {
+                Ok(X0ne)
+            }
+            fn visit_str<E>(self, _: &str) -> Result<X0ne, E> {
+                Ok(X0ne)
+            }
+            fn visit_unit<E>(self) -> Result<X0ne, E> {
+                Ok(X0ne)
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(self, seq: A) -> Result<X0ne, A::Error> {
+                TextVisitor.visit_seq(seq).map(|Text| X0ne)
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<X0ne, A::Error> {
+                let mut keys = Keys::default();
+                while let Some(key) = map.next_key::<Key<'de>>()? {
+                    let is_secret = key.text() == BATCH_SECRET_FIELD;
+                    keys.first(key)?;
+                    if is_secret {
+                        map.next_value::<SecretText>()?;
+                    } else {
+                        map.next_value::<Text>()?;
+                    }
+                }
+                Ok(X0ne)
+            }
+        }
+        d.deserialize_any(Read)
+    }
+}
+
+/// SECURITY: `x0ne.batch_secret` as a sealed body may carry
+/// it: a string of exactly 64 hex digits, read and kept nowhere. Any other
+/// shape (an array or an object, which could hold the secret's text in
+/// values the TD would read, a number, a boolean, `null`, another length or
+/// alphabet) fails the parse with a message that quotes none of it, before
+/// the TD reads the body.
+struct SecretText;
+
+impl<'de> serde::Deserialize<'de> for SecretText {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct Read;
+        impl<'de> serde::de::Visitor<'de> for Read {
+            type Value = SecretText;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("64 hex digits")
+            }
+            fn visit_str<E: serde::de::Error>(self, text: &str) -> Result<SecretText, E> {
+                if text.len() == 64 && text.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    Ok(SecretText)
+                } else {
+                    Err(E::custom(NOT_ONE_OBJECT))
+                }
+            }
+            fn visit_bool<E: serde::de::Error>(self, _: bool) -> Result<SecretText, E> {
+                Err(E::custom(NOT_ONE_OBJECT))
+            }
+            fn visit_i64<E: serde::de::Error>(self, _: i64) -> Result<SecretText, E> {
+                Err(E::custom(NOT_ONE_OBJECT))
+            }
+            fn visit_u64<E: serde::de::Error>(self, _: u64) -> Result<SecretText, E> {
+                Err(E::custom(NOT_ONE_OBJECT))
+            }
+            fn visit_f64<E: serde::de::Error>(self, _: f64) -> Result<SecretText, E> {
+                Err(E::custom(NOT_ONE_OBJECT))
+            }
+            fn visit_unit<E: serde::de::Error>(self) -> Result<SecretText, E> {
+                Err(E::custom(NOT_ONE_OBJECT))
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(self, _: A) -> Result<SecretText, A::Error> {
+                Err(serde::de::Error::custom(NOT_ONE_OBJECT))
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(self, _: A) -> Result<SecretText, A::Error> {
+                Err(serde::de::Error::custom(NOT_ONE_OBJECT))
+            }
+        }
+        d.deserialize_any(Read)
+    }
+}
+
+/// A key as read: lent by the input where the parser can (no escape), else
+/// copied into memory wiped as it drops.
+enum Key<'de> {
+    Lent(&'de str),
+    Copied(Zeroizing<String>),
+}
+
+impl Key<'_> {
+    fn text(&self) -> &str {
+        match self {
+            Self::Lent(text) => text,
+            Self::Copied(text) => text,
+        }
+    }
+}
+
+impl PartialEq for Key<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        self.text() == other.text()
+    }
+}
+
+impl Eq for Key<'_> {}
+
+impl std::hash::Hash for Key<'_> {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.text().hash(state);
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for Key<'de> {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct Read;
+        impl<'de> serde::de::Visitor<'de> for Read {
+            type Value = Key<'de>;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a key")
+            }
+            fn visit_borrowed_str<E: serde::de::Error>(
+                self,
+                text: &'de str,
+            ) -> Result<Key<'de>, E> {
+                Ok(Key::Lent(text))
+            }
+            fn visit_str<E: serde::de::Error>(self, text: &str) -> Result<Key<'de>, E> {
+                Ok(Key::Copied(Zeroizing::new(text.to_owned())))
+            }
+        }
+        d.deserialize_str(Read)
+    }
+}
+
+/// The keys of one object read so far.
+#[derive(Default)]
+struct Keys<'de>(std::collections::HashSet<Key<'de>>);
+
+impl<'de> Keys<'de> {
+    /// `key`, an error when the object named it already: the error quotes
+    /// none of it.
+    fn first<E: serde::de::Error>(&mut self, key: Key<'de>) -> Result<(), E> {
+        if self.0.insert(key) {
+            Ok(())
+        } else {
+            Err(E::custom(NOT_ONE_OBJECT))
+        }
+    }
+}
+
+/// A JSON value whose strings, keys included, are wiped as it drops, and
+/// as it is read: a read that fails wipes what it had read. What the parser
+/// copies of a string with escapes into its own scratch is not.
+pub(crate) struct Wiped(pub(crate) serde_json::Value);
+
+impl Drop for Wiped {
+    fn drop(&mut self) {
+        wipe(&mut self.0);
+    }
+}
+
+/// Every string of `value`, keys included, wiped.
+fn wipe(value: &mut serde_json::Value) {
+    match value {
+        serde_json::Value::String(s) => s.zeroize(),
+        serde_json::Value::Array(items) => items.iter_mut().for_each(wipe),
+        serde_json::Value::Object(map) => {
+            for (mut key, mut item) in std::mem::take(map) {
+                key.zeroize();
+                wipe(&mut item);
+            }
+        }
+        _ => {}
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for Wiped {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        d.deserialize_any(WipedVisitor)
+    }
+}
+
+struct WipedVisitor;
+
+impl<'de> serde::de::Visitor<'de> for WipedVisitor {
+    type Value = Wiped;
+
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("a JSON value")
+    }
+    fn visit_bool<E>(self, b: bool) -> Result<Wiped, E> {
+        Ok(Wiped(serde_json::Value::Bool(b)))
+    }
+    fn visit_i64<E>(self, n: i64) -> Result<Wiped, E> {
+        Ok(Wiped(n.into()))
+    }
+    fn visit_u64<E>(self, n: u64) -> Result<Wiped, E> {
+        Ok(Wiped(n.into()))
+    }
+    fn visit_f64<E>(self, n: f64) -> Result<Wiped, E> {
+        Ok(Wiped(
+            serde_json::Number::from_f64(n).map_or(serde_json::Value::Null, Into::into),
+        ))
+    }
+    fn visit_str<E>(self, s: &str) -> Result<Wiped, E> {
+        Ok(Wiped(serde_json::Value::String(s.to_owned())))
+    }
+    fn visit_unit<E>(self) -> Result<Wiped, E> {
+        Ok(Wiped(serde_json::Value::Null))
+    }
+    fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<Wiped, A::Error> {
+        let mut out = Wiped(serde_json::Value::Array(Vec::new()));
+        while let Some(mut item) = seq.next_element::<Wiped>()? {
+            if let serde_json::Value::Array(items) = &mut out.0 {
+                items.push(std::mem::take(&mut item.0));
+            }
+        }
+        Ok(out)
+    }
+    fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Wiped, A::Error> {
+        let mut out = Wiped(serde_json::Value::Object(serde_json::Map::new()));
+        while let Some(mut key) = map.next_key::<Wiped>()? {
+            let mut item = map.next_value::<Wiped>()?;
+            let (serde_json::Value::String(name), serde_json::Value::Object(entries)) =
+                (&mut key.0, &mut out.0)
+            else {
+                continue;
+            };
+            // A key given twice is refused: `key` and `item` are wiped as
+            // they go, the refusal quotes neither.
+            if entries.contains_key(name.as_str()) {
+                return Err(serde::de::Error::custom(NOT_ONE_OBJECT));
+            }
+            entries.insert(std::mem::take(name), std::mem::take(&mut item.0));
+        }
+        Ok(out)
+    }
+}
+
+/// `value` written once into wiped memory of its exact size: no copy left
+/// behind by a buffer that grows.
+pub(crate) fn to_vec_wiped(value: &serde_json::Value) -> serde_json::Result<Zeroizing<Vec<u8>>> {
+    let mut counted = Counted(0);
+    serde_json::to_writer(&mut counted, value)?;
+    let mut out = Zeroizing::new(Vec::with_capacity(counted.0));
+    serde_json::to_writer(&mut *out, value)?;
+    Ok(out)
 }
 
 fn json_headers() -> Vec<(String, String)> {
@@ -360,7 +782,7 @@ fn json_headers() -> Vec<(String, String)> {
 pub fn chat_request(body: &[u8], sent_at: u64) -> Result<Vec<u8>, E2eError> {
     let mut headers = json_headers();
     headers.push((SENT_AT_HEADER.into(), http_date(sent_at)));
-    let req = bhttp::Request {
+    let mut req = bhttp::Request {
         method: "POST".into(),
         scheme: "https".into(),
         authority: String::new(),
@@ -368,8 +790,12 @@ pub fn chat_request(body: &[u8], sent_at: u64) -> Result<Vec<u8>, E2eError> {
         headers,
         content: body.to_vec(),
     };
-    let unpadded = req.encode(0).len();
-    Ok(req.encode(padded_len(unpadded)?))
+    // The copies of the body made here are wiped as they go: it holds the
+    // question, and the caller's batch secret when it has one.
+    let unpadded = Zeroizing::new(req.encode(0)).len();
+    let encoded = padded_len(unpadded).map(|len| req.encode(len));
+    req.content.zeroize();
+    encoded
 }
 
 /// The Binary HTTP response for (`status`, JSON `body`), padded.
@@ -385,9 +811,52 @@ pub fn chat_response(status: u16, body: &[u8]) -> Result<Vec<u8>, E2eError> {
 
 // ── The caller's end ─────────────────────────────────────────────────────────
 
+/// The field of a chat request's `x0ne` options that carries a client
+/// session's batch secret, inside the sealed request (x0ne-infer's
+/// `batch_secret::FIELD`).
+pub const BATCH_SECRET_FIELD: &str = "batch_secret";
+
+/// SECURITY: the batch secret of one client session, 32 bytes
+/// its caller drew from its system's random source for that session (in a
+/// page, `crypto.getRandomValues`; this crate never draws). A TD whose
+/// session config names the scope `sealed_caller` puts in one step only the
+/// requests that carry one secret, keyed under a key of its boot: the
+/// requests of one session may share steps, and those of a caller who does
+/// not hold the secret never join them. Held in memory wiped as it drops; no
+/// `Debug`, no `Clone`, no accessor: it leaves this crate only inside the
+/// requests [`Client::seal_chat`] and [`Client::seal_chat_stream`] seal to
+/// such a TD, and is written in no error. Another session draws another.
+pub struct BatchSecret(Zeroizing<[u8; 32]>);
+
+impl BatchSecret {
+    /// The secret of `drawn`. 32 zero bytes are not taken: a source that
+    /// drew nothing (the TD would serve their requests alone anyway).
+    pub fn new(drawn: Zeroizing<[u8; 32]>) -> Result<Self, E2eError> {
+        if drawn.iter().all(|&b| b == 0) {
+            return Err(E2eError::Refused(
+                "batch secret: 32 zero bytes, not drawn from a random source".into(),
+            ));
+        }
+        Ok(Self(drawn))
+    }
+
+    /// Its 64 lowercase hex digits, in memory wiped as it drops.
+    fn hex(&self) -> Zeroizing<String> {
+        const DIGITS: &[u8; 16] = b"0123456789abcdef";
+        let mut out = Zeroizing::new(String::with_capacity(64));
+        for b in self.0.iter() {
+            out.push(char::from(DIGITS[usize::from(b >> 4)]));
+            out.push(char::from(DIGITS[usize::from(b & 0x0f)]));
+        }
+        out
+    }
+}
+
 /// Seals to a key [`crate::attest::verify_key`] accepted, and to no other.
 pub struct Client {
     key: VerifiedKey,
+    /// This client session's batch secret ([`Self::with_batch_secret`]).
+    batch_secret: Option<BatchSecret>,
 }
 
 /// One request in flight: opens its own response and no other, and checks
@@ -411,20 +880,116 @@ pub struct Answer {
     pub body: Vec<u8>,
 }
 
+/// SECURITY: the chat body a [`Client`] puts inside the
+/// encryption: the caller's JSON object `body`, which may not name
+/// `x0ne.batch_secret` itself, with `secret` (64 lowercase hex digits)
+/// added under that name when there is one; without, the caller's bytes as
+/// they are. Every copy made of the body and of the secret on the way is
+/// wiped as it drops, whatever the outcome; what the caller holds is the
+/// caller's.
+pub fn sealed_body(
+    body: &[u8],
+    secret: Option<&BatchSecret>,
+) -> Result<Zeroizing<Vec<u8>>, E2eError> {
+    let not_an_object =
+        || E2eError::Refused("the body is not one JSON object with a boolean stream".into());
+    let mut value = serde_json::from_slice::<Wiped>(body).map_err(|_| not_an_object())?;
+    let Some(object) = value.0.as_object_mut() else {
+        return Err(not_an_object());
+    };
+    if object
+        .get("x0ne")
+        .and_then(serde_json::Value::as_object)
+        .is_some_and(|options| options.contains_key(BATCH_SECRET_FIELD))
+    {
+        return Err(E2eError::Refused(format!(
+            "the body names x0ne.{BATCH_SECRET_FIELD}: a client puts its session's own, or none"
+        )));
+    }
+    let Some(secret) = secret else {
+        return Ok(Zeroizing::new(body.to_vec()));
+    };
+    let options = object
+        .entry("x0ne")
+        .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()));
+    let Some(options) = options.as_object_mut() else {
+        return Err(E2eError::Refused(
+            "x0ne is not an object: the batch secret has no place".into(),
+        ));
+    };
+    let text = std::mem::take(&mut *secret.hex());
+    options.insert(BATCH_SECRET_FIELD.into(), serde_json::Value::String(text));
+    // `value` wipes the secret's text with the rest as it drops.
+    to_vec_wiped(&value.0).map_err(|e| E2eError::Refused(format!("the body: {e}")))
+}
+
+/// A writer that counts what it is given and keeps none of it.
+struct Counted(usize);
+
+impl std::io::Write for Counted {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0 += buf.len();
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 impl Client {
+    /// A client session with no batch secret: each request it seals to a
+    /// TD of the scope `sealed_caller` is served alone.
     pub fn new(key: VerifiedKey) -> Self {
-        Self { key }
+        Self {
+            key,
+            batch_secret: None,
+        }
+    }
+
+    /// SECURITY: a client session with its batch secret,
+    /// drawn by its caller for this session alone. Each request it seals to
+    /// a TD whose verified session config names the scope `sealed_caller`
+    /// carries the secret inside the encryption, as `x0ne.batch_secret` (64
+    /// lowercase hex digits), the caller's body otherwise kept; to a TD of
+    /// another config it is sealed in no request. The carrier, the relay
+    /// and the host never see it.
+    pub fn with_batch_secret(key: VerifiedKey, secret: BatchSecret) -> Self {
+        Self {
+            key,
+            batch_secret: Some(secret),
+        }
+    }
+
+    /// Whether the requests this client seals carry its batch secret: it
+    /// has one, and the key's session config names the scope
+    /// `sealed_caller`.
+    pub fn seals_a_batch_secret(&self) -> bool {
+        self.batch_secret.is_some() && self.key.batches_by_secret()
     }
 
     pub fn key(&self) -> &VerifiedKey {
         &self.key
     }
 
+    /// The body that goes inside the encryption ([`sealed_body`]): this
+    /// session's secret added when [`Self::seals_a_batch_secret`].
+    fn inner_body(&self, body: &[u8]) -> Result<Zeroizing<Vec<u8>>, E2eError> {
+        let secret = self
+            .batch_secret
+            .as_ref()
+            .filter(|_| self.seals_a_batch_secret());
+        sealed_body(body, secret)
+    }
+
     /// `body`: the JSON of a chat completion request. `ikm`: 32 fresh random
     /// bytes (the ephemeral key); never reused. `now`: the caller's clock,
-    /// sealed inside as the request's `Date`. Refused within
-    /// [`crate::attest::SESSION_EXPIRY_GUARD_SECS`] of the session's end, as
-    /// the relay refuses new requests then.
+    /// sealed inside as the request's `Date`. Refused with
+    /// [`E2eError::KeyExpired`] from the key's
+    /// [`crate::attest::VerifiedKey::evidence_until_unix`] on, the first
+    /// second a proof it was verified on no longer holds, which is never
+    /// later than [`crate::attest::SESSION_EXPIRY_GUARD_SECS`] before the
+    /// session's end, where the relay refuses new requests.
     pub fn seal_chat(
         &self,
         body: &[u8],
@@ -434,7 +999,8 @@ impl Client {
         self.check_session(now)?;
         check_chat_body(body, false)?;
         let asked = asked_of(body);
-        let inner = Zeroizing::new(chat_request(body, now)?);
+        let body = self.inner_body(body)?;
+        let inner = Zeroizing::new(chat_request(&body, now)?);
         let (bytes, response) = ohttp::encapsulate_request(self.key.key_config(), &inner, ikm)?;
         Ok((
             bytes,
@@ -465,7 +1031,8 @@ impl Client {
             crate::sealed_stream::cadence(&self.key.session_config).map_err(E2eError::Stream)?;
         check_chat_body(body, true)?;
         let asked = asked_of(body);
-        let inner = Zeroizing::new(chat_request(body, now)?);
+        let body = self.inner_body(body)?;
+        let inner = Zeroizing::new(chat_request(&body, now)?);
         let chunks: Vec<&[u8]> = inner.chunks(ohttp::MAX_CHUNK_DATA).collect();
         let (bytes, response) =
             ohttp::encapsulate_chunked_request(self.key.key_config(), &chunks, ikm)?;
@@ -480,12 +1047,25 @@ impl Client {
         Ok((bytes, pending))
     }
 
-    /// Refused within [`crate::attest::SESSION_EXPIRY_GUARD_SECS`] of the
-    /// session's end, as the relay refuses new requests then.
+    /// [`E2eError::KeyExpired`] from
+    /// [`crate::attest::VerifiedKey::evidence_until_unix`] on, the first
+    /// second at which a proof the key was verified on no longer holds (the
+    /// session's guard among them), which no caller can move; and within
+    /// [`crate::attest::SESSION_EXPIRY_GUARD_SECS`] of the end the key's
+    /// session config says, as the relay refuses new requests then: a
+    /// caller that edited that public field to an earlier end is held to it.
     fn check_session(&self, now: u64) -> Result<(), E2eError> {
+        let until = self.key.evidence_until_unix();
+        if now >= until {
+            return Err(E2eError::KeyExpired(format!(
+                "the evidence the key was verified on holds until {until} (first to end: {}), \
+                 now is {now}: nothing is sealed to it, verify a new key",
+                self.key.first_deadline()
+            )));
+        }
         let ends = self.key.session_config.expires_at_unix;
         if now.saturating_add(crate::attest::SESSION_EXPIRY_GUARD_SECS) >= ends {
-            return Err(E2eError::Refused(format!(
+            return Err(E2eError::KeyExpired(format!(
                 "the TD's session expires at {ends}: no new request within {}s of it, as the relay",
                 crate::attest::SESSION_EXPIRY_GUARD_SECS
             )));
@@ -800,10 +1380,11 @@ fn chat_head(inner: &[u8]) -> Result<ChatHead, E2eError> {
 /// The content of the chat request whose head is `head`: no trailers, padded
 /// with zeros, one JSON object ([`check_chat_body`]).
 fn chat_body(inner: &[u8], head: ChatHead, streamed: bool) -> Result<Opened, E2eError> {
+    // Wiped as it drops from here, a body the check refuses included.
     let content = bhttp::Request::decode_content(inner, head.content_at)?;
     check_chat_body(&content, streamed)?;
     Ok(Opened {
-        body: Zeroizing::new(content),
+        body: content,
         sent_at: head.sent_at,
     })
 }

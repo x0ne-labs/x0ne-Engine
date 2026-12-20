@@ -41,18 +41,55 @@ pub struct CloudConfig {
     /// the caller reads it before sealing, the host knows it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub e2e_stream: Option<E2eStream>,
-    /// The blind batch: the session's requests served together, in steps of
-    /// one fixed shape. Absent: one request at a time, and the config's
-    /// bytes are those of a config written before the field existed. Bound
-    /// into every quote with the rest: the caller reads the shape its
-    /// requests are batched in, the host knows it.
+    /// The batch: requests served together, its `scope` saying whose and
+    /// with which engine ([`ScopedBatch`]). Absent: one request at a time, and the
+    /// config's bytes are those of a config written before the field
+    /// existed. Bound into every quote with the rest: the caller reads the
+    /// batch its requests are served in, the host knows it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub batch: Option<Batch>,
+    pub batch: Option<ScopedBatch>,
 }
 
-/// The shape of the blind batch, public: what every step's timing, transfers
-/// and launches follow, and nothing else. All of it or none: a config that
-/// names `batch` names every field, and none has a default.
+/// A batch, by its `scope`, which names the engine and the fields of its
+/// shape: all of them or none, none with a default. The scope travels
+/// first: `{"scope":"client","slots":...}`, the bytes a config of the blind
+/// batch had before the session batch existed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "scope", rename_all = "snake_case")]
+pub enum ScopedBatch {
+    /// `client`: the blind batch of the requests of the one client the TD's
+    /// mutual TLS accepts, never two clients' in one step; a caller-sealed
+    /// request shares a step with none.
+    Client(Batch),
+    /// `sealed_caller`: x0ne Core's session batch. A step
+    /// holds the caller-sealed requests of one batch secret, which their
+    /// caller sealed inside them and the TD derives a key from under a key
+    /// of its boot; a `/v1` request, and a sealed request with no valid
+    /// secret, is a key of its own. It names no account: callers who share
+    /// a secret share steps.
+    SealedCaller(SessionBatch),
+}
+
+impl ScopedBatch {
+    /// Its scope.
+    pub fn scope(&self) -> BatchScope {
+        match self {
+            Self::Client(_) => BatchScope::Client,
+            Self::SealedCaller(_) => BatchScope::SealedCaller,
+        }
+    }
+
+    /// Bounds a parser cannot judge, each refusal naming its field.
+    pub fn check(&self) -> Result<(), String> {
+        match self {
+            Self::Client(b) => b.check(),
+            Self::SealedCaller(s) => s.check(),
+        }
+    }
+}
+
+/// The shape of the blind batch (the scope `client`), public: what every
+/// step's timing, transfers and launches follow, and nothing else.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Batch {
@@ -71,6 +108,78 @@ pub struct Batch {
     /// grid of this period. A token the host picks and hands over too late
     /// for a step goes into the next one, its slot held meanwhile.
     pub host_window_ms: u32,
+}
+
+/// Whose requests a batch serves in one step: the `scope` of a [`ScopedBatch`].
+/// No other value parses: a batch across clients is not
+/// served.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BatchScope {
+    /// The requests of the one client the TD's mutual TLS accepts, never
+    /// two clients' in one step; a caller-sealed request shares a step with
+    /// no other.
+    Client,
+    /// The caller-sealed requests of one batch secret.
+    SealedCaller,
+}
+
+/// The shape of x0ne Core's session batch (the scope `sealed_caller`): its
+/// steps follow the requests that run, back to back, and so does their time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SessionBatch {
+    /// Requests served together, 1 to [`SessionBatch::LANES_AT_MOST`].
+    pub lanes: u32,
+    /// Positions one request holds, prompt and completion together: a
+    /// whole number of pages of [`SessionBatch::PAGE`].
+    pub max_ctx: u32,
+    /// Prompt rows of one prefill chunk: [`SessionBatch::CHUNK_ALIGN`]
+    /// times a power of two, at most [`SessionBatch::CHUNK_AT_MOST`].
+    pub chunk: u32,
+    /// Pages of keys and values the lanes share; 0: as many as the device
+    /// holds.
+    pub pages: u32,
+}
+
+impl SessionBatch {
+    /// x0ne Core's session engine's bounds (`session_batch.rs` holds its
+    /// own to them): the most lanes, the positions of a page, the rows a
+    /// chunk is a power of two times, the largest chunk.
+    pub const LANES_AT_MOST: u32 = 32;
+    pub const PAGE: u32 = 128;
+    pub const CHUNK_ALIGN: u32 = 64;
+    pub const CHUNK_AT_MOST: u32 = 4096;
+
+    /// Bounds a parser cannot judge, each refusal naming its field.
+    pub fn check(&self) -> Result<(), String> {
+        if !(1..=Self::LANES_AT_MOST).contains(&self.lanes) {
+            return Err(format!(
+                "batch.lanes {}: 1 to {}",
+                self.lanes,
+                Self::LANES_AT_MOST
+            ));
+        }
+        if self.max_ctx < Self::PAGE || !self.max_ctx.is_multiple_of(Self::PAGE) {
+            return Err(format!(
+                "batch.max_ctx {}: a whole number of pages of {}",
+                self.max_ctx,
+                Self::PAGE
+            ));
+        }
+        let chunk = self.chunk;
+        if !(Self::CHUNK_ALIGN..=Self::CHUNK_AT_MOST).contains(&chunk)
+            || !chunk.is_multiple_of(Self::CHUNK_ALIGN)
+            || !(chunk / Self::CHUNK_ALIGN).is_power_of_two()
+        {
+            return Err(format!(
+                "batch.chunk {chunk}: {} times a power of two, at most {}",
+                Self::CHUNK_ALIGN,
+                Self::CHUNK_AT_MOST
+            ));
+        }
+        Ok(())
+    }
 }
 
 impl Batch {

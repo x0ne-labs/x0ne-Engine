@@ -127,6 +127,7 @@
 ++ claim_register/x0ne-sdk/src/abi.rs.txt
 ++ claim_register/x0ne-sdk/src/attest.rs.txt
 ++ claim_register/x0ne-sdk/src/bhttp.rs.txt
+++ claim_register/x0ne-sdk/src/collateral_memory.rs.txt
 ++ claim_register/x0ne-sdk/src/e2e.rs.txt
 ++ claim_register/x0ne-sdk/src/fleet.rs.txt
 ++ claim_register/x0ne-sdk/src/hpke.rs.txt

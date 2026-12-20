@@ -30,3 +30,5 @@ end-to-end	docs/model-key.md	This document does not make the cloud session > end
 end-to-end	README.md	x0ne Engine is not end-to-end confidential yet, and the cloud	a negation
 end-to-end	bench/results/2026-11-04-h100-tdx-cc-core-e2e/README.md	x0ne Engine is not end-to-end confidential yet.	a negation, the README's
 end-to-end	docs/fleet-directory.md	the README says: the product is not end-to-end confidential today	a negation
+post-quantum	docs/attested-channel.md	hybrid post-quantum key exchange (X25519MLKEM768, RFC 10024) on the attested TLS channel	the one measured wording of the key exchange (x0ne-infer/src/tls.rs: both ends negotiate the group, tls::tests; THREAT_MODEL.md says what it does not cover); any other phrasing stays refused
+post-quantum	x0ne-infer/THREAT_MODEL.md	hybrid post-quantum key exchange (X25519MLKEM768, RFC 10024) on the attested TLS channel	the one measured wording of the key exchange (x0ne-infer/src/tls.rs: both ends negotiate the group, tls::tests; THREAT_MODEL.md says what it does not cover); any other phrasing stays refused

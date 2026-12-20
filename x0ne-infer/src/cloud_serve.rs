@@ -118,6 +118,11 @@ pub struct HandshakeLimits {
     /// A connection whose next request head is not whole by then, counted from
     /// the handshake or the previous answer's end, is closed: slow or idle.
     pub head_timeout: Duration,
+    /// The write delay of every connection: how long it may take no byte of
+    /// an answer that waits on it before it is closed, the answer dropped
+    /// with it (`crate::server::StalledWrites`). `None`: the config's
+    /// ([`write_delay_of`]); a test gives a shorter one.
+    pub write_delay: Option<Duration>,
 }
 
 impl Default for HandshakeLimits {
@@ -126,6 +131,26 @@ impl Default for HandshakeLimits {
             timeout: Duration::from_secs(10),
             max_in_flight: DEFAULT_MAX_HANDSHAKES,
             head_timeout: DEFAULT_HEAD_TIMEOUT,
+            write_delay: None,
+        }
+    }
+}
+
+/// SECURITY: the write delay of the TLS connections of a TD
+/// of `config`: under the scope `sealed_caller` its session batch's reader
+/// bound ([`crate::session_batch::READER_WAIT_AT_MOST`], the bound of the
+/// model it loads, which `serves_within_the_write_delay` holds to it);
+/// none under any other config, whose model of one request at a time waits
+/// for its reader and holds nothing of another request while it does.
+/// Decided from the config, before any connection: a connection taken
+/// before the model is loaded, and kept by the relay, carries chats after.
+pub fn write_delay_of(config: &crate::cloud_config::CloudConfig) -> Option<Duration> {
+    match crate::core_backend::CoreEngine::of(config.batch.as_ref()) {
+        crate::core_backend::CoreEngine::Session { .. } => {
+            Some(crate::session_batch::READER_WAIT_AT_MOST)
+        }
+        crate::core_backend::CoreEngine::One | crate::core_backend::CoreEngine::Batch { .. } => {
+            None
         }
     }
 }
@@ -380,6 +405,13 @@ pub struct Stats {
     pub session_refused: AtomicU64,
     /// Full TLS handshakes accepted; a resumed one is dropped unserved.
     pub handshakes: AtomicU64,
+    /// Those of [`Self::handshakes`] whose key exchange was the hybrid group
+    /// (`tls::HYBRID_GROUP`), as this end computed its keys.
+    pub hybrid_handshakes: AtomicU64,
+    /// Those whose key exchange was another group: X25519, with a relay that
+    /// does not offer the hybrid group or lists X25519 first. None can be
+    /// counted under `--tls-key-exchange hybrid-only`.
+    pub classical_handshakes: AtomicU64,
     /// Handshakes not finished within [`HandshakeLimits::timeout`].
     pub handshake_timeouts: AtomicU64,
     /// Handshakes dropped for a newer one past [`HandshakeLimits::max_in_flight`].
@@ -465,6 +497,9 @@ pub struct CloudState {
     /// so new `/v1` connections, their bucket.
     e2e_quotes: QuoteGate,
     handshakes: Handshakes,
+    /// The write delay of its connections: its handshake limits', else its
+    /// config's ([`write_delay_of`]).
+    write_delay: Option<Duration>,
     standing: Arc<crate::tcb_standing::PlatformStanding>,
     recipient: Mutex<Option<crate::model_key::Recipient>>,
     /// Release nonces this TD quoted for, in order, and whether a wrapped key
@@ -512,6 +547,10 @@ impl CloudState {
             &p.model,
             &p.version,
         );
+        let write_delay = p
+            .handshake_limits
+            .write_delay
+            .or_else(|| write_delay_of(&p.config.config));
         Arc::new(Self {
             identity: p.identity,
             binding: p.binding,
@@ -540,11 +579,17 @@ impl CloudState {
                 limits: p.handshake_limits,
                 table: Mutex::default(),
             },
+            write_delay,
             recipient: Mutex::new(p.recipient),
             issued: Mutex::new(Vec::new()),
             model_key_failures: AtomicU32::new(0),
             timeline: p.timeline,
         })
+    }
+
+    /// The write delay of this TD's connections ([`HandshakeLimits::write_delay`]).
+    pub fn write_delay(&self) -> Option<Duration> {
+        self.write_delay
     }
 
     /// TLS handshakes started and not yet finished, dropped or timed out.
@@ -1156,6 +1201,8 @@ async fn load(
     engine
         .serves(model.isolation())
         .map_err(|e| (72, format!("model load refused: {e}")))?;
+    serves_within_the_write_delay(&*model, st.write_delay)
+        .map_err(|e| (72, format!("model load refused: {e}")))?;
     let model = tokio::task::spawn_blocking(move || {
         model
             .generate(&crate::prompt::Prompt::text(WARM_UP_PROMPT), WARM_UP_TOKENS)
@@ -1199,6 +1246,10 @@ async fn load(
 
 async fn ready(State(st): State<Arc<CloudState>>) -> Json<serde_json::Value> {
     let phase = st.phase.read().unwrap_or_else(|e| e.into_inner());
+    let lanes = match &*phase {
+        Phase::Ready(s) => Some(s.lease.lanes()),
+        _ => None,
+    };
     let (ready, detail, code, digest, limits, chunks, ceiling) = match &*phase {
         Phase::Ready(s) => (
             true,
@@ -1220,13 +1271,25 @@ async fn ready(State(st): State<Arc<CloudState>>) -> Json<serde_json::Value> {
         ),
         _ => (false, None, None, None, None, None, None),
     };
+    // SECURITY (invariant 9): a model that left service (a
+    // session batch whose step failed) is said so, never ready again.
+    let out = matches!(&*phase, Phase::Ready(s) if s.model.out_of_service());
+    let (ready, detail, state) = if out {
+        (
+            false,
+            Some(crate::server::OUT_OF_SERVICE_MESSAGE.to_string()),
+            "out_of_service",
+        )
+    } else {
+        (ready, detail, phase.name())
+    };
     // A prompt of context_tokens or more is a 413 and a completion stops at the
     // context (backend.rs): the client reads the bound here, not by failing.
     // max_completion_tokens is the ceiling a request's is cut to: the relay
     // lists both in its `GET /v1/models`.
     Json(serde_json::json!({
         "ready": ready,
-        "state": phase.name(),
+        "state": state,
         "detail": detail,
         "code": code,
         "gpu_ready_state": (st.gpu_ready)(),
@@ -1237,6 +1300,8 @@ async fn ready(State(st): State<Arc<CloudState>>) -> Json<serde_json::Value> {
         // A relay streams only from a TD that says so; an older one is emulated.
         "streaming": true,
         "prefill_chunks": chunks,
+        // The answers computed at once: the relay sends that many together.
+        "lanes": lanes,
     }))
 }
 
@@ -1537,11 +1602,33 @@ async fn e2e_chat(
     .await
 }
 
+/// Whether `/v1` of a TD of `config` reads a chat's body in its turn, from
+/// the tick edge after it arrived ([`chat_on_edges`]), or first, as ever
+/// ([`chat`]): on the edges when the lease of that TD has lanes
+/// (`load`: `CoreEngine::lanes`), so under a batch of either scope, and
+/// first without one.
+///
+/// The scope `sealed_caller`: `/v1` stays served, each
+/// request a key of its own, alone in its steps
+/// (`CloudConfig::v1_batch_client`), and on the edges. The session batch's
+/// lease has lanes as the blind batch's does, and with lanes a turn begins
+/// on the edge after its request arrived and nothing of the request is read
+/// before, on either route (`server::chat_answer`, `e2e_gateway::answer`,
+/// which follows the lease when it serves): read first, a `/v1` body would
+/// be the one request of that TD whose length moves the edge its turn
+/// begins on. The edges do not make the session batch's steps blind: their
+/// time follows the requests that run (docs/limitations.md).
+pub(crate) fn v1_on_edges(config: &crate::cloud_config::CloudConfig) -> bool {
+    crate::core_backend::CoreEngine::of(config.batch.as_ref())
+        .lanes()
+        .is_some()
+}
+
 pub fn router(state: Arc<CloudState>) -> Router {
     let admitted =
         axum::middleware::from_fn_with_state(state.serving.clone(), crate::server::admit);
     // A batch's lanes read a chat's body in its turn; without, as ever.
-    let v1 = if state.config.config.batch.is_some() {
+    let v1 = if v1_on_edges(&state.config.config) {
         post(chat_on_edges)
     } else {
         post(chat)
@@ -1596,6 +1683,7 @@ pub(crate) async fn serve_tls_app(
     let acceptor = tokio_rustls::TlsAcceptor::from(tls);
     let client_nonce = state.config.config.nonce();
     let limits = state.handshakes.limits;
+    let write_delay = state.write_delay;
     loop {
         let (tcp, peer) = match listener.accept().await {
             Ok(c) => c,
@@ -1634,6 +1722,12 @@ pub(crate) async fn serve_tls_app(
         let acceptor = acceptor.clone();
         let app = app.clone();
         let stats_state = state.clone();
+        // SECURITY: under the TLS, the socket's writes are
+        // timed when the TD has a write delay ([`serves_within_the_write_delay`]):
+        // every byte the connection sends, handshake and records, leaves
+        // through it, and one that takes nothing for the delay fails the
+        // connection, its answer dropped with it.
+        let tcp = crate::server::StalledWrites::within(tcp, write_delay);
         tokio::spawn(async move {
             let shake = tokio::time::timeout(limits.timeout, acceptor.accept(tcp));
             let done = tokio::select! {
@@ -1663,6 +1757,23 @@ pub(crate) async fn serve_tls_app(
                 return;
             }
             stats_state.stats.handshakes.fetch_add(1, Ordering::SeqCst);
+            // The group this end computed the connection's keys with. A
+            // recording of a connection without the hybrid group is open to
+            // whoever breaks X25519 later: counted, and said in the journal.
+            let group = crate::tls::negotiated_group(tls.get_ref().1);
+            if group == Some(crate::tls::HYBRID_GROUP) {
+                stats_state
+                    .stats
+                    .hybrid_handshakes
+                    .fetch_add(1, Ordering::SeqCst);
+            } else {
+                count_and_log(&stats_state.stats.classical_handshakes, |n| {
+                    format!(
+                        "TLS handshake from {source} with key exchange {group:?}, not {:?} ({n} so far)",
+                        crate::tls::HYBRID_GROUP
+                    )
+                });
+            }
             let Ok(exporter) = crate::tls::exporter(tls.get_ref().1, &client_nonce) else {
                 return;
             };
@@ -1686,6 +1797,43 @@ pub(crate) async fn serve_tls_app(
                 });
             }
         });
+    }
+}
+
+/// Whether this TD may serve `model` on its connections, whose write delay
+/// is `write_delay` ([`CloudState::write_delay`]): a model that bounds its
+/// reader ([`crate::backend::LoadedModel::reader_bound`]) only on
+/// connections that hold a reader to that bound or a shorter one; any other
+/// model on any.
+///
+/// SECURITY: a model that bounds its reader (a session batch) releases a
+/// request's lane at its last token and leaves the answer to be delivered
+/// within that bound: the server it is served on closes a connection that
+/// takes nothing of an answer for as long, and drops what waits on it
+/// (`crate::server::StalledWrites`, which [`serve_tls_app`] puts under each
+/// TLS connection of a TD whose write delay is set, as
+/// `crate::server::serve_with` does on its plain connections). Without
+/// that delay, a reader that stops would keep an answer's body, and the
+/// text queued in it, for as long as it keeps its connection: such a model
+/// is refused when it is loaded, before anything is served. A TD of the
+/// scope `sealed_caller` has the session batch's bound as its write delay
+/// ([`write_delay_of`]); any other has none.
+pub(crate) fn serves_within_the_write_delay(
+    model: &dyn crate::backend::LoadedModel,
+    write_delay: Option<Duration>,
+) -> Result<(), String> {
+    match (model.reader_bound(), write_delay) {
+        (None, _) => Ok(()),
+        (Some(bound), Some(delay)) if delay <= bound => Ok(()),
+        (Some(bound), Some(delay)) => Err(format!(
+            "the model bounds its reader to {bound:?} (a session batch), and this TD's \
+             connections have a write delay of {delay:?}, longer: not served on this TD"
+        )),
+        (Some(_), None) => Err(
+            "the model bounds its reader (a session batch), and this TD's connections have no \
+             write delay that holds a reader to it: not served on this TD"
+                .into(),
+        ),
     }
 }
 
@@ -1718,6 +1866,7 @@ mod tests {
                 timeout: Duration::from_secs(10),
                 max_in_flight: 3,
                 head_timeout: DEFAULT_HEAD_TIMEOUT,
+                write_delay: None,
             },
             table: Mutex::default(),
         };

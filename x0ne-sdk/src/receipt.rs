@@ -10,7 +10,11 @@
 //!    answer names;
 //! 2. `session key`: the signed payload names that same key;
 //! 3. `commitment`: SHA-256([`OUTPUT_LABEL`] ‖ salt ‖ text) of the text shown
-//!    is the signed output commitment;
+//!    is the signed output commitment; on a thinking answer,
+//!    SHA-256([`REASONING_LABEL`] ‖ salt ‖ `reasoning_content`) is the signed
+//!    reasoning commitment, and a reasoning text without one is refused;
+//!    `reasoning`, its alias, is read the same way, and the two shown as two
+//!    different texts are refused;
 //! 4. `model`: the signed model digest is the pinned one, when one is pinned.
 //!
 //! What it returns is read from the signed bytes, never from the receipt
@@ -28,6 +32,10 @@ pub const OUTPUT_LABEL: &[u8] = b"x0ne-infer/commit/output/v1\0";
 /// TD commits to the prompt after its chat template.
 pub const PROMPT_LABEL: &[u8] = b"x0ne-infer/commit/prompt/v1\0";
 
+/// The label of the reasoning commitment, on an answer that asked for
+/// Qwen3's thinking mode (`reasoning_commitment_hex`, since 2026-12-18).
+pub const REASONING_LABEL: &[u8] = b"x0ne-infer/commit/reasoning/v1\0";
+
 /// An answer whose receipt checked: the text, and the signed payload.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Checked {
@@ -37,6 +45,10 @@ pub struct Checked {
     pub compute_device: String,
     /// Every signed field, as signed.
     pub signed: Value,
+    /// `choices[0].message.reasoning_content`, or its alias `reasoning`
+    /// (one text when both are shown), opened on the signed reasoning
+    /// commitment; `None` when the receipt signs none.
+    pub reasoning: Option<String>,
 }
 
 fn hex(b: &[u8]) -> String {
@@ -71,12 +83,28 @@ pub fn check_answer(
         return Err(format!("{} choices: one is committed", choices.len()));
     }
     let text = str_at(&choices[0], &["message", "content"])?.to_string();
-    opened(text, &answer, signed, model_pin)
+    let shown = |key: &str| match choices[0]["message"].get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(r)) => Ok(Some(r.clone())),
+        Some(_) => Err(format!("message.{key} is not a string")),
+    };
+    // `reasoning` is vLLM's and OpenRouter's name for it: either alone is
+    // the reasoning shown; both must be one text.
+    let reasoning = match (shown("reasoning_content")?, shown("reasoning")?) {
+        (Some(named), Some(alias)) if named != alias => {
+            return Err(
+                "commitment: reasoning and reasoning_content are two different texts".into(),
+            )
+        }
+        (named, alias) => named.or(alias),
+    };
+    opened(text, reasoning, &answer, signed, model_pin)
 }
 
 /// The check of a streamed answer: `text`, every delta as it came, and
 /// `last`, the stream's final chunk, which carries the `x0ne` block. The
-/// same checks, in the same order, as [`check_answer`].
+/// checks of [`check_answer`], in the same order, on the answer text alone:
+/// no reasoning delta is read, so a receipt that commits to a reasoning is refused.
 pub fn check_text(
     text: &str,
     last: &Value,
@@ -84,7 +112,7 @@ pub fn check_text(
     model_pin: Option<&str>,
 ) -> Result<Checked, String> {
     let signed = signed_payload(last, attested_key)?;
-    opened(text.to_string(), last, signed, model_pin)
+    opened(text.to_string(), None, last, signed, model_pin)
 }
 
 /// Checks 1 and 2: the payload `holder.x0ne` carries, signed by the
@@ -121,6 +149,7 @@ fn signed_payload(holder: &Value, attested_key: &[u8; 32]) -> Result<Value, Stri
 /// `holder.x0ne.opening` shows, for the pinned model.
 fn opened(
     text: String,
+    reasoning: Option<String>,
     holder: &Value,
     signed: Value,
     model_pin: Option<&str>,
@@ -133,6 +162,29 @@ fn opened(
     h.update(text.as_bytes());
     if hex(&h.finalize()) != str_at(&signed, &["output_commitment_hex"])? {
         return Err("commitment: the text shown is not the text the TD committed to".into());
+    }
+    // Thinking: the reasoning shown opens its own commitment, or nothing is
+    // returned. Shown without one, or committed and not shown: refused.
+    match (signed.get("reasoning_commitment_hex"), &reasoning) {
+        (None, None) => {}
+        (Some(committed), Some(r)) => {
+            let mut h = Sha256::new();
+            h.update(REASONING_LABEL);
+            h.update(salt);
+            h.update(r.as_bytes());
+            if committed.as_str() != Some(hex(&h.finalize()).as_str()) {
+                return Err(
+                    "commitment: the reasoning shown is not the reasoning the TD committed to"
+                        .into(),
+                );
+            }
+        }
+        (Some(_), None) => {
+            return Err("commitment: the TD committed to a reasoning text not shown".into())
+        }
+        (None, Some(_)) => {
+            return Err("commitment: a reasoning text shown that the TD did not commit to".into())
+        }
     }
 
     let model_digest_hex = str_at(&signed, &["model_digest_hex"])?.to_string();
@@ -149,6 +201,7 @@ fn opened(
         model_digest_hex,
         compute_device,
         signed,
+        reasoning,
     })
 }
 

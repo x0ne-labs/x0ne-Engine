@@ -9,6 +9,24 @@
 //! ohttp-08) is answered as a chunked response at the session's cadence
 //! (`crate::e2e_stream`, docs/sdk-e2e.md step 6).
 //!
+//! The caller's end is x0ne-sdk: it seals to this key until the evidence it
+//! verified the key on ends, an end it reads and cannot write.
+//! Reading it compiles:
+//!
+//! ```
+//! fn until(key: &x0ne_sdk::attest::VerifiedKey) -> u64 {
+//!     key.evidence_until_unix()
+//! }
+//! ```
+//!
+//! Writing it does not, the field being private to x0ne-sdk:
+//!
+//! ```compile_fail,E0616
+//! fn later(key: &mut x0ne_sdk::attest::VerifiedKey) {
+//!     key.evidence_until_unix = u64::MAX;
+//! }
+//! ```
+//!
 //! No log macro in this file: it holds the question and the answer in clear.
 //! Refusals are counted by class (`Counts`), never described: every request
 //! refused before its answer gets the same status, body and delay.
@@ -58,6 +76,10 @@ pub struct E2e {
     session_config: Vec<u8>,
     replay: Mutex<ReplayGuard>,
     backing: crate::harden::Backing,
+    /// The key of this boot that an opened request's batch key is a MAC
+    /// under, with `boot`, when this gateway batches by secret
+    /// ([`Self::batching_by_secret`]); `None` otherwise.
+    by_secret: Option<crate::batch_secret::BootKey>,
     pub counts: Counts,
 }
 
@@ -111,8 +133,63 @@ impl E2e {
             session_config: session_config.to_vec(),
             replay: Mutex::new(ReplayGuard::default()),
             backing,
+            by_secret: None,
             counts: Counts::default(),
         })
+    }
+
+    /// SECURITY: this gateway, giving each opened request the batch key its
+    /// sealed body names (`x0ne.batch_secret`), a MAC under a key this boot
+    /// draws now and keeps to itself, and over this boot's binding
+    /// (`crate::batch_secret`): requests share a step of a
+    /// session batch only when they carry one secret to this boot, and no
+    /// one outside it computes their key. The field leaves the body before
+    /// the chat handler reads it; a body with no valid secret is a key of
+    /// its own. Without it, every sealed request is a key of its own and the
+    /// chat validator refuses the field by its name. The TD's start-up calls
+    /// it under a session config of the scope `sealed_caller` alone
+    /// (`crate::cloud_config::CloudConfig::batches_by_secret`), which no
+    /// served writer of a config names yet.
+    ///
+    /// # Errors
+    /// The boot key cannot be drawn or held
+    /// (`crate::batch_secret::BootKey::draw`).
+    pub fn batching_by_secret(mut self) -> std::io::Result<Self> {
+        self.by_secret = Some(crate::batch_secret::BootKey::draw()?);
+        Ok(self)
+    }
+
+    /// SECURITY: `x0ne.batch_secret` out of an opened
+    /// request's `body`, wiped, on every gateway. On one that batches by
+    /// secret, the key it names (`crate::batch_secret::take`); on any other,
+    /// `None`, and `null` left in the field's place
+    /// (`crate::batch_secret::scrub`): the chat validator still refuses the
+    /// field by its name, and no copy of the secret is left for a refusal to
+    /// drop.
+    fn batch_key(&self, body: &mut serde_json::Value) -> Option<crate::backend::BatchKey> {
+        match &self.by_secret {
+            Some(key) => Some(crate::batch_secret::take(key, &self.boot, body)),
+            None => {
+                crate::batch_secret::scrub(body);
+                None
+            }
+        }
+    }
+
+    /// SECURITY: an opened request's body, read once into a
+    /// `Value`, and right then, before anything can refuse it and drop it,
+    /// rid of `x0ne.batch_secret` (`Self::batch_key`), with the key that
+    /// gives the request; `opened`'s bytes are wiped as it drops here. The
+    /// only reading of an opened body on both sealed paths. `None`: not
+    /// JSON (the opening read it as JSON already).
+    pub fn read_opened(
+        &self,
+        opened: e2e::Opened,
+    ) -> Option<(serde_json::Value, Option<crate::backend::BatchKey>)> {
+        let mut body = serde_json::from_slice::<serde_json::Value>(&opened.body).ok()?;
+        drop(opened);
+        let key = self.batch_key(&mut body);
+        Some((body, key))
     }
 
     /// The boot binding's fields the SDK hashes besides the receipt key.
@@ -441,6 +518,19 @@ pub async fn answer(
     asked: tokio::time::Instant,
     reference: Option<[u8; 32]>,
 ) -> Response {
+    // SECURITY (invariant 9): a model out of service is said
+    // at once, in clear, before anything is opened or counted against
+    // replay: the relay reads it to hold its TD lost, and the caller may
+    // seal the request again, to another node (these bytes open on this
+    // TD alone).
+    let retry_after = slot
+        .as_ref()
+        .map_or(crate::server::DEFAULT_RETRY_AFTER_SECONDS, |s| {
+            s.0.retry_after_seconds()
+        });
+    if let Some(refused) = crate::server::out_of_service(&*server.model, retry_after) {
+        return refused.into_response();
+    }
     // With lanes, nothing sealed is opened or read before the edge the
     // answer's turn begins on (`server::chat_contained_from`).
     if server.lease.on_edges() {
@@ -449,12 +539,14 @@ pub async fn answer(
     let Ok((opened, responder)) = e2e.admit(sealed, now) else {
         return refusal();
     };
-    // `Gateway::open` parsed it as one JSON object of text already.
-    let Ok(mut body) = serde_json::from_slice::<serde_json::Value>(&opened.body) else {
+    // `Gateway::open` parsed it as one JSON object of text already. Its
+    // batch secret out of it at once, wiped, whatever this gateway batches
+    // by; when it batches by secret, the key on the request's place.
+    let Some((mut body, key)) = e2e.read_opened(opened) else {
         e2e.counts.refused_open.fetch_add(1, Ordering::SeqCst);
         return refusal();
     };
-    drop(opened);
+    let slot = keyed(slot, key);
     if let Some(reference) = &reference {
         if !referenced(&mut body, reference) {
             e2e.counts.refused_open.fetch_add(1, Ordering::SeqCst);
@@ -489,6 +581,21 @@ pub async fn answer(
     }
 }
 
+/// The queue place `slot` of a sealed request whose body named the batch
+/// key `key` ([`E2e::batching_by_secret`]): `slot` with that key, or, outside
+/// an admission, a place of none with it
+/// (`crate::server::AdmissionSlot::unadmitted`). No key: `slot` as it is.
+fn keyed(
+    slot: Option<axum::Extension<crate::server::AdmissionSlot>>,
+    key: Option<crate::backend::BatchKey>,
+) -> Option<axum::Extension<crate::server::AdmissionSlot>> {
+    let Some(key) = key else {
+        return slot;
+    };
+    let place = slot.map_or_else(crate::server::AdmissionSlot::unadmitted, |s| s.0);
+    Some(axum::Extension(place.sealed_as(key)))
+}
+
 /// Writes the carrier's `reference` into the opened `body` as
 /// `x0ne.reference`, which the receipt signs. False when the sealed body
 /// names another one: the caller and its carrier disagree, nothing is answered.
@@ -513,6 +620,44 @@ fn referenced(body: &mut serde_json::Value, reference: &[u8; 32]) -> bool {
     }
 }
 
+/// How long after `on_time`, the first tick of its request, a stream begins
+/// when the model decided of the request at `decided`: not at all when the
+/// decision came by then; else whole ticks, to the first tick at or after
+/// the decision. The stream stays on the ticks counted from its request.
+fn begins_after(
+    on_time: tokio::time::Instant,
+    tick: std::time::Duration,
+    decided: tokio::time::Instant,
+) -> std::time::Duration {
+    let late = decided.saturating_duration_since(on_time);
+    let ticks = late.as_nanos().div_ceil(tick.as_nanos().max(1));
+    tick.saturating_mul(u32::try_from(ticks).unwrap_or(u32::MAX))
+}
+
+/// The most chunks a stream asked at `now` (Unix seconds) may take when it
+/// begins `waited` after the first tick of its request, in a session ending
+/// at `ends`: the SDK's cap (`x0ne_sdk::sealed_stream::cap`, which the
+/// caller bounds its reading by) counted from when the stream begins, and
+/// no more than still leave within the longest stream
+/// (`x0ne_sdk::sealed_stream::MAX_STREAM_MS`, the relay's 15 minutes, which
+/// run from the request). `None` below
+/// [`x0ne_sdk::sealed_stream::MIN_CHUNKS`]. With no wait, the SDK's cap.
+fn cap_after(
+    cadence: x0ne_sdk::attest::E2eStream,
+    now: u64,
+    ends: u64,
+    waited: std::time::Duration,
+) -> Option<u64> {
+    use x0ne_sdk::sealed_stream::{cap, MAX_STREAM_MS, MIN_CHUNKS};
+    let secs = waited
+        .as_secs()
+        .saturating_add(u64::from(waited.subsec_nanos() > 0));
+    let by_session = cap(&cadence, now.saturating_add(secs), ends)?;
+    let waited_ms = u64::try_from(waited.as_millis()).unwrap_or(u64::MAX);
+    let fit = MAX_STREAM_MS.saturating_sub(waited_ms) / u64::from(cadence.tick_ms.max(1));
+    (fit >= MIN_CHUNKS).then(|| by_session.min(1 << fit.ilog2()))
+}
+
 /// The refusal of a stream asked too close to the session's end: 503 at
 /// [`x0ne_sdk::sealed_stream::MIN_CHUNKS`] chunks, before the model.
 pub const SESSION_ENDS: &str =
@@ -531,7 +676,13 @@ pub struct StreamTerms {
 /// chunked response under `nonce` at `terms.cadence`, its first chunk and
 /// the head with it one tick after `asked`. With every open stream place
 /// taken: the busy 503 at once ([`crate::server::StreamsFull`]), before
-/// `sealed` is opened. Refused before it opens: [`refused`], the one 400 of
+/// `sealed` is opened; the same when the model's own line is full
+/// (`LoadedModel::line_full`). Over a model that keeps a line of its own
+/// the start waits for the model's decision of the request, and the stream
+/// begins, its head and its first chunk, on the first tick at or after it,
+/// counted from the one after `asked`: no status leaves for a request that
+/// does not hold its lane, and a refusal of the line is the stream's own
+/// status. Refused before it opens: [`refused`], the one 400 of
 /// a whole request, held to a stream's floor where a whole request's leaves
 /// at once. Every outcome after that is a stream of the cadence's shape: a
 /// stream that could end past `terms.ends` less the relay's guard is refused
@@ -549,8 +700,30 @@ pub async fn answer_stream(
     asked: tokio::time::Instant,
     terms: StreamTerms,
 ) -> Response {
-    use crate::e2e_stream::{cap, SealedStream, Start};
+    use crate::e2e_stream::{SealedStream, Start, TurnEnd};
     use crate::openai::error::ApiError;
+    // The seconds of this request's busy answers, the admission's.
+    let retry_after = slot
+        .as_ref()
+        .map_or(crate::server::DEFAULT_RETRY_AFTER_SECONDS, |s| {
+            s.0.retry_after_seconds()
+        });
+    // A model whose own line is full: the busy 503 at once, in clear, as
+    // `server::chat_answer` gives it and as a full set of open streams gets
+    // it below. Decided by a count alone, before the request is opened or
+    // counted against replay: its caller may send the same bytes again. A
+    // look only: a request that races past it is refused by the model, in
+    // its line, and that refusal is its sealed stream's status
+    // (`server::sealed_stream_start`).
+    // Invariant 9: a model out of service, as for a whole
+    // request ([`answer`]).
+    if let Some(refused) = crate::server::out_of_service(&*server.model, retry_after) {
+        return refused.into_response();
+    }
+    if server.model.line_full() {
+        return crate::server::busy_refusal(crate::server::BUSY_MESSAGE, retry_after)
+            .into_response();
+    }
     // The open stream place first, before the request is opened: a refusal
     // decided by the count of open streams alone, on a request the wire
     // already names chunked, says nothing of what was sealed, so it leaves as
@@ -566,12 +739,16 @@ pub async fn answer_stream(
         drop(place);
         return refused(server.lease.refusal_at(asked)).await;
     };
-    let Ok(body) = serde_json::from_slice::<serde_json::Value>(&opened.body) else {
+    // Its batch secret out of it at once, as for a whole answer ([`answer`]).
+    let Some((body, key)) = e2e.read_opened(opened) else {
         drop(place);
         e2e.counts.refused_open.fetch_add(1, Ordering::SeqCst);
         return refused(server.lease.refusal_at(asked)).await;
     };
-    drop(opened);
+    let slot = match key {
+        Some(key) => slot.sealed_as(key),
+        None => slot,
+    };
     let Ok(writer) = responder.writer(&nonce) else {
         drop(place);
         e2e.counts.unsealed.fetch_add(1, Ordering::SeqCst);
@@ -584,36 +761,80 @@ pub async fn answer_stream(
     };
     let shortest = x0ne_sdk::sealed_stream::MIN_CHUNKS;
     let tick = std::time::Duration::from_millis(u64::from(terms.cadence.tick_ms));
-    let capped = cap(&terms.cadence, now, terms.ends);
-    let chunks = capped.unwrap_or(shortest);
+    let capped = cap_after(terms.cadence, now, terms.ends, std::time::Duration::ZERO);
+    let mut chunks = capped.unwrap_or(shortest);
+    // Over a model that keeps a line of its own the stream begins once the
+    // model has decided of the request: its clock is not set before.
+    let waits = server.model.keeps_a_line();
+    let mut first = asked + tick;
     // The stream's turn, ended on the stream's clock (`e2e_stream::TurnEnd`).
-    let turn_end = crate::e2e_stream::TurnEnd::new(asked + tick, tick, chunks);
-    let start = match capped {
-        None => Start::Refused(ApiError::new(StatusCode::SERVICE_UNAVAILABLE, SESSION_ENDS)),
-        Some(_) => std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            crate::server::sealed_stream_start(server, slot.clone(), body, served, turn_end.clone())
-        }))
-        .unwrap_or_else(|_| {
-            Start::Refused(ApiError::new(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                crate::stream::INTERNAL,
-            ))
-        }),
+    let turn_end = if waits {
+        TurnEnd::unanchored(tick, chunks)
+    } else {
+        TurnEnd::new(first, tick, chunks)
     };
+    let mut start = match capped {
+        None => Start::Refused(ApiError::new(StatusCode::SERVICE_UNAVAILABLE, SESSION_ENDS)),
+        Some(_) => {
+            let (slot, end, served) = (slot.clone(), turn_end.clone(), served.to_string());
+            // A task of its own: a panic of the start is a sealed 500.
+            let started = tokio::spawn(async move {
+                crate::server::sealed_stream_start(server, slot, body, &served, end, retry_after)
+                    .await
+            });
+            started.await.unwrap_or_else(|_| {
+                Start::Refused(ApiError::new(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    crate::stream::INTERNAL,
+                ))
+            })
+        }
+    };
+    if waits {
+        // The first tick, counted from the one after the request, at or
+        // after the model's decision; a stream begun that much later may
+        // take that much fewer chunks before the session's end and before
+        // the relay stops waiting.
+        let waited = begins_after(first, tick, tokio::time::Instant::now());
+        first += waited;
+        match cap_after(terms.cadence, now, terms.ends, waited) {
+            Some(fewer) => chunks = fewer,
+            // The session ends before a stream begun now could: refused as
+            // one asked too late, its generation cancelled as its channel
+            // drops with the start it replaces, its lane given back.
+            None => {
+                chunks = shortest;
+                if matches!(start, Start::Running { .. }) {
+                    start = Start::Refused(ApiError::new(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        SESSION_ENDS,
+                    ));
+                }
+            }
+        }
+        turn_end.begins(first, chunks);
+    }
     // A refusal holds the queue place as a 16-chunk answer holds its turn,
     // on the stream's clock, and its open stream place to the body's end,
     // as an answer: a host that probes either tells no refusal from an
-    // answer of 16 chunks.
+    // answer of 16 chunks. A refusal made once the start had waited was
+    // decided in the request's turn, which took the place and is kept by
+    // `server::supervise`: there is none to keep here then.
     if matches!(start, Start::Refused(_)) {
-        turn_end.keep(crate::padding::Turn::of_place(slot.take()));
+        let held = slot.take();
+        if held.is_some() || !waits {
+            turn_end.keep(crate::padding::Turn::of_place(held));
+        }
     }
     e2e.counts.streams.fetch_add(1, Ordering::SeqCst);
-    let clock = crate::stream::Clock::every(asked + tick, tick);
+    let clock = crate::stream::Clock::every(first, tick);
     let body = SealedStream::new(start, terms.cadence, chunks, writer, clock)
         .holding(place)
         .ending(turn_end);
-    // The head leaves with the first chunk, not before: its time says nothing.
-    tokio::time::sleep_until(asked + tick).await;
+    // The head leaves with the first chunk, not before: its time says
+    // nothing, but, over a model that keeps a line, how long the request
+    // waited for the model's decision, to within a tick.
+    tokio::time::sleep_until(first).await;
     (
         StatusCode::OK,
         [
@@ -629,4 +850,66 @@ pub async fn answer_stream(
         axum::body::Body::new(body),
     )
         .into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{begins_after, cap_after};
+    use std::time::Duration;
+    use x0ne_sdk::attest::E2eStream;
+    use x0ne_sdk::sealed_stream::cap;
+
+    const NOW: u64 = 1_800_000_000;
+
+    /// A stream whose start waited begins on a tick counted from its
+    /// request: at its first tick when the model had decided by then, else
+    /// at the first tick at or after the decision, never between two. A
+    /// failure is a head that leaves off the stream's ticks, or a tick
+    /// before the request held its lane.
+    #[test]
+    fn a_stream_whose_start_waited_begins_on_a_tick_of_its_request() {
+        let tick = Duration::from_millis(100);
+        let on_time = tokio::time::Instant::now() + Duration::from_secs(1);
+        let after = |late: Duration| begins_after(on_time, tick, on_time + late);
+        let (ms, ns) = (Duration::from_millis, Duration::from_nanos);
+        assert_eq!(
+            begins_after(on_time, tick, on_time - ms(70)),
+            Duration::ZERO
+        );
+        assert_eq!(after(Duration::ZERO), Duration::ZERO);
+        assert_eq!(after(ns(1)), ms(100));
+        assert_eq!(after(ms(100)), ms(100));
+        assert_eq!(after(ms(100) + ns(1)), ms(200));
+        assert_eq!(after(ms(12_340)), ms(12_400));
+    }
+
+    /// A stream that begins late may take fewer chunks: its cap counts from
+    /// when it begins for the session's end, a wait in whole seconds
+    /// upward, and from its request for the relay's wait. With no wait it
+    /// is the SDK's cap. At 256 bytes every 100 ms. A failure is a stream
+    /// that waited for its place and may still end past its session, or
+    /// past the 870.4 s the relay gives a stream.
+    #[test]
+    fn a_stream_begun_late_is_capped_from_when_it_begins() {
+        let c = E2eStream::DEFAULT;
+        let (ms, secs) = (Duration::from_millis, Duration::from_secs);
+        for ends in [NOW, NOW + 61, NOW + 62, NOW + 160, NOW + 3600] {
+            assert_eq!(
+                cap_after(c, NOW, ends, Duration::ZERO),
+                cap(&c, NOW, ends),
+                "{ends}"
+            );
+        }
+        // The relay's wait: 8192 chunks take 819.2 s of its 870.4 s.
+        let far = NOW + 3600;
+        assert_eq!(cap_after(c, NOW, far, ms(51_200)), Some(8192));
+        assert_eq!(cap_after(c, NOW, far, ms(51_300)), Some(4096));
+        assert_eq!(cap_after(c, NOW, far, secs(120)), Some(4096));
+        // The session's end, 100 s before its guard's minute: 999 ticks.
+        let near = NOW + 160;
+        assert_eq!(cap_after(c, NOW, near, Duration::ZERO), Some(512));
+        assert_eq!(cap_after(c, NOW, near, secs(50)), Some(256), "499 ticks");
+        assert_eq!(cap_after(c, NOW, near, ms(97_100)), Some(16), "98 s: 19");
+        assert_eq!(cap_after(c, NOW, near, secs(99)), None, "9 ticks");
+    }
 }

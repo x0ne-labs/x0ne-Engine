@@ -60,7 +60,7 @@ measures which lines the mutants reached; `make coverage` does, per crate.
 `cargo fuzz` (libFuzzer, through the `libfuzzer-sys` crate) drives twelve
 targets with coverage feedback, AddressSanitizer on. This directory is a
 workspace of its own: `fuzz/Cargo.lock` holds the root's crates at the root's
-versions, plus `libfuzzer-sys`, `arbitrary` and `jobserver`; the root's lock
+versions, plus `libfuzzer-sys` and `arbitrary`; the root's lock
 file, its `cargo deny` scope and `make ci` do not see it.
 
 ### The targets

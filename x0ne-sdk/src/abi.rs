@@ -90,6 +90,22 @@
 //! checkpoint, a missing or false proof: 100, the step named). The page
 //! keeps the note where it keeps its state (`js/x0ne-sdk.mjs`:
 //! `localStorage`); the module has no storage and keeps none between calls.
+//! Intel's collateral the same way: [`OP_VERIFY_KEY`] takes
+//! `collateral_memory`, what a verified key returned last time
+//! (`verified.collateral_memory`), and holds every document of Intel's to it
+//! (`collateral_memory.rs`): an older one is refused under `strict` and named
+//! under `transparent` (`verified.collateral_rollback`). A memory it cannot
+//! read (an explicit `null` is one: only a field left out is no memory), or
+//! too full to keep the documents of the key (256 at most), is refused at
+//! `collateral-memory` (76), for the caller to clear: the module clears
+//! nothing and trims nothing.
+//!
+//! A verified key holds until `verified.evidence_until_unix`, the first
+//! second at which a proof it was verified on no longer holds (the session's
+//! end less a minute among them): [`OP_SEAL_CHAT`] and
+//! [`OP_SEAL_CHAT_STREAM`] refuse from then on with code
+//! [`CODE_KEY_EXPIRED`] (110) and step `key-expired`, and the page verifies a
+//! new key before it. A page matches the code, never the message's text.
 
 #![allow(unsafe_code)]
 
@@ -147,6 +163,12 @@ thread_local! {
 /// The `code` of a call that panicked, the step `panic`: the exit code of a
 /// Rust process that panics.
 pub const CODE_PANIC: i32 = 101;
+
+/// [`OP_SEAL_CHAT`] and [`OP_SEAL_CHAT_STREAM`] on a key that no longer holds
+/// (past `verified.evidence_until_unix`): `{"ok":false,"code":110,
+/// "step":"key-expired",...}`. The page verifies a new key; it matches the
+/// code, never the text ([`crate::attest::CODE_KEY_EXPIRED`]).
+pub const CODE_KEY_EXPIRED: i32 = crate::attest::CODE_KEY_EXPIRED;
 
 /// What a call that panicked returns (no payload: it may quote input).
 const PANICKED: &[u8] = br#"{"ok":false,"error":"the call panicked: every handle of this instance was dropped, verify a key again","code":101,"step":"panic"}"#;
@@ -259,6 +281,60 @@ struct VerifyIn<'a> {
     /// reference's checkpoint: required once the log has grown since.
     #[serde(default, borrow)]
     tlog_consistency: Option<&'a serde_json::value::RawValue>,
+    /// The caller's memory of Intel's collateral: the `collateral_memory` a
+    /// verified key returned last time (`collateral_memory::CollateralMemory`).
+    /// Absent the first time, or when it was lost: the release's floor alone.
+    /// An explicit `null` is not absent: it is a memory that cannot be read,
+    /// refused like any other (76), so a store that holds `null` is never
+    /// taken for an empty one and written over.
+    #[serde(default, deserialize_with = "present")]
+    collateral_memory: Option<Value>,
+    /// The batch secret of the client session this key opens:
+    /// 32 bytes the page drew for it, 64 lowercase hex digits
+    /// (`js/x0ne-sdk.mjs` draws one per key), decoded straight into memory
+    /// wiped as it drops, whatever else the input holds. Sealed in each
+    /// request of this key to a TD of the scope `sealed_caller`, in none to
+    /// another TD, written in no result. Absent: none, each request served
+    /// alone.
+    #[serde(default)]
+    batch_secret_hex: Option<HexSecret>,
+}
+
+/// `batch_secret_hex` as read: its 32 bytes, held in memory wiped as it
+/// drops, or why the text is not one, which quotes none of it. No copy of
+/// the text is made where the parser lends it (no escape).
+enum HexSecret {
+    Drawn(zeroize::Zeroizing<[u8; 32]>),
+    Malformed(String),
+}
+
+impl<'de> Deserialize<'de> for HexSecret {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct Read;
+        impl serde::de::Visitor<'_> for Read {
+            type Value = HexSecret;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("64 lowercase hex digits")
+            }
+            fn visit_str<E>(self, text: &str) -> Result<HexSecret, E> {
+                Ok(match crate::cloud_config::unhex::<32>(text) {
+                    Ok(mut bytes) => {
+                        let drawn = zeroize::Zeroizing::new(bytes);
+                        zeroize::Zeroize::zeroize(&mut bytes);
+                        HexSecret::Drawn(drawn)
+                    }
+                    Err(why) => HexSecret::Malformed(why),
+                })
+            }
+        }
+        d.deserialize_str(Read)
+    }
+}
+
+/// A field that is there, whatever it holds, `null` included: `Option` alone
+/// reads an explicit `null` as an absent field.
+fn present<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Value>, D::Error> {
+    <Value as Deserialize>::deserialize(d).map(Some)
 }
 
 /// The text of `tlog_consistency`, from its JSON as the caller wrote it,
@@ -300,8 +376,9 @@ struct NrasRequestIn {
 #[serde(deny_unknown_fields)]
 struct SealIn {
     key: u32,
-    /// The chat completion request, as JSON.
-    body: Value,
+    /// The chat completion request, as JSON, its strings wiped as it drops
+    /// (`crate::e2e::Wiped`).
+    body: crate::e2e::Wiped,
     /// 32 fresh random bytes, hex.
     ikm_hex: String,
     /// The caller's clock (Unix seconds), sealed inside as the `Date`.
@@ -575,6 +652,16 @@ fn unchecked(error: String, unverified: Value) -> Failure {
 
 fn verify(input: &[u8]) -> Result<Value, Failure> {
     let v: VerifyIn = serde_json::from_slice(input).map_err(|e| format!("input: {e}"))?;
+    // The session's batch secret first; an error names the field, never its
+    // value.
+    let batch_secret = match v.batch_secret_hex {
+        None => None,
+        Some(HexSecret::Malformed(why)) => return Err(format!("batch_secret_hex: {why}").into()),
+        Some(HexSecret::Drawn(drawn)) => Some(
+            crate::e2e::BatchSecret::new(drawn)
+                .map_err(|_| "batch_secret_hex: 32 zero bytes".to_string())?,
+        ),
+    };
     let nonce =
         crate::unhex::<32>(&v.client_nonce_hex).map_err(|e| format!("client_nonce_hex: {e}"))?;
     let mut memory = match v.tlog_checkpoint {
@@ -582,8 +669,25 @@ fn verify(input: &[u8]) -> Result<Value, Failure> {
         None => attest::LogMemory::new(),
     };
     let consistency = v.tlog_consistency.map(consistency_text).transpose()?;
+    let mut collateral_memory = match &v.collateral_memory {
+        Some(kept) => crate::collateral_memory::CollateralMemory::from_json(kept).map_err(|e| {
+            attest::Refusal {
+                step: "collateral-memory",
+                code: 76,
+                reason: e,
+            }
+        })?,
+        None => crate::collateral_memory::CollateralMemory::new(),
+    };
     let (policy, model_digest_hex) = policy(v.policy, &mut memory, consistency.as_deref(), v.now)?;
-    let key = attest::verify_key(&v.document, &v.collateral, &policy, &nonce, v.now)?;
+    let key = attest::verify_key_remembered(
+        &v.document,
+        &v.collateral,
+        &policy,
+        &nonce,
+        v.now,
+        &mut collateral_memory,
+    )?;
     let summary = json!({
         "tcb_platform": key.tcb_platform,
         "tcb_qe": key.tcb_qe,
@@ -599,6 +703,10 @@ fn verify(input: &[u8]) -> Result<Value, Failure> {
         // The session config the quote bound: the model, expires_at_unix, the
         // relay's TLS key (client_spki_sha256), read before anything is sealed.
         "session_config": key.session_config,
+        // The first second at which the evidence the key was verified on no
+        // longer holds: OP_SEAL_CHAT refuses from then on. A page that keeps
+        // the key keeps it until the earlier of this and the session's end.
+        "evidence_until_unix": key.evidence_until_unix(),
         "session_config_sha256_hex": key.session_config_sha256_hex,
         "boot_nonce_hex": key.boot_nonce_hex,
         "tls_spki_sha256_hex": key.tls_spki_sha256_hex,
@@ -607,13 +715,21 @@ fn verify(input: &[u8]) -> Result<Value, Failure> {
         // The caller's memory of the log after this admission: keep it, hand
         // it back as `tlog_checkpoint` next time.
         "tlog_checkpoint": memory.note(),
+        // Under `transparent`, Intel's documents older than the memory, named.
+        "collateral_rollback": key.collateral_rollback,
+        // The caller's memory of Intel's collateral after this key: keep it,
+        // hand it back as `collateral_memory` next time.
+        "collateral_memory": collateral_memory.to_json(),
     });
     with_state(|st| {
         let h = handle(st)?;
         st.keys.insert(
             h,
             Key {
-                client: Client::new(key),
+                client: match batch_secret {
+                    Some(secret) => Client::with_batch_secret(key, secret),
+                    None => Client::new(key),
+                },
                 model_digest_hex,
             },
         );
@@ -631,16 +747,13 @@ fn nras_request(input: &[u8]) -> Result<Value, Failure> {
 fn seal(input: &[u8]) -> Result<Value, Failure> {
     let v: SealIn = serde_json::from_slice(input).map_err(|e| format!("input: {e}"))?;
     let ikm = crate::unhex::<32>(&v.ikm_hex).map_err(|e| format!("ikm_hex: {e}"))?;
-    let body = serde_json::to_vec(&v.body).map_err(|e| e.to_string())?;
+    let body = crate::e2e::to_vec_wiped(&v.body.0).map_err(|e| e.to_string())?;
     with_state(|st| {
         let key = st
             .keys
             .get(&v.key)
             .ok_or_else(|| format!("no verified key {}", v.key))?;
-        let (request, pending) = key
-            .client
-            .seal_chat(&body, &ikm, v.now)
-            .map_err(|e| e.to_string())?;
+        let (request, pending) = key.client.seal_chat(&body, &ikm, v.now).map_err(sealing)?;
         let pin = key.model_digest_hex.clone();
         let h = handle(st)?;
         st.pending.insert(h, (pending, pin));
@@ -675,6 +788,21 @@ fn open(input: &[u8]) -> Result<Value, Failure> {
     }))
 }
 
+/// Why a seal failed: a key that no longer holds carries
+/// [`CODE_KEY_EXPIRED`] and step `key-expired`, what a caller matches;
+/// anything else, its text alone.
+fn sealing(e: crate::e2e::E2eError) -> Failure {
+    match e {
+        crate::e2e::E2eError::KeyExpired(_) => Failure {
+            error: e.to_string(),
+            code: Some(CODE_KEY_EXPIRED),
+            step: Some("key-expired"),
+            unverified: None,
+        },
+        other => other.to_string().into(),
+    }
+}
+
 /// The receipt of a checked answer, as every op that opens one returns it.
 fn receipt(c: &crate::receipt::Checked) -> Value {
     json!({
@@ -689,7 +817,7 @@ fn receipt(c: &crate::receipt::Checked) -> Value {
 fn seal_stream(input: &[u8]) -> Result<Value, Failure> {
     let v: SealIn = serde_json::from_slice(input).map_err(|e| format!("input: {e}"))?;
     let ikm = crate::unhex::<32>(&v.ikm_hex).map_err(|e| format!("ikm_hex: {e}"))?;
-    let body = serde_json::to_vec(&v.body).map_err(|e| e.to_string())?;
+    let body = crate::e2e::to_vec_wiped(&v.body.0).map_err(|e| e.to_string())?;
     with_state(|st| {
         let key = st
             .keys
@@ -698,7 +826,7 @@ fn seal_stream(input: &[u8]) -> Result<Value, Failure> {
         let (request, pending) = key
             .client
             .seal_chat_stream(&body, &ikm, v.now)
-            .map_err(|e| e.to_string())?;
+            .map_err(sealing)?;
         let pin = key.model_digest_hex.clone();
         let h = handle(st)?;
         st.streams.insert(h, (pending, pin));
@@ -798,10 +926,13 @@ pub unsafe extern "C" fn x0ne_free(ptr: *mut u8, len: usize) {
     if ptr.is_null() {
         return;
     }
-    // Dropping bytes cannot panic; caught all the same, as every export.
+    // Wiping and dropping bytes cannot panic; caught all the same, as every
+    // export. The input is wiped first: it held a question, or a batch secret.
     let _ = catch_unwind(|| {
         // SAFETY: the caller's contract above: this box was leaked by x0ne_alloc(len).
-        drop(unsafe { Box::from_raw(std::ptr::slice_from_raw_parts_mut(ptr, len)) })
+        let mut input = unsafe { Box::from_raw(std::ptr::slice_from_raw_parts_mut(ptr, len)) };
+        zeroize::Zeroize::zeroize(&mut input[..]);
+        drop(input);
     });
 }
 

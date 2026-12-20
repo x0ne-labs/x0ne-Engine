@@ -125,3 +125,66 @@ extern "C" __global__ void x0ne_batch_last_row_bf16(const uint32_t* in, const bf
 
 extern "C" __global__ void x0ne_batch_outbox_f32(const uint32_t* in, const float* logits, const uint32_t* argmax,
                                                  uint32_t* next_tok, uint32_t* out, uint32_t slots, uint32_t vocab);
+
+extern "C" __global__ void x0ne_moe_combine_dense_bf16(const float* y, const uint32_t* ids, const float* weights,
+                                                       bf16* out, uint32_t hidden, uint32_t experts, uint32_t top_k);
+
+extern "C" __global__ void x0ne_session_feed_u32(const uint32_t* in, const uint32_t* next_tok, uint32_t* dec_tokens,
+                                                 uint32_t* dec_lane, uint32_t* dec_pos, uint32_t* chunk_tokens,
+                                                 uint32_t* chunk_lane, uint32_t* chunk_pos, uint32_t w, uint32_t rows,
+                                                 uint32_t chunk, uint32_t lanes);
+
+extern "C" __global__ void x0ne_session_kv_write_bf16(const bf16* qkv, const bf16* q_norm, const bf16* k_norm,
+                                                      const float* inv_freq, bf16* q_out, bf16* kv,
+                                                      const uint32_t* table, const uint32_t* row_lane,
+                                                      const uint32_t* row_pos, uint32_t q_heads, uint32_t kv_heads,
+                                                      uint32_t lanes, uint32_t table_stride, uint32_t page_stride,
+                                                      uint32_t npages, float eps);
+
+extern "C" __global__ void x0ne_session_decode_g1_bf16(const bf16* q, const bf16* kv, const uint32_t* table,
+                                                       const uint32_t* row_lane, const uint32_t* row_pos, float* state,
+                                                       uint32_t* counter, bf16* out, uint32_t kv_heads, uint32_t lanes,
+                                                       uint32_t table_stride, uint32_t page_stride, uint32_t npages, uint32_t splits,
+                                                       float scale);
+
+extern "C" __global__ void x0ne_session_decode_g2_bf16(const bf16* q, const bf16* kv, const uint32_t* table,
+                                                       const uint32_t* row_lane, const uint32_t* row_pos, float* state,
+                                                       uint32_t* counter, bf16* out, uint32_t kv_heads, uint32_t lanes,
+                                                       uint32_t table_stride, uint32_t page_stride, uint32_t npages, uint32_t splits,
+                                                       float scale);
+
+extern "C" __global__ void x0ne_session_decode_g4_bf16(const bf16* q, const bf16* kv, const uint32_t* table,
+                                                       const uint32_t* row_lane, const uint32_t* row_pos, float* state,
+                                                       uint32_t* counter, bf16* out, uint32_t kv_heads, uint32_t lanes,
+                                                       uint32_t table_stride, uint32_t page_stride, uint32_t npages, uint32_t splits,
+                                                       float scale);
+
+extern "C" __global__ void x0ne_session_decode_g5_bf16(const bf16* q, const bf16* kv, const uint32_t* table,
+                                                       const uint32_t* row_lane, const uint32_t* row_pos, float* state,
+                                                       uint32_t* counter, bf16* out, uint32_t kv_heads, uint32_t lanes,
+                                                       uint32_t table_stride, uint32_t page_stride, uint32_t npages, uint32_t splits,
+                                                       float scale);
+
+extern "C" __global__ void x0ne_session_decode_g8_bf16(const bf16* q, const bf16* kv, const uint32_t* table,
+                                                       const uint32_t* row_lane, const uint32_t* row_pos, float* state,
+                                                       uint32_t* counter, bf16* out, uint32_t kv_heads, uint32_t lanes,
+                                                       uint32_t table_stride, uint32_t page_stride, uint32_t npages, uint32_t splits,
+                                                       float scale);
+
+extern "C" __global__ void x0ne_session_prefill_bf16(const bf16* q, const bf16* kv, const uint32_t* table,
+                                                     const uint32_t* desc, bf16* out, uint32_t q_heads,
+                                                     uint32_t kv_heads, uint32_t lanes, uint32_t table_stride,
+                                                     uint32_t page_stride, uint32_t npages, float scale);
+
+extern "C" __global__ void x0ne_session_last_row_bf16(const uint32_t* desc, const bf16* normed, bf16* head,
+                                                      uint32_t lanes, uint32_t hidden);
+
+extern "C" __global__ void x0ne_session_out_u32(const uint32_t* dec_lane, const uint32_t* argmax, const uint32_t* desc,
+                                                const uint32_t* head_argmax, uint32_t* next_tok, uint32_t* words,
+                                                uint32_t w, uint32_t rows, uint32_t chunk, uint32_t lanes);
+
+extern "C" __global__ void x0ne_rope_kv_write_bf16(const bf16* qkv, const float* inv_freq, const float* q_scale,
+                                                   bf16* q_out, bf16* k_cache, bf16* v_cache, const uint32_t* pos0,
+                                                   uint32_t q_heads, uint32_t kv_heads, uint32_t max_ctx,
+                                                   uint32_t scale_period, uint32_t scale_blocks,
+                                                   float attention_factor);

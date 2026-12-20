@@ -6,34 +6,54 @@
 //! ([`crate::stepped::DevicePick::Greedy`]): the host reads 4 bytes per token
 //! instead of a row of logits, and gets the same token.
 //!
-//! Qwen3 dense and Qwen3-MoE configs are taken, bf16, `head_dim` 128, on GPU 0
-//! only; anything else is refused at load. The context is the model's `max_position_embeddings`; a model
-//! whose arena does not fit the GPU is refused at load. Core's crates are
-//! `x0ne-core/` (its `PROVENANCE.md`), linked with the `cuda` feature only:
-//! their kernels are compiled by nvcc. What reads a config or a device name
-//! is compiled in every build.
+//! Qwen3 dense, Qwen3-MoE and Ministral 3 (its text model) configs are taken,
+//! bf16, `head_dim` 128, on GPU 0 only; anything else is refused at load. The
+//! context is the model's `max_position_embeddings`, and for Ministral 3 no
+//! more than the positions before its query scale
+//! ([`core_context`](crate::core_backend::core_context)); a model whose arena
+//! does not fit the GPU is refused at load. A chat is prompted with its
+//! family's template and the messages it holds, nothing added
+//! ([`core_chat_prompt`](crate::core_backend::core_chat_prompt)); what
+//! Ministral 3's template refuses is refused, a 400
+//! ([`core_try_chat_prompt`](crate::core_backend::core_try_chat_prompt)), and
+//! Ministral 3 is served with the release's tokenizer.json alone
+//! ([`core_tokenizer_check`](crate::core_backend::core_tokenizer_check)). Core's
+//! crates are `x0ne-core/` (its `PROVENANCE.md`), linked with the `cuda`
+//! feature only: their kernels are
+//! compiled by nvcc. What reads a config or a device name, renders a chat or
+//! names a family's end tokens is compiled in every build.
 
 use serde_json::Value;
 
 use crate::arch::Architecture;
 use crate::model_spec::ModelSpec;
+use crate::prompt::Prompt;
+use crate::server::ChatMessage;
 
 /// The fingerprint `x0ne-core/PROVENANCE.md` gives the copy of Core's files.
 pub const CORE_COPY_SHA256: &str =
-    "b9f62c524862a3bcf4473dfa019ef1e90b9988f7cc54bc41ffad60a3f9128183";
+    "e35ef86e581fe11d61157d3b9c2b24f5cf93e76156b8871cf6034f6193138da8";
 
-/// `config.json` for Core's strict reader: a Qwen3 dense or Qwen3-MoE config,
-/// read first by Engine's parser; `rope_theta` nested under `rope_parameters`
-/// (recent `transformers`) is lifted to the top, any other RoPE type is
-/// refused. Nothing else is changed: which Qwen3-MoE variants are served is
-/// Core's reader's to say.
+/// `config.json` for Core's strict reader, read first by Engine's parser. A
+/// Qwen3 dense or Qwen3-MoE config: `rope_theta` nested under
+/// `rope_parameters` (recent `transformers`) is lifted to the top, any other
+/// RoPE type is refused. A Ministral 3 config, alone or in its `mistral3`
+/// envelope: the text as written, since Core's reader takes its
+/// `rope_parameters` (YaRN, the query scale) where the release puts them.
+/// Nothing else is changed: which variants of a family are served is Core's
+/// reader's to say. Any other family is refused.
 pub fn core_config(config_json: &[u8]) -> anyhow::Result<String> {
     let spec = ModelSpec::parse(config_json)?;
-    if !matches!(spec.arch, Architecture::Qwen3 | Architecture::Qwen3Moe) {
-        anyhow::bail!(
-            "--backend core serves Qwen3 dense and Qwen3-MoE only, not {}",
+    match spec.arch {
+        Architecture::Qwen3 | Architecture::Qwen3Moe => {}
+        Architecture::Ministral3 => {
+            return String::from_utf8(config_json.to_vec())
+                .map_err(|_| anyhow::anyhow!("config.json: not UTF-8"));
+        }
+        _ => anyhow::bail!(
+            "--backend core serves Qwen3 dense, Qwen3-MoE and Ministral 3 only, not {}",
             spec.arch.name()
-        );
+        ),
     }
     let mut v: Value =
         serde_json::from_slice(config_json).map_err(|e| anyhow::anyhow!("config.json: {e}"))?;
@@ -56,6 +76,89 @@ pub fn core_config(config_json: &[u8]) -> anyhow::Result<String> {
     Ok(serde_json::to_string(&v)?)
 }
 
+/// The tokens of the context Core serves a model with: its
+/// `max_position_embeddings`, and for Ministral 3 no more than its
+/// `original_max_position_embeddings` (16 384 for Ministral-3-14B, whose own
+/// bound is 262 144). Past that position the family multiplies q by a scale
+/// that grows with the position (Llama 4's): x0ne Core checks it on its
+/// kernel, and no reference of the whole model reaches it yet, so no answer
+/// is computed there. A prompt of that many tokens or more is a 413, as past
+/// any model's context.
+pub fn core_context(spec: &ModelSpec) -> usize {
+    let whole = spec.decoder.max_position_embeddings;
+    match (spec.arch, &spec.decoder.query_scale) {
+        (Architecture::Ministral3, Some(scale)) => {
+            whole.min(scale.original_max_position_embeddings)
+        }
+        _ => whole,
+    }
+}
+
+/// The prompt of a chat served on Core: the family's template and the
+/// messages the chat holds. Ministral 3's release template would open a chat
+/// that has no system message with its own, which carries the day's date:
+/// none is added here, whatever the release, so a prompt follows from the
+/// request alone; a caller's system message is written as the template
+/// writes one. A message is text in it, never a control token
+/// ([`crate::prompt`]).
+pub fn core_chat_prompt(arch: Architecture, messages: &[ChatMessage]) -> Prompt {
+    arch.chat_prompt_with(messages, None)
+}
+
+/// [`core_chat_prompt`], or a [`crate::backend::ChatRefused`] that says why
+/// the family's own template refuses the messages (Ministral 3's refuses an
+/// empty assistant turn, a single message that is not the user's or a
+/// system's, and some orders of roles: [`crate::arch::ministral3_refusal`]).
+/// The server answers it 400, before the model runs.
+pub fn core_try_chat_prompt(
+    arch: Architecture,
+    messages: &[ChatMessage],
+) -> anyhow::Result<Prompt> {
+    arch.try_chat_prompt_with(messages, None)
+        .map_err(|why| crate::backend::ChatRefused(why).into())
+}
+
+/// SHA-256 of the one tokenizer.json x0ne Core serves Ministral 3 with: the
+/// catalog's, of `ministral3:14b` (revision e4cc0348).
+pub const MINISTRAL3_TOKENIZER_SHA256: &str =
+    "d5f6046775b112f0e2d456ee9dba450684ab964fe5c4e231599bdc6773028135";
+
+/// Refuses, for Ministral 3, any tokenizer.json but the release's, by its
+/// SHA-256, before it is parsed. That a message cannot type a marker of the
+/// template is a property of the tokenizer, not of the markers being declared
+/// special: a byte-level BPE that reads a whole word from its vocabulary reads
+/// a typed `[/INST]` as the control token
+/// (`generation_prop_tests::a_tokenizer_that_reads_a_whole_word_from_its_vocabulary_is_not_refused_at_load_today`).
+/// The release's file cuts every marker typed in a message
+/// (`tests/control_tokens.rs`), so it alone is taken. The Qwen3 families keep
+/// the check of their markers ([`crate::prompt::require_control_markers`]).
+pub fn core_tokenizer_check(arch: Architecture, tokenizer_json: &[u8]) -> anyhow::Result<()> {
+    if arch != Architecture::Ministral3 {
+        return Ok(());
+    }
+    use sha2::{Digest, Sha256};
+    let got: String = Sha256::digest(tokenizer_json)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    if got != MINISTRAL3_TOKENIZER_SHA256 {
+        anyhow::bail!(
+            "tokenizer.json: SHA-256 {got}; x0ne Core serves Ministral 3 with the release's \
+             tokenizer.json alone ({MINISTRAL3_TOKENIZER_SHA256}), whose markers no message can type"
+        );
+    }
+    Ok(())
+}
+
+/// The names of the tokens that end an answer of `arch` on Core: Ministral
+/// 3's `</s>`, ChatML's two for the Qwen3 families.
+pub fn core_eos_names(arch: Architecture) -> &'static [&'static str] {
+    match arch {
+        Architecture::Ministral3 => &["</s>"],
+        _ => &["<|im_end|>", "<|endoftext|>"],
+    }
+}
+
 /// GPU 0 only: `cuda` or `cuda:0`.
 pub fn check_device(device: &str) -> anyhow::Result<()> {
     match device {
@@ -65,8 +168,12 @@ pub fn check_device(device: &str) -> anyhow::Result<()> {
 }
 
 /// Which engine a cloud config asks of Core: one answer at a time, the
-/// default, or the blind batch its `batch` field shapes. Off unless the
-/// config names a batch.
+/// default, or the batch its `batch` field names by its scope: the blind
+/// batch under `client`, the session batch under `sealed_caller`,
+/// never one for the other. Off unless the config names a batch:
+/// the relay names the session batch only when it is asked for one, which
+/// no caller of this tree asks; the tests and the bench ask for it too. Both batches take Qwen3 dense models alone
+/// ([`CoreEngine::admits`]): Ministral 3 is served one answer at a time.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CoreEngine {
     /// One answer at a time, on one lane.
@@ -79,17 +186,38 @@ pub enum CoreEngine {
         shape: crate::core_batch::BatchShape,
         windows: crate::core_batch::Windows,
     },
+    /// The requests of one client served together by x0ne Core's session
+    /// engine, not blind, its steps back to back
+    /// ([`crate::session_batch::SessionBatchModel`]).
+    Session {
+        shape: crate::session_batch::SessionShape,
+    },
 }
 
 impl CoreEngine {
-    /// The engine `batch` asks for: none is [`CoreEngine::One`].
-    pub fn of(batch: Option<&crate::cloud_config::Batch>) -> Self {
-        batch.map_or(Self::One, |b| Self::Batch {
-            shape: crate::core_batch::BatchShape::of(b),
-            windows: crate::core_batch::Windows::same(std::time::Duration::from_millis(u64::from(
-                b.host_window_ms,
-            ))),
-        })
+    /// SECURITY (invariant 7): the engine `batch` names, by its
+    /// scope, of the shape it names: none is [`CoreEngine::One`], `client`
+    /// the blind batch, `sealed_caller` the session batch. No scope falls on
+    /// another's engine.
+    pub fn of(batch: Option<&crate::cloud_config::ScopedBatch>) -> Self {
+        let n = |v: u32| usize::try_from(v).unwrap_or(usize::MAX);
+        match batch {
+            None => Self::One,
+            Some(crate::cloud_config::ScopedBatch::Client(b)) => Self::Batch {
+                shape: crate::core_batch::BatchShape::of(b),
+                windows: crate::core_batch::Windows::same(std::time::Duration::from_millis(
+                    u64::from(b.host_window_ms),
+                )),
+            },
+            Some(crate::cloud_config::ScopedBatch::SealedCaller(s)) => Self::Session {
+                shape: crate::session_batch::SessionShape {
+                    lanes: n(s.lanes),
+                    max_ctx: n(s.max_ctx),
+                    pages: n(s.pages),
+                    chunk: n(s.chunk),
+                },
+            },
+        }
     }
 
     /// The turns that run at once, one per slot; none for one at a time.
@@ -97,43 +225,101 @@ impl CoreEngine {
         match self {
             Self::One => None,
             Self::Batch { shape, .. } => Some(shape.slots),
+            Self::Session { shape } => Some(shape.lanes),
         }
     }
 
-    /// Whether this build can serve it: the batch is stepped by x0ne Core's
-    /// `BatchEngine`, linked with the `cuda` feature only; a build without
-    /// it refuses a config that names one before anything is served.
+    /// Whether this build can serve it: a batch is stepped by x0ne Core's
+    /// `BatchEngine` or `SessionEngine`, linked with the `cuda` feature only;
+    /// a build without it refuses a config that names one before anything is
+    /// served.
     pub fn linked(&self) -> Result<(), String> {
         match self {
             Self::One => Ok(()),
-            Self::Batch { .. } if cfg!(feature = "cuda") => Ok(()),
-            Self::Batch { .. } => Err(
+            Self::Batch { .. } | Self::Session { .. } if cfg!(feature = "cuda") => Ok(()),
+            Self::Batch { .. } | Self::Session { .. } => Err(
                 "the cloud config names a batch, and this build links no engine that steps one"
                     .into(),
             ),
         }
     }
 
+    /// Whether this engine takes a model of the family `arch`, judged from
+    /// its config before anything is loaded (`open_engine`) and again by
+    /// each batch's load. One answer at a time takes every family Core
+    /// reads: Qwen3 dense, Qwen3-MoE and Ministral 3. The blind batch and the
+    /// session batch take Qwen3 dense alone: their reader takes the two Qwen3
+    /// families only (`config::read_any`), they build no Qwen3-MoE, and their
+    /// layers need the q and k norms Ministral 3 has none of. A model either
+    /// batch refuses is served one answer at a time, by a config that names
+    /// no batch.
+    pub fn admits(&self, arch: Architecture) -> Result<(), String> {
+        let batch = match self {
+            Self::One => {
+                return match arch {
+                    Architecture::Qwen3 | Architecture::Qwen3Moe | Architecture::Ministral3 => {
+                        Ok(())
+                    }
+                    other => Err(format!(
+                        "--backend core serves Qwen3 dense, Qwen3-MoE and Ministral 3 only, \
+                         not {}",
+                        other.name()
+                    )),
+                }
+            }
+            Self::Batch { .. } => "the blind batch",
+            Self::Session { .. } => "the session batch",
+        };
+        match arch {
+            Architecture::Qwen3 => Ok(()),
+            Architecture::Qwen3Moe => {
+                Err(format!("{batch} serves dense models only, not Qwen3-MoE"))
+            }
+            Architecture::Ministral3 => {
+                Err(format!("{batch} serves Qwen3 dense only, not Ministral 3"))
+            }
+            other => Err(format!(
+                "{batch} serves Qwen3 dense only, not {}",
+                other.name()
+            )),
+        }
+    }
+
     /// Whether a loaded model is the one this engine asks for: a batch
-    /// declares requests batched across clients, and one at a time does not.
+    /// declares the requests of one client batched together and nothing
+    /// more ([`crate::backend::Isolation::WITHIN_ONE_CLIENT`]), one at a time
+    /// declares no batch; a model that batches across clients is refused by
+    /// both.
     pub fn serves(&self, isolation: crate::backend::Isolation) -> Result<(), String> {
-        let batched = isolation.requests_batched_across_clients;
-        match (self, batched) {
-            (Self::One, false) | (Self::Batch { .. }, true) => Ok(()),
-            (Self::One, true) => Err(
-                "the model batches requests across clients, and the config names no batch".into(),
-            ),
-            (Self::Batch { .. }, false) => {
+        if isolation.requests_batched_across_clients {
+            return Err("the model batches requests across clients: never served".into());
+        }
+        match (self, isolation.requests_batched_within_client) {
+            (Self::One, false) | (Self::Batch { .. } | Self::Session { .. }, true) => Ok(()),
+            (Self::One, true) => {
+                Err("the model batches requests, and the config names no batch".into())
+            }
+            (Self::Batch { .. } | Self::Session { .. }, false) => {
                 Err("the config names a batch, and the model serves one request at a time".into())
             }
         }
     }
 }
 
+/// Core's session as the Engine's loop drives it, for the GPU test of the ids
+/// an answer is made of (`ministral3_core_tests`).
+#[cfg(all(test, feature = "cuda"))]
+pub(crate) use linked::CoreSession;
 #[cfg(feature = "cuda")]
 pub use linked::{
-    open_engine, CoreBackend, CoreBatchStep, CoreEntry, CoreModel, EngineFacts, PREFILL_CHUNK,
+    open_engine, CoreBackend, CoreBatchStep, CoreEntry, CoreModel, CoreSessionStep, EngineFacts,
+    PREFILL_CHUNK,
 };
+
+/// x0ne Core's session batch over weights already open, as itself: for the tests that read
+/// what its step thread holds.
+#[cfg(all(feature = "cuda", test))]
+pub(crate) use linked::load_session;
 
 // x0ne Core's fault hooks (calls that make the driver's next zeroings, stream
 // synchronizations or event records fail, or a request panic) are for Core's tests. A
@@ -154,10 +340,15 @@ mod linked {
     use x0ne_core_runtime::batch::{self as core_batch, BatchEngine};
     use x0ne_core_runtime::engine::{Engine, EngineOptions, Greedy, Session};
     use x0ne_core_runtime::error::Error as CoreError;
+    use x0ne_core_runtime::session::{self as core_session, SessionEngine};
     use x0ne_core_runtime::st::SliceSource;
     use zeroize::Zeroize;
 
-    use super::{check_device, core_config, CoreEngine, CORE_COPY_SHA256};
+    use super::{
+        check_device, core_chat_prompt, core_config, core_context, core_eos_names,
+        core_try_chat_prompt, CoreEngine, CORE_COPY_SHA256,
+    };
+    use crate::arch::Architecture;
     use crate::backend::{
         Completion, GenerationParams, InferenceBackend, Isolation, LoadedModel, NoSink, TokenSink,
         WeightFiles,
@@ -168,6 +359,7 @@ mod linked {
     use crate::keys::ReleasedKey;
     use crate::model_spec::{served_digest, ModelArtifacts, ModelSpec};
     use crate::prompt::Prompt;
+    use crate::session_batch::{self, SessionBatchModel, SessionShape, SessionStep};
     use crate::stepped::{self, DevicePick, LogitsSession};
 
     /// Rows of one prefill pass in Core (`PREFILL_CHUNK`).
@@ -190,6 +382,8 @@ mod linked {
     /// A loaded model on Core.
     pub struct CoreModel {
         pub(crate) engine: Mutex<Engine>,
+        /// The family: its chat template and its end tokens.
+        arch: Architecture,
         pub(crate) tokenizer: Tokenizer,
         pub(crate) eos_ids: Vec<u32>,
         /// The vocabulary as bytes, for `json_schema` masks: read once.
@@ -203,6 +397,7 @@ mod linked {
     /// reader, the served digest, the tokenizer and its end ids, the context.
     pub(super) struct Opened {
         pub(super) config: String,
+        pub(super) arch: Architecture,
         digest_hex: String,
         tokenizer: Tokenizer,
         eos_ids: Vec<u32>,
@@ -218,6 +413,9 @@ mod linked {
         ) -> anyhow::Result<Self> {
             check_device(device)?;
             let config = core_config(&artifacts.config_json)?;
+            let spec = ModelSpec::parse(&artifacts.config_json)?;
+            // Ministral 3: the release's tokenizer.json alone, before it is parsed.
+            super::core_tokenizer_check(spec.arch, &artifacts.tokenizer_json)?;
             if weights.files.is_empty() || weights.files.iter().any(|(_, b)| b.is_empty()) {
                 anyhow::bail!("no weight bytes given");
             }
@@ -236,15 +434,15 @@ mod linked {
             );
             // As every backend's load: a marker that is a plain word could be
             // typed by a message, and an answer needs a token that ends it.
-            crate::prompt::require_control_markers(&tokenizer, crate::arch::Architecture::Qwen3)
+            // Qwen3-MoE's template is Qwen3's, its markers included.
+            crate::prompt::require_control_markers(&tokenizer, spec.arch)
                 .map_err(|e| anyhow::anyhow!(e))?;
-            let eos_ids = crate::prompt::eos_ids(&tokenizer, &["<|im_end|>", "<|endoftext|>"])
+            let eos_ids = crate::prompt::eos_ids(&tokenizer, core_eos_names(spec.arch))
                 .map_err(|e| anyhow::anyhow!(e))?;
-            let context_tokens = ModelSpec::parse(&artifacts.config_json)?
-                .decoder
-                .max_position_embeddings;
+            let context_tokens = core_context(&spec);
             Ok(Self {
                 config,
+                arch: spec.arch,
                 digest_hex,
                 tokenizer,
                 eos_ids,
@@ -262,6 +460,7 @@ mod linked {
         ) -> anyhow::Result<Self> {
             let Opened {
                 config,
+                arch,
                 digest_hex,
                 tokenizer,
                 eos_ids,
@@ -291,6 +490,7 @@ mod linked {
             );
             Ok(Self {
                 engine: Mutex::new(engine),
+                arch,
                 tokenizer,
                 eos_ids,
                 token_table: stepped::TableCache::default(),
@@ -308,7 +508,7 @@ mod linked {
 
     /// A Core session seen by Engine's loop: stepped by the host, or, once
     /// the loop asks, deciding greedy tokens on the GPU.
-    pub(super) enum CoreSession<'e> {
+    pub(crate) enum CoreSession<'e> {
         Stepping(Session<'e>),
         Device(Greedy<'e>),
         /// `into_greedy` refused: the session was dropped, and cleared by its `Drop`.
@@ -416,6 +616,21 @@ mod linked {
                 },
             )
         }
+        fn chat_prompt(&self, messages: &[crate::server::ChatMessage]) -> Prompt {
+            core_chat_prompt(self.arch, messages)
+        }
+        fn try_chat_prompt(
+            &self,
+            messages: &[crate::server::ChatMessage],
+        ) -> anyhow::Result<Prompt> {
+            core_try_chat_prompt(self.arch, messages)
+        }
+        fn try_thinking_prompt(
+            &self,
+            messages: &[crate::server::ChatMessage],
+        ) -> anyhow::Result<Prompt> {
+            self.arch.try_thinking_prompt(messages)
+        }
         fn model_digest_hex(&self) -> String {
             self.digest_hex.clone()
         }
@@ -456,6 +671,9 @@ mod linked {
                     windows,
                     |step| Box::new(step),
                 )?),
+                CoreEngine::Session { shape } => {
+                    Box::new(load_session(&self.artifacts, weights, &self.device, shape)?)
+                }
             };
             Ok(model)
         }
@@ -475,6 +693,9 @@ mod linked {
     ) -> anyhow::Result<CoreBatchModel> {
         shape.check()?;
         let opened = Opened::of(artifacts, weights, device)?;
+        CoreEngine::Batch { shape, windows }
+            .admits(opened.arch)
+            .map_err(anyhow::Error::msg)?;
         let (cfg, moe) = x0ne_core_runtime::config::read_any(&opened.config)?;
         if moe.is_some() {
             anyhow::bail!("the blind batch serves dense models only, not Qwen3-MoE");
@@ -649,6 +870,270 @@ mod linked {
         }
     }
 
+    /// x0ne Core's session engine over `weights`, as `shape` asks (`pages` 0:
+    /// as many as the device holds): dense models only, its decode GEMMs at
+    /// one width whatever the rows (`DecodeGemm::Fixed`), so that a request's
+    /// tokens do not follow its neighbours.
+    pub(crate) fn load_session(
+        artifacts: &ModelArtifacts,
+        weights: &WeightFiles<'_>,
+        device: &str,
+        shape: SessionShape,
+    ) -> anyhow::Result<SessionBatchModel> {
+        shape.check()?;
+        let opened = Opened::of(artifacts, weights, device)?;
+        CoreEngine::Session { shape }
+            .admits(opened.arch)
+            .map_err(anyhow::Error::msg)?;
+        let (cfg, moe) = x0ne_core_runtime::config::read_any(&opened.config)?;
+        if moe.is_some() {
+            anyhow::bail!("the session batch serves dense models only, not Qwen3-MoE");
+        }
+        let source = SliceSource::new(weights.index_json, &weights.files)?;
+        let engine = SessionEngine::build(
+            cfg,
+            None,
+            &source,
+            core_session::SessionShape {
+                lanes: shape.lanes,
+                max_ctx: shape.max_ctx,
+                pages: shape.pages,
+                chunk: shape.chunk,
+                decode_gemm: core_session::DecodeGemm::Fixed,
+            },
+        )?;
+        let (kernel_set_sha256, nvcc_release) = x0ne_core_runtime::kernel_set();
+        eprintln!(
+            "x0ne-infer: core: copy {}, kernels {}, {}; {}",
+            &CORE_COPY_SHA256[..12],
+            &kernel_set_sha256[..12.min(kernel_set_sha256.len())],
+            nvcc_release,
+            engine.describe()
+        );
+        SessionBatchModel::over(
+            Box::new(CoreSessionStep::new(engine)),
+            opened.tokenizer,
+            opened.eos_ids,
+            opened.digest_hex,
+            device.into(),
+        )
+    }
+
+    // The session engine's words and bounds mean the same on both sides.
+    const _: () = assert!(crate::core_batch::DUMMY_WORD == core_session::DUMMY_WORD);
+    const _: () = assert!(crate::core_batch::FAILED_WORD == core_session::FAILED_WORD);
+    const _: () = assert!(session_batch::PAGE == core_session::PAGE);
+    const _: () = assert!(session_batch::LANES_AT_MOST == core_session::MAX_LANES);
+    const _: () = assert!(session_batch::CHUNK_ALIGN == core_session::CHUNK_ALIGN);
+
+    fn core_lane_op(op: session_batch::LaneOp) -> core_session::LaneOp {
+        match op {
+            session_batch::LaneOp::Idle => core_session::LaneOp::Idle,
+            session_batch::LaneOp::Next { host_token } => core_session::LaneOp::Next { host_token },
+            session_batch::LaneOp::Release => core_session::LaneOp::Release,
+        }
+    }
+
+    /// Zeroes the host tokens of a copy of a step's ops and leaves each idle:
+    /// after each step, in `scrub_all`, and on drop.
+    fn wipe_lane_ops(ops: &mut [core_session::LaneOp]) {
+        for op in ops {
+            if let core_session::LaneOp::Next {
+                host_token: Some(t),
+            } = op
+            {
+                t.zeroize();
+            }
+            *op = core_session::LaneOp::Idle;
+        }
+    }
+
+    /// x0ne Core's session engine, as [`SessionBatchModel`] steps it: every
+    /// call is one of the engine's, the step's words copied out of it.
+    pub struct CoreSessionStep {
+        engine: SessionEngine,
+        /// One step's ops in Core's type: refilled each step, zeroed after it.
+        ops: Vec<core_session::LaneOp>,
+        /// The words of the last step, read back by the step thread.
+        words: crate::wiped::Buf<u32>,
+        /// `X0NE_A1_CHECK_RELEASES` set: after every step that releases a
+        /// lane, every page of K/V that holds a byte is a page of an open
+        /// lane, read back from the device; and the counts of checks and
+        /// opens. That is the pages of K/V alone: while another lane is
+        /// open, the engine's other buffers hold that lane's data and are
+        /// not told apart here. When the step leaves no lane open, the whole
+        /// engine is read back instead (`whole`).
+        #[cfg(test)]
+        check_releases: bool,
+        #[cfg(test)]
+        checked: (u64, u64),
+        /// Releases that left no lane open, after each of which x0ne Core
+        /// read back no byte of a client in its arena nor in its
+        /// page-locked buffers.
+        #[cfg(test)]
+        whole: u64,
+    }
+
+    impl CoreSessionStep {
+        pub fn new(engine: SessionEngine) -> Self {
+            let lanes = engine.shape().lanes;
+            Self {
+                engine,
+                ops: Vec::with_capacity(lanes),
+                words: crate::wiped::Buf::default(),
+                #[cfg(test)]
+                check_releases: std::env::var_os("X0NE_A1_CHECK_RELEASES").is_some(),
+                #[cfg(test)]
+                checked: (0, 0),
+                #[cfg(test)]
+                whole: 0,
+            }
+        }
+
+        /// After a step that released `released` lanes: no page of K/V
+        /// outside the open lanes holds a client's byte; and, when no lane
+        /// is open after it, nothing of a client is left anywhere in the
+        /// engine.
+        #[cfg(test)]
+        fn check_released(&mut self, released: usize) -> anyhow::Result<()> {
+            let lanes = self.engine.shape().lanes;
+            let mut held = std::collections::BTreeSet::new();
+            for k in (0..lanes).filter(|&k| !self.engine.lane_free(k)) {
+                held.extend(
+                    self.engine
+                        .lane_pages(k)
+                        .unwrap_or_default()
+                        .iter()
+                        .copied(),
+                );
+            }
+            let nonzero = self.engine.nonzero_pages().map_err(step_error)?;
+            if let Some(p) = nonzero.iter().find(|p| !held.contains(*p)) {
+                anyhow::bail!("page {p}, no open lane's, holds a byte after a release");
+            }
+            self.checked.0 += released as u64;
+            if (0..lanes).all(|k| self.engine.lane_free(k)) {
+                let clear = self.engine.client_data_is_clear().map_err(step_error)?
+                    && self.engine.host_buffers_are_clear();
+                anyhow::ensure!(
+                    clear,
+                    "no lane is open after a release and the engine holds a client's byte"
+                );
+                self.whole += 1;
+            }
+            Ok(())
+        }
+    }
+
+    impl Drop for CoreSessionStep {
+        fn drop(&mut self) {
+            wipe_lane_ops(&mut self.ops);
+        }
+    }
+
+    impl SessionStep for CoreSessionStep {
+        fn shape(&self) -> SessionShape {
+            let s = self.engine.shape();
+            SessionShape {
+                lanes: s.lanes,
+                max_ctx: s.max_ctx,
+                pages: self.engine.pages().0,
+                chunk: s.chunk,
+            }
+        }
+        fn can_open(&self, prompt: usize, max_tokens: usize) -> Option<usize> {
+            core_session::positions_for(prompt, max_tokens).and_then(|p| self.engine.can_open(p))
+        }
+        fn open(
+            &mut self,
+            lane: usize,
+            prompt: usize,
+            max_tokens: usize,
+            mode: Mode,
+        ) -> anyhow::Result<()> {
+            let positions = core_session::positions_for(prompt, max_tokens)
+                .ok_or_else(|| anyhow::anyhow!("x0ne Core: a request of no position"))?;
+            self.engine
+                .open(lane, positions, core_mode(mode))
+                .map_err(step_error)?;
+            #[cfg(test)]
+            {
+                self.checked.1 += 1;
+            }
+            Ok(())
+        }
+        fn step(
+            &mut self,
+            ops: &[session_batch::LaneOp],
+            chunk: Option<session_batch::ChunkIn<'_>>,
+            launched: &mut dyn FnMut(),
+        ) -> anyhow::Result<&[u32]> {
+            self.ops.clear();
+            self.ops.extend(ops.iter().map(|&op| core_lane_op(op)));
+            let input = core_session::StepIn {
+                ops: &self.ops,
+                chunk: chunk.map(|c| core_session::ChunkIn {
+                    lane: c.lane,
+                    offset: c.offset,
+                    tokens: c.tokens,
+                    last: c.last,
+                }),
+            };
+            // The step goes to x0ne Core, which checks it, stages it, submits
+            // it (its graphs queued on the stream), then waits for the
+            // device. Core calls `launched` once the submission returns,
+            // whether it queued every graph or failed part way, and before it
+            // waits or scrubs a failed step: the step thread's locks are held
+            // for the submission, not for the run or the scrub. Never called
+            // here.
+            let stepped = self
+                .engine
+                .step_launched(&input, launched)
+                .map(|out| crate::wiped::refill(&mut self.words, out.words));
+            // The host tokens of the copy, zeroed as the Engine's own ops are.
+            wipe_lane_ops(&mut self.ops);
+            stepped.map_err(step_error)?;
+            #[cfg(test)]
+            {
+                let released = ops
+                    .iter()
+                    .filter(|op| **op == session_batch::LaneOp::Release)
+                    .count();
+                if self.check_releases && released > 0 {
+                    self.check_released(released)?;
+                }
+            }
+            Ok(&self.words)
+        }
+        fn row(&self, lane: usize) -> Option<&[f32]> {
+            self.engine.logits(lane)
+        }
+        fn lane_free(&self, lane: usize) -> bool {
+            self.engine.lane_free(lane)
+        }
+        fn pages(&self) -> (usize, usize) {
+            self.engine.pages()
+        }
+        fn scrub_all(&mut self) -> anyhow::Result<()> {
+            wipe_lane_ops(&mut self.ops);
+            self.words.zeroize();
+            self.engine.scrub_all().map_err(step_error)
+        }
+        #[cfg(test)]
+        fn holds_no_client_data(&self) -> anyhow::Result<bool> {
+            Ok(self.engine.client_data_is_clear().map_err(step_error)?
+                && self.engine.host_buffers_are_clear())
+        }
+        #[cfg(test)]
+        fn release_checks(&self) -> (u64, u64) {
+            self.checked
+        }
+        #[cfg(test)]
+        fn whole_checks(&self) -> u64 {
+            self.whole
+        }
+    }
+
     /// Core over `artifacts` on `device`, as `engine` asks: refused here, as
     /// by [`CoreEntry`], for another device or family, and for a shape out of
     /// its bounds.
@@ -659,8 +1144,13 @@ mod linked {
     ) -> anyhow::Result<Box<dyn InferenceBackend + Send + Sync>> {
         check_device(device)?;
         core_config(&artifacts.config_json)?;
-        if let CoreEngine::Batch { shape, .. } = engine {
-            shape.check()?;
+        let arch = ModelSpec::parse(&artifacts.config_json)?.arch;
+        engine.admits(arch).map_err(anyhow::Error::msg)?;
+        super::core_tokenizer_check(arch, &artifacts.tokenizer_json)?;
+        match engine {
+            CoreEngine::One => {}
+            CoreEngine::Batch { shape, .. } => shape.check()?,
+            CoreEngine::Session { shape } => shape.check()?,
         }
         Ok(Box::new(CoreBackend {
             artifacts,
@@ -670,8 +1160,13 @@ mod linked {
     }
 
     impl InferenceBackend for CoreBackend {
+        /// Named by the family it serves when that is Ministral 3;
+        /// `core-qwen3` otherwise, its name since its first version.
         fn name(&self) -> &'static str {
-            "core-qwen3"
+            match Architecture::detect(&self.artifacts.config_json) {
+                Ok(Architecture::Ministral3) => "core-ministral3",
+                _ => "core-qwen3",
+            }
         }
         fn load(
             &self,

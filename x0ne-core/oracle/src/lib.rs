@@ -119,6 +119,87 @@ pub fn qk_norm_rope(
     (q, k, qkv[qd + kvd..].to_vec())
 }
 
+/// YaRN's inverse frequencies for i in 0..d/2, in f64, as transformers'
+/// `_compute_yarn_parameters` defines them (`truncate` true): `1 / theta^(2i / d)` below the
+/// correction range, the same divided by `factor` above it, a linear blend of the two across
+/// it. The range is `d ln(original / (2 pi rot)) / (2 ln theta)` at `rot = beta_fast`, floored
+/// and not below 0, and at `rot = beta_slow`, ceiled and not above `d - 1`. The device receives
+/// f32 values the host computes operation by operation in f32 (`ops::yarn_inv_freq`): a test
+/// compares the two.
+pub fn yarn_inv_freq(
+    head_dim: usize,
+    theta: f64,
+    factor: f64,
+    original: usize,
+    beta_fast: f64,
+    beta_slow: f64,
+) -> Vec<f64> {
+    let d = head_dim as f64;
+    let dim_of = |rot: f64| {
+        d * (original as f64 / (rot * 2.0 * std::f64::consts::PI)).ln() / (2.0 * theta.ln())
+    };
+    let low = dim_of(beta_fast).floor().max(0.0);
+    let mut high = dim_of(beta_slow).ceil().min(d - 1.0);
+    if low == high {
+        high += 0.001;
+    }
+    (0..head_dim / 2)
+        .map(|i| {
+            let freq = 1.0 / theta.powf((2 * i) as f64 / d);
+            // 1 below the range (the frequency as it is), 0 above it (divided by the factor).
+            let keep = 1.0 - ((i as f64 - low) / (high - low)).clamp(0.0, 1.0);
+            freq / factor * (1.0 - keep) + freq * keep
+        })
+        .collect()
+}
+
+/// Llama 4's query scale of a position, as Ministral 3 applies it to q after RoPE:
+/// `1 + beta ln(1 + floor(pos / original))`.
+pub fn query_scale(beta: f64, original: usize, pos: u32) -> f64 {
+    1.0 + beta * (1.0 + (pos as usize / original) as f64).ln()
+}
+
+/// One row of the packed `[q; k; v]` projection at position `pos`, for a family without q and
+/// k norms (Ministral 3): rotate-half RoPE of each q and k head on the frequencies the device
+/// was given, the cosine and the sine multiplied by `attention_factor` (YaRN's, an f32 product
+/// as on the device), then q alone multiplied by `q_scale`. Returns (q, k, v); v is copied.
+pub fn rope_scaled(
+    qkv: &[f32],
+    inv_freq: &[f32],
+    h: Heads,
+    pos: u32,
+    attention_factor: f32,
+    q_scale: f32,
+) -> (Vec<f32>, Vec<f32>, Vec<f32>) {
+    let (hd, qd, kvd) = (h.head_dim, h.q_dim(), h.kv_dim());
+    let half = hd / 2;
+    assert!(hd.is_multiple_of(2) && qkv.len() == qd + 2 * kvd && inv_freq.len() == half);
+    let head = |x: &[f32], scale: f64| -> Vec<f32> {
+        let mut out = vec![0f32; hd];
+        for i in 0..half {
+            let angle = (pos as f32 * inv_freq[i]) as f64;
+            let (s, c) = angle.sin_cos();
+            let (s, c) = (
+                (s as f32 * attention_factor) as f64,
+                (c as f32 * attention_factor) as f64,
+            );
+            let (a, b) = (x[i] as f64, x[i + half] as f64);
+            out[i] = ((a * c - b * s) * scale) as f32;
+            out[i + half] = ((b * c + a * s) * scale) as f32;
+        }
+        out
+    };
+    let q = qkv[..qd]
+        .chunks_exact(hd)
+        .flat_map(|x| head(x, q_scale as f64))
+        .collect();
+    let k = qkv[qd..qd + kvd]
+        .chunks_exact(hd)
+        .flat_map(|x| head(x, 1.0))
+        .collect();
+    (q, k, qkv[qd + kvd..].to_vec())
+}
+
 /// `y = W x` for W `[rows][cols]` row-major.
 pub fn gemv(w: &[f32], rows: usize, cols: usize, x: &[f32]) -> Vec<f32> {
     assert!(w.len() == rows * cols && x.len() == cols);

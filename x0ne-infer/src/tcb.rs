@@ -656,10 +656,24 @@ pub fn tdx_module_status(
 /// and a QE identity.
 const COLLATERAL_CHAIN_LEN: usize = 2;
 
+/// One piece of PCS collateral [`verify_collateral`] accepted.
+#[derive(Debug, Clone)]
+struct VerifiedCollateral {
+    /// The signed value, parsed from the bytes the signature covers.
+    value: serde_json::Value,
+    /// Its `issueDate`.
+    issued_unix: u64,
+    /// The first second at which it is refused: the earliest notAfter of its
+    /// chain, its `nextUpdate`, its `issueDate` plus the policy's age limit,
+    /// each plus one, as each is accepted through that second.
+    until_unix: u64,
+}
+
 /// Verify one piece of PCS collateral: the issuer chain ends on the pinned
 /// root, the leaf signs the RAW BYTES of `body`'s `key` value (ECDSA P-256 /
 /// SHA-256), the validity window contains `now`, and `policy` accepts its
-/// TCB evaluation and its age. Returns the parsed value.
+/// TCB evaluation and its age. Returns the parsed value, its issue date and
+/// until when it is accepted.
 fn verify_collateral(
     what: &'static str,
     body: &str,
@@ -668,7 +682,7 @@ fn verify_collateral(
     anchor: &TrustAnchor,
     now_unix: u64,
     policy: &TcbPolicy,
-) -> Result<serde_json::Value, TcbRejected> {
+) -> Result<VerifiedCollateral, TcbRejected> {
     let err = |m: String| TcbRejected::Collateral(what, m);
     let mut certs: Vec<X509Certificate<'_>> = Vec::new();
     let ders: Vec<Vec<u8>> = Pem::iter_from_buffer(issuer_chain_pem.as_bytes())
@@ -698,11 +712,14 @@ fn verify_collateral(
         ));
     }
     // Each certificate signed by the next; the root self-signed.
+    let mut chain_until = u64::MAX;
     for i in 0..certs.len() {
         let issuer =
             p256_key_from_cert(certs.get(i + 1).unwrap_or(root)).map_err(|e| err(e.to_string()))?;
-        verify_cert_signed_by(&certs[i], &issuer, what, now_unix)
-            .map_err(|e| err(e.to_string()))?;
+        chain_until = chain_until.min(
+            verify_cert_signed_by(&certs[i], &issuer, what, now_unix)
+                .map_err(|e| err(e.to_string()))?,
+        );
     }
 
     // SECURITY: WHO signed the verdict, not merely that someone in
@@ -810,7 +827,18 @@ fn verify_collateral(
         .as_u64()
         .ok_or_else(|| err("tcbEvaluationDataNumber unreadable".into()))?;
     policy.judge(what, Some(evaluation), issue, now_unix)?;
-    Ok(value)
+    // Accepted through `next` and through `issue` plus the age limit
+    // (`TcbPolicy::judge` refuses an age above it), refused the second after.
+    let until_unix = chain_until.min(next.saturating_add(1)).min(
+        issue
+            .saturating_add(policy.max_collateral_age_secs)
+            .saturating_add(1),
+    );
+    Ok(VerifiedCollateral {
+        value,
+        issued_unix: issue,
+        until_unix,
+    })
 }
 
 /// The raw byte-slice of `"key": <value>` in `body` — balanced braces,
@@ -867,11 +895,27 @@ pub(crate) fn date_field(field: &str, max_len: usize) -> Option<i64> {
     }
 }
 
+/// The days of month `m` (1 to 12) of year `y`, in the Gregorian calendar: a
+/// year is leap when it divides by 4, a century year only when by 400.
+fn days_in_month(y: i64, m: i64) -> i64 {
+    match m {
+        4 | 6 | 9 | 11 => 30,
+        2 if y % 4 == 0 && (y % 100 != 0 || y % 400 == 0) => 29,
+        2 => 28,
+        _ => 31,
+    }
+}
+
 /// `YYYY-MM-DDThh:mm:ssZ` → unix seconds. Days-from-civil (Howard Hinnant's
-/// algorithm); no dependency for one fixed format. Each field is digits
-/// alone ([`date_field`]), within its range: month 1 to 12, day 1 to 31, hour
-/// 0 to 23, minute 0 to 59, second 0 to 60 (a leap second).
-fn date_unix(s: &str) -> Option<u64> {
+/// algorithm); no dependency for one fixed format. Every separator is the
+/// one written here, each field is digits alone ([`date_field`]), and the
+/// date is one the calendar has: month 1 to 12, a day that month has that
+/// year (29 February in a leap year alone), hour 0 to 23, minute 0 to 59,
+/// second 0 to 59, or 60 where a leap second can be: the last minute of
+/// March, June, September or December (RFC 3339, section 5.7). Any other
+/// date is refused, never carried over into the next month or minute: a
+/// date read here ends a proof, and one that does not exist ends nothing.
+pub(crate) fn date_unix(s: &str) -> Option<u64> {
     let b = s.as_bytes();
     // ASCII only: the fields below are cut by byte offsets.
     if b.len() != 20
@@ -879,6 +923,8 @@ fn date_unix(s: &str) -> Option<u64> {
         || b[4] != b'-'
         || b[7] != b'-'
         || b[10] != b'T'
+        || b[13] != b':'
+        || b[16] != b':'
         || b[19] != b'Z'
     {
         return None;
@@ -886,7 +932,12 @@ fn date_unix(s: &str) -> Option<u64> {
     let n = |r: std::ops::Range<usize>| date_field(&s[r.clone()], r.len());
     let (y, m, d) = (n(0..4)?, n(5..7)?, n(8..10)?);
     let (hh, mm, ss) = (n(11..13)?, n(14..16)?, n(17..19)?);
-    if !(1..=12).contains(&m) || !(1..=31).contains(&d) || hh > 23 || mm > 59 || ss > 60 {
+    // `days_in_month` is asked only of a month that exists.
+    if !(1..=12).contains(&m) || !(1..=days_in_month(y, m)).contains(&d) || hh > 23 || mm > 59 {
+        return None;
+    }
+    let leap_second = ss == 60 && hh == 23 && mm == 59 && m % 3 == 0 && d == days_in_month(y, m);
+    if ss > 59 && !leap_second {
         return None;
     }
     let y_adj = if m <= 2 { y - 1 } else { y };
@@ -1105,6 +1156,15 @@ pub struct RatedTcb {
     pub qe_evaluation: u64,
     /// The older of the two `issueDate`s.
     pub issued_unix: u64,
+    /// Each document's own `issueDate`: what the SDK's rollback memory
+    /// compares with the newest it saw.
+    pub tcb_issued_unix: u64,
+    pub qe_issued_unix: u64,
+    /// The first second at which each document is refused under the policy
+    /// it was rated with: the earliest notAfter of its chain, its
+    /// `nextUpdate`, its `issueDate` plus the age limit, each plus one.
+    pub tcb_until_unix: u64,
+    pub qe_until_unix: u64,
     pub platform: Rating,
     pub tdx_module: TdxModule,
     pub qe: Rating,
@@ -1156,7 +1216,7 @@ fn rate(
 ) -> Result<RatedTcb, TcbRejected> {
     let pck = pck_tcb(quote)?;
     let tee = tee_tcb_svn(quote)?;
-    let tcb_info = verify_collateral(
+    let tcb = verify_collateral(
         "tcbInfo",
         c.tcb_body,
         "tcbInfo",
@@ -1165,7 +1225,8 @@ fn rate(
         now_unix,
         policy,
     )?;
-    let platform = tdx_tcb_level(&tcb_info, &pck, &tee)?;
+    let tcb_info = &tcb.value;
+    let platform = tdx_tcb_level(tcb_info, &pck, &tee)?;
     if refuse && !platform.status.accepted() {
         return Err(TcbRejected::StatusRefused {
             status: platform.status.as_str().to_string(),
@@ -1173,7 +1234,7 @@ fn rate(
             level_date: platform.tcb_date,
         });
     }
-    let module = tdx_module_status(&tcb_info, quote)?;
+    let module = tdx_module_status(tcb_info, quote)?;
     if let Some(status) = &module.status {
         if refuse && !status.accepted() {
             return Err(TcbRejected::StatusRefused {
@@ -1183,7 +1244,7 @@ fn rate(
             });
         }
     }
-    let identity = verify_collateral(
+    let qe_identity = verify_collateral(
         "qeIdentity",
         c.qe_body,
         "enclaveIdentity",
@@ -1192,8 +1253,9 @@ fn rate(
         now_unix,
         policy,
     )?;
+    let identity = &qe_identity.value;
     let sig = parse_sig_section(quote).map_err(|e| TcbRejected::Quote(e.to_string()))?;
-    let qe = qe_level(&identity, sig.qe_report)?;
+    let qe = qe_level(identity, sig.qe_report)?;
     if refuse && !qe.status.accepted() {
         return Err(TcbRejected::StatusRefused {
             status: format!("QE {}", qe.status.as_str()),
@@ -1203,13 +1265,14 @@ fn rate(
     }
     // verify_collateral read both numbers and dates: unreadable is refused there.
     let number = |v: &serde_json::Value| v["tcbEvaluationDataNumber"].as_u64().unwrap_or(0);
-    let issued = |v: &serde_json::Value| date_unix(v["issueDate"].as_str().unwrap_or_default());
     Ok(RatedTcb {
-        tcb_evaluation: number(&tcb_info),
-        qe_evaluation: number(&identity),
-        issued_unix: issued(&tcb_info)
-            .unwrap_or(0)
-            .min(issued(&identity).unwrap_or(0)),
+        tcb_evaluation: number(tcb_info),
+        qe_evaluation: number(identity),
+        issued_unix: tcb.issued_unix.min(qe_identity.issued_unix),
+        tcb_issued_unix: tcb.issued_unix,
+        qe_issued_unix: qe_identity.issued_unix,
+        tcb_until_unix: tcb.until_unix,
+        qe_until_unix: qe_identity.until_unix,
         platform,
         tdx_module: module,
         qe,
@@ -1350,6 +1413,31 @@ pub fn pck_crl_ca(quote: &[u8]) -> Result<&'static str, TcbRejected> {
     }
 }
 
+/// What a CRL [`verify_pck_crl_facts`] or [`verify_root_crl_facts`]
+/// accepted establishes beside the verdict: its number and thisUpdate, what
+/// the SDK's rollback memory compares with the newest it saw, and the first
+/// second at which the check refuses the same bytes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CrlFacts {
+    /// The cRLNumber extension (RFC 5280, section 5.2.3), big-endian, no
+    /// leading zero byte; `None` when the CRL carries none.
+    pub number: Option<Vec<u8>>,
+    pub this_update_unix: u64,
+    /// The earliest of: the CRL's nextUpdate plus one, its thisUpdate plus
+    /// the age limit plus one (the PCK CRL alone), and the first second at
+    /// which a certificate it was checked with leaves its window.
+    pub until_unix: u64,
+}
+
+/// The cRLNumber of `crl`, big-endian without leading zero bytes.
+fn crl_number(crl: &CertificateRevocationList<'_>) -> Option<Vec<u8>> {
+    crl.crl_number().map(|n| {
+        let be = n.to_bytes_be();
+        let start = be.iter().position(|b| *b != 0).unwrap_or(be.len());
+        be[start..].to_vec()
+    })
+}
+
 /// The quote's PCK against Intel's PCK CRL (DER): issued and signed by the PCK's issuer (its
 /// chain verified to the pinned root), `now` in [thisUpdate, nextUpdate], issued at most
 /// `policy.max_collateral_age_secs` before `now`, no critical extension.
@@ -1361,9 +1449,20 @@ pub fn verify_pck_crl(
     now_unix: u64,
     policy: &TcbPolicy,
 ) -> Result<(), TcbRejected> {
+    verify_pck_crl_facts(quote, crl_der, anchor, now_unix, policy).map(|_| ())
+}
+
+/// [`verify_pck_crl`], and what the CRL accepted establishes ([`CrlFacts`]).
+pub fn verify_pck_crl_facts(
+    quote: &[u8],
+    crl_der: &[u8],
+    anchor: &TrustAnchor,
+    now_unix: u64,
+    policy: &TcbPolicy,
+) -> Result<CrlFacts, TcbRejected> {
     let err = |m: String| TcbRejected::PckCrl(m);
     let sig = parse_sig_section(quote).map_err(|e| TcbRejected::Quote(e.to_string()))?;
-    let chain = verified_pck_chain(sig.pck_chain_pem, anchor, now_unix)
+    let (chain, chain_until) = verified_pck_chain(sig.pck_chain_pem, anchor, now_unix)
         .map_err(|e| err(format!("PCK chain: {e}")))?;
     let (_, leaf) =
         X509Certificate::from_der(&chain[0]).map_err(|e| err(format!("PCK X.509: {e}")))?;
@@ -1433,7 +1532,20 @@ pub fn verify_pck_crl(
             });
         }
     }
-    Ok(())
+    // Accepted through nextUpdate and through thisUpdate plus the age limit.
+    let this_update_unix = u64::try_from(this_update).unwrap_or(0);
+    let until_unix = chain_until
+        .min(u64::try_from(next_update).map_or(0, |t| t.saturating_add(1)))
+        .min(
+            this_update_unix
+                .saturating_add(policy.max_collateral_age_secs)
+                .saturating_add(1),
+        );
+    Ok(CrlFacts {
+        number: crl_number(&crl),
+        this_update_unix,
+        until_unix,
+    })
 }
 
 // ── Root CA revocation ──────────────────────────────────────────────────────
@@ -1462,9 +1574,21 @@ pub fn verify_root_crl(
     anchor: &TrustAnchor,
     now_unix: u64,
 ) -> Result<(), TcbRejected> {
+    verify_root_crl_facts(quote, signer_chains_pem, crl_der, anchor, now_unix).map(|_| ())
+}
+
+/// [`verify_root_crl`], and what the CRL accepted establishes
+/// ([`CrlFacts`]): its until counts every signer it was checked with.
+pub fn verify_root_crl_facts(
+    quote: &[u8],
+    signer_chains_pem: &[&str],
+    crl_der: &[u8],
+    anchor: &TrustAnchor,
+    now_unix: u64,
+) -> Result<CrlFacts, TcbRejected> {
     let err = |m: String| TcbRejected::RootCrl(m);
     let sig = parse_sig_section(quote).map_err(|e| TcbRejected::Quote(e.to_string()))?;
-    let chain = verified_pck_chain(sig.pck_chain_pem, anchor, now_unix)
+    let (chain, mut until_unix) = verified_pck_chain(sig.pck_chain_pem, anchor, now_unix)
         .map_err(|e| err(format!("PCK chain: {e}")))?;
     let (_, root) = X509Certificate::from_der(chain.last().expect("at least two"))
         .map_err(|e| err(format!("root X.509: {e}")))?;
@@ -1486,8 +1610,10 @@ pub fn verify_root_crl(
     for der in &signers {
         let (_, signer) =
             X509Certificate::from_der(der).map_err(|e| err(format!("signer X.509: {e}")))?;
-        verify_cert_signed_by(&signer, &root_key, "collateral signer", now_unix)
-            .map_err(|e| err(format!("{e}: not issued by the root")))?;
+        until_unix = until_unix.min(
+            verify_cert_signed_by(&signer, &root_key, "collateral signer", now_unix)
+                .map_err(|e| err(format!("{e}: not issued by the root")))?,
+        );
         issued.push((
             signer.subject().to_string(),
             signer.tbs_certificate.serial.clone(),
@@ -1550,7 +1676,12 @@ pub fn verify_root_crl(
             });
         }
     }
-    Ok(())
+    // Its age is not judged: accepted through nextUpdate.
+    Ok(CrlFacts {
+        number: crl_number(&crl),
+        this_update_unix: u64::try_from(this_update).unwrap_or(0),
+        until_unix: until_unix.min(u64::try_from(next_update).map_or(0, |t| t.saturating_add(1))),
+    })
 }
 
 /// Production PCS endpoints. Injectable everywhere they are used.
@@ -2030,15 +2161,81 @@ mod tests {
         assert_eq!(date_unix("2026-10-22T10:59:00Z"), Some(1_792_666_740));
     }
 
-    /// A second with a sign or past 60 is refused; 60 is a leap second.
+    /// A second with a sign or past 60 is refused; 60 is a leap second, read
+    /// only where one can be: the last minute of a quarter's last month.
     #[test]
     fn a_date_whose_second_is_signed_or_out_of_range_is_refused() {
         refused(&[
             "2026-10-22T10:00:+1Z",
             "2026-10-22T10:00:-1Z",
             "2026-10-22T10:00:61Z",
+            "2026-10-22T10:00:60Z",
+            "2026-12-31T23:58:60Z",
+            "2026-12-30T23:59:60Z",
+            "2026-11-30T23:59:60Z",
+            "2026-12-31T23:59:61Z",
         ]);
-        assert_eq!(date_unix("2026-10-22T10:00:60Z"), Some(1_792_663_260));
+        // 2027-01-01T00:00:00Z.
+        assert_eq!(date_unix("2026-12-31T23:59:60Z"), Some(1_798_761_600));
+        assert_eq!(
+            date_unix("2026-06-30T23:59:60Z"),
+            date_unix("2026-07-01T00:00:00Z")
+        );
+    }
+
+    /// SECURITY: a date the calendar does not have is refused,
+    /// never carried over: 31 February read as 3 March would give a proof an
+    /// end nobody signed. 29 February exists in a leap year alone (a century
+    /// year only when it divides by 400), the 31st in the seven months that
+    /// have one; each separator is the one the format writes.
+    #[test]
+    fn a_date_the_calendar_does_not_have_is_refused() {
+        refused(&[
+            "2027-02-29T12:00:00Z",
+            "1900-02-29T12:00:00Z",
+            "2100-02-29T12:00:00Z",
+            "2027-02-30T12:00:00Z",
+            "2027-02-31T12:00:00Z",
+            "2028-02-30T12:00:00Z",
+            "2027-04-31T12:00:00Z",
+            "2027-06-31T12:00:00Z",
+            "2027-09-31T12:00:00Z",
+            "2027-11-31T12:00:00Z",
+        ]);
+        refused(&[
+            "2027-01-01T00-00-00Z",
+            "2027-01-01T00:00.00Z",
+            "2027-01-01T00.00:00Z",
+            "2027-01-01T00 00:00Z",
+            "2027/01/01T00:00:00Z",
+            "2027-01/01T00:00:00Z",
+            "2027-01-01 00:00:00Z",
+            "2027-01-01t00:00:00Z",
+            "2027-01-01T00:00:00z",
+            "2027-01-01T00:00:00+",
+        ]);
+        // The days that do exist, each a day before the next month's first.
+        const DAY: u64 = 86_400;
+        assert_eq!(date_unix("2000-02-29T00:00:00Z"), Some(951_782_400));
+        for (last, next) in [
+            ("2028-02-29T00:00:00Z", "2028-03-01T00:00:00Z"),
+            ("2027-02-28T00:00:00Z", "2027-03-01T00:00:00Z"),
+            ("2027-04-30T00:00:00Z", "2027-05-01T00:00:00Z"),
+            ("2027-01-31T00:00:00Z", "2027-02-01T00:00:00Z"),
+            ("2027-12-31T00:00:00Z", "2028-01-01T00:00:00Z"),
+        ] {
+            let (last_unix, next_unix) = (date_unix(last).unwrap(), date_unix(next).unwrap());
+            assert_eq!(last_unix + DAY, next_unix, "{last} then {next}");
+        }
+        // A leap year is a day longer.
+        assert_eq!(
+            date_unix("2029-01-01T00:00:00Z").unwrap() - date_unix("2028-01-01T00:00:00Z").unwrap(),
+            366 * DAY
+        );
+        assert_eq!(
+            date_unix("2028-01-01T00:00:00Z").unwrap() - date_unix("2027-01-01T00:00:00Z").unwrap(),
+            365 * DAY
+        );
     }
 
     /// The field reader takes digits alone, one to its length.
@@ -2256,6 +2453,31 @@ mod tests {
         assert!(e.to_string().contains("the root is not a CA"), "{e}");
     }
 
+    /// SECURITY: the root CA CRL's verdict ends with the
+    /// first signer it was read for: a second signer of the root's (Intel's
+    /// `early` collateral under `transparent`) valid a shorter while ends it,
+    /// a second past its notAfter; read alone, the CRL ends at its own
+    /// nextUpdate. Its number and thisUpdate come with it.
+    #[test]
+    fn the_root_crl_verdict_ends_with_the_first_signer_it_read() {
+        let intel = FakeIntel::new();
+        let q = quote(&intel);
+        let crl = intel.root_crl(&[], YEAR);
+        let chain = intel.collateral_chain_pem();
+        let early = intel.signer_chain_until(NOW + 500);
+        let at =
+            |chains: &[&str], now| verify_root_crl_facts(&q, chains, &crl, &intel.anchor(), now);
+        let facts = at(&[&chain, &early], NOW).unwrap();
+        assert_eq!(facts.until_unix, NOW + 501);
+        assert_eq!(
+            (facts.number, facts.this_update_unix),
+            (Some(vec![1]), YEAR.0)
+        );
+        at(&[&chain, &early], NOW + 500).expect("its last second");
+        assert!(at(&[&chain, &early], NOW + 501).is_err());
+        assert_eq!(at(&[&chain], NOW).unwrap().until_unix, YEAR.1 + 1);
+    }
+
     /// A collateral signer the root did not issue is refused before any
     /// list is read: the root's CRL cannot speak for it.
     #[test]
@@ -2314,6 +2536,7 @@ mod tests {
                 NOW_2026_10_28,
                 policy,
             )
+            .map(|v| v.value)
         };
         let strict = TcbPolicy::strict();
         let early =

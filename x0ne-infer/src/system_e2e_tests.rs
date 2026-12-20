@@ -575,12 +575,12 @@ async fn relay_process(spec: &Value) -> i32 {
     env.random = Arc::new(urandom32);
     let mut args = lab.args("cpu");
     args.model = model_of(spec);
-    relay::run(
+    Box::pin(relay::run(
         args,
         env,
         BufReader::new(tokio::io::stdin()),
         &mut tokio::io::stdout(),
-    )
+    ))
     .await
 }
 

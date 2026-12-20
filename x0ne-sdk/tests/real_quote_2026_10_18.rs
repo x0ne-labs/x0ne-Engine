@@ -1473,3 +1473,92 @@ fn the_root_crl_and_the_endorsement_are_fetched_where_the_relay_fetches_them() {
         )
     );
 }
+
+// ── The reference's log proof, past its freshness ────────────────────────────
+
+/// The TEST log's freshness (`transparency.rs`, `test_log::MAX_AGE_S`): ten
+/// years, so that the TEST proofs committed as fixtures stay fresh. A proof
+/// holds until its quorum's cosignature plus this, that second included
+/// (`Policy::expires_at`). The production log's is 604800 s (`x0ne-sdk`'s
+/// unit tests hold that value).
+const TEST_LOG_MAX_AGE: u64 = 3650 * DAY;
+
+/// The run's pinned reference, its signature made at `signed` and its log
+/// proof cosigned at `cosigned`, admitted at `admitted`, where both pass.
+fn admitted_at(signed: u64, cosigned: u64, admitted: u64) -> attest::AdmittedReference {
+    let (signature, _) = attest::sign_reference_under_test_keys(REFERENCE_PINNED, signed);
+    let (_, tlog_proof) = attest::sign_reference_under_test_keys(REFERENCE_PINNED, cosigned);
+    attest::admit_reference_under_test_keys(
+        &SignedReference {
+            json: REFERENCE_PINNED,
+            signature: &signature,
+            tlog_proof: &tlog_proof,
+        },
+        &mut attest::LogMemory::new(),
+        None,
+        admitted,
+    )
+    .expect("signed, and logged under a fresh quorum when admitted")
+}
+
+/// [`policy`] on `reference`.
+fn policy_on(reference: attest::AdmittedReference) -> Policy {
+    Policy::production(reference, MACHINE)
+        .with_strict_tcb()
+        .with_firmware_measured_elsewhere(measured_firmware())
+        .pinned(unhex(MRTD), [unhex(RTMR1), unhex(RTMR2), [0; 48]])
+}
+
+/// A policy keeps its admitted reference, and the reference's log proof,
+/// only while that proof is fresh. Admitted a day before the run's clock,
+/// the proof cosigned so that it expires one second after, at, or one
+/// second before that clock: the real quote passes every step in the first
+/// two, and in the third is refused first, at `log-expired` (the relay's log
+/// code, 100), saying the proof expired and the reference must be admitted
+/// again; the same proof, admitted anew at that clock, is refused as stale.
+/// `verify_key` refuses it at `log-expired` too, before `binding`. A failure
+/// is a policy kept past its proof that still accepts new VMs on a quorum
+/// no longer fresh.
+#[test]
+fn a_policy_kept_past_its_references_log_proof_is_refused_at_log_expired() {
+    let (signed, admitted) = (NOW - 2 * DAY, NOW - DAY);
+    for (cosigned, fresh) in [
+        (NOW + 1 - TEST_LOG_MAX_AGE, true),
+        (NOW - TEST_LOG_MAX_AGE, true),
+        (NOW - 1 - TEST_LOG_MAX_AGE, false),
+    ] {
+        let p = policy_on(admitted_at(signed, cosigned, admitted));
+        let got = verify(QUOTE, &collateral(), &p, NOW);
+        if fresh {
+            let v = got.unwrap_or_else(|e| panic!("cosigned at {cosigned}: {e}"));
+            assert_eq!(v.image, IMAGE);
+            continue;
+        }
+        let e = got.expect_err("a proof one second past its freshness");
+        assert_eq!((e.step, e.code), ("log-expired", 100), "{e}");
+        assert!(
+            e.reason.contains("log proof expired")
+                && e.reason.contains("admit the reference again"),
+            "{e}"
+        );
+        let e = attest::verify_key(&key_document(QUOTE), &collateral(), &p, &[9; 32], NOW)
+            .expect_err("verify_key on the same policy");
+        assert_eq!((e.step, e.code), ("log-expired", 100), "{e}");
+        // The same proof, admitted anew at the run's clock: stale.
+        let (signature, _) = attest::sign_reference_under_test_keys(REFERENCE_PINNED, signed);
+        let (_, tlog_proof) = attest::sign_reference_under_test_keys(REFERENCE_PINNED, cosigned);
+        let e = attest::admit_reference_under_test_keys(
+            &SignedReference {
+                json: REFERENCE_PINNED,
+                signature: &signature,
+                tlog_proof: &tlog_proof,
+            },
+            &mut attest::LogMemory::new(),
+            None,
+            NOW,
+        )
+        .expect_err("admitted anew past its freshness");
+        assert_eq!((e.step, e.code), ("reference", 100), "{e}");
+        assert!(e.reason.contains("stale"), "{e}");
+    }
+}

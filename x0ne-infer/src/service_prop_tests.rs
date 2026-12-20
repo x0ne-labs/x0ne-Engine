@@ -1079,6 +1079,52 @@ impl LoadedModel for Plodding {
     }
 }
 
+/// A model whose chat template refuses every conversation (`ChatRefused`),
+/// as Ministral 3's refuses some on Core; `ran`: the generations started.
+struct Refusing {
+    ran: Arc<AtomicUsize>,
+}
+
+impl LoadedModel for Refusing {
+    fn generate(&self, _: &Prompt, _: usize) -> anyhow::Result<(String, (u32, u32))> {
+        self.ran.fetch_add(1, SeqCst);
+        Ok(("t".into(), (1, 1)))
+    }
+    fn try_chat_prompt(&self, _: &[ChatMessage]) -> anyhow::Result<Prompt> {
+        Err(crate::backend::ChatRefused("the template refuses this order".into()).into())
+    }
+    fn model_digest_hex(&self) -> String {
+        "c0ffee".into()
+    }
+    fn compute_device(&self) -> String {
+        "cpu".into()
+    }
+    fn isolation(&self) -> Isolation {
+        Isolation::NONE_OF_IT
+    }
+}
+
+/// Messages the model's template refuses are a 400 that says why, whole or
+/// streamed, and the model never runs (review of 2026-12-13: Core rendered
+/// what Ministral 3's template refuses).
+#[tokio::test]
+async fn messages_the_models_template_refuses_are_a_400_before_the_model() {
+    let ran = Arc::new(AtomicUsize::new(0));
+    let e = engine(Box::new(Refusing { ran: ran.clone() }), 0, CEILING);
+    for stream in [false, true] {
+        let mut io = connect(&e.app);
+        let body = json!({"messages": [{"role": "assistant", "content": ""}], "stream": stream})
+            .to_string();
+        let (wire, _) = request(HOST, body.as_bytes());
+        io.write_all(&wire).await.expect("written");
+        let answer = read_answer(&mut io, None).await.expect("an answer");
+        assert_eq!(answer.status, 400, "stream {stream}");
+        let text = String::from_utf8_lossy(&answer.body);
+        assert!(text.contains("the template refuses this order"), "{text}");
+    }
+    assert_eq!(ran.load(SeqCst), 0, "the model ran");
+}
+
 /// Real time, which the paused clock does not count: the model's thread runs in it.
 async fn real_pause(ms: u64) {
     tokio::task::spawn_blocking(move || std::thread::sleep(Duration::from_millis(ms)))

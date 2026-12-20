@@ -1330,3 +1330,66 @@ fn the_guard_on_evidence_out_of_reach_reads_long_sentences_and_other_words() {
         );
     }
 }
+
+/// The `.rs` files under `dir`, a directory of the workspace, recursively.
+fn rust_files(dir: &str) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let mut todo = vec![workspace().join(dir)];
+    while let Some(d) = todo.pop() {
+        for e in std::fs::read_dir(&d).unwrap_or_else(|e| panic!("{}: {e}", d.display())) {
+            let p = e.expect("entry").path();
+            if p.is_dir() {
+                todo.push(p);
+            } else if p.extension().is_some_and(|x| x == "rs") {
+                out.push(p);
+            }
+        }
+    }
+    out
+}
+
+/// The measurements published for a release (`measurements/<version>.json`)
+/// are pinned by `x0ne-infer`, the server in the VM image: its `main.rs`
+/// alone resolves them (`measurements::resolve`), and no binary the release
+/// archive ships (`x0ne-engine`, `x0ne-engine-proxy`, `x0ne-engine-cloud`,
+/// `x0ne`) names the file or takes `--expect-measurement`; the relay pins the
+/// image through the signed reference. While that holds, no text may say the
+/// file is built into the clients, and docs/verification.md says what the
+/// relay pins instead.
+#[test]
+fn the_measurements_file_is_said_to_be_the_servers_not_the_shipped_clients() {
+    let main = workspace().join("x0ne-infer/src/main.rs");
+    let mut files = rust_files("x0ne-infer/src");
+    files.extend(rust_files("x0ne-engine-cloud/src"));
+    files.extend(rust_files("x0ne-cli/src"));
+    let resolving: Vec<_> = files
+        .iter()
+        .filter(|p| std::fs::read_to_string(p).is_ok_and(|t| t.contains("measurements::resolve(")))
+        .collect();
+    let shipped = [
+        "x0ne-infer/src/bin/engine.rs",
+        "x0ne-infer/src/bin/proxy.rs",
+        "x0ne-engine-cloud/src/main.rs",
+        "x0ne-cli/src/main.rs",
+    ];
+    if resolving != [&main]
+        || shipped
+            .iter()
+            .any(|f| read(f).contains("expect-measurement"))
+    {
+        return;
+    }
+    none_says(&[
+        "built into server and clients",
+        "built into the clients",
+        "or the client's own `--expect-measurement`",
+    ]);
+    let v = flat(&read("docs/verification.md"));
+    assert!(
+        v.contains("`x0ne-engine-proxy`")
+            && v.contains("takes no `--expect-measurement`")
+            && v.contains("the signed image reference"),
+        "docs/verification.md does not say that the relay pins the image through the signed \
+         reference, with no measurements file and no --expect-measurement"
+    );
+}

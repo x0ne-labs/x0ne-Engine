@@ -147,13 +147,89 @@ fn host_metrics_are_the_references() {
     }
 }
 
+/// Ministral 3's two tables, which the host computes in f32 for the device, against their
+/// definitions in f64: YaRN's frequencies (those of Ministral-3-14B, and other factors, lengths
+/// and head sizes) within a few f32 rounding errors of each value, and the query scale of
+/// every block of positions. The first frequencies are plain RoPE's, the last ones those
+/// divided by the factor; no scale below `original` positions. A table for no position or for
+/// blocks of no position is refused.
+#[test]
+fn ministral3s_host_tables_are_their_definitions() {
+    use x0ne_core_runtime::config::Yarn;
+    let mut compared = 0;
+    for (head_dim, theta, factor, original) in [
+        (128usize, 1e9f64, 16.0f64, 16_384usize),
+        (128, 1e9, 4.0, 4096),
+        (64, 1e6, 8.0, 2048),
+        (128, 1e4, 2.0, 32_768),
+    ] {
+        let y = Yarn {
+            factor,
+            original_max_position_embeddings: original,
+            beta_fast: 32.0,
+            beta_slow: 1.0,
+            attention_factor: 1.0,
+        };
+        let got = ops::yarn_inv_freq(head_dim, theta, &y).expect("yarn_inv_freq");
+        let want = oracle::yarn_inv_freq(head_dim, theta, factor, original, 32.0, 1.0);
+        assert_eq!(got.len(), head_dim / 2);
+        for (i, (&g, &w)) in got.iter().zip(&want).enumerate() {
+            assert!(
+                (g as f64 - w).abs() <= 64.0 * f32::EPSILON as f64 * w,
+                "yarn inv_freq[{i}] of {head_dim}, theta {theta}, factor {factor}: {g} against {w}"
+            );
+            compared += 1;
+        }
+        let plain = oracle::inv_freq(head_dim, theta);
+        assert_eq!(got[0], 1.0);
+        let last = head_dim / 2 - 1;
+        let ratio = plain[last] / got[last] as f64;
+        assert!(
+            (ratio - factor).abs() < 1e-3 * factor,
+            "{ratio} for {factor}"
+        );
+        assert!(
+            got.windows(2).all(|w| w[1] < w[0]),
+            "the frequencies decrease"
+        );
+    }
+    assert_eq!(compared, 64 * 3 + 32);
+
+    for (beta, original, max_ctx) in [
+        (0.1f64, 16_384usize, 262_144usize),
+        (0.1, 16_384, 4096),
+        (0.5, 1000, 8192),
+        (0.0, 16_384, 40_960),
+    ] {
+        let table = ops::query_scales(beta, original, max_ctx).expect("a table");
+        assert_eq!(table.len(), (max_ctx - 1) / original + 1);
+        assert_eq!(table[0], 1.0, "no scale below {original} positions");
+        for (block, &got) in table.iter().enumerate() {
+            let want = oracle::query_scale(beta, original, (block * original) as u32);
+            assert!(
+                (got as f64 - want).abs() <= 4.0 * f32::EPSILON as f64 * want,
+                "block {block} of {original}, beta {beta}: {got} against {want}"
+            );
+            // The same scale over the whole block.
+            let end = ((block + 1) * original - 1).min(max_ctx - 1);
+            assert_eq!(oracle::query_scale(beta, original, end as u32), want);
+        }
+    }
+    for (original, max_ctx) in [(0, 8), (8, 0)] {
+        assert!(matches!(
+            ops::query_scales(0.1, original, max_ctx),
+            Err(Error::Format(_))
+        ));
+    }
+}
+
 /// The constants the host gives the device, against their definitions in f64.
 #[test]
 fn host_constants_are_their_definitions() {
     for head_dim in [2, 64, 128, 256] {
         for theta in [1e4f32, 1e6, 5e5] {
             let (got, want) = (
-                ops::inv_freq(head_dim, theta),
+                ops::inv_freq(head_dim, theta).expect("inv_freq"),
                 oracle::inv_freq(head_dim, theta as f64),
             );
             assert_eq!(got.len(), head_dim / 2);
@@ -342,7 +418,7 @@ fn the_reference_kernels_have_the_properties_of_their_definitions() {
         // the score of q at a against k at b depends on a - b only.
         let qkv = rng.bf16s(qd + 2 * kvd, 2.0);
         let (qn, kn) = (rng.bf16s(hd, 1.0), rng.bf16s(hd, 1.0));
-        let inv = ops::inv_freq(hd, 1e6);
+        let inv = ops::inv_freq(hd, 1e6).expect("inv_freq");
         let at = |pos: u32| oracle::qk_norm_rope(&qkv, &qn, &kn, &inv, h, pos, 1e-6);
         let (q0, k0, v0) = at(0);
         assert_eq!(v0, qkv[qd + kvd..]);

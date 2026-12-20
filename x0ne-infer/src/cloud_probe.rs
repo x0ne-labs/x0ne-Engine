@@ -464,9 +464,11 @@ pub async fn direct(endpoint: &str, host: &str) -> Direct {
         Ok(tcp) => verdict_of(tcp).await,
         Err(e) => format!("refused: tcp: {e}"),
     };
-    let provider = rustls::crypto::ring::default_provider();
+    // The relay's own provider: its suites and groups, so that the missing
+    // certificate is all that sets this client apart.
+    let provider = tls::provider();
     let algs = provider.signature_verification_algorithms;
-    let anonymous = rustls::ClientConfig::builder_with_provider(Arc::new(provider))
+    let anonymous = rustls::ClientConfig::builder_with_provider(provider)
         .with_protocol_versions(&[&rustls::version::TLS13])
         .map(|b| {
             let mut c = b

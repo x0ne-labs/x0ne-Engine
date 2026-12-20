@@ -226,7 +226,7 @@ fn qk_norm_rope_is_the_reference_and_writes_one_cache_row() {
                 at,
             )
             .expect("qk_norm_rope_kv_write");
-        let inv = x0ne_core_runtime::ops::inv_freq(128, theta);
+        let inv = x0ne_core_runtime::ops::inv_freq(128, theta).expect("inv_freq");
         let (q, kr, v) = oracle::qk_norm_rope(&qkv, &qn, &kn, &inv, h, at.pos as u32, 1e-6);
         let what = format!("seed {seed} {h:?} {at:?}");
         assert!(
@@ -276,7 +276,7 @@ fn qk_norm_rope_is_the_reference_and_writes_one_cache_row() {
                 at,
             )
             .expect("rope");
-        let inv = x0ne_core_runtime::ops::inv_freq(128, 1e6);
+        let inv = x0ne_core_runtime::ops::inv_freq(128, 1e6).expect("inv_freq");
         let (q, _, _) = oracle::qk_norm_rope(&qkv, &ones, &ones, &inv, h, pos as u32, 1e-6);
         assert_close(
             &format!("rope at {pos}"),
@@ -325,6 +325,162 @@ fn qk_norm_rope_is_the_reference_and_writes_one_cache_row() {
     assert!(k
         .qk_norm_rope_kv_write(&x, &n, &n, h64, 1e6, 1e-6, ok)
         .is_err());
+}
+
+/// Ministral 3's K/V write, which has no q/k norm: RoPE on the frequencies it is given, cosine
+/// and sine times the attention factor, q alone times the query scale of its position's block,
+/// against the reference; v copied bit for bit, one cache row written. Random heads, contexts
+/// and factors, tables of one to several blocks, positions on both sides of a block edge, and
+/// Ministral-3-14B's own tables far into its context. A block past the table reads its last
+/// entry.
+#[test]
+#[ignore = "needs the GPU"]
+fn rope_kv_write_is_the_reference_without_norm() {
+    use x0ne_core_runtime::config::Yarn;
+    use x0ne_core_runtime::ops::{query_scales, yarn_inv_freq};
+    let k = kernels();
+    let check = |what: &str,
+                 out: &x0ne_core_runtime::ops::QkvOut,
+                 want: &(Vec<f32>, Vec<f32>, Vec<f32>)| {
+        assert!(
+            out.rest_untouched,
+            "{what}: a cache byte outside the row was written"
+        );
+        assert_eq!(
+            bits(&from_half(&out.v_row)),
+            bits(&want.2),
+            "{what}: v is copied"
+        );
+        for (name, got, want) in [("q", &out.q, &want.0), ("k", &out.k_row, &want.1)] {
+            let atol = ROPE_ATOL_OF_XMAX * max_abs(want) + BF16_ATOL;
+            assert_close(
+                &format!("{what} {name}"),
+                &from_half(got),
+                want,
+                atol,
+                BF16_RTOL,
+            );
+        }
+    };
+    for seed in 0..40 {
+        let mut rng = Rng::new(700 + seed);
+        let kv = *rng.pick(&[1usize, 2, 4, 8]);
+        let h = Heads {
+            q_heads: kv * *rng.pick(&[1usize, 2, 4]),
+            kv_heads: kv,
+            head_dim: 128,
+        };
+        let (qd, kvd) = (h.q_dim(), h.kv_dim());
+        let layers = rng.range(1, 3);
+        let period = *rng.pick(&[1usize, 4, 64, 100]);
+        let max_ctx = *rng.pick(&[1usize, 2, 64, 513]);
+        let edge = (rng.below(max_ctx) / period * period).min(max_ctx - 1);
+        let at = CacheAt {
+            layers,
+            max_ctx,
+            layer: rng.below(layers),
+            pos: *rng.pick(&[0, max_ctx - 1, edge, edge.saturating_sub(1)]),
+        };
+        let factor = *rng.pick(&[1.0f32, 0.5, 1.107_6, 1.277_258_9, 2.0]);
+        let y = Yarn {
+            factor: *rng.pick(&[1.0f64, 4.0, 16.0]),
+            original_max_position_embeddings: *rng.pick(&[64usize, 4096, 16_384]),
+            beta_fast: 32.0,
+            beta_slow: 1.0,
+            attention_factor: factor as f64,
+        };
+        let inv = yarn_inv_freq(128, *rng.pick(&[1e4f64, 1e9]), &y).expect("yarn_inv_freq");
+        let beta = *rng.pick(&[0.0f64, 0.1, 0.5]);
+        let table = query_scales(beta, period, max_ctx).expect("a table");
+        let qkv = bf16s_with_edges(&mut rng, qd + 2 * kvd, 8.0);
+        let out = k
+            .rope_kv_write(&to_half(&qkv), heads(h), &inv, factor, &table, period, at)
+            .expect("rope_kv_write");
+        let scale = oracle::query_scale(beta, period, at.pos as u32) as f32;
+        let want = oracle::rope_scaled(&qkv, &inv, h, at.pos as u32, factor, scale);
+        check(
+            &format!("seed {seed} {h:?} {at:?} factor {factor} beta {beta} period {period}"),
+            &out,
+            &want,
+        );
+    }
+    // Ministral-3-14B's own tables, far into its context: both sides of the first block edge,
+    // a later one, and the last position.
+    let h = Heads {
+        q_heads: 2,
+        kv_heads: 1,
+        head_dim: 128,
+    };
+    let y = Yarn {
+        factor: 16.0,
+        original_max_position_embeddings: 16_384,
+        beta_fast: 32.0,
+        beta_slow: 1.0,
+        attention_factor: 1.0,
+    };
+    let inv = yarn_inv_freq(128, 1e9, &y).expect("yarn_inv_freq");
+    let mut rng = Rng::new(799);
+    let qkv = rng.bf16s(h.q_dim() + 2 * h.kv_dim(), 4.0);
+    let max_ctx = 262_144;
+    let table = query_scales(0.1, 16_384, max_ctx).expect("the 14B's table");
+    assert_eq!(table.len(), 16);
+    for pos in [4095usize, 16_383, 16_384, 131_071, 131_072, 262_143] {
+        let at = CacheAt {
+            layers: 1,
+            max_ctx,
+            layer: 0,
+            pos,
+        };
+        let out = k
+            .rope_kv_write(&to_half(&qkv), heads(h), &inv, 1.0, &table, 16_384, at)
+            .expect("rope");
+        let scale = oracle::query_scale(0.1, 16_384, pos as u32) as f32;
+        let want = oracle::rope_scaled(&qkv, &inv, h, pos as u32, 1.0, scale);
+        check(&format!("the 14B's tables at {pos}"), &out, &want);
+        // From the second block on the scale is not 1, and the test would see it missing.
+        assert_eq!(scale > 1.06, pos >= 16_384, "{pos}: scale {scale}");
+    }
+    // A block past the table reads its last entry.
+    let at = CacheAt {
+        layers: 1,
+        max_ctx: 64,
+        layer: 0,
+        pos: 63,
+    };
+    let out = k
+        .rope_kv_write(&to_half(&qkv), heads(h), &inv, 1.0, &[1.0, 3.0], 4, at)
+        .expect("rope");
+    check(
+        "a block past the table",
+        &out,
+        &oracle::rope_scaled(&qkv, &inv, h, 63, 1.0, 3.0),
+    );
+    // Refused before any launch: an empty table, a period of 0, a position outside the cache.
+    let x = to_half(&qkv);
+    for (what, r) in [
+        (
+            "an empty table",
+            k.rope_kv_write(&x, heads(h), &inv, 1.0, &[], 4, at),
+        ),
+        (
+            "a period of 0",
+            k.rope_kv_write(&x, heads(h), &inv, 1.0, &[1.0], 0, at),
+        ),
+        (
+            "a position at max_ctx",
+            k.rope_kv_write(
+                &x,
+                heads(h),
+                &inv,
+                1.0,
+                &[1.0],
+                4,
+                CacheAt { pos: 64, ..at },
+            ),
+        ),
+    ] {
+        assert!(matches!(r, Err(Error::Format(_))), "{what}");
+    }
 }
 
 /// `|got - want| <= rtol * magnitude + bf16 rounding`, row by row.

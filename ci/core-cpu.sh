@@ -77,7 +77,11 @@ run_asan() {
   # A stable toolchain takes -Z flags under RUSTC_BOOTSTRAP=1. The standard library is the
   # shipped one, not instrumented: an error is caught where this workspace's code makes it.
   # A target triple keeps the flags off build scripts and proc macros.
-  RUSTC_BOOTSTRAP=1 RUSTFLAGS="-Zsanitizer=address" ASAN_OPTIONS=detect_leaks=1 \
+  # allocator_may_return_null=1: an allocation no host holds returns null, as the system
+  # allocator's does, where the sanitizer's default ends the process: the runtime's tests of
+  # a size refused as an error ask for one (x0ne-core/runtime/src/sizes.rs, 2^62 bytes).
+  RUSTC_BOOTSTRAP=1 RUSTFLAGS="-Zsanitizer=address" \
+    ASAN_OPTIONS=detect_leaks=1:allocator_may_return_null=1 \
     CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$SRC/x0ne-core/target}/asan" \
     cargo test --locked --offline --target x86_64-unknown-linux-gnu \
       -p x0ne-core-oracle -p x0ne-core-runtime --lib --tests

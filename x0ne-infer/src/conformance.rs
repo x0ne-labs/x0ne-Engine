@@ -4,7 +4,9 @@
 //! - **gate**: the model comes only through [`crate::backend::InferenceBackend`],
 //!   whose loads take the released key: no weight is loaded before the gate.
 //! - **digest**: the served digest is the digest of the files given.
-//! - **isolation**: the backend declares [`Isolation::NONE_OF_IT`], and what is
+//! - **isolation**: the backend declares [`Isolation::NONE_OF_IT`], or
+//!   [`Isolation::WITHIN_ONE_CLIENT`] for a batch of one client's requests,
+//!   never another client's, and what is
 //!   observable of it holds: an answer does not change after other requests
 //!   (another prompt, a shared prefix, sampling, a request cancelled or
 //!   panicking mid-way), nor when two requests arrive at once.
@@ -85,8 +87,13 @@ pub fn check_model(
     if model.model_digest_hex() != expected_digest_hex {
         broken.push("digest: the served digest is not the digest of the files given".into());
     }
-    if model.isolation() != Isolation::NONE_OF_IT {
-        broken.push("isolation: the backend does not declare Isolation::NONE_OF_IT".into());
+    let declared = model.isolation();
+    if declared != Isolation::NONE_OF_IT && declared != Isolation::WITHIN_ONE_CLIENT {
+        broken.push(
+            "isolation: the backend declares neither Isolation::NONE_OF_IT nor \
+             Isolation::WITHIN_ONE_CLIENT"
+                .into(),
+        );
     }
     let greedy = GenerationParams::greedy(probe.max_tokens);
     // Errors are named by rule, never quoted: a backend's message may hold text.
@@ -244,6 +251,8 @@ mod tests {
         inner: Box<dyn LoadedModel>,
         remembers: bool,
         claims_shared_kv: bool,
+        /// What it declares instead, when set.
+        declares: Option<Isolation>,
         last: Mutex<usize>,
     }
 
@@ -269,10 +278,10 @@ mod tests {
             self.inner.compute_device()
         }
         fn isolation(&self) -> Isolation {
-            Isolation {
+            self.declares.unwrap_or(Isolation {
                 kv_cache_shared_between_requests: self.claims_shared_kv,
                 ..Isolation::NONE_OF_IT
-            }
+            })
         }
     }
 
@@ -286,6 +295,7 @@ mod tests {
             inner: echo(),
             remembers,
             claims_shared_kv,
+            declares: None,
             last: Mutex::new(0),
         }
     }
@@ -294,6 +304,41 @@ mod tests {
         Probe {
             prompts: ["a b c".into(), "d e f g".into()],
             max_tokens: 3,
+        }
+    }
+
+    /// SECURITY: a backend that batches the requests of one client, and says
+    /// so, passes; one that declares requests of two clients in one forward
+    /// pass fails the isolation rule, alone or beside the batch of one
+    /// client. A failure is a cross-client batch served, or the session batch
+    /// refused for declaring what it does.
+    #[test]
+    fn a_batch_within_one_client_passes_and_across_clients_fails() {
+        let digest = faulty(false, false).model_digest_hex();
+        let within = Faulty {
+            declares: Some(Isolation::WITHIN_ONE_CLIENT),
+            ..faulty(false, false)
+        };
+        assert_eq!(check_model(&within, &digest, &probe()), Ok(()));
+        for across in [
+            Isolation {
+                requests_batched_across_clients: true,
+                ..Isolation::NONE_OF_IT
+            },
+            Isolation {
+                requests_batched_across_clients: true,
+                ..Isolation::WITHIN_ONE_CLIENT
+            },
+        ] {
+            let model = Faulty {
+                declares: Some(across),
+                ..faulty(false, false)
+            };
+            let broken = check_model(&model, &digest, &probe()).unwrap_err();
+            assert!(
+                broken.iter().any(|r| r.starts_with("isolation")),
+                "{broken:?}"
+            );
         }
     }
 

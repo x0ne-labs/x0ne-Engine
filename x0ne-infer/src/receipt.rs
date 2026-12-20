@@ -71,6 +71,17 @@ pub struct InferenceReceipt {
     /// Absent: none was given; such a receipt's signed bytes are unchanged.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reference_hex: Option<String>,
+    /// SHA-256(reasoning label ‖ salt ‖ reasoning), on an answer that asked for
+    /// Qwen3's thinking mode only (since 2026-12-18, [`crate::reasoning`]):
+    /// `output_commitment_hex` then commits to `content`, this to
+    /// `reasoning_content`. Absent: no thinking asked; signed bytes unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_commitment_hex: Option<String>,
+    /// gpt-oss only (since 2026-12-18, [`crate::harmony::thinking_effort`]):
+    /// the reasoning effort its system message named, `low`, `medium` or
+    /// `high`. Absent on every other model; signed bytes unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_effort: Option<crate::harmony::Effort>,
     /// Hex of the session public key the hardware attested (report_data
     /// binding, `binding` module) — what the signature verifies under.
     pub session_public_key_hex: String,
@@ -98,6 +109,8 @@ pub struct CommitmentOpening {
 pub enum CommitmentKind {
     Prompt,
     Output,
+    /// `reasoning_content`, on an answer that asked for thinking.
+    Reasoning,
 }
 
 impl CommitmentKind {
@@ -107,6 +120,7 @@ impl CommitmentKind {
         match self {
             Self::Prompt => b"x0ne-infer/commit/prompt/v1\0",
             Self::Output => b"x0ne-infer/commit/output/v1\0",
+            Self::Reasoning => b"x0ne-infer/commit/reasoning/v1\0",
         }
     }
 }
@@ -160,6 +174,12 @@ pub struct DecodingClaims {
     pub context: Option<crate::context::SignedContext>,
     /// The caller's reference, signed as `reference_hex`.
     pub reference_hex: Option<String>,
+    /// Thinking asked: the output is split ([`crate::reasoning::split`]) and
+    /// each part committed apart.
+    pub thinking: bool,
+    /// gpt-oss: the reasoning effort its system message named, signed as
+    /// `reasoning_effort` only beside `thinking` (refused otherwise).
+    pub reasoning_effort: Option<crate::harmony::Effort>,
 }
 
 impl DecodingClaims {
@@ -178,6 +198,8 @@ impl DecodingClaims {
                 .map(|s| s.sha256_hex().to_string()),
             context: None,
             reference_hex: None,
+            thinking: false,
+            reasoning_effort: None,
         }
     }
 }
@@ -320,6 +342,23 @@ pub fn build_signed_decoding_judged<E>(
     claims: DecodingClaims,
     live: impl Fn() -> Result<(), E>,
 ) -> Result<Signed, NotSigned<E>> {
+    // An effort qualifies a reasoning: signed only beside its commitment.
+    if claims.reasoning_effort.is_some() && !claims.thinking {
+        return Err(NotSigned::Serialize(serde::ser::Error::custom(
+            "a reasoning effort is signed only beside a reasoning commitment",
+        )));
+    }
+    // Thinking asked: `output` is the model's text, block included; each part
+    // is committed as the answer shows it (`crate::reasoning::split`).
+    let (reasoning_commitment_hex, output_commitment_hex) = if claims.thinking {
+        let (reasoning, content) = crate::reasoning::split(output);
+        (
+            Some(commit(CommitmentKind::Reasoning, &salt, &reasoning)),
+            commit(CommitmentKind::Output, &salt, &content),
+        )
+    } else {
+        (None, commit(CommitmentKind::Output, &salt, output))
+    };
     let mut receipt = InferenceReceipt {
         execution: ExecutionReceipt {
             workload: proof.identity().name.clone(),
@@ -331,7 +370,7 @@ pub fn build_signed_decoding_judged<E>(
         },
         model_digest_hex: model_digest_hex.to_string(),
         prompt_commitment_hex: commit(CommitmentKind::Prompt, &salt, prompt),
-        output_commitment_hex: commit(CommitmentKind::Output, &salt, output),
+        output_commitment_hex,
         prompt_tokens: tokens.0,
         completion_tokens: tokens.1,
         compute_device: compute_device.to_string(),
@@ -341,6 +380,8 @@ pub fn build_signed_decoding_judged<E>(
         sampling: claims.sampling,
         json_schema_sha256_hex: claims.json_schema_sha256_hex,
         reference_hex: claims.reference_hex,
+        reasoning_commitment_hex,
+        reasoning_effort: claims.reasoning_effort,
         session_public_key_hex: identity
             .public_key()
             .as_bytes()
@@ -508,6 +549,88 @@ mod tests {
         other.reference_hex = Some("3d".repeat(32));
         assert!(!verify_signed_payload(&named.payload, &other));
         assert!(!verify_signed(&other));
+    }
+
+    /// gpt-oss's reasoning effort, the one its system message named, is
+    /// signed with the rest: a failure means the effort an answer shows is
+    /// not attributable to the TD. Without one, the signed bytes are the old
+    /// ones.
+    #[test]
+    fn a_reasoning_effort_is_signed_and_its_absence_changes_no_byte() {
+        let id = SessionIdentity::generate([11u8; 32], [13u8; 32]);
+        let build = |reasoning_effort| {
+            build_signed_decoding(
+                &proof(),
+                &id,
+                [5u8; 32],
+                "abcd",
+                "a prompt",
+                "an output",
+                (2, 2),
+                "cpu",
+                crate::backend::Isolation::NONE_OF_IT,
+                1_000,
+                1_001,
+                None,
+                DecodingClaims {
+                    thinking: true,
+                    reasoning_effort,
+                    ..DecodingClaims::default()
+                },
+            )
+            .unwrap()
+        };
+        let plain = build(None);
+        assert!(!String::from_utf8_lossy(&plain.payload).contains("reasoning_effort"));
+        for (effort, said) in [
+            (crate::harmony::Effort::Low, "low"),
+            (crate::harmony::Effort::Medium, "medium"),
+            (crate::harmony::Effort::High, "high"),
+        ] {
+            let named = build(Some(effort));
+            let signed: serde_json::Value = serde_json::from_slice(&named.payload).unwrap();
+            assert_eq!(signed["reasoning_effort"], said);
+            assert_eq!(
+                serde_json::to_value(&named.receipt).unwrap()["reasoning_effort"],
+                said
+            );
+            assert!(verify_signed_payload(&named.payload, &named.receipt));
+            let mut other = named.receipt.clone();
+            other.reasoning_effort = Some(if effort == crate::harmony::Effort::Low {
+                crate::harmony::Effort::High
+            } else {
+                crate::harmony::Effort::Low
+            });
+            assert!(!verify_signed_payload(&named.payload, &other));
+            assert!(!verify_signed(&other));
+        }
+    }
+
+    /// SECURITY: an effort is signed only beside the reasoning commitment it
+    /// qualifies: a failure means a receipt names how hard the model reasoned
+    /// while committing to no reasoning the client was shown.
+    #[test]
+    fn a_reasoning_effort_without_a_reasoning_commitment_is_not_signed() {
+        let id = SessionIdentity::generate([11u8; 32], [13u8; 32]);
+        let built = build_signed_decoding(
+            &proof(),
+            &id,
+            [5u8; 32],
+            "abcd",
+            "a prompt",
+            "an output",
+            (2, 2),
+            "cpu",
+            crate::backend::Isolation::NONE_OF_IT,
+            1_000,
+            1_001,
+            None,
+            DecodingClaims {
+                reasoning_effort: Some(crate::harmony::Effort::Low),
+                ..DecodingClaims::default()
+            },
+        );
+        assert!(built.is_err());
     }
 
     /// SECURITY: a judged receipt is handed out only when its judgment passed
@@ -793,6 +916,53 @@ mod tests {
         assert!(
             !verify_signed(&lying),
             "rewriting an isolation claim must break the signature"
+        );
+    }
+
+    /// SECURITY: an engine that batches the requests of one client says so
+    /// under the signature ("batched within your session"), and one that
+    /// serves one request at a time signs the bytes it signed before the
+    /// field existed: the field is absent there, not false. A failure is a
+    /// batch a receipt hides, a flag a proxy can flip, or every older
+    /// receipt's signed bytes changed.
+    #[test]
+    fn a_batch_of_one_client_is_signed_and_one_at_a_time_keeps_its_bytes() {
+        let id = SessionIdentity::generate([31u8; 32], [33u8; 32]);
+        let sign = |isolation| {
+            build_signed(
+                &proof(),
+                &id,
+                [7u8; 32],
+                "abcd",
+                "a prompt",
+                "an output",
+                (2, 2),
+                "cuda:0",
+                isolation,
+                1_000,
+                1_001,
+            )
+            .unwrap()
+        };
+        let one = sign(crate::backend::Isolation::NONE_OF_IT);
+        let text = String::from_utf8(one.payload.clone()).unwrap();
+        assert!(!text.contains("requests_batched_within_client"), "{text}");
+        let batched = sign(crate::backend::Isolation::WITHIN_ONE_CLIENT);
+        let signed: serde_json::Value = serde_json::from_slice(&batched.payload).unwrap();
+        assert_eq!(
+            signed["isolation"]["requests_batched_within_client"],
+            serde_json::json!(true)
+        );
+        assert_eq!(
+            signed["isolation"]["requests_batched_across_clients"],
+            serde_json::json!(false)
+        );
+        assert!(verify_signed(&batched.receipt));
+        let mut hidden = batched.receipt.clone();
+        hidden.isolation.requests_batched_within_client = false;
+        assert!(
+            !verify_signed(&hidden),
+            "hiding the batch must break the signature"
         );
     }
 

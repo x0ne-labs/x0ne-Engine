@@ -135,6 +135,36 @@ fn write_canonical(v: &Value, out: &mut Vec<u8>) {
     }
 }
 
+/// How many bytes the canonical form of `v` takes ([`canonical`]), counted
+/// as `serde_json` writes it compact, without building it: the order of an
+/// object's keys does not change its size. A count that would pass
+/// `usize::MAX` stays there, which every limit refuses. Of this file's
+/// crates only: no part of the SDK's API.
+pub(crate) fn compact_len(v: &Value) -> usize {
+    let mut count = Count(0);
+    // A value of serde_json written to a counter: never an error.
+    let _ = serde_json::to_writer(&mut count, v);
+    count.0
+}
+
+/// [`compact_len`]'s writer: it counts what it is given and keeps none of
+/// it. The count saturates: on a 32-bit target (the SDK builds for
+/// `wasm32`) a value can be written longer than `usize::MAX`, and until
+/// 2026-12-13 the sum then overflowed, a panic or a small number that
+/// passed the limit.
+struct Count(usize);
+
+impl std::io::Write for Count {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0 = self.0.saturating_add(bytes.len());
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 /// SHA-256 of a schema's canonical form, lowercase hex.
 pub fn schema_sha256_hex(schema: &Value) -> String {
     Sha256::digest(canonical(schema))
@@ -442,13 +472,16 @@ impl Compiler {
 impl JsonSchema {
     /// Compiles `schema` or names, in under 256 bytes, why it is refused.
     pub fn compile(schema: &Value) -> Result<Self, String> {
-        let compact = canonical(schema);
-        if compact.len() > MAX_SCHEMA_BYTES {
+        // Counted before its canonical form is built: a schema past the
+        // limit is refused without that form, which numbers the serialiser
+        // writes longer than they came make several times the request.
+        let compact_len = compact_len(schema);
+        if compact_len > MAX_SCHEMA_BYTES {
             return Err(format!(
-                "schema: {} bytes compact, more than {MAX_SCHEMA_BYTES} bytes",
-                compact.len()
+                "schema: {compact_len} bytes compact, more than {MAX_SCHEMA_BYTES} bytes"
             ));
         }
+        let compact = canonical(schema);
         let mut c = Compiler { nodes: Vec::new() };
         let root = c.node(schema, "schema", 0)?;
         Ok(Self {
@@ -1349,5 +1382,97 @@ mod tests {
             .map(|x| format!("{x:02x}"))
             .collect();
         assert_eq!(schema(b).sha256_hex(), want);
+    }
+
+    /// A number below `n`, from the xorshift `seed`.
+    fn below(seed: &mut u32, n: u32) -> usize {
+        *seed ^= *seed << 13;
+        *seed ^= *seed >> 17;
+        *seed ^= *seed << 5;
+        (*seed % n) as usize
+    }
+
+    /// A drawn JSON value of `depth` levels at most: keys in no order,
+    /// strings the serialiser escapes, numbers it writes longer than they
+    /// are given.
+    fn drawn_value(seed: &mut u32, depth: usize) -> Value {
+        match below(seed, if depth == 0 { 5 } else { 7 }) {
+            0 => Value::Null,
+            1 => Value::Bool(below(seed, 2) == 0),
+            2 => {
+                let numbers = [
+                    json!(9e15),
+                    json!(-2.5e-7),
+                    json!(0),
+                    json!(u64::MAX),
+                    json!(-1),
+                ];
+                numbers[below(seed, 5)].clone()
+            }
+            3 | 4 => {
+                let text = ["", "a", "\"\\", "\n\u{1}", "\u{e9}\u{1f600}"][below(seed, 5)];
+                Value::String(text.repeat(below(seed, 3)))
+            }
+            5 => Value::Array(
+                (0..below(seed, 4))
+                    .map(|_| drawn_value(seed, depth - 1))
+                    .collect(),
+            ),
+            _ => Value::Object(
+                (0..below(seed, 4))
+                    .map(|i| {
+                        let start = ["z", "a", "\"", "\u{e9}"][below(seed, 4)];
+                        (format!("{start}{i}"), drawn_value(seed, depth - 1))
+                    })
+                    .collect(),
+            ),
+        }
+    }
+
+    /// The count of a schema's size stops at `usize::MAX`, which every
+    /// limit refuses: a value written longer than that, as a 32-bit target
+    /// can hold one, neither overflows the count nor comes out small. Until
+    /// 2026-12-13 the count was a plain sum.
+    #[test]
+    fn the_count_of_a_schemas_size_saturates() {
+        use std::io::Write as _;
+        let mut count = Count(usize::MAX - 2);
+        assert_eq!(count.write(b"abcde").unwrap(), 5);
+        assert_eq!(count.0, usize::MAX);
+        assert_eq!(count.write(b"f").unwrap(), 1);
+        assert_eq!(count.0, usize::MAX);
+        assert!(count.0 > MAX_SCHEMA_BYTES);
+    }
+
+    /// A schema is refused on the size of its canonical form, counted
+    /// without building it (`compact_len`): the same number as that form's
+    /// length whatever the value, its keys in any order, its strings with
+    /// escapes and its numbers written longer than they were given; and
+    /// the limit falls where it did, a schema of `MAX_SCHEMA_BYTES` taken
+    /// and one of a byte more refused, by its size.
+    #[test]
+    fn a_schema_is_counted_as_long_as_its_canonical_form_is() {
+        let mut seed = 0x1669_0613_u32;
+        for case in 0..2000 {
+            let v = drawn_value(&mut seed, 1 + case % 4);
+            assert_eq!(compact_len(&v), canonical(&v).len(), "{v}");
+        }
+        let frame = canonical(&json!({"type": "string", "description": ""})).len();
+        let described = |n: usize| json!({"type": "string", "description": "x".repeat(n)});
+        let at = described(MAX_SCHEMA_BYTES - frame);
+        assert_eq!(compact_len(&at), MAX_SCHEMA_BYTES);
+        assert!(
+            JsonSchema::compile(&at).is_ok(),
+            "a schema of the limit's size"
+        );
+        let why = JsonSchema::compile(&described(MAX_SCHEMA_BYTES - frame + 1))
+            .expect_err("a schema of one byte more than the limit");
+        assert_eq!(
+            why,
+            format!(
+                "schema: {} bytes compact, more than {MAX_SCHEMA_BYTES} bytes",
+                MAX_SCHEMA_BYTES + 1
+            )
+        );
     }
 }

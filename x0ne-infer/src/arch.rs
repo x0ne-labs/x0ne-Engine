@@ -58,6 +58,14 @@ impl Architecture {
         }
     }
 
+    /// The family a catalog entry names (its `architecture`, as
+    /// [`Self::name`] writes it), judged before anything is loaded: the
+    /// relay asks it of a model before it asks a batch for it.
+    /// `None` for a name this engine does not read.
+    pub fn from_name(name: &str) -> Option<Self> {
+        Self::from_model_type(name)
+    }
+
     fn from_model_type(t: &str) -> Option<Self> {
         match t {
             "qwen3" => Some(Self::Qwen3),
@@ -193,6 +201,34 @@ impl Architecture {
         }
     }
 
+    /// The prompt with the family's thinking mode on (`enable_thinking`):
+    /// Qwen3's template has the switch ([`crate::server::thinking_prompt`]);
+    /// the other families here have none, and the request is refused.
+    pub fn try_thinking_prompt(self, messages: &[ChatMessage]) -> anyhow::Result<Prompt> {
+        match self {
+            Self::Qwen3 | Self::Qwen3Moe => Ok(crate::server::thinking_prompt(messages)),
+            _ => Err(crate::backend::ChatRefused(crate::backend::NO_THINKING.into()).into()),
+        }
+    }
+
+    /// [`Self::chat_prompt_with`], or why the family's own template refuses
+    /// `messages`, in its own words. Ministral 3's template refuses some
+    /// orders of roles and empty assistant turns
+    /// ([`ministral3_refusal`]); the other families' prompts here refuse
+    /// nothing.
+    pub fn try_chat_prompt_with(
+        self,
+        messages: &[ChatMessage],
+        default_system: Option<&str>,
+    ) -> Result<Prompt, String> {
+        if let Self::Ministral3 = self {
+            if let Some(why) = ministral3_refusal(messages) {
+                return Err(why);
+            }
+        }
+        Ok(self.chat_prompt_with(messages, default_system))
+    }
+
     /// The default system message of the release served under this digest
     /// (v2, `model_digest`): Ministral 3 Instruct 2512, 14B and 8B, as
     /// pinned in the catalog. Its text names the release, which config.json
@@ -302,13 +338,19 @@ fn olmo3_chat(messages: &[ChatMessage]) -> Prompt {
 }
 
 /// mistralai/Ministral-3-{14B,8B}-Instruct-2512-BF16 `chat_template.jinja`
-/// (sha256 2f545122… and 74eeb55f…), 2026-10-28, text only, without tools.
+/// (sha256 2f545122… and 74eeb55f…), 2026-10-28, text only, without tools;
+/// held as well to the 14B's template of 2026-11-24 (sha256 17fc5d68…, the
+/// catalog's revision, `tests/arch/ministral3_core_template.json` and
+/// `tests/arch/ministral3_template_table.json`).
 /// The template writes `<s>`: [`Prompt::mark_specials_written`]. Turns of one
 /// role in a row are joined by a blank line, system turns excepted, as the
-/// template joins them. Unknown roles become `user`, `tool` included: without
-/// tools there is no tool turn. No generation prompt: the answer follows
-/// `[/INST]`. Where transformers raises (an empty assistant turn, a
-/// conversation that opens on one), this renders.
+/// template joins them; an empty one among several adds nothing, as it adds
+/// nothing there. `tool` and `developer` become `user`: without tools there
+/// is no tool turn, and the template reads `developer` as `system` (a role
+/// this engine's API does not define gets no more than a user's turn). No
+/// generation prompt: the answer follows `[/INST]`. What the template
+/// refuses this writes all the same: [`Architecture::try_chat_prompt_with`]
+/// refuses it first ([`ministral3_refusal`]).
 fn ministral3_chat(messages: &[ChatMessage], default_system: Option<&str>) -> Prompt {
     let mut out = Prompt::new();
     out.push_control("<s>");
@@ -335,16 +377,99 @@ fn ministral3_chat(messages: &[ChatMessage], default_system: Option<&str>) -> Pr
             _ => ("[INST]", "[/INST]"),
         };
         out.push_control(open);
-        for (k, m) in messages[i..end].iter().enumerate() {
-            if k > 0 {
+        // The texts of the group that are not empty, a blank line between two.
+        let mut written = false;
+        for m in messages[i..end].iter().filter(|m| !m.content.is_empty()) {
+            if written {
                 out.push_text("\n\n");
             }
             out.push_text(&m.content);
+            written = true;
         }
         out.push_control(close);
         i = end;
     }
     out
+}
+
+/// Why the 14B's `chat_template.jinja` at the catalog's revision (sha256
+/// 17fc5d68…) raises on `messages`, in its words and in the order it checks;
+/// `None` when it writes them. Text-only messages: the template's checks of
+/// tool calls and of content chunks have nothing to see. The template reads
+/// `developer` as `system`, joins messages of one role in a row (system and
+/// tool apart) into one turn of their non-empty texts, then refuses: no
+/// message; a single message that is not user, system or developer; a
+/// first turn that is not user, system or assistant; a turn its predecessor
+/// does not allow (system: user, assistant, system; user: assistant, system,
+/// user; assistant: assistant, user, tool; tool: assistant, tool, user); an
+/// assistant turn without text; a role it does not know. Held to
+/// transformers 5.27.0 on 1 965 conversations
+/// (`tests/arch/ministral3_template_table.json`).
+pub fn ministral3_refusal(messages: &[ChatMessage]) -> Option<String> {
+    if messages.is_empty() {
+        return Some("Conversation must have at least one message".into());
+    }
+    if let [only] = messages {
+        if !matches!(only.role.as_str(), "user" | "system" | "developer") {
+            return Some("Conversation must start with a user message or system message".into());
+        }
+    }
+    // The turns: (role, text of the turn), developer read as system.
+    let mut turns: Vec<(&str, String)> = Vec::new();
+    for m in messages {
+        let r = match m.role.as_str() {
+            "developer" => "system",
+            r => r,
+        };
+        match turns.last_mut() {
+            Some((last, text)) if *last == r && r != "system" && r != "tool" => {
+                if !m.content.is_empty() {
+                    if !text.is_empty() {
+                        text.push_str("\n\n");
+                    }
+                    text.push_str(&m.content);
+                }
+            }
+            _ => turns.push((r, m.content.clone())),
+        }
+    }
+    let first = turns[0].0;
+    if !matches!(first, "user" | "system" | "assistant") {
+        return Some(format!(
+            "Conversation must start with a user, system or assistant message, got {first}."
+        ));
+    }
+    for pair in turns.windows(2) {
+        let (before, now) = (pair[0].0, pair[1].0);
+        let allowed: &[&str] = match before {
+            "system" => &["user", "assistant", "system"],
+            "user" => &["assistant", "system", "user"],
+            "assistant" => &["assistant", "user", "tool"],
+            "tool" => &["assistant", "tool", "user"],
+            _ => continue,
+        };
+        if !allowed.contains(&now) {
+            return Some(format!("Unexpected role '{now}' after role '{before}'"));
+        }
+    }
+    for (role, text) in &turns {
+        match *role {
+            "assistant" if text.is_empty() => {
+                return Some(
+                    "Assistant message must have a string or a list of chunks in content or \
+                     a list of tool calls."
+                        .into(),
+                )
+            }
+            "user" | "system" | "tool" | "assistant" => {}
+            other => {
+                return Some(format!(
+                    "Only user, assistant, system and tool roles are supported, got {other}."
+                ))
+            }
+        }
+    }
+    None
 }
 
 /// Positional encoding of one layer type.
@@ -1156,6 +1281,117 @@ mod tests {
                 );
                 assert!(p.specials_written(), "the template writes <s>");
             }
+        }
+    }
+
+    /// The 14B's template at the catalog's revision (e4cc0348, 2026-11-24), as
+    /// transformers 5.27.0 renders it (`tests/arch/ministral3_core_template.json`:
+    /// 16 text-only conversations, the default system message it opens a
+    /// conversation with taken out, ids by the release's tokenizer.json): the
+    /// text is that one, with no default system message. A `developer` turn is
+    /// the one named difference: the template reads it as `system`, this
+    /// engine as `user`, like every role its API does not define. A failure
+    /// is a prompt the release's own template would not write.
+    #[test]
+    fn ministral3_chat_is_the_catalog_revisions_template() {
+        let fixture: Value =
+            serde_json::from_str(include_str!("../tests/arch/ministral3_core_template.json"))
+                .unwrap();
+        assert_eq!(
+            fixture["revision"],
+            "e4cc03482199411cf0051723b3303e2c6a93c8b6"
+        );
+        let cases = fixture["cases"].as_array().unwrap();
+        assert_eq!(cases.len(), 16);
+        let (mut same, mut developer, mut without_default) = (0, 0, 0);
+        for case in cases {
+            let messages: Vec<ChatMessage> =
+                serde_json::from_value(case["messages"].clone()).unwrap();
+            let want = case["text"].as_str().expect("the template renders it");
+            let p = Architecture::Ministral3.chat_prompt(&messages);
+            assert!(p.specials_written(), "the template writes <s>");
+            without_default += usize::from(case["default_system_added"] == true);
+            if messages.iter().any(|m| m.role == "developer") {
+                assert_eq!(
+                    want,
+                    "<s>[SYSTEM_PROMPT]Dev rule.[/SYSTEM_PROMPT][INST]hi[/INST]"
+                );
+                assert_eq!(p.as_str(), "<s>[INST]Dev rule.\n\nhi[/INST]");
+                developer += 1;
+                continue;
+            }
+            assert_eq!(p.as_str(), want, "{messages:?}");
+            same += 1;
+        }
+        assert_eq!((same, developer, without_default), (15, 1, 10));
+    }
+
+    /// What the release's own template refuses, refused, with the template's
+    /// own words; what it writes, written (review of
+    /// 2026-12-13). The table (`tests/arch/ministral3_template_table.json`,
+    /// `scripts/make-ministral3-template-table.py`): every conversation of one
+    /// to three messages over system, user, assistant, developer, tool and an
+    /// unknown role, each empty or not, and every one of four over system,
+    /// user and assistant, as transformers 5.27.0 renders them with the
+    /// catalog revision's template. A developer or tool message is a user's
+    /// here: the text is the template's with those roles written user. The
+    /// default system message stays out, as on Core. A failure is a prompt
+    /// the model's template would not write, or a refusal it would not make.
+    #[test]
+    fn ministral3_refuses_what_its_template_refuses() {
+        let fixture: Value =
+            serde_json::from_str(include_str!("../tests/arch/ministral3_template_table.json"))
+                .unwrap();
+        assert_eq!(
+            fixture["revision"],
+            "e4cc03482199411cf0051723b3303e2c6a93c8b6"
+        );
+        assert_eq!(fixture["transformers"], "5.27.0");
+        let template = fixture["files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|f| f["file"] == "chat_template.jinja")
+            .unwrap();
+        assert_eq!(
+            template["sha256"],
+            "17fc5d68ccf26cfaabcd1de8c00d57b2ab3a232c13c6b4db628a5a9e700a2f3c"
+        );
+        let (mut refused, mut same, mut as_user) = (0, 0, 0);
+        for case in fixture["cases"].as_array().unwrap() {
+            let messages: Vec<ChatMessage> =
+                serde_json::from_value(case["messages"].clone()).unwrap();
+            let got = Architecture::Ministral3.try_chat_prompt_with(&messages, None);
+            if let Some(why) = case["raises"].as_str() {
+                assert_eq!(got.err().as_deref(), Some(why), "{messages:?}");
+                refused += 1;
+                continue;
+            }
+            let p = got.unwrap_or_else(|why| panic!("{messages:?} refused: {why}"));
+            let want = match case["text_as_user"].as_str() {
+                Some(t) => {
+                    as_user += 1;
+                    t
+                }
+                None => {
+                    same += 1;
+                    case["text"].as_str().unwrap()
+                }
+            };
+            assert_eq!(p.as_str(), want, "{messages:?}");
+            assert_eq!(
+                p.as_str(),
+                Architecture::Ministral3.chat_prompt(&messages).as_str()
+            );
+        }
+        assert_eq!((refused, same, as_user), (1518, 207, 240));
+        // The other families refuse nothing here.
+        let opening = [msg("assistant", "a")];
+        for arch in [Architecture::Qwen3, Architecture::Olmo3] {
+            assert_eq!(
+                arch.try_chat_prompt_with(&opening, None).unwrap(),
+                arch.chat_prompt(&opening)
+            );
         }
     }
 

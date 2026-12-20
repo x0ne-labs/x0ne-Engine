@@ -17,7 +17,14 @@
 //!    checkpoint (`log-rollback`), a larger one without a consistency proof
 //!    from the remembered size or with a false one (`log-consistency`), or
 //!    a memory that is not a checkpoint of the pinned log (`log-memory`),
-//!    each refused with the relay's log code, 100;
+//!    each refused with the relay's log code, 100. The policy holds the
+//!    admitted reference and its log proof: at each [`verify_key`] and
+//!    [`verify_quote`], before anything else, a proof past its expiry
+//!    ([`AdmittedReference::log_proof_expires_at`]: its quorum's
+//!    cosignature plus the log's freshness, 604800 s for x0ne's log), where
+//!    a new admission of it is refused as stale, is refused too
+//!    (`log-expired`, 100): the reference must be admitted again, on a
+//!    fresh checkpoint;
 //! 1. `schema`: the document's schema is [`KEY_SCHEMA`];
 //! 2. `key`: the key configuration is exactly the suite this SDK speaks,
 //!    the receipt key is an Ed25519 point, the session config is one
@@ -95,6 +102,7 @@
 //! two callers two histories is seen by a caller who met both heads, not
 //! by one who met one alone.
 
+use crate::collateral_memory::{CollateralMemory, Document};
 use crate::e2e::{gpu_nonce, key_binding, key_binding_gpu, Boot, MAX_GPUS};
 use crate::nras::NrasIntermediatePin;
 use crate::ohttp::KeyConfig;
@@ -120,7 +128,8 @@ pub const KEY_SCHEMA: &str = "x0ne-e2e/key/v2";
 /// The TD's session config, as the relay writes it and the quote binds it
 /// (x0ne-infer's `cloud_config_types.rs`).
 pub use crate::cloud_config_types::{
-    Batch, CloudConfig, E2eStream, SealedSource, SealedWeights, SCHEMA as SESSION_CONFIG_SCHEMA,
+    Batch, BatchScope, CloudConfig, E2eStream, ScopedBatch, SealedSource, SealedWeights,
+    SessionBatch, SCHEMA as SESSION_CONFIG_SCHEMA,
 };
 
 /// New requests are refused this long before the session's
@@ -128,6 +137,45 @@ pub use crate::cloud_config_types::{
 /// [`crate::e2e::Client::seal_chat`]: the relay's guard
 /// (`local_api::EXPIRY_GUARD_SECS`).
 pub const SESSION_EXPIRY_GUARD_SECS: u64 = 60;
+
+/// The code of a refusal because the key no longer holds: past
+/// [`VerifiedKey::evidence_until_unix`], or within the session's guard. The
+/// C ABI's `OP_SEAL_CHAT` and `OP_SEAL_CHAT_STREAM` return it with step
+/// `key-expired` ([`crate::e2e::E2eError::KeyExpired`]), and
+/// [`crate::model_key::release`] refuses with it. A caller matches this
+/// number, never the text: no relay or TD exit has it.
+pub const CODE_KEY_EXPIRED: i32 = 110;
+
+/// The names of [`VerifiedKey::evidence_deadlines`], one per piece of
+/// evidence, stable: what [`VerifiedKey::evidence_deadline`] takes.
+pub mod deadline {
+    /// The session's end less [`super::SESSION_EXPIRY_GUARD_SECS`].
+    pub const SESSION: &str = "session";
+    /// The PCK, its CA and the root, in the quote.
+    pub const PCK_CHAIN: &str = "PCK chain";
+    /// Intel's TCB info accepted on, its chain included.
+    pub const TCB_INFO: &str = "TCB info";
+    /// Intel's QE identity accepted on, its chain included.
+    pub const QE_IDENTITY: &str = "QE identity";
+    pub const PCK_CRL: &str = "PCK CRL";
+    /// The root CA's CRL and every collateral signer it was read for.
+    pub const ROOT_CA_CRL: &str = "root CA CRL";
+    /// Google's endorsement signer.
+    pub const GOOGLE_ENDORSEMENT: &str = "Google endorsement";
+    /// NVIDIA's verdict: its tokens, their signing chain, the date NRAS
+    /// signed for each GPU certificate chain it judged, a stapled `good`
+    /// under `required` (its issuer's certificate with it). Under
+    /// `attest=cpu+gpu` only.
+    pub const NRAS_VERDICT: &str = "NRAS verdict";
+    /// The reference's log admission: its quorum's oldest counted
+    /// cosignature past the log's maximum age, as its provenance publishes
+    /// it (`log.admitted_until_unix`).
+    pub const REFERENCE_LOG_ADMISSION: &str = "reference log admission";
+    /// The reference's signature: its expiry, the archive key's and its
+    /// newest self-signature's, the subkey's, its binding signature's and
+    /// its back-signature's.
+    pub const REFERENCE_SIGNATURE: &str = "reference signature";
+}
 
 /// The relay's cap on one piece of collateral (`remote_verify.rs`), applied
 /// here to each collateral field and to the quote, before decoding.
@@ -474,6 +522,27 @@ impl AdmittedReference {
         &self.sha256_hex
     }
 
+    /// The last second its log proof holds, Unix seconds: the `quorum`-th
+    /// newest fresh cosignature of the checkpoint it was admitted on, plus
+    /// the pinned log's freshness (604800 s for x0ne's log). [`verify_key`]
+    /// and [`verify_quote`] refuse a policy that holds it past that second
+    /// (`log-expired`, 100): admit the reference again before then, on a
+    /// fresh checkpoint, to keep verifying.
+    pub fn log_proof_expires_at(&self) -> u64 {
+        self.logged.expires_at
+    }
+
+    /// `log-expired` (the relay's log code, 100) once `now` is past
+    /// [`AdmittedReference::log_proof_expires_at`], where a new admission of
+    /// the same proof is refused as stale.
+    fn fresh_at(&self, now: u64) -> Result<(), Refusal> {
+        self.logged.fresh_at(now).map_err(|reason| Refusal {
+            step: "log-expired",
+            code: crate::transparency::EXIT_NOT_LOGGED,
+            reason,
+        })
+    }
+
     /// Who signed it and where the log shows it, as the relay's verdict
     /// says it: the primary key's fingerprint, the signing subkey, the
     /// signature's time, TEST when it is the TEST key; the log's origin,
@@ -493,11 +562,30 @@ impl AdmittedReference {
                 "size": self.logged.size,
                 "root_hex": self.logged.root_hex,
                 "cosigned_by": self.logged.cosigned_by,
+                // The first second this admission no longer holds: the
+                // quorum's oldest counted cosignature past the maximum age.
+                "admitted_until_unix": self.logged.admitted_until_unix(),
                 // The caller's memory of the log: the size it remembered
                 // before (null the first time), the size it keeps now.
                 "memory": { "before": self.memory_before, "kept": self.memory_kept },
             },
         })
+    }
+
+    /// The deadlines of this admission: the log's
+    /// ([`crate::transparency::Logged::admitted_until_unix`]) and the
+    /// signature's (its expiry, the archive key's and its newest
+    /// self-signature's, the subkey's, its binding signature's and its
+    /// back-signature's), each the first second at which the same bytes are
+    /// no longer admitted.
+    fn deadlines(&self) -> [(&'static str, u64); 2] {
+        [
+            (
+                deadline::REFERENCE_LOG_ADMISSION,
+                self.logged.admitted_until_unix(),
+            ),
+            (deadline::REFERENCE_SIGNATURE, self.signer.valid_until_unix),
+        ]
     }
 }
 
@@ -793,6 +881,15 @@ pub struct VerifiedKey {
     /// caller's to pin); `expires_at_unix`; `client_spki_sha256`, the
     /// relay's TLS key. Read before anything is sealed.
     pub session_config: CloudConfig,
+    /// [`Self::evidence_until_unix`]. Not public: no caller moves it.
+    evidence_until_unix: u64,
+    /// [`Self::batches_by_secret`], from the session config as verified.
+    /// Not public: an edit of [`Self::session_config`] does not move it.
+    batches_by_secret: bool,
+    /// Under `transparent`: each of Intel's documents relayed for this key
+    /// that is older than one this caller saw before, or than this release
+    /// knows ([`crate::collateral_memory`]), named. `strict` refuses them.
+    pub collateral_rollback: Vec<String>,
     /// SHA-256 of those bytes, hex: the `config_sha256` of the boot binding.
     pub session_config_sha256_hex: String,
     /// The TD's boot nonce, hex, as the quote bound it.
@@ -800,9 +897,81 @@ pub struct VerifiedKey {
     /// SHA-256 of the TD's TLS key, hex, as the quote bound it.
     pub tls_spki_sha256_hex: String,
     pub limitations: Vec<String>,
+    /// Every deadline [`Self::evidence_until_unix`] is the earliest of.
+    deadlines: Vec<(&'static str, u64)>,
 }
 
 impl VerifiedKey {
+    /// SECURITY: whether the session config this key was
+    /// verified on names the scope `sealed_caller`, the one under which a
+    /// [`crate::e2e::Client`] puts its batch secret in its requests. Fixed
+    /// by [`verify_key`]: an edit of the public [`Self::session_config`]
+    /// does not move it.
+    pub fn batches_by_secret(&self) -> bool {
+        self.batches_by_secret
+    }
+
+    /// The first second at which the evidence this key was verified on no
+    /// longer holds, as each check of [`verify_key`] judges it: the earliest
+    /// of [`Self::evidence_deadlines`]. [`crate::e2e::Client`] seals nothing
+    /// from then on and [`crate::model_key::release`] wraps nothing; a caller
+    /// verifies a new key before it. Never later than the session's end less
+    /// [`SESSION_EXPIRY_GUARD_SECS`]. Only [`verify_key`] sets it: the field
+    /// is private and nothing in this crate writes it afterwards, so a
+    /// caller that edits the public fields of a key does not move its end.
+    pub fn evidence_until_unix(&self) -> u64 {
+        self.evidence_until_unix
+    }
+
+    /// Each piece of evidence the key was verified on, named, with the first
+    /// second at which its own check refuses the same bytes: the session
+    /// (its end less the relay's guard), the PCK chain, Intel's TCB info and
+    /// QE identity (their chains, nextUpdate, issueDate plus the age limit),
+    /// the PCK CRL (the same, its thisUpdate for the date), the root CA's
+    /// CRL (its nextUpdate, every signer it was checked with), Google's
+    /// endorsement signer (the pinned root that issued it is not read for a
+    /// window of its own), NVIDIA's verdict (each token's `exp`, its signing
+    /// chain, the date NRAS signed for each GPU certificate chain, a stapled
+    /// `good` under `required` and its issuer's certificate), the
+    /// reference's log admission and its signature (its expiry, the archive
+    /// key's and its newest self-signature's, the subkey's, its binding
+    /// signature's and its back-signature's).
+    ///
+    /// The convention of each comparison, as its check applies it. A
+    /// certificate is accepted through its notAfter (RFC 5280, section
+    /// 4.1.2.5), one of Intel's documents, a CRL and an OCSP response
+    /// through its nextUpdate (RFC 6960, section 3.2, for the last), a
+    /// document under the age limit through its issue plus that limit, the
+    /// log admission through its quorum's oldest counted cosignature plus
+    /// the log's maximum age: each of these deadlines is that second plus
+    /// one. A token is refused at its `exp` (RFC 7519, section 4.1.4) and an
+    /// OpenPGP key or signature at its expiration time (RFC 9580, sections
+    /// 5.2.3.10 and 5.2.3.13): each of these deadlines is that second
+    /// itself. No clock skew extends any of them.
+    pub fn evidence_deadlines(&self) -> &[(&'static str, u64)] {
+        &self.deadlines
+    }
+
+    /// The deadline named `name` (one of [`deadline`]), as
+    /// [`Self::evidence_deadlines`] holds it; `None` for a name it does not
+    /// hold (`NRAS verdict` under `attest=cpu`). The log admission's is
+    /// `key.evidence_deadline(deadline::REFERENCE_LOG_ADMISSION)`.
+    pub fn evidence_deadline(&self, name: &str) -> Option<u64> {
+        self.deadlines
+            .iter()
+            .find(|(n, _)| *n == name)
+            .map(|(_, t)| *t)
+    }
+
+    /// The name of the deadline [`Self::evidence_until_unix`] is, as
+    /// [`verify_key`] computed it.
+    pub(crate) fn first_deadline(&self) -> &'static str {
+        self.deadlines
+            .iter()
+            .min_by_key(|(_, t)| *t)
+            .map_or("none", |(name, _)| name)
+    }
+
     pub fn key_config(&self) -> &KeyConfig {
         &self.key_config
     }
@@ -861,12 +1030,18 @@ struct Attested {
     sealed_sha256: Option<String>,
 }
 
-/// What [`checked_quote`] read in the quote beside its verdict, for [`Attested`].
+/// What [`checked_quote`] read in the quote beside its verdict, for
+/// [`Attested`]; and the deadlines and Intel's documents it accepted.
 struct QuoteFacts {
     prefix: Vec<u8>,
     mrtd: [u8; 48],
     rtmr: [[u8; 48]; 4],
     rtmr0_pinned: bool,
+    deadlines: Vec<(&'static str, u64)>,
+    /// Intel's documents the verdict read, for the caller's memory.
+    documents: Vec<crate::collateral_memory::Document>,
+    /// Under `transparent`, those older than the memory, named.
+    rollback: Vec<String>,
 }
 
 fn hex(b: &[u8]) -> String {
@@ -880,7 +1055,9 @@ fn b64(s: &str) -> Result<Vec<u8>, String> {
 }
 
 /// The caller's verdict on `doc`, for the nonce it drew, at `now` (Unix
-/// seconds, the caller's clock).
+/// seconds, the caller's clock). Intel's documents are held to this
+/// release's floor alone ([`crate::collateral_memory::FLOOR`]):
+/// [`verify_key_remembered`] holds them to what the caller saw before too.
 pub fn verify_key(
     doc: &KeyDocument,
     collateral: &Collateral,
@@ -888,6 +1065,37 @@ pub fn verify_key(
     client_nonce: &[u8; 32],
     now: u64,
 ) -> Result<VerifiedKey, Refusal> {
+    verify_key_remembered(
+        doc,
+        collateral,
+        policy,
+        client_nonce,
+        now,
+        &mut CollateralMemory::new(),
+    )
+}
+
+/// [`verify_key`], Intel's documents held to `memory`, the newest of each
+/// the caller saw before ([`crate::collateral_memory`]): one older is
+/// refused under `strict` (76, at `tcb` or `revocation`) and named under
+/// `transparent` ([`VerifiedKey::collateral_rollback`]). On success `memory`
+/// keeps the newest of what it held and of what this key was verified on;
+/// a refusal leaves it as it was. A memory too full to keep every document
+/// of the key refuses it under both modes (76, at `collateral-memory`): no
+/// key is accepted on a document the memory does not keep.
+pub fn verify_key_remembered(
+    doc: &KeyDocument,
+    collateral: &Collateral,
+    policy: &Policy,
+    client_nonce: &[u8; 32],
+    now: u64,
+    memory: &mut CollateralMemory,
+) -> Result<VerifiedKey, Refusal> {
+    // The reference this policy holds, before anything of the document: its
+    // log proof must still hold at `now`, as a new admission would require.
+    // Asked here, where `verify_key` passes too, so that a caller with a
+    // memory of its own meets the same refusal.
+    policy.reference.fresh_at(now)?;
     if doc.schema != KEY_SCHEMA {
         return Err(refuse(
             "schema",
@@ -940,10 +1148,26 @@ pub fn verify_key(
         collateral,
         policy,
         now,
+        memory,
     )?;
     let nonce = hex(&gpu_nonce(&config_bytes, client_nonce, &session_pubkey));
-    let (gpu_ueids, nras_revocation) = checked_gpus(doc, &nonce, collateral, policy, now)?;
+    let (gpu_ueids, nras_revocation, nras_until) =
+        checked_gpus(doc, &nonce, collateral, policy, now)?;
     checked_session(&session_config, policy.attest, now)?;
+    // Every check above judged `now`; each says from which second it would
+    // refuse the same bytes. The key holds until the first of them.
+    let mut deadlines = vec![(
+        deadline::SESSION,
+        session_config
+            .expires_at_unix
+            .saturating_sub(SESSION_EXPIRY_GUARD_SECS),
+    )];
+    deadlines.extend_from_slice(&facts.deadlines);
+    if let Some(until) = nras_until {
+        deadlines.push((deadline::NRAS_VERDICT, until));
+    }
+    deadlines.extend(policy.reference.deadlines());
+    let evidence_until_unix = deadlines.iter().map(|(_, t)| *t).min().unwrap_or(0);
     let mut limitations: Vec<String> = crate::LIMITATIONS.iter().map(|s| s.to_string()).collect();
     let per_attest = match policy.attest {
         #[cfg(feature = "test-anchor")]
@@ -958,6 +1182,7 @@ pub fn verify_key(
             nras_revocation.join(", ")
         ));
     }
+    let (documents, collateral_rollback) = (facts.documents, facts.rollback);
     let attested = Attested {
         quote_prefix: facts.prefix,
         pck_sha256_hex: checked.pck_sha256_hex.clone(),
@@ -974,6 +1199,11 @@ pub fn verify_key(
             .as_ref()
             .map(|s| s.sealed_sha256.clone()),
     };
+    // The last check: the key is accepted only if the memory keeps every
+    // document it was verified on. Nothing is kept on a refusal above.
+    memory
+        .keep(&documents)
+        .map_err(|why| refuse_with("collateral-memory", 76, why))?;
     Ok(VerifiedKey {
         key_config,
         session_pubkey,
@@ -990,11 +1220,15 @@ pub fn verify_key(
         warnings: checked.warnings,
         gpu_ueids,
         nras_revocation,
+        batches_by_secret: matches!(session_config.batch, Some(ScopedBatch::SealedCaller(_))),
         session_config,
+        evidence_until_unix,
+        collateral_rollback,
         session_config_sha256_hex: hex(&boot.config_sha256),
         boot_nonce_hex: hex(&boot.nonce),
         tls_spki_sha256_hex: hex(&boot.tls_spki_sha256),
         limitations,
+        deadlines,
     })
 }
 
@@ -1032,16 +1266,23 @@ fn session_and_boot(doc: &KeyDocument) -> Result<(CloudConfig, Boot), String> {
 }
 
 /// `session`: the session config the quote bound asks for what the policy
-/// attests, sets no `batch` (no caller can ask for one yet: a TD that serves
-/// several clients in one step is not chosen behind its caller's back), and
+/// attests, sets no `batch` but under the scope `sealed_caller`
+/// (a step holds the requests of one batch secret, which a
+/// [`crate::e2e::Client`] seals for its caller alone; under `client` the key
+/// is the relay's, every caller's behind a gateway, and a TD that serves
+/// several callers in one step is not chosen behind its caller's back), and
 /// is not about to end: the relay takes no new request within
 /// [`SESSION_EXPIRY_GUARD_SECS`] of `expires_at_unix`.
 fn checked_session(config: &CloudConfig, attest: Attest, now: u64) -> Result<(), Refusal> {
-    if config.batch.is_some() {
-        return Err(refuse(
-            "session",
-            "the TD's session config sets `batch`: this SDK takes no batched session yet",
-        ));
+    match config.batch.map(|b| b.scope()) {
+        None | Some(BatchScope::SealedCaller) => {}
+        Some(BatchScope::Client) => {
+            return Err(refuse(
+                "session",
+                "the TD's session config sets `batch` under the scope `client`, the relay's key: \
+                 this SDK takes a batch under the scope `sealed_caller` alone",
+            ));
+        }
     }
     let wanted = match attest {
         #[cfg(feature = "test-anchor")]
@@ -1098,17 +1339,19 @@ fn gpu_evidence_bytes(list: &[GpuEvidence]) -> Result<Vec<(Vec<u8>, Vec<u8>)>, S
 /// `gpu`: the policy's [`Attest`] against the document, both ways; then
 /// NRAS's verdict on the GPUs whose evidence the quote bound, by the
 /// relay's own check (`nras::verify_nras_attestation`), the local serials
-/// read from those bound chains. Returns the attested `ueid`s.
+/// read from those bound chains. Returns the attested `ueid`s, the signing
+/// chain's revocation, and the first second the verdict is refused (none
+/// under `attest=cpu`).
 fn checked_gpus(
     doc: &KeyDocument,
     nonce_hex: &str,
     collateral: &Collateral,
     policy: &Policy,
     now: u64,
-) -> Result<(Vec<String>, Vec<String>), Refusal> {
+) -> Result<(Vec<String>, Vec<String>, Option<u64>), Refusal> {
     let gpus = match (policy.attest, doc.gpu_evidence_list.as_deref()) {
         #[cfg(feature = "test-anchor")]
-        (Attest::Cpu, None) => return Ok((Vec::new(), Vec::new())),
+        (Attest::Cpu, None) => return Ok((Vec::new(), Vec::new(), None)),
         #[cfg(feature = "test-anchor")]
         (Attest::Cpu, Some(g)) => {
             return Err(refuse(
@@ -1203,6 +1446,7 @@ fn checked_gpus(
             .iter()
             .map(ToString::to_string)
             .collect(),
+        Some(verified.until_unix),
     ))
 }
 
@@ -1290,8 +1534,9 @@ pub struct VerifiedQuote {
     pub warnings: Vec<String>,
 }
 
-/// Steps `quote`, `binding`, `tcb`, `revocation` and `measurement` of
-/// [`verify_key`], in that order, on a TD Quote v4 and the TD's event log
+/// The freshness of the policy's reference (`log-expired`, step 0 of the
+/// module's list), then steps `quote`, `binding`, `tcb`, `revocation` and
+/// `measurement` of [`verify_key`], in that order, on a TD Quote v4 and the TD's event log
 /// `ccel`, the quote's `report_data` equal to `expected_report_data`, which
 /// the caller computed from what it asked for. [`verify_key`] passes [`crate::e2e::key_binding`]; a quote that binds
 /// anything else is refused at `binding`.
@@ -1303,6 +1548,7 @@ pub fn verify_quote(
     policy: &Policy,
     now: u64,
 ) -> Result<VerifiedQuote, Refusal> {
+    policy.reference.fresh_at(now)?;
     checked_quote(
         quote,
         Ok(ccel),
@@ -1311,10 +1557,12 @@ pub fn verify_quote(
         collateral,
         policy,
         now,
+        &CollateralMemory::new(),
     )
     .map(|(verified, _)| verified)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn checked_quote(
     quote: &[u8],
     ccel: Result<&[u8], &String>,
@@ -1323,6 +1571,7 @@ fn checked_quote(
     collateral: &Collateral,
     policy: &Policy,
     now: u64,
+    memory: &CollateralMemory,
 ) -> Result<(VerifiedQuote, QuoteFacts), Refusal> {
     if quote.len() > MAX_COLLATERAL_BYTES {
         return Err(refuse(
@@ -1398,6 +1647,24 @@ fn checked_quote(
     let judgement = tcb::judge_live(quote, &accept, latest, &policy.anchor, now, &tcb_policy)
         .map_err(|e| refuse("tcb", format!("live Intel TCB: {e}")))?;
     let (platform, qe) = judgement.statuses();
+    // Intel's documents the verdict read, against the caller's memory: the
+    // ones accepted on, and under `transparent` the `early` ones it names.
+    let fmspc = tcb::pck_tcb(quote)
+        .map_err(|e| refuse("tcb", format!("platform identity: {e}")))?
+        .fmspc_hex;
+    let mut documents = Vec::new();
+    let read = |channel: &str, r: &tcb::RatedTcb| {
+        [
+            Document::tcb_info(channel, &fmspc, r.tcb_evaluation, r.tcb_issued_unix),
+            Document::qe_identity(channel, r.qe_evaluation, r.qe_issued_unix),
+        ]
+    };
+    documents.extend(read(judgement.accepted_under.as_str(), &judgement.accepted));
+    if let (TcbMode::Transparent, Ok(latest)) = (judgement.mode, &judgement.latest) {
+        documents.extend(read("early", latest));
+    }
+    let mut rollback = Vec::new();
+    rolled_back(&documents, memory, tcb_policy.mode, "tcb", &mut rollback)?;
     let disclosure = TcbDisclosure::intel(
         &judgement,
         tcb_policy.min_tcb_evaluation_data_number,
@@ -1406,10 +1673,12 @@ fn checked_quote(
     );
     // Which CRL covers the PCK, named by its issuer, as the relay asks it
     // before fetching: an issuer other than Intel's PCK CAs has none.
-    tcb::pck_crl_ca(quote).map_err(|e| refuse("revocation", format!("platform identity: {e}")))?;
+    let ca = tcb::pck_crl_ca(quote)
+        .map_err(|e| refuse("revocation", format!("platform identity: {e}")))?;
     let crl = b64_capped("pck_crl_der_b64", &collateral.pck_crl_der_b64, cap)
         .map_err(|e| refuse_with("revocation", 76, e))?;
-    tcb::verify_pck_crl(quote, &crl, &policy.anchor, now, &tcb_policy).map_err(revocation)?;
+    let pck_crl = tcb::verify_pck_crl_facts(quote, &crl, &policy.anchor, now, &tcb_policy)
+        .map_err(revocation)?;
     // What the root issued (the PCK CA, the collateral signers) against the
     // root's own CRL, as the relay reads it: every chain relayed, the one
     // accepted on and `early` when it came. Unusable or listing: refused.
@@ -1419,8 +1688,15 @@ fn checked_quote(
     if let (TcbMode::Transparent, Some(e)) = (tcb_policy.mode, &early) {
         signer_chains.extend([e.tcb_chain_pem, e.qe_chain_pem]);
     }
-    tcb::verify_root_crl(quote, &signer_chains, &root_crl, &policy.anchor, now)
-        .map_err(revocation)?;
+    let root_crl =
+        tcb::verify_root_crl_facts(quote, &signer_chains, &root_crl, &policy.anchor, now)
+            .map_err(revocation)?;
+    let crls = [
+        Document::pck_crl(ca, pck_crl.number.clone(), pck_crl.this_update_unix),
+        Document::root_crl(root_crl.number.clone(), root_crl.this_update_unix),
+    ];
+    rolled_back(&crls, memory, tcb_policy.mode, "revocation", &mut rollback)?;
+    documents.extend(crls);
 
     // The registers, on a platform Intel's collateral accepted: the relay's
     // order, so the same evidence meets the same first refusal. The caller's
@@ -1463,6 +1739,16 @@ fn checked_quote(
         mrtd: claims.mr_td,
         rtmr: claims.rtmr,
         rtmr0_pinned: image.rtmr0_pinned,
+        deadlines: vec![
+            (deadline::PCK_CHAIN, chain.valid_until_unix),
+            (deadline::TCB_INFO, judgement.accepted.tcb_until_unix),
+            (deadline::QE_IDENTITY, judgement.accepted.qe_until_unix),
+            (deadline::PCK_CRL, pck_crl.until_unix),
+            (deadline::ROOT_CA_CRL, root_crl.until_unix),
+            (deadline::GOOGLE_ENDORSEMENT, endorsement.signer_until_unix),
+        ],
+        documents,
+        rollback,
     };
 
     let verified = VerifiedQuote {
@@ -1480,6 +1766,26 @@ fn checked_quote(
         warnings: image.warnings,
     };
     Ok((verified, facts))
+}
+
+/// Each of `documents` older than `memory`: under `strict` the first refuses
+/// at `step` (76), under `transparent` each is named in `named`.
+fn rolled_back(
+    documents: &[Document],
+    memory: &CollateralMemory,
+    mode: TcbMode,
+    step: &'static str,
+    named: &mut Vec<String>,
+) -> Result<(), Refusal> {
+    for d in documents {
+        if let Some(why) = memory.rollback(d) {
+            match mode {
+                TcbMode::Strict => return Err(refuse_with(step, 76, why)),
+                TcbMode::Transparent => named.push(why),
+            }
+        }
+    }
+    Ok(())
 }
 
 /// One of Intel's two answers, its four fields under the cap: `None` when
@@ -1720,18 +2026,161 @@ mod tests {
         };
         assert_eq!(checked_session(&config, Attest::CpuGpu, now), Ok(()));
         let batched = CloudConfig {
-            batch: Some(Batch {
+            batch: Some(ScopedBatch::Client(Batch {
                 slots: 4,
                 class: 4096,
                 chunk: 512,
                 cadence: 4,
                 host_rows: 4,
                 host_window_ms: 3,
-            }),
-            ..config
+            })),
+            ..config.clone()
         };
         let e = checked_session(&batched, Attest::CpuGpu, now).unwrap_err();
         assert_eq!((e.step, e.code), ("session", 88), "{e}");
         assert!(e.reason.contains("`batch`"), "{e}");
+        assert!(e.reason.contains("`client`"), "{e}");
+    }
+
+    /// SECURITY (invariant 6): the scope `sealed_caller` is
+    /// the one batch a caller of this SDK reaches: its requests share a step
+    /// only with requests that seal the same batch secret, which a
+    /// [`crate::e2e::Client`] puts in its own requests alone. The rest of
+    /// `session` still holds it (the attestation asked, the session's end),
+    /// and the scope `client` (the relay's key, every caller's behind a
+    /// gateway) still stops there. A failure is an SDK that seals to a TD
+    /// that batches by the relay's key, or that never reaches one that
+    /// batches by secret.
+    #[test]
+    fn a_session_config_with_the_sealed_caller_scope_passes_session() {
+        let now = 1_000_000;
+        let config = CloudConfig {
+            schema: SESSION_CONFIG_SCHEMA.into(),
+            model: "qwen3:8b".into(),
+            client_spki_sha256: "52".repeat(32),
+            client_nonce: "43".repeat(32),
+            expires_at_unix: now + 3600,
+            attest: "cpu+gpu".into(),
+            listen_port: 443,
+            max_completion_tokens: 64,
+            sealed: None,
+            e2e_stream: None,
+            batch: Some(ScopedBatch::SealedCaller(SessionBatch {
+                lanes: 32,
+                max_ctx: 16384,
+                chunk: 512,
+                pages: 0,
+            })),
+        };
+        assert_eq!(checked_session(&config, Attest::CpuGpu, now), Ok(()));
+        let ending = CloudConfig {
+            expires_at_unix: now + SESSION_EXPIRY_GUARD_SECS,
+            ..config.clone()
+        };
+        let e = checked_session(&ending, Attest::CpuGpu, now).unwrap_err();
+        assert_eq!(e.step, "session", "{e}");
+        let cpu = CloudConfig {
+            attest: "cpu".into(),
+            ..config.clone()
+        };
+        assert!(checked_session(&cpu, Attest::CpuGpu, now).is_err());
+        let text = serde_json::to_string(&config).unwrap();
+        let client = text.replace(r#""scope":"sealed_caller""#, r#""scope":"client""#);
+        assert!(
+            serde_json::from_str::<CloudConfig>(&client).is_err(),
+            "{client}"
+        );
+    }
+
+    /// The freshness of the release log, 604800 s (`transparency::RELEASE`),
+    /// on the TEST keys: a reference whose log proof was cosigned at `t`,
+    /// admitted an hour later, passes the gate of `verify_key`,
+    /// `verify_key_remembered` and `verify_quote` up to `t + 604800`
+    /// included, and from `t + 604801` is refused at `log-expired` (100)
+    /// before anything of the document is read. The document is no key
+    /// document: past the gate it stops at `schema` (`verify_key`,
+    /// `verify_key_remembered`) or `quote` (`verify_quote`). `t + 604801` is
+    /// also the deadline a key verified on this admission carries for it
+    /// (`deadline::REFERENCE_LOG_ADMISSION`): the gate refuses from the
+    /// second such a key ends, not one before, not one after. A failure is a
+    /// policy that still admits VMs on a log proof no longer fresh, through
+    /// one entry or through all, or one that refuses a second early.
+    #[test]
+    fn a_reference_s_log_proof_holds_604800_seconds_after_its_cosignature() {
+        const REFERENCE: &[u8] =
+            include_bytes!("../../x0ne-infer/tests/run_fixtures/x0ne-cvm-0.2.3-rtmr0-pinned.json");
+        let max_age = crate::transparency::RELEASE
+            .as_ref()
+            .expect("the release pin of the log")
+            .max_age_s;
+        assert_eq!(max_age, 604_800);
+        let mut log = crate::transparency::test_log::policy();
+        log.max_age_s = max_age;
+        // 2026-10-19T10:55:40Z: after the TEST archive key's creation.
+        let t: u64 = 1_792_407_340;
+        let signature = crate::archive_key::test_key::sign(REFERENCE, u32::try_from(t).unwrap());
+        let proof = crate::transparency::test_log::proof_of_one(REFERENCE, t);
+        let admitted = admit_under(
+            &SignedReference {
+                json: REFERENCE,
+                signature: &signature,
+                tlog_proof: &proof,
+            },
+            &mut LogMemory::new(),
+            None,
+            &crate::archive_key::Anchor::test(),
+            &crate::transparency::Anchor::of(log),
+            t + 3_600,
+        )
+        .expect("admitted an hour after its cosignature");
+        let policy = Policy::production(admitted, "a3-highgpu-1g");
+        assert_eq!(policy.reference.log_proof_expires_at(), t + max_age);
+        assert_eq!(
+            policy.reference.deadlines()[0],
+            (deadline::REFERENCE_LOG_ADMISSION, t + max_age + 1)
+        );
+        let doc: KeyDocument = serde_json::from_value(serde_json::json!({
+            "schema": "not a key document",
+            "key_config_b64": "",
+            "session_pubkey_hex": "",
+            "quote_b64": "",
+            "ccel_b64": "",
+        }))
+        .unwrap();
+        for (now, step) in [
+            (t + max_age - 1, "schema"),
+            (t + max_age, "schema"),
+            (t + max_age + 1, "log-expired"),
+            (t + 2 * max_age, "log-expired"),
+        ] {
+            let e = verify_key(&doc, &Collateral::default(), &policy, &[0; 32], now).unwrap_err();
+            assert_eq!(e.step, step, "verify_key at t + {}: {e}", now - t);
+            // A caller with a memory of Intel's documents meets the same gate.
+            let e = verify_key_remembered(
+                &doc,
+                &Collateral::default(),
+                &policy,
+                &[0; 32],
+                now,
+                &mut CollateralMemory::new(),
+            )
+            .unwrap_err();
+            assert_eq!(
+                e.step,
+                step,
+                "verify_key_remembered at t + {}: {e}",
+                now - t
+            );
+            if step == "log-expired" {
+                assert_eq!(e.code, 100, "{e}");
+            }
+            let e =
+                verify_quote(&[], &[], &[0; 64], &Collateral::default(), &policy, now).unwrap_err();
+            let step = if step == "schema" { "quote" } else { step };
+            assert_eq!(e.step, step, "verify_quote at t + {}: {e}", now - t);
+            if step == "log-expired" {
+                assert_eq!(e.code, 100, "{e}");
+            }
+        }
     }
 }

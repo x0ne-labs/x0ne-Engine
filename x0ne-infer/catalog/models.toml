@@ -134,3 +134,36 @@ files = [
   { path = "model-00017-of-00017.safetensors", size = 3055341992, sha256 = "1f47c318fcd7797c0f85b4233cb754438b10e795b8bc874889090c416a94bd38" },
   { path = "LICENSE", size = 11343, sha256 = "832dd9e00a68dd83b3c3fb9f5588dad7dcf337a0db50f7d9483f310cd292e92e" },
 ]
+
+# Ministral 3 Instruct 2512 (Mistral AI), its text model, bf16, served by x0ne
+# Core since 2026-12-12. The repository mistralai/Ministral-3-14B-Instruct-2512
+# holds FP8 weights, a format x0ne Core does not load: this is its -BF16 twin, the
+# same release in bf16. It has no LICENSE file; its model card declares
+# apache-2.0. Sizes and sha256 measured 2026-12-12 on the files downloaded at
+# the pinned commit on 2026-12-10, when each was held to the Hub API tree of
+# that commit: LFS sha256 for the shards and the tokenizer, git blob id for the
+# small files. The files served are, byte for byte, those of the entry of
+# 2026-10-28 (commit 3cea74c1), so the served digest is that entry's. The
+# shards hold the vision tower's tensors too, which are never read. The Hub's
+# consolidated.safetensors (the same weights, Mistral's layout), tekken.json,
+# chat_template.jinja and SYSTEM_PROMPT.txt are not taken: the engine writes
+# the chat template itself and adds no default system message.
+[[model]]
+name = "ministral3:14b"
+repo = "mistralai/Ministral-3-14B-Instruct-2512-BF16"
+revision = "e4cc03482199411cf0051723b3303e2c6a93c8b6"
+architecture = "ministral3"
+license = "Apache-2.0"
+measured = "2026-12-12"
+digest_sha256 = "ba565c1c9abcd7ef89a0c9e9ffbf66fc7cfee4a0a7e7d39caba4857d6b2d169b"
+files = [
+  { path = "config.json", size = 1550, sha256 = "b1897778395bb1795489a048ebde2e6d216eee21014ce9c18193d15f097454a6" },
+  { path = "tokenizer.json", size = 17078128, sha256 = "d5f6046775b112f0e2d456ee9dba450684ab964fe5c4e231599bdc6773028135" },
+  { path = "model.safetensors.index.json", size = 57944, sha256 = "50d07948f11d89b5eddc5fb21485484555376c0627a9537b37f3f17cc9f5a103" },
+  { path = "model-00001-of-00006.safetensors", size = 4925537056, sha256 = "a381935aa826a6960e752ab889f51b26870fa4ae34580dc5d33bba3b616a1e3b" },
+  { path = "model-00002-of-00006.safetensors", size = 4865565920, sha256 = "f71f44e7d6408e2933ecf1fe007be40993c1ce2f5a6dec4a73ac85d8d6d4de0b" },
+  { path = "model-00003-of-00006.safetensors", size = 4865565968, sha256 = "4d680c111fee9689b2c170ef058ead26887b88816f05b7701363754e23caa771" },
+  { path = "model-00004-of-00006.safetensors", size = 4865565968, sha256 = "e7d394bc2e748439194f5ccbea3900e31987f5e740cfdef24c94a3ada1097290" },
+  { path = "model-00005-of-00006.safetensors", size = 4865565968, sha256 = "727054c31319d016cce95822b67d0dfee7b67793f59c9d1fd171931692bee12c" },
+  { path = "model-00006-of-00006.safetensors", size = 3502340328, sha256 = "56eb280079466b136fd33638f1b3095cfa9fdb84006a23b36c8944dc7156fdb7" },
+]

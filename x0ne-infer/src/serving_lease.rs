@@ -93,6 +93,11 @@ impl ServingLease {
         crate::padding::Leaves::floor_after(self.turns.next_edge(asked), self.tick())
     }
 
+    /// The computations it lets run at once: 1 without lanes.
+    pub fn lanes(&self) -> usize {
+        self.turns.lanes()
+    }
+
     /// Whether its turns start on tick edges: with lanes.
     pub fn on_edges(&self) -> bool {
         self.turns.on_edges()

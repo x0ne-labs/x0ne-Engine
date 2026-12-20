@@ -5,8 +5,12 @@
 //
 //   const sdk = await load(wasmBytes);
 //   const session = await connect(sdk, baseUrl, policy, { headers }); // verified, or throws
-//   // the log's last checkpoint is kept in localStorage (options.tlog: another store)
+//   // the log's last checkpoint is kept in localStorage (options.tlog: another store),
+//   // the newest of Intel's documents seen too (options.collateral: another store),
+//   // and both in this page's memory between connect() calls
 //   session.verified.session_config;  // the TD's model, expires_at_unix, relay key: read first
+//   session.verified.evidence_until_unix;  // nothing is sealed from then on: connect again
+//   session.persistence;  // null, or which memory localStorage refused, and why
 //   const answer = await session.chat({ messages: [...] }); // receipt checked
 //   const streamed = await session.chatStream({ stream: true, messages: [...] },
 //     (delta) => show(delta));  // deltas as they come, NOT VERIFIED; the
@@ -54,26 +58,141 @@ function fromBase64(text) {
 const nowSeconds = () => Math.floor(Date.now() / 1000);
 
 const TLOG_KEY = "x0ne-sdk/tlog-checkpoint";
+const COLLATERAL_KEY = "x0ne-sdk/collateral-memory";
+// How many times connect() fetches a consistency proof again because the
+// log's checkpoint moved under it, before it gives up.
+const CONSISTENCY_ROUNDS = 8;
 
 /**
- * Where the loader keeps the log's last verified checkpoint between pages:
- * `localStorage` under one key when the page has it, else nothing kept past
- * this run. `options.tlog` replaces it with any `{ load(), save(note) }`.
- * The module itself keeps no memory: it returns `tlog_checkpoint` with every
- * verified key and takes it back on the next call. Whoever writes this
- * storage can empty it (the next checkpoint is then kept as the first) or
- * put an older genuine checkpoint back; a forged one is refused.
+ * The page's `localStorage`, or why it cannot be used: a page may have none
+ * (Node, a worker), or refuse access to it (a SecurityError in a sandboxed
+ * or third-party frame, storage disabled by the user).
+ */
+function pageStorage() {
+  try {
+    return { storage: typeof localStorage === "undefined" ? null : localStorage, failure: null };
+  } catch (e) {
+    return { storage: null, failure: e };
+  }
+}
+
+/**
+ * The loader's own store: `localStorage` under `key` when the page has it,
+ * and this page's copy in memory either way. A failure of `localStorage`, to
+ * reach it, read it or write it (SecurityError, QuotaExceededError), never
+ * leaves the store: it goes on in memory, nothing kept past this page, and
+ * `failure()` says why the value it holds now is not in `localStorage` (null
+ * when it is, or when the page has none), which `connect` reports in its
+ * result (`persistence`). When the last write was refused, `localStorage`
+ * still holds what it held before: `load` then returns this page's copy,
+ * the newer of the two, never that older value. What a read of
+ * `localStorage` returned becomes this page's copy too: a later read that
+ * fails falls back to the value last read, not to nothing nor to an older
+ * copy. Whoever writes this storage can empty it or put an older genuine
+ * value back; a forged one is refused by the module.
+ */
+function localStore(key, encode, decode) {
+  const page = pageStorage();
+  let memory = null;
+  // The last write to localStorage was refused: `memory` is newer than it.
+  let unsaved = false;
+  let readFailure = null;
+  let writeFailure = null;
+  return {
+    load: () => {
+      if (page.storage && !unsaved) {
+        try {
+          const kept = page.storage.getItem(key);
+          // Kept as this page's copy: should the next read fail, the page
+          // falls back to what it read here, not to an empty memory.
+          if (kept !== null) memory = kept;
+        } catch (e) {
+          readFailure = e;
+        }
+      }
+      return memory === null ? null : decode(memory);
+    },
+    save: (value) => {
+      const text = encode(value);
+      memory = text;
+      if (page.storage) {
+        try {
+          page.storage.setItem(key, text);
+          unsaved = false;
+          writeFailure = null;
+          readFailure = null;
+        } catch (e) {
+          unsaved = true;
+          writeFailure = e;
+        }
+      }
+    },
+    failure: () => page.failure || writeFailure || readFailure,
+  };
+}
+
+/**
+ * Where the loader keeps the log's last verified checkpoint between pages
+ * (`localStore`, under one key). `options.tlog` replaces it with any
+ * `{ load(), save(note) }`, whose errors are the integrator's: they leave
+ * `connect`. The module itself keeps no memory: it returns `tlog_checkpoint`
+ * with every verified key and takes it back on the next call. A store
+ * emptied between two pages keeps the next checkpoint as the first.
  */
 function defaultTlogStore() {
-  let memory = null;
-  const storage = typeof localStorage === "undefined" ? null : localStorage;
-  return {
-    load: () => (storage ? storage.getItem(TLOG_KEY) : memory),
-    save: (note) => {
-      if (storage) storage.setItem(TLOG_KEY, note);
-      else memory = note;
-    },
-  };
+  return localStore(TLOG_KEY, (note) => note, (text) => text);
+}
+
+/**
+ * The refusal of a stored memory of Intel's documents this loader cannot
+ * read, as the module refuses one: code 76, step "collateral-memory".
+ */
+function unreadableMemory(why) {
+  const e = new Error(
+    `refused at collateral-memory: what "${COLLATERAL_KEY}" holds ${why}; ` +
+      `it is left as it is, clear it to start over at the release's floor`,
+  );
+  e.code = 76;
+  e.step = "collateral-memory";
+  return e;
+}
+
+/**
+ * Where the loader keeps the newest of Intel's documents the module saw
+ * (`verified.collateral_memory`, JSON), as `defaultTlogStore` keeps the
+ * log's checkpoint. `options.collateral` replaces it with any
+ * `{ load(), save(memory) }`, whose `load` returns null when it holds
+ * nothing. Text that is not JSON, or that is the JSON `null`, is not an
+ * emptied store: it is a memory that cannot be read, refused as the module
+ * refuses one (code 76, step "collateral-memory") and left as it is.
+ * Clearing it (`localStorage.removeItem("x0ne-sdk/collateral-memory")`),
+ * which starts over at the release's floor, is the integrator's decision.
+ */
+function defaultCollateralStore() {
+  return localStore(COLLATERAL_KEY, JSON.stringify, (text) => {
+    let memory;
+    try {
+      memory = JSON.parse(text);
+    } catch (cause) {
+      throw unreadableMemory(`is not JSON (${cause.message})`);
+    }
+    // Only a key that is not there is no memory: `null` stored under it is
+    // text that says nothing, and reading it as nothing would write over it.
+    if (memory === null) throw unreadableMemory("is the JSON null, not a memory");
+    return memory;
+  });
+}
+
+// The loader's own stores, made at the first connect() of the page and kept
+// between calls: a page that renews its key hands the module what its last
+// key kept, with or without a localStorage it can use.
+let pageStores = null;
+
+function defaultStores() {
+  if (!pageStores) {
+    pageStores = { tlog: defaultTlogStore(), collateral: defaultCollateralStore() };
+  }
+  return pageStores;
 }
 
 /** The signed checkpoint note at the end of a `c2sp.org/tlog-proof@v1`. */
@@ -101,20 +220,28 @@ export async function load(wasmBytes) {
   let trapped = false;
   function call(op, input) {
     if (trapped) throw new Error("the module trapped earlier: load it again");
+    // The encoded input holds a question, or a batch secret:
+    // its bytes are zeroed once the call returns or throws, whatever it
+    // returned. The JSON text it was encoded from is a string, which
+    // JavaScript cannot zero.
     const bytes = enc.encode(JSON.stringify(input));
-    const ptr = ex.x0ne_alloc(bytes.length);
-    // Null over the module's cap: writing there would overwrite its memory.
-    if (ptr === 0) throw new Error(`input of ${bytes.length} bytes: over the module's cap`);
-    new Uint8Array(ex.memory.buffer, ptr, bytes.length).set(bytes);
     let out;
     try {
-      const n = ex.x0ne_call(op, ptr, bytes.length);
-      out = new Uint8Array(ex.memory.buffer, ex.x0ne_result_ptr(), n).slice();
-    } catch (e) {
-      if (e instanceof WebAssembly.RuntimeError) trapped = true;
-      throw e;
+      const ptr = ex.x0ne_alloc(bytes.length);
+      // Null over the module's cap: writing there would overwrite its memory.
+      if (ptr === 0) throw new Error(`input of ${bytes.length} bytes: over the module's cap`);
+      new Uint8Array(ex.memory.buffer, ptr, bytes.length).set(bytes);
+      try {
+        const n = ex.x0ne_call(op, ptr, bytes.length);
+        out = new Uint8Array(ex.memory.buffer, ex.x0ne_result_ptr(), n).slice();
+      } catch (e) {
+        if (e instanceof WebAssembly.RuntimeError) trapped = true;
+        throw e;
+      } finally {
+        if (!trapped) ex.x0ne_free(ptr, bytes.length);
+      }
     } finally {
-      if (!trapped) ex.x0ne_free(ptr, bytes.length);
+      bytes.fill(0);
     }
     const v = JSON.parse(dec.decode(out));
     if (!v.ok) {
@@ -170,10 +297,44 @@ export async function load(wasmBytes) {
  * loader does not read the log. Without it, a grown log is refused with
  * code 100 at `log-consistency` until the memory is cleared or the body
  * supplied.
+ *
+ * The newest of Intel's documents the module saw is kept the same way
+ * (`options.collateral`, `localStorage` by default): an older one relayed
+ * later is refused under `tcb: "strict"`, named under `transparent`
+ * (`verified.collateral_rollback`). A memory that cannot be read (the JSON
+ * `null` is one), or too full to keep the documents of this key, is refused
+ * with `e.code` 76 (`e.step` "collateral-memory") and left as it is: nothing
+ * is cleared behind the integrator's back. The loader's own copy of both
+ * memories lasts the page, between `connect` calls, and never goes back
+ * within it: each `connect` reads both memories after its last network
+ * wait, hands them to the module and stores what the module returns with
+ * nothing awaited in between, so of two calls made at once the later one is
+ * held to what the earlier one kept. Two pages or tabs of one origin share
+ * `localStorage` and not this ordering: one can still store over what the
+ * other stored a moment before; a common order between contexts is not
+ * built. A `localStorage` that refuses
+ * access, a read or a write does not stop `connect`: what it refused then
+ * lasts this page only, and the result names it (`persistence`: which
+ * memory, and why; null when `localStorage` took both, or when the page has
+ * none, as in Node, where nothing outlives the process without a store in
+ * `options`). A store given in `options` that throws is the integrator's:
+ * its error leaves `connect`, the key it verified closed first. The key
+ * holds until `verified.evidence_until_unix`, the first second a proof it
+ * was verified on no longer holds: `chat` and `chatStream` throw from then
+ * on with `e.code` 110 (`e.step` "key-expired"), and the page calls
+ * `connect` again before it. Match the code, never the message. A module
+ * that returns a verified key without that field (one from before the
+ * deadlines) is refused by `connect` (`e.step` "key-deadline"), the key
+ * closed: the loader keeps no key its module would not end.
  */
 export async function connect(sdk, baseUrl, policy, options = {}) {
   const headers = options.headers || {};
-  const tlog = options.tlog || defaultTlogStore();
+  const tlog = options.tlog || defaultStores().tlog;
+  const collateralStore = options.collateral || defaultStores().collateral;
+  // Read once before anything is fetched, for nothing but to stop here at a
+  // memory that cannot be read: the copy the key is verified on is read
+  // again below, after the last wait.
+  collateralStore.load();
   const get = async (path) => {
     const resp = await fetch(`${baseUrl}${path}`, { headers });
     if (!resp.ok) throw new Error(`${path.split("?")[0]} ${resp.status}: ${await resp.text()}`);
@@ -191,29 +352,110 @@ export async function connect(sdk, baseUrl, policy, options = {}) {
     });
     collateral.nras_answer = resp.ok ? await resp.text() : "";
   }
-  const remembered = tlog.load() || undefined;
+  // The log's checkpoint and the proof from it. The integrator's
+  // `consistency` is awaited: another connect() of this page may store a
+  // newer checkpoint meanwhile, so the checkpoint is read again after the
+  // wait, and one that moved gets a proof of its own.
+  let remembered;
   let consistency;
-  if (remembered && options.consistency) {
-    const checkpoint = checkpointOf(policy.reference_tlog_proof);
-    const oldSize = sizeOf(remembered);
-    const newSize = checkpoint === null ? null : sizeOf(checkpoint);
-    if (oldSize !== null && newSize !== null && newSize > oldSize) {
-      consistency = (await options.consistency(oldSize, remembered, checkpoint)) || undefined;
+  for (let round = 0; ; round += 1) {
+    if (round === CONSISTENCY_ROUNDS) {
+      throw new Error("the log's checkpoint kept changing while its consistency proof was fetched");
     }
+    remembered = tlog.load() || undefined;
+    consistency = undefined;
+    if (remembered && options.consistency) {
+      const checkpoint = checkpointOf(policy.reference_tlog_proof);
+      const oldSize = sizeOf(remembered);
+      const newSize = checkpoint === null ? null : sizeOf(checkpoint);
+      if (oldSize !== null && newSize !== null && newSize > oldSize) {
+        consistency = (await options.consistency(oldSize, remembered, checkpoint)) || undefined;
+      }
+    }
+    if ((tlog.load() || undefined) === remembered) break;
   }
-  const v = sdk.call(OP_VERIFY_KEY, {
-    document,
-    collateral,
-    policy,
-    client_nonce_hex: hex(nonce),
-    now: nowSeconds(),
-    tlog_checkpoint: remembered,
-    tlog_consistency: consistency,
-  });
-  // The checkpoint to keep: the module verified it, this loader only stores it.
-  if (typeof v.verified.tlog_checkpoint === "string") tlog.save(v.verified.tlog_checkpoint);
+  // Nothing is awaited from here to the last save below: the memories read
+  // now are the ones the key is verified on, and what the module returns
+  // (theirs, raised by this key's documents) is stored before any other
+  // connect() of this page can run. A memory read before the waits above
+  // could be older than what another call has kept since, and storing its
+  // successor would take the page's memory back. A store that holds
+  // nothing says null (or undefined).
+  const keptCollateral = collateralStore.load() ?? null;
+  // The batch secret of this session: 32 bytes drawn here,
+  // once per key, handed to the module that keeps it with the key and seals
+  // it only in requests to a TD whose session config names the scope
+  // `sealed_caller`. This file keeps none: its bytes are overwritten once
+  // their text is handed over.
+  const batchSecret = random32();
+  let v;
+  try {
+    v = sdk.call(OP_VERIFY_KEY, {
+      document,
+      collateral,
+      policy,
+      client_nonce_hex: hex(nonce),
+      now: nowSeconds(),
+      tlog_checkpoint: remembered,
+      tlog_consistency: consistency,
+      // Whatever the store holds goes to the module, which refuses what it
+      // cannot read (76): only a store that holds nothing hands nothing.
+      collateral_memory: keptCollateral === null ? undefined : keptCollateral,
+      batch_secret_hex: hex(batchSecret),
+    });
+  } finally {
+    batchSecret.fill(0);
+  }
+  // The module now holds a key for this page: whatever fails from here on
+  // closes it before the error leaves, so no failed connect holds a handle.
+  let persistence = null;
+  try {
+    // Fail closed on a module that says no deadline: one from before
+    // `evidence_until_unix` would seal past its evidence, unseen.
+    const until = v.verified.evidence_until_unix;
+    if (!Number.isSafeInteger(until) || until <= 0) {
+      const e = new Error(
+        `the module returned a verified key without a readable evidence_until_unix ` +
+          `(${JSON.stringify(until)}): it is not the module this loader ships with and would ` +
+          `not end the key with its evidence; load the x0ne_sdk.wasm of this loader's release`,
+      );
+      e.step = "key-deadline";
+      throw e;
+    }
+    // The checkpoint to keep: the module verified it, this loader only stores it.
+    if (typeof v.verified.tlog_checkpoint === "string") tlog.save(v.verified.tlog_checkpoint);
+    // The same for Intel's documents.
+    if (v.verified.collateral_memory) collateralStore.save(v.verified.collateral_memory);
+    // Each memory localStorage did not take, by name, and why.
+    const refused = [
+      ["the log's checkpoint", tlog],
+      ["Intel's documents", collateralStore],
+    ]
+      .map(([what, store]) => {
+        const failure = typeof store.failure === "function" ? store.failure() : null;
+        if (!failure) return null;
+        const why = failure.name ? `${failure.name}: ${failure.message}` : String(failure);
+        return `${what} (${why})`;
+      })
+      .filter((part) => part !== null);
+    if (refused.length > 0) {
+      persistence = `localStorage refused ${refused.join(" and ")}: kept for this page only`;
+    }
+  } catch (e) {
+    try {
+      sdk.call(OP_CLOSE, { handle: v.key });
+    } catch {
+      // A trapped module frees nothing more: it is loaded again.
+    }
+    throw e;
+  }
   return {
     verified: v.verified,
+    /**
+     * Null when `localStorage` took both memories (or the page has none);
+     * else which of them it refused, and why: that one lasts this page only.
+     */
+    persistence,
     /**
      * One chat completion, sealed to the verified key; its receipt checked
      * (`text`, `receipt`; the body, unsigned, under `unverified`). The TD's

@@ -280,8 +280,10 @@ fn an_upload_leaves_exactly_the_checkpoint_in_the_arena() {
                 ),
                 "seed {seed}: layer {l}: [q; k; v]"
             );
-            assert_eq!(read(s.q_norm), one(&n("self_attn.q_norm")));
-            assert_eq!(read(s.k_norm), one(&n("self_attn.k_norm")));
+            // A Qwen3 layer has both norms (the options are for a family without them).
+            let (q_norm, k_norm) = (s.q_norm.expect("q_norm"), s.k_norm.expect("k_norm"));
+            assert_eq!(read(q_norm), one(&n("self_attn.q_norm")));
+            assert_eq!(read(k_norm), one(&n("self_attn.k_norm")));
             assert_eq!(read(s.o), one(&n("self_attn.o_proj")));
             assert_eq!(read(s.post_norm), one(&n("post_attention_layernorm")));
             assert_eq!(

@@ -111,8 +111,31 @@ pub struct ChatResponse {
 #[derive(Debug, Serialize)]
 struct Choice {
     index: u32,
-    message: ChatMessage,
+    message: AnswerMessage,
     finish_reason: &'static str,
+}
+/// The answer's message: `reasoning_content` only when thinking was asked
+/// ([`crate::reasoning`]), SGLang's and DeepSeek's name for it, which the
+/// receipt commits to; `reasoning`, vLLM's and OpenRouter's, the same text.
+#[derive(Debug, Serialize)]
+struct AnswerMessage {
+    #[serde(flatten)]
+    message: ChatMessage,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reasoning_content: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reasoning: Option<String>,
+}
+/// SECURITY: zeroed when dropped, as the message's content is.
+impl Drop for AnswerMessage {
+    fn drop(&mut self) {
+        for r in [&mut self.reasoning_content, &mut self.reasoning]
+            .into_iter()
+            .flatten()
+        {
+            zeroize::Zeroize::zeroize(r);
+        }
+    }
 }
 #[derive(Debug, Serialize)]
 struct Usage {
@@ -132,6 +155,15 @@ struct X0neExtra {
     /// On a turn of a conversation: the next turn's handle.
     #[serde(skip_serializing_if = "Option::is_none")]
     conversation: Option<crate::context::Issued>,
+    /// Stage 4a, in a build with the step-keys hook alone (the
+    /// tests', or the `step-keys` feature's, which no build that serves
+    /// has): the request a recording session batch served this whole
+    /// answer as, the `request` of its history's lines
+    /// (`crate::step_keys::answered_as`), so that a test in another process
+    /// joins the answer to that history. None from any other model.
+    #[cfg(any(test, feature = "step-keys"))]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    step_request: Option<u64>,
 }
 
 fn now_unix() -> u64 {
@@ -254,6 +286,27 @@ async fn chat_answer(
     arrived: Option<tokio::time::Instant>,
 ) -> Response {
     let asked = tokio::time::Instant::now();
+    // The seconds of this request's busy answers, the admission's.
+    let retry_after = slot
+        .as_ref()
+        .map_or(DEFAULT_RETRY_AFTER_SECONDS, |Extension(s)| {
+            s.retry_after_seconds
+        });
+    // Invariant 9: a model out of service refuses every
+    // request here, before its fields are read and before its model.
+    if let Some(refused) = out_of_service(&*state.model, retry_after) {
+        return refused.into_response();
+    }
+    // A model whose own line is full (a session batch's,
+    // `LoadedModel::line_full`): busy at once, before the request is read,
+    // as the admission answers past its places. A look only: the place is
+    // taken, or refused, by the model when the request joins its line, and
+    // a request refused there (one that raced past this look) gets the same
+    // answer, 503 with `Retry-After` ([`busy_refusal`]), before any header
+    // of its own.
+    if state.model.line_full() {
+        return busy_refusal(BUSY_MESSAGE, retry_after).into_response();
+    }
     // With lanes, the turn begins on the edge after the request arrived,
     // fixed then, and nothing reads the request before that edge: its JSON,
     // the model's name, the prompt and the decoding are read in the turn, and
@@ -290,9 +343,10 @@ async fn chat_answer(
     }
     let slot = slot.map(|Extension(slot)| slot).unwrap_or_default();
     if req.stream {
-        return chat_stream(state, req, slot, asked, route, early, internal).await;
+        return chat_stream(state, req, slot, asked, route, early, internal, retry_after).await;
     }
     let caller = slot.caller();
+    let key = slot.batch_key(route);
     let started = now_unix();
     let (prompt, params, conversation) = match admit_guarded(&state, &req, route, internal) {
         Ok(admitted) => admitted,
@@ -308,16 +362,26 @@ async fn chat_answer(
     };
     turn.hold(slot.take());
     // Its own task: a panic ends it, not this turn.
-    let whole = chat_whole(state, req, prompt, params, conversation, started, caller);
+    let whole = chat_whole(
+        state,
+        req,
+        prompt,
+        params,
+        conversation,
+        started,
+        caller,
+        key,
+        retry_after,
+    );
     let answered = tokio::spawn(whole)
         .await
-        .unwrap_or_else(|_| Err((StatusCode::INTERNAL_SERVER_ERROR, internal.into())));
+        .unwrap_or_else(|_| Err(ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, internal)));
     let response = match answered {
         Ok(Json(answer)) => match serde_json::to_vec(&answer) {
             Ok(body) => whole_padded(StatusCode::OK, body),
             Err(_) => error_padded((StatusCode::INTERNAL_SERVER_ERROR, "internal error".into())),
         },
-        Err(refused) => error_padded(refused),
+        Err(refused) => refusal_response(refused),
     };
     // The answer leaves when it is ready, and so does an error: its bytes
     // padded, its time its own. How long it ran is read in when it leaves.
@@ -370,6 +434,18 @@ async fn in_lane(state: &ServerState, early: Option<crate::padding::Turn>) -> cr
 async fn whole_refused(leaves: crate::padding::Leaves, refused: impl Into<ApiError>) -> Response {
     tokio::time::sleep_until(leaves.at()).await;
     error_padded(refused)
+}
+
+/// A refusal found once the model was asked, as its answer: a model's busy
+/// refusal ([`busy_refusal`]) as the admission's busy answer is, 503 with
+/// `Retry-After` and [`BUSY_CODE`], unpadded; any other padded as an answer
+/// ([`error_padded`]).
+fn refusal_response(refused: ApiError) -> Response {
+    if refused.retry_after.is_some() {
+        refused.into_response()
+    } else {
+        error_padded(refused)
+    }
 }
 
 /// An error of a whole answer, OpenAI's shape, padded as an answer.
@@ -427,7 +503,15 @@ fn admit_chat(
                 .into(),
         ));
     }
-    let prompt = state.model.chat_prompt(&req.messages);
+    // Messages the model's own template refuses are the caller's error, a
+    // 400 that says why (`backend::ChatRefused`), before the model runs.
+    // Thinking on: the model's own block, or a 400 from a model without one.
+    let prompt = if req.thinking {
+        state.model.try_thinking_prompt(&req.messages)
+    } else {
+        state.model.try_chat_prompt(&req.messages)
+    }
+    .map_err(generate_error)?;
     // SECURITY: the attestation this process serves on has a
     // lifetime, and past it there is nothing left to answer with. Checked
     // before the model runs: a request refused here costs nothing. Checked
@@ -480,7 +564,9 @@ fn admit_guarded(
     .unwrap_or_else(|_| Err((StatusCode::INTERNAL_SERVER_ERROR, internal.into())))
 }
 
-/// The whole answer to `req`, admitted as `prompt` and `params`, in its turn.
+/// The whole answer to `req`, admitted as `prompt` and `params`, in its
+/// turn. `retry_after`: the seconds of a busy refusal of the model's own
+/// line ([`generate_refusal`]).
 async fn chat_whole(
     state: Arc<ServerState>,
     req: ChatRequest,
@@ -489,14 +575,20 @@ async fn chat_whole(
     conversation: Option<Arc<Turn>>,
     started: u64,
     caller: Caller,
-) -> Result<Json<ChatResponse>, (StatusCode, String)> {
+    key: crate::backend::BatchKey,
+    retry_after: u32,
+) -> Result<Json<ChatResponse>, ApiError> {
     let max_tokens = params.max_tokens;
     let mut decoding = Decoding::of(&params);
     decoding
         .claims
         .reference_hex
         .clone_from(&req.x0ne.reference);
+    decoding.claims.thinking = req.thinking;
     decoding.conversation.clone_from(&conversation);
+    // The request a recording batch served it as (a build with the hook).
+    #[cfg(any(test, feature = "step-keys"))]
+    let step_request = Arc::new(std::sync::OnceLock::<u64>::new());
     // Generation is seconds of synchronous CPU work; run it off the reactor
     // so /attestation and the accept loop keep answering while a completion
     // computes (the model's Mutex already serializes generations).
@@ -506,29 +598,48 @@ async fn chat_whole(
         // The caller is the sink: gone, the generation stops at its next
         // step; so it does once the lease has ended (`ServingLease::run_live`).
         let mut caller = caller;
+        // A batching model serves the request in steps of its key's requests
+        // only; a model of one request at a time computes it as before.
+        let batched = state.model.isolation().requests_batched_within_client;
+        #[cfg(any(test, feature = "step-keys"))]
+        let named = step_request.clone();
         tokio::task::spawn_blocking(move || {
-            state
+            // What an earlier answer on this thread left: not this one's.
+            #[cfg(any(test, feature = "step-keys"))]
+            let _ = crate::step_keys::take_answered();
+            let ran = state
                 .lease
                 .run_live(&mut caller, |sink| match conversation.as_deref() {
+                    turn if batched => state
+                        .model
+                        .generate_turn_as(key, &prompt, &params, turn, sink),
                     None => state.model.generate_whole(&prompt, &params, sink),
                     turn => state.model.generate_turn(&prompt, &params, turn, sink),
-                })
+                });
+            #[cfg(any(test, feature = "step-keys"))]
+            if let Some(request) = crate::step_keys::take_answered() {
+                let _ = named.set(request);
+            }
+            ran
         })
         .await
         .unwrap_or_else(|e| rethrow(e))
-        .map_err(|e| (StatusCode::SERVICE_UNAVAILABLE, e.0))?
-        .map_err(generate_error)?
+        .map_err(|e| ApiError::new(StatusCode::SERVICE_UNAVAILABLE, e.0))?
+        .map_err(|e| generate_refusal(e, retry_after))?
     };
     let (prompt_tokens, completion_tokens) =
         (completion.prompt_tokens, completion.completion_tokens);
     if !decoding.holds(&completion, max_tokens) {
-        return Err((StatusCode::INTERNAL_SERVER_ERROR, NOT_A_DOCUMENT.into()));
+        return Err(ApiError::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            NOT_A_DOCUMENT,
+        ));
     }
     let finished = now_unix();
     let salt = (state.salt_source)();
     let (isolation, issued) = decoding
         .reused_context(&state, &salt)
-        .ok_or((StatusCode::INTERNAL_SERVER_ERROR, INTERNAL.into()))?;
+        .ok_or_else(|| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, INTERNAL))?;
     // SECURITY: no receipt is signed under an expired lease. The run was
     // refused if the lease ended before it was done; the receipt is judged
     // with the lease once its arguments are read, immediately before the
@@ -557,9 +668,9 @@ async fn chat_whole(
     // server cannot stand behind. A stream's text leaves before its receipt;
     // its failure is an error event in place of the final chunk (`crate::stream`).
     .map_err(|e| match e {
-        receipt::NotSigned::Refused(e) => (StatusCode::SERVICE_UNAVAILABLE, e.0),
+        receipt::NotSigned::Refused(e) => ApiError::new(StatusCode::SERVICE_UNAVAILABLE, e.0),
         receipt::NotSigned::Serialize(e) => {
-            (StatusCode::INTERNAL_SERVER_ERROR, format!("receipt: {e}"))
+            ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, format!("receipt: {e}"))
         }
     })?;
     Ok(Json(ChatResponse {
@@ -571,11 +682,7 @@ async fn chat_whole(
         choices: vec![Choice {
             index: 0,
             finish_reason: completion.finish_reason(max_tokens),
-            message: ChatMessage {
-                role: "assistant".into(),
-                // Moved: the message zeroes it once the body is written.
-                content: std::mem::take(&mut completion.text),
-            },
+            message: answer_message(std::mem::take(&mut completion.text), req.thinking),
         }],
         usage: Usage {
             prompt_tokens,
@@ -591,8 +698,31 @@ async fn chat_whole(
             receipt: rcpt,
             opening,
             conversation: issued,
+            #[cfg(any(test, feature = "step-keys"))]
+            step_request: step_request.get().copied(),
         },
     }))
+}
+
+/// The whole answer's message from the model's `text`: split when thinking
+/// was asked, as the receipt commits to it. The text is zeroed once split.
+fn answer_message(text: String, thinking: bool) -> AnswerMessage {
+    let text = crate::wiped::Text::new(text);
+    let (reasoning_content, content) = if thinking {
+        let (reasoning, content) = crate::reasoning::split(&text);
+        (Some(reasoning.to_string()), content.to_string())
+    } else {
+        (None, text.to_string())
+    };
+    AnswerMessage {
+        message: ChatMessage {
+            role: "assistant".into(),
+            // Moved: the message zeroes it once the body is written.
+            content,
+        },
+        reasoning: reasoning_content.clone(),
+        reasoning_content,
+    }
 }
 
 /// Why a completion under a schema is not signed. Quotes nothing of it.
@@ -688,6 +818,15 @@ type Generation = (
 /// whole route (`Route::Sealed`) reads the body whole: its 200 goes at the
 /// start.
 ///
+/// Over a model that keeps a line of its own
+/// ([`crate::backend::LoadedModel::keeps_a_line`]), the generation starts
+/// only once the request holds its place there, and the 200 waits for that
+/// at either head: a refusal in the line (full, a wait past its bound: 503
+/// with `Retry-After`, `retry_after` its seconds; past the class: 413) is
+/// an HTTP status, decided before any header. At the cloud TD's head the
+/// 200 then leaves on a tick counted from the one after the request, no
+/// sooner than that one.
+///
 /// With lanes, `early` is the turn begun on the edge after the request
 /// arrived ([`chat_answer`]): the request was read in it, so a full set of
 /// open streams leaves at its end, not at once; a refusal before the model
@@ -701,6 +840,7 @@ async fn chat_stream(
     route: Route,
     early: Option<crate::padding::Turn>,
     internal: &str,
+    retry_after: u32,
 ) -> Response {
     // Held by the body to its end. Refused first: a 503 here costs nothing.
     let open = match slot.open_stream() {
@@ -734,10 +874,14 @@ async fn chat_stream(
         Route::Chat => slot.stream_head(),
         Route::Sealed => StreamHead::AtFirstToken,
     };
+    // A model with a line of its own says the request started only once it
+    // holds its place: the 200 waits for that word, whatever the head.
+    let waits_its_place = state.model.keeps_a_line();
     // Held by `supervise` past the generation: the next answer starts when
     // this one's time is a size, whatever the reader does with the body. The
     // queue place goes back with it, not at the header: a slow reader holds
     // no GPU and blocks nobody.
+    let key = slot.batch_key(route);
     let mut turn = in_lane(&state, early).await;
     let began = if on_edges {
         turn.since()
@@ -752,6 +896,7 @@ async fn chat_stream(
         .claims
         .reference_hex
         .clone_from(&req.x0ne.reference);
+    decoding.claims.thinking = req.thinking;
     decoding.conversation.clone_from(&conversation);
     let shape = crate::stream::Shape {
         id,
@@ -765,28 +910,34 @@ async fn chat_stream(
         let prompt = prompt.clone();
         let tx = tx.clone();
         let caller = slot.caller();
+        let thinking = req.thinking;
         tokio::task::spawn_blocking(move || -> Generation {
             let mut sink = UntilTheHeader {
-                sink: crate::stream::ChannelSink::new(tx),
+                sink: crate::stream::ChannelSink::new(tx).thinking(thinking),
                 caller,
             };
             let ran = state.lease.run_live(&mut sink, |sink| {
                 let turn = conversation.as_deref();
-                state.model.generate_turn(&prompt, &params, turn, sink)
+                state
+                    .model
+                    .generate_turn_as(key, &prompt, &params, turn, sink)
             });
+            sink.sink.finish();
             (ran, sink.sink.started, sink.sink.text)
         })
     };
     tokio::spawn(supervise(
         state, prompt, max_tokens, decoding, started_at, generation, tx, turn, None,
     ));
-    if matches!(head, StreamHead::AtFirstTick) {
+    // When the cloud TD's 200 leaves at the soonest: a tick after the
+    // request; with lanes, a tick after the turn's edge, the request being
+    // read in the turn.
+    let first_tick = (if on_edges { began } else { asked }) + tick.period();
+    if matches!(head, StreamHead::AtFirstTick) && !waits_its_place {
         // A tick after the request, whatever the model does before it
         // starts: the head's time does not follow it, and a refusal in the
-        // turn ends the stream as an error does. With lanes, a tick after
-        // the turn's edge: the request is read in the turn.
-        let from = if on_edges { began } else { asked };
-        tokio::time::sleep_until(from + tick.period()).await;
+        // turn ends the stream as an error does.
+        tokio::time::sleep_until(first_tick).await;
         let body = crate::stream::SseBody::before_start(
             rx,
             shape,
@@ -798,17 +949,32 @@ async fn chat_stream(
     }
     let refused = match rx.recv().await {
         Some(crate::stream::Event::Started) => None,
+        Some(crate::stream::Event::Busy(message)) => Some(busy_refusal(message, retry_after)),
         Some(crate::stream::Event::Failed(status, message)) => Some(ApiError::new(status, message)),
         _ => Some(ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, INTERNAL)),
     };
-    // Refused in its turn, by the backend (a prompt past the context) or a
-    // panic: padded to the size of a whole answer's error, a size of ticks
-    // after the turn began. At once, its time and size told the prompt's
-    // token count or the panic's, and a stream's time is padded.
+    // Refused in its turn, by the backend (a prompt past the context, a
+    // model's own line full or waited in too long) or a panic: a size of
+    // ticks after the turn began, and padded to the size of a whole
+    // answer's error, but a busy refusal, which is the admission's busy
+    // answer with its `Retry-After`. At once, its time and size told the
+    // prompt's token count or the panic's, and a stream's time is padded.
     if let Some(refused) = refused {
         let after = crate::padding::release_after(began.elapsed(), tick.period());
         tokio::time::sleep_until(began + after).await;
-        return error_padded(refused);
+        return refusal_response(refused);
+    }
+    if matches!(head, StreamHead::AtFirstTick) {
+        // The cloud TD's head over a model with a line: the request holds
+        // its place. No sooner than the first tick, as that head ever
+        // leaves, and on a tick counted from it: the 200's time tells how
+        // long the request waited for its place to within a tick, and the
+        // frames after it stay on the ticks they were on.
+        let period = tick.period();
+        let late = tokio::time::Instant::now().saturating_duration_since(first_tick);
+        let ticks = late.as_nanos().div_ceil(period.as_nanos().max(1));
+        let ticks = u32::try_from(ticks).unwrap_or(u32::MAX);
+        tokio::time::sleep_until(first_tick + period.saturating_mul(ticks)).await;
     }
     let body = crate::stream::SseBody::new(
         rx,
@@ -832,7 +998,7 @@ fn event_stream(body: crate::stream::SseBody<crate::stream::Clock>) -> Response 
         .into_response()
 }
 
-/// The start of a caller-sealed stream (`crate::e2e_stream`), at once.
+/// The start of a caller-sealed stream (`crate::e2e_stream`).
 ///
 /// Refused before the model (the request, the model's name, the prompt, a
 /// panic of the template), it is a status and its error. Admitted, the
@@ -841,20 +1007,46 @@ fn event_stream(body: crate::stream::SseBody<crate::stream::Clock>) -> Response 
 /// and ends on the stream's clock (`e2e_stream::TurnEnd`). A conversation
 /// it names is served as `chat_stream` serves one (`Route::Sealed`).
 ///
-/// The wait for the turn is unseen: the body's chunks leave at the cadence
-/// anyway. The open stream place is the caller's to hold.
-pub fn sealed_stream_start(
+/// Over a model of one request at a time, `Start::Running` at once: the
+/// wait for the turn is unseen, the body's chunks leave at the cadence
+/// anyway.
+///
+/// SECURITY: over a model that keeps a line of its own
+/// ([`crate::backend::LoadedModel::keeps_a_line`]) the start waits for the
+/// model's decision of the request before it chooses, as `chat_stream`
+/// waits before its 200: the stream's status is committed with its first
+/// chunk, and none is before the request holds its lane and pages. The
+/// generation says it started (the request is in its lane):
+/// `Start::Running`, the 200. The line refused it: `Start::Refused`, the
+/// refusal's own status, 503 with `Retry-After` (`retry_after` its seconds)
+/// when the line is full or the request waited in it past its bound, 413
+/// past the class; never an error event inside a 200. Until then nothing of
+/// the stream leaves: the caller, `e2e_gateway::answer_stream`, begins the
+/// stream once this returns. A caller who leaves meanwhile is seen at the
+/// request's next look, as on `chat_stream` (`UntilTheHeader`).
+///
+/// The open stream place is the caller's to hold.
+pub async fn sealed_stream_start(
     state: Arc<ServerState>,
     slot: AdmissionSlot,
     body: serde_json::Value,
     served: &str,
     end: crate::e2e_stream::TurnEnd,
+    retry_after: u32,
 ) -> crate::e2e_stream::Start {
     use crate::e2e_stream::Start;
     let mut req = match parse_chat_request(body) {
         Ok(req) => req,
         Err(refused) => return Start::Refused(refused.into()),
     };
+    // Not yet on the caller-sealed stream: its framer counts text one way
+    // (`crate::e2e_stream`). A whole sealed answer and the TD's own stream split it.
+    if req.thinking {
+        return Start::Refused(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            SEALED_STREAM_NO_THINKING,
+        ));
+    }
     match crate::openai::models::served(&req.model, served) {
         Ok(id) => req.model = id.to_string(),
         Err(refused) => return Start::Refused(refused),
@@ -871,7 +1063,18 @@ pub fn sealed_stream_start(
         model: req.model,
         include_usage: req.include_usage,
     };
-    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let key = slot.batch_key(Route::Sealed);
+    let waits_for_the_model = state.model.keeps_a_line();
+    // While the start waits, this task holds the channel's other end and
+    // outlives a caller who hangs up: the caller is asked too, until the
+    // head has left. A start that does not wait hands the channel to the
+    // body at once, and the channel alone tells, as before.
+    let caller = if waits_for_the_model {
+        slot.caller()
+    } else {
+        Caller::default()
+    };
     tokio::spawn(async move {
         let mut turn = state.lease.take_turn().await;
         turn.hold(slot.take());
@@ -881,18 +1084,24 @@ pub fn sealed_stream_start(
             .claims
             .reference_hex
             .clone_from(&req.x0ne.reference);
+        decoding.claims.thinking = req.thinking;
         decoding.conversation.clone_from(&conversation);
         let generation = {
             let state = state.clone();
             let prompt = prompt.clone();
             let tx = tx.clone();
             tokio::task::spawn_blocking(move || -> Generation {
-                let mut sink = crate::stream::ChannelSink::new(tx);
+                let mut sink = UntilTheHeader {
+                    sink: crate::stream::ChannelSink::new(tx),
+                    caller,
+                };
                 let ran = state.lease.run_live(&mut sink, |sink| {
                     let turn = conversation.as_deref();
-                    state.model.generate_turn(&prompt, &params, turn, sink)
+                    state
+                        .model
+                        .generate_turn_as(key, &prompt, &params, turn, sink)
                 });
-                (ran, sink.started, sink.text)
+                (ran, sink.sink.started, sink.sink.text)
             })
         };
         supervise(
@@ -908,7 +1117,30 @@ pub fn sealed_stream_start(
         )
         .await;
     });
-    Start::Running { rx, shape }
+    if !waits_for_the_model {
+        return Start::Running {
+            rx,
+            shape,
+            started: false,
+        };
+    }
+    // The model's decision, as `chat_stream` reads it before its 200. A
+    // refusal's turn is the generation's: `supervise` kept it in `end`
+    // before it sent the event.
+    match rx.recv().await {
+        Some(crate::stream::Event::Started) => Start::Running {
+            rx,
+            shape,
+            started: true,
+        },
+        Some(crate::stream::Event::Busy(message)) => {
+            Start::Refused(busy_refusal(message, retry_after))
+        }
+        Some(crate::stream::Event::Failed(status, message)) => {
+            Start::Refused(ApiError::new(status, message))
+        }
+        _ => Start::Refused(ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, INTERNAL)),
+    }
 }
 
 /// Waits for the generation and tells the stream how it ended. Signs only
@@ -1037,6 +1269,10 @@ fn finale(
         receipt: rcpt,
         opening,
         conversation: issued,
+        // A stream's end names no request (stage 4a: whole
+        // answers alone).
+        #[cfg(any(test, feature = "step-keys"))]
+        step_request: None,
     };
     match serde_json::to_string(&extra) {
         Ok(x0ne_json) => Event::Final(Box::new(Finale {
@@ -1079,7 +1315,78 @@ pub fn generate_error(e: anyhow::Error) -> (StatusCode, String) {
     if let Some(order) = e.downcast_ref::<crate::backend::ChatRefused>() {
         return (StatusCode::BAD_REQUEST, order.to_string());
     }
+    if let Some(busy) = line_busy(&e) {
+        return (StatusCode::SERVICE_UNAVAILABLE, busy.into());
+    }
     (StatusCode::INTERNAL_SERVER_ERROR, format!("generate: {e}"))
+}
+
+/// The sentence of a model's busy refusal, when `e` is one: its own line
+/// full ([`crate::session_batch::LineFull`], [`BUSY_MESSAGE`]) or waited in
+/// past its bound ([`crate::session_batch::LineWaitExpired`],
+/// [`LINE_WAIT_MESSAGE`]). Both are decided before the model tells its
+/// caller anything started, and a caller may send the request again as it
+/// is: they are answered as the admission's busy answer ([`busy_refusal`]).
+pub(crate) fn line_busy(e: &anyhow::Error) -> Option<&'static str> {
+    if e.downcast_ref::<crate::session_batch::LineFull>().is_some() {
+        Some(BUSY_MESSAGE)
+    } else if e
+        .downcast_ref::<crate::session_batch::LineWaitExpired>()
+        .is_some()
+    {
+        Some(LINE_WAIT_MESSAGE)
+    } else if e
+        .downcast_ref::<crate::session_batch::OutOfService>()
+        .is_some()
+    {
+        // Invariant 9: a request the batch never opened.
+        Some(OUT_OF_SERVICE_MESSAGE)
+    } else {
+        None
+    }
+}
+
+/// The code of a refusal a caller may send again, by its sentence:
+/// [`OUT_OF_SERVICE_CODE`] for a model out of service, else [`BUSY_CODE`].
+pub(crate) fn retryable_code(message: &str) -> &'static str {
+    if message == OUT_OF_SERVICE_MESSAGE {
+        OUT_OF_SERVICE_CODE
+    } else {
+        BUSY_CODE
+    }
+}
+
+/// The TD's busy answer with `message`: 503, its code ([`retryable_code`]:
+/// [`BUSY_CODE`], or [`OUT_OF_SERVICE_CODE`] for a model out of service),
+/// `Retry-After`.
+pub(crate) fn busy_refusal(message: &'static str, retry_after_seconds: u32) -> ApiError {
+    ApiError::new(StatusCode::SERVICE_UNAVAILABLE, message)
+        .code(retryable_code(message))
+        .retry_after(u64::from(retry_after_seconds))
+}
+
+/// SECURITY (invariant 9): the answer to any new request on a
+/// model out of service, given before anything of the request reaches the
+/// model: before a sealed request is opened, before the fields of a `/v1`
+/// body are read. 503, [`OUT_OF_SERVICE_CODE`], `Retry-After`. `None` while
+/// it serves.
+pub(crate) fn out_of_service(
+    model: &dyn LoadedModel,
+    retry_after_seconds: u32,
+) -> Option<ApiError> {
+    model
+        .out_of_service()
+        .then(|| busy_refusal(OUT_OF_SERVICE_MESSAGE, retry_after_seconds))
+}
+
+/// [`generate_error`] as the refusal a server answers: a model's busy
+/// refusal ([`line_busy`]) is the busy answer, with its `Retry-After`; any
+/// other a status and its sentence.
+fn generate_refusal(e: anyhow::Error, retry_after_seconds: u32) -> ApiError {
+    match line_busy(&e) {
+        Some(message) => busy_refusal(message, retry_after_seconds),
+        None => generate_error(e).into(),
+    }
 }
 
 /// The bounded queue in front of a one-request-at-a-time engine.
@@ -1121,7 +1428,7 @@ impl Admission {
             open_streams: Arc::new(tokio::sync::Semaphore::new(stream_places)),
             stream_places,
             busy_drains: Arc::new(tokio::sync::Semaphore::new(BUSY_DRAINS_AT_MOST)),
-            retry_after_seconds: 5,
+            retry_after_seconds: DEFAULT_RETRY_AFTER_SECONDS,
         }
     }
 
@@ -1226,6 +1533,33 @@ pub fn chat_prompt(messages: &[ChatMessage]) -> crate::prompt::Prompt {
     out.push_text("assistant\n<think>\n\n</think>\n\n");
     out
 }
+
+/// [`chat_prompt`] with the thinking block left to the model: Qwen3's
+/// template with `enable_thinking=True` writes the generation prompt alone
+/// (QwenLM/Qwen3 `chat_template`, read 2026-12-18). The model opens
+/// `<think>` itself; its block is split from the answer ([`crate::reasoning`]).
+pub fn thinking_prompt(messages: &[ChatMessage]) -> crate::prompt::Prompt {
+    let mut out = crate::prompt::Prompt::new();
+    for m in messages {
+        let role = match m.role.as_str() {
+            "system" | "assistant" => m.role.as_str(),
+            _ => "user",
+        };
+        out.push_control("<|im_start|>");
+        out.push_text(role);
+        out.push_text("\n");
+        out.push_text(&m.content);
+        out.push_control("<|im_end|>");
+        out.push_text("\n");
+    }
+    out.push_control("<|im_start|>");
+    out.push_text("assistant\n");
+    out
+}
+
+/// Why the caller-sealed stream refuses thinking (2026-12-18).
+pub const SEALED_STREAM_NO_THINKING: &str = "chat_template_kwargs.enable_thinking: not yet on \
+    the sealed stream; ask a whole sealed answer, or stream from the TD; refused rather than ignored";
 
 /// What `/attestation` publishes for independent re-verification.
 #[derive(Clone, Default)]
@@ -1347,6 +1681,11 @@ pub struct Serving {
     pub allowed_hosts: AllowedHosts,
     /// When a `/v1` stream's 200 leaves ([`StreamHead`]).
     pub stream_head: StreamHead,
+    /// The SHA-256 of the SPKI of the one client the cloud TD's mutual TLS
+    /// accepts (`tls::server_config`): the batch key of every `/v1`
+    /// request ([`crate::backend::BatchKey::Client`]). `None` on a server
+    /// that authenticates no client: each request is a key of its own.
+    pub batch_client: Option<[u8; 32]>,
     /// The tick the cloud TD pads at, in this crate's unit tests only
     /// ([`crate::padding::Tick`]): a build that serves has no such field.
     #[cfg(test)]
@@ -1373,11 +1712,19 @@ pub enum StreamHead {
     /// the generation starts the frames are the stream's padding, and a
     /// refusal found in the turn is the stream's last event, with
     /// `x0ne_status` (`crate::stream::SseBody::before_start`). The cloud TD.
+    /// Over a model that keeps a line of its own
+    /// ([`crate::backend::LoadedModel::keeps_a_line`]): once the request
+    /// holds its place there, on a tick and no sooner than the first; a
+    /// refusal in the line is an HTTP status (`chat_stream`).
     AtFirstTick,
 }
 
 /// `--max-queue` when the operator names none.
 pub const DEFAULT_MAX_QUEUE: usize = 8;
+
+/// Seconds in `Retry-After` of a busy answer, the admission's and the one
+/// for a model whose own line is full when no admission slot says otherwise.
+pub const DEFAULT_RETRY_AFTER_SECONDS: u32 = 5;
 
 /// `error.code` of every 503 for a full model or a full set of open streams,
 /// with `Retry-After`: the one refusal a caller may resend unchanged.
@@ -1388,6 +1735,26 @@ pub const BUSY_CODE: &str = "busy";
 /// how many requests were in flight, "1 are" on the cloud TD.
 pub(crate) const BUSY_MESSAGE: &str = "busy: this engine takes no more requests for now; \
      send the request again after the seconds in Retry-After";
+
+/// `error.message` of the 503 of a request that waited its longest in a
+/// model's own line and was given no place
+/// ([`crate::session_batch::LineWaitExpired`]): busy too, with no count
+/// either.
+pub(crate) const LINE_WAIT_MESSAGE: &str = "busy: this request waited its longest for a place on \
+     this engine; send the request again after the seconds in Retry-After";
+
+/// SECURITY (invariant 9): `error.code` of the 503 of a model
+/// out of service ([`crate::backend::LoadedModel::out_of_service`]): its
+/// batch stopped, the request was not computed, and its caller may send it
+/// again, to another node. The relay reads it to hold its TD lost, and
+/// gives it itself to every request it has not handed to that TD
+/// (`crate::local_api`); [`BUSY_CODE`] it would send again to the same TD.
+pub const OUT_OF_SERVICE_CODE: &str = "out_of_service";
+
+/// `error.message` of the 503 of a model out of service
+/// ([`OUT_OF_SERVICE_CODE`]): names no request and no key.
+pub const OUT_OF_SERVICE_MESSAGE: &str = "out of service: this engine's batch stopped and serves \
+     nothing more; nothing of this request was computed, send it again to another node";
 
 /// `error.message` of the 503 of a full set of open streams ([`StreamsFull`]),
 /// with no count either.
@@ -1400,6 +1767,7 @@ impl Default for Serving {
             admission: Admission::new(DEFAULT_MAX_QUEUE),
             allowed_hosts: AllowedHosts::loopback(),
             stream_head: StreamHead::AtFirstToken,
+            batch_client: None,
             #[cfg(test)]
             tick: crate::padding::Tick::PRODUCTION,
         }
@@ -1542,6 +1910,11 @@ pub struct AdmissionSlot {
     retry_after_seconds: u32,
     /// [`Serving::stream_head`]; [`StreamHead::AtFirstToken`] outside [`admit`].
     stream_head: StreamHead,
+    /// [`Serving::batch_client`]; `None` outside [`admit`].
+    batch_client: Option<[u8; 32]>,
+    /// The batch key a caller-sealed request's sealed body named
+    /// ([`Self::sealed_as`]); `None` for every other request.
+    sealed_key: Option<crate::backend::BatchKey>,
 }
 
 impl AdmissionSlot {
@@ -1552,6 +1925,45 @@ impl AdmissionSlot {
             open_streams: Some(admission.open_streams.clone()),
             retry_after_seconds: admission.retry_after_seconds,
             stream_head: StreamHead::AtFirstToken,
+            batch_client: None,
+            sealed_key: None,
+        }
+    }
+
+    /// The place of a request no admission let in (a caller-sealed request
+    /// answered outside [`admit`]): as no place, but for the key
+    /// [`Self::sealed_as`] gives it. Its busy answers wait
+    /// [`DEFAULT_RETRY_AFTER_SECONDS`], as a request with no place.
+    pub(crate) fn unadmitted() -> Self {
+        Self {
+            retry_after_seconds: DEFAULT_RETRY_AFTER_SECONDS,
+            ..Self::default()
+        }
+    }
+
+    /// SECURITY: this place, for a caller-sealed request whose sealed body
+    /// named a batch secret, which the TD's gateway derived into `key`
+    /// (`crate::batch_secret`): its [`Self::batch_key`] on the sealed route.
+    /// Nothing a carrier writes in clear reaches it.
+    #[must_use]
+    pub(crate) fn sealed_as(mut self, key: crate::backend::BatchKey) -> Self {
+        self.sealed_key = Some(key);
+        self
+    }
+
+    /// SECURITY: whose request this is, by the route it came on: on `/v1`,
+    /// the one client the TD's mutual TLS accepts ([`Serving::batch_client`]);
+    /// a caller-sealed request, which may come from any caller through a
+    /// gateway, is the key its sealed batch secret gave it on a gateway that
+    /// batches by secret (`AdmissionSlot::sealed_as`), else, as a request to a
+    /// server that pins no client, a key of its own
+    /// ([`crate::backend::BatchKey::alone`]). A batch never puts two keys in
+    /// one step (`core_batch`, `session_batch`).
+    pub fn batch_key(&self, route: Route) -> crate::backend::BatchKey {
+        match (route, self.batch_client, self.sealed_key) {
+            (Route::Chat, Some(spki), _) => crate::backend::BatchKey::Client(spki),
+            (Route::Sealed, _, Some(key)) => key,
+            _ => crate::backend::BatchKey::alone(),
         }
     }
 
@@ -1564,6 +1976,12 @@ impl AdmissionSlot {
     /// leaves outside [`isolate_panics`].
     pub fn caller(&self) -> Caller {
         self.caller.clone()
+    }
+
+    /// The seconds of a busy answer to the request this place was taken
+    /// for: the admission's.
+    pub(crate) fn retry_after_seconds(&self) -> u32 {
+        self.retry_after_seconds
     }
 
     /// The permit, once; `None` after the first call.
@@ -1709,6 +2127,7 @@ pub async fn admit(
     };
     let mut slot = AdmissionSlot::new(permit, &serving.admission);
     slot.stream_head = serving.stream_head;
+    slot.batch_client = serving.batch_client;
     let mut req = req.map(|inner| {
         axum::body::Body::new(QueuedBody {
             inner,
@@ -1750,21 +2169,46 @@ async fn drop_body(req: axum::extract::Request) {
 
 /// Whether the caller of a request still waits for its answer. The request's
 /// task outlives a caller who hangs up ([`isolate_panics`]): this is how it
-/// learns that nobody reads what it computes.
+/// learns that nobody reads what it computes, at once when it waits
+/// ([`Self::left`]).
 #[derive(Clone, Default)]
-pub struct Caller(Arc<AtomicBool>);
+pub struct Caller(Arc<CallerGone>);
+
+#[derive(Default)]
+struct CallerGone {
+    gone: AtomicBool,
+    told: tokio::sync::Notify,
+}
 
 impl Caller {
     /// The connection the request came on is closed, or its answer is no
     /// longer awaited.
     pub fn gone(&self) -> bool {
-        self.0.load(Ordering::Relaxed)
+        self.0.gone.load(Ordering::SeqCst)
+    }
+
+    /// Resolves once the caller is gone: at once if it is, else when it
+    /// leaves. Until 2026-12-13 the relay looked every 100 ms instead.
+    pub async fn left(&self) {
+        let told = self.0.told.notified();
+        let mut told = std::pin::pin!(told);
+        told.as_mut().enable();
+        if self.gone() {
+            return;
+        }
+        told.await;
+    }
+
+    /// Marks this caller gone and wakes what waits on it.
+    fn goes(&self) {
+        self.0.gone.store(true, Ordering::SeqCst);
+        self.0.told.notify_waiters();
     }
 
     /// Marks this caller gone, as its closed connection does.
     #[cfg(test)]
     pub(crate) fn leaves(&self) {
-        self.0.store(true, Ordering::Relaxed);
+        self.goes();
     }
 }
 
@@ -1823,7 +2267,7 @@ struct Awaited {
 impl Drop for Awaited {
     fn drop(&mut self) {
         if !self.answered {
-            self.caller.0.store(true, Ordering::Relaxed);
+            self.caller.goes();
         }
     }
 }
@@ -1894,15 +2338,39 @@ fn listed(model: &dyn LoadedModel, max_completion_tokens: usize) -> Json<serde_j
     }]))
 }
 
-/// [`serve`] with the operator's limits and `Host` list.
+/// [`serve`] with the operator's limits and `Host` list. Over a model that
+/// bounds its reader, each connection has that bound as its write delay
+/// (`write_stall`).
 pub async fn serve_with(
     listener: tokio::net::TcpListener,
     state: ServerState,
     serving: Serving,
 ) -> std::io::Result<()> {
+    let stall = write_stall(&*state.model);
     let app = app(state, Arc::new(serving));
-    serve_http(listener, app, HEAD_TIMEOUT, std::future::pending()).await;
+    serve_http_within(listener, app, HEAD_TIMEOUT, stall, std::future::pending()).await;
     Ok(())
+}
+
+/// The write delay of the connections of a server of `model`: how long a
+/// connection has to take one more byte of an answer that waits on it,
+/// before it is closed and the answer dropped with it ([`StalledWrites`]).
+///
+/// SECURITY: a model that bounds its reader has that bound
+/// ([`LoadedModel::reader_bound`]: a session batch's, 30 s at most,
+/// [`crate::session_batch::READER_WAIT_AT_MOST`]). What such a model has
+/// computed for a request it released waits for its reader in this server,
+/// in the stream's channel and its body: a reader that takes nothing for
+/// the bound has its connection closed, and the body, the channel and the
+/// text they hold are dropped with it, zeroed ([`crate::wiped`]); a
+/// generation still under way hears that nobody reads and ends. hyper
+/// times no write, and a body it no longer polls has no clock of its own.
+/// What the socket has taken is the kernel's: the bound is on a connection
+/// that takes nothing, not on what its peer has read.
+///
+/// Any other model has no write delay, as before ([`serve_http`]).
+pub(crate) fn write_stall(model: &dyn LoadedModel) -> Option<std::time::Duration> {
+    model.reader_bound()
 }
 
 /// What a connection of a plain-HTTP server has to send a whole request
@@ -1918,11 +2386,39 @@ pub const HEAD_TIMEOUT: std::time::Duration = crate::cloud_serve::DEFAULT_HEAD_T
 /// open one closed once the answer it is writing is out, and the return once
 /// all are. `axum::serve` gives hyper no timer, and hyper 1.11 then drops
 /// its header timeout in silence: a connection that sent nothing, or a head
-/// without its end, stayed open for as long as its peer did.
+/// without its end, stayed open for as long as its peer did. An answer's
+/// writing is not timed here ([`serve_http_dropping_stalled`] times it).
 pub async fn serve_http(
     listener: tokio::net::TcpListener,
     app: Router,
     head_timeout: std::time::Duration,
+    stop: impl std::future::Future<Output = ()> + Send + 'static,
+) {
+    serve_http_within(listener, app, head_timeout, None, stop).await;
+}
+
+/// [`serve_http`], and a connection that has taken none of an answer's
+/// waiting bytes for `write_stall` is dropped, that answer with it
+/// (`StalledWrites`): for a server whose answers hold what other callers
+/// wait for, as the relay's local endpoint, where each holds a lane of the
+/// TD.
+pub async fn serve_http_dropping_stalled(
+    listener: tokio::net::TcpListener,
+    app: Router,
+    head_timeout: std::time::Duration,
+    write_stall: std::time::Duration,
+    stop: impl std::future::Future<Output = ()> + Send + 'static,
+) {
+    serve_http_within(listener, app, head_timeout, Some(write_stall), stop).await;
+}
+
+/// [`serve_http`], each connection under [`StalledWrites`] when
+/// `write_stall` is given.
+async fn serve_http_within(
+    listener: tokio::net::TcpListener,
+    app: Router,
+    head_timeout: std::time::Duration,
+    write_stall: Option<std::time::Duration>,
     stop: impl std::future::Future<Output = ()> + Send + 'static,
 ) {
     let listener = Arc::new(listener);
@@ -1938,13 +2434,16 @@ pub async fn serve_http(
             tcp = accepted(&listener) => tcp,
             () = stopping.closed() => break,
         };
-        tokio::spawn(serve_connection(
-            tcp,
-            app.clone(),
-            head_timeout,
-            stopping.clone(),
-            open.clone(),
-        ));
+        let (app, stopping, open) = (app.clone(), stopping.clone(), open.clone());
+        match write_stall {
+            Some(stall) => {
+                let tcp = StalledWrites::new(tcp, stall);
+                tokio::spawn(serve_connection(tcp, app, head_timeout, stopping, open));
+            }
+            None => {
+                tokio::spawn(serve_connection(tcp, app, head_timeout, stopping, open));
+            }
+        }
     }
     drop(open);
     drop(listener);
@@ -2042,8 +2541,10 @@ async fn accepted(listener: &tokio::net::TcpListener) -> tokio::net::TcpStream {
 
 /// One connection of [`serve_http`]: requests one after the other, each
 /// head whole within `head_timeout` of the accept or of the answer before,
-/// else the connection is closed. An answer is not timed by it. `stopping`
-/// closed: the answer in flight is the last. `_open` is held to the end.
+/// else the connection is closed. An answer is not timed by it: hyper has
+/// no timer for a write, and `io` times its own when it is a
+/// [`StalledWrites`]. `stopping` closed: the answer in flight is the last.
+/// `_open` is held to the end.
 pub(crate) async fn serve_connection<I>(
     io: I,
     app: Router,
@@ -2070,6 +2571,144 @@ pub(crate) async fn serve_connection<I>(
                 conn.as_mut().graceful_shutdown();
             }
         }
+    }
+}
+
+/// A connection whose answers do not wait for ever on a peer that stopped
+/// reading. While bytes of an answer wait on the connection, it has
+/// `stall` to take one more; past that every write fails (`TimedOut`),
+/// hyper ends the connection in error, and the answer's body is dropped
+/// with it, with what it holds: on the relay's local endpoint, the TD's
+/// lane of the request (`local_api::Turn::holds`).
+///
+/// hyper 1.12 has no write or idle timeout for an HTTP/1 connection: its
+/// only timer is the one for a request's head (`header_read_timeout`).
+/// Writing into a socket that is full, it waits on the flush and no longer
+/// polls the answer's body, so nothing the body holds comes back for as
+/// long as the peer keeps its socket open, and no timer of the body's
+/// producer can tell, as nothing polls what it queued.
+///
+/// The wait is between two bytes the connection takes, as nginx's
+/// `send_timeout` is between two writes: it starts with a write that takes
+/// nothing and ends with the next that takes anything. It is not a bound
+/// on an answer's time, nor on how long bytes wait: an answer written for
+/// longer than `stall` to a peer that reads is not timed, and a connection
+/// with nothing to write never is. What a socket takes is what its buffer
+/// has room for, not what its peer read: a peer far slower than its answer,
+/// the socket full all along, is one that stopped.
+///
+/// Written for a socket, whose flush does nothing: a flush is passed on,
+/// not timed. Under a TLS stream it times the socket's writes, whatever
+/// the TLS layer buffers above it (the cloud TD's connections).
+/// Without a `stall` ([`Self::within`]), nothing is timed.
+pub(crate) struct StalledWrites<I> {
+    io: I,
+    stall: Option<std::time::Duration>,
+    /// While bytes offered wait on the peer, none taken: when they are
+    /// given up.
+    given_up: Option<std::pin::Pin<Box<tokio::time::Sleep>>>,
+}
+
+impl<I> StalledWrites<I> {
+    pub(crate) fn new(io: I, stall: std::time::Duration) -> Self {
+        Self::within(io, Some(stall))
+    }
+
+    /// [`Self::new`] when `stall` is given; `None`, a connection whose
+    /// writes are passed on untimed.
+    pub(crate) fn within(io: I, stall: Option<std::time::Duration>) -> Self {
+        Self {
+            io,
+            stall,
+            given_up: None,
+        }
+    }
+
+    /// `wrote`, what the connection said of `offered` bytes, as the caller
+    /// gets it: the wait ends when any were taken, starts or goes on when
+    /// none were, and is an error once it has lasted `stall`.
+    fn timed(
+        &mut self,
+        cx: &mut std::task::Context<'_>,
+        offered: usize,
+        wrote: std::task::Poll<std::io::Result<usize>>,
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        use std::future::Future as _;
+        use std::task::Poll;
+        let Some(stall) = self.stall else {
+            return wrote;
+        };
+        if offered == 0 {
+            return wrote;
+        }
+        match wrote {
+            Poll::Ready(Ok(taken)) if taken > 0 => {
+                self.given_up = None;
+                wrote
+            }
+            Poll::Ready(Err(_)) => wrote,
+            _ => {
+                let given_up = self
+                    .given_up
+                    .get_or_insert_with(|| Box::pin(tokio::time::sleep(stall)));
+                if given_up.as_mut().poll(cx).is_ready() {
+                    return Poll::Ready(Err(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        "the peer did not take the answer in time",
+                    )));
+                }
+                wrote
+            }
+        }
+    }
+}
+
+impl<I: tokio::io::AsyncRead + Unpin> tokio::io::AsyncRead for StalledWrites<I> {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.io).poll_read(cx, buf)
+    }
+}
+
+impl<I: tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWrite for StalledWrites<I> {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        let wrote = std::pin::Pin::new(&mut self.io).poll_write(cx, buf);
+        self.timed(cx, buf.len(), wrote)
+    }
+
+    fn poll_write_vectored(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        bufs: &[std::io::IoSlice<'_>],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        let offered = bufs.iter().map(|buf| buf.len()).sum();
+        let wrote = std::pin::Pin::new(&mut self.io).poll_write_vectored(cx, bufs);
+        self.timed(cx, offered, wrote)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.io.is_write_vectored()
+    }
+
+    fn poll_flush(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.io).poll_flush(cx)
+    }
+
+    fn poll_shutdown(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.io).poll_shutdown(cx)
     }
 }
 
@@ -2191,6 +2830,7 @@ pub(crate) mod tests {
                 receipt: s.receipt,
                 opening: s.opening,
                 conversation,
+                step_request: None,
             };
             serde_json::to_string(&extra).unwrap().len()
         };
@@ -2233,6 +2873,8 @@ pub(crate) mod tests {
                 conversation_commitment_hex: "f".repeat(64),
             }),
             reference_hex: Some("f".repeat(64)),
+            thinking: true,
+            reasoning_effort: Some(crate::harmony::Effort::Medium),
         };
         let issued = crate::context::Issued {
             handle: crate::context::Handle::from_bytes([0xff; 32]),
@@ -2560,6 +3202,193 @@ pub(crate) mod tests {
             body.contains("<h1>x0ne Engine</h1>"),
             "the page served is the console, under the product's name"
         );
+    }
+
+    /// A model that batches within one client and records the batch key of
+    /// every request it is handed.
+    struct KeyRecorder(std::sync::Arc<std::sync::Mutex<Vec<crate::backend::BatchKey>>>);
+    impl crate::backend::LoadedModel for KeyRecorder {
+        fn generate(
+            &self,
+            _prompt: &crate::prompt::Prompt,
+            _max_tokens: usize,
+        ) -> anyhow::Result<(String, (u32, u32))> {
+            Ok(("ok".into(), (1, 1)))
+        }
+        fn generate_turn_as(
+            &self,
+            key: crate::backend::BatchKey,
+            prompt: &crate::prompt::Prompt,
+            params: &GenerationParams,
+            conversation: Option<&crate::conversation::Turn>,
+            sink: &mut dyn crate::backend::TokenSink,
+        ) -> anyhow::Result<crate::backend::Completion> {
+            self.0.lock().unwrap().push(key);
+            self.generate_turn(prompt, params, conversation, sink)
+        }
+        fn model_digest_hex(&self) -> String {
+            "deadbeef".into()
+        }
+        fn compute_device(&self) -> String {
+            "cuda:0".into()
+        }
+        fn isolation(&self) -> crate::backend::Isolation {
+            crate::backend::Isolation::WITHIN_ONE_CLIENT
+        }
+    }
+
+    /// SECURITY: a request's batch key is the client the TD pins, on `/v1`
+    /// only, whole or streamed; a caller-sealed request, and any request to a
+    /// server that pins no client, is a key of its own, equal to no other. A
+    /// failure is a sealed request (any caller, through a gateway) batched
+    /// with the pinned client's, or two unauthenticated requests batched
+    /// together.
+    #[tokio::test]
+    async fn the_batch_key_is_the_pinned_client_on_v1_and_alone_otherwise() {
+        use crate::backend::BatchKey;
+        let free = AdmissionSlot::default();
+        let pinned = AdmissionSlot {
+            batch_client: Some([5u8; 32]),
+            ..AdmissionSlot::default()
+        };
+        assert_eq!(pinned.batch_key(Route::Chat), BatchKey::Client([5u8; 32]));
+        for slot in [&free, &pinned] {
+            let (a, b) = (slot.batch_key(Route::Sealed), slot.batch_key(Route::Sealed));
+            assert!(matches!(a, BatchKey::Alone(_)) && a != b, "{a:?} {b:?}");
+        }
+        let (a, b) = (free.batch_key(Route::Chat), free.batch_key(Route::Chat));
+        assert!(matches!(a, BatchKey::Alone(_)) && a != b, "{a:?} {b:?}");
+        for (client, want_client) in [(Some([5u8; 32]), true), (None, false)] {
+            let keys = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+            let addr = spawn_serving(
+                Box::new(KeyRecorder(keys.clone())),
+                Serving {
+                    batch_client: client,
+                    ..short_tick()
+                },
+            )
+            .await;
+            let http = reqwest::Client::new();
+            for stream in [false, true] {
+                let r = http
+                    .post(format!("http://{addr}/v1/chat/completions"))
+                    .json(
+                        &serde_json::json!({"messages": [{"role": "user", "content": "hi"}],
+                        "max_tokens": 1, "stream": stream}),
+                    )
+                    .send()
+                    .await
+                    .unwrap();
+                assert_eq!(r.status(), 200);
+                let _ = r.bytes().await.unwrap();
+            }
+            let keys = keys.lock().unwrap().clone();
+            assert_eq!(keys.len(), 2, "{keys:?}");
+            if want_client {
+                assert!(
+                    keys.iter().all(|k| *k == BatchKey::Client([5u8; 32])),
+                    "{keys:?}"
+                );
+            } else {
+                assert!(
+                    keys.iter().all(|k| matches!(k, BatchKey::Alone(_))) && keys[0] != keys[1],
+                    "{keys:?}"
+                );
+            }
+        }
+    }
+
+    /// SECURITY (invariant 4): on a TD whose session config
+    /// names the scope `sealed_caller`, a `/v1` request, whole or streamed,
+    /// is a key of its own, never the relay's: `/v1` carries no batch
+    /// secret, and the relay's key is every caller's behind a gateway. The
+    /// cloud start-up gives `Serving::batch_client` the config's
+    /// `v1_batch_client` (`cloud_source_sweep.rs` holds `main.rs` to it),
+    /// and turns the sealed route to batch by secret under that scope alone
+    /// (`batches_by_secret`). Under the scope `client`, and with no batch,
+    /// `/v1` is the relay's key as before, and nothing batches by secret.
+    /// A failure is a `/v1` request that shares a step with another, or
+    /// with a sealed request, under the new scope.
+    #[tokio::test]
+    async fn under_the_sealed_caller_scope_v1_is_alone_never_the_relay() {
+        use crate::backend::BatchKey;
+        use crate::cloud_config::{Batch, CloudConfig, ScopedBatch, SessionBatch};
+        let base = || {
+            CloudConfig::new(
+                "qwen3:0.6b",
+                [5u8; 32],
+                [0xcd; 32],
+                1_760_303_100,
+                "cpu+gpu",
+                443,
+                64,
+            )
+        };
+        let sealed = base().with_batch(ScopedBatch::SealedCaller(SessionBatch {
+            lanes: 4,
+            max_ctx: 4096,
+            chunk: 512,
+            pages: 0,
+        }));
+        let blind = base().with_batch(ScopedBatch::Client(Batch {
+            slots: 4,
+            class: 4096,
+            chunk: 512,
+            cadence: 4,
+            host_rows: 4,
+            host_window_ms: 3,
+        }));
+        assert!(sealed.batches_by_secret());
+        assert_eq!(sealed.v1_batch_client(), None);
+        for other in [&base(), &blind] {
+            assert!(!other.batches_by_secret(), "{:?}", other.batch);
+            assert_eq!(
+                other.v1_batch_client(),
+                Some([5u8; 32]),
+                "{:?}",
+                other.batch
+            );
+        }
+        for (config, relay) in [(&sealed, false), (&blind, true), (&base(), true)] {
+            let keys = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+            let addr = spawn_serving(
+                Box::new(KeyRecorder(keys.clone())),
+                Serving {
+                    batch_client: config.v1_batch_client(),
+                    ..short_tick()
+                },
+            )
+            .await;
+            let http = reqwest::Client::new();
+            for stream in [false, true, false] {
+                let r = http
+                    .post(format!("http://{addr}/v1/chat/completions"))
+                    .json(
+                        &serde_json::json!({"messages": [{"role": "user", "content": "hi"}],
+                        "max_tokens": 1, "stream": stream}),
+                    )
+                    .send()
+                    .await
+                    .unwrap();
+                assert_eq!(r.status(), 200);
+                let _ = r.bytes().await.unwrap();
+            }
+            let keys = keys.lock().unwrap().clone();
+            assert_eq!(keys.len(), 3, "{keys:?}");
+            if relay {
+                assert!(
+                    keys.iter().all(|k| *k == BatchKey::Client([5u8; 32])),
+                    "{keys:?}"
+                );
+            } else {
+                assert!(
+                    keys.iter().all(|k| matches!(k, BatchKey::Alone(_))),
+                    "{keys:?}"
+                );
+                let distinct: std::collections::HashSet<_> = keys.iter().collect();
+                assert_eq!(distinct.len(), keys.len(), "{keys:?}");
+            }
+        }
     }
 
     /// A model that reports a device no fixture would produce by accident.
@@ -3061,6 +3890,49 @@ pub(crate) mod tests {
             panic!("not one model: {listed}");
         };
         entry.clone()
+    }
+
+    /// [`spawn_serving`] with a lease of `lanes` turns at once, as a TD of a
+    /// batch has: every request in its turn at once, the model's own line
+    /// the only one.
+    pub(crate) async fn spawn_serving_lanes(
+        model: Box<dyn crate::backend::LoadedModel>,
+        serving: Serving,
+        lanes: usize,
+    ) -> std::net::SocketAddr {
+        let listener = crate::gate::bind(&proof(), "127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        serve_lanes_on(listener, model, serving, lanes);
+        addr
+    }
+
+    /// [`spawn_serving_lanes`] on `listener`, for a test that sets the
+    /// options of its sockets.
+    pub(crate) fn serve_lanes_on(
+        listener: tokio::net::TcpListener,
+        model: Box<dyn crate::backend::LoadedModel>,
+        serving: Serving,
+        lanes: usize,
+    ) {
+        let p = proof();
+        let identity = SessionIdentity::generate([7u8; 32], [9u8; 32]);
+        tokio::spawn(async move {
+            let _ = serve_with(
+                listener,
+                ServerState {
+                    raw_evidence: RawEvidence::default(),
+                    proof: p,
+                    identity,
+                    model,
+                    max_completion_tokens: 1024,
+                    lease: live_lease().ticking(serving.tick).with_lanes(lanes),
+                    salt_source: Box::new(|| [3u8; 32]),
+                    challenge_source: challenge_fixture(),
+                },
+                serving,
+            )
+            .await;
+        });
     }
 
     /// [`spawn_serving`] under the ceiling `ceiling` on one answer.
@@ -7462,5 +8334,507 @@ pub(crate) mod tests {
                 "{error}"
             );
         }
+    }
+
+    // -- writes that stall ------------------------------------------------
+
+    /// `write`, waited for at most `bound` on the paused clock: a write that
+    /// never ends fails the test instead of hanging it, as a paused clock
+    /// with no timer left never moves.
+    async fn within<T>(
+        bound: std::time::Duration,
+        write: impl std::future::Future<Output = T>,
+    ) -> T {
+        tokio::time::timeout(bound, write)
+            .await
+            .expect("a write still waits long past its stall: it has no end")
+    }
+
+    /// SECURITY (availability): [`StalledWrites`], the write timeout hyper
+    /// does not have. Over a pipe of 1 KiB whose reader takes nothing, a
+    /// write of 4 KiB: the pipe takes 1 KiB, the rest waits, and 30 s after
+    /// the write that was not taken whole, to the millisecond and not
+    /// before, the write fails `TimedOut`; a write after it fails at once.
+    /// Paused clock. A failure is a connection that waits on its peer
+    /// without an end, its answer's body never dropped.
+    #[tokio::test(start_paused = true)]
+    async fn a_write_that_stalls_fails_at_its_time_and_not_before() {
+        use tokio::io::AsyncWriteExt as _;
+        let stall = std::time::Duration::from_secs(30);
+        let (near, _far) = tokio::io::duplex(1024);
+        let mut conn = StalledWrites::new(near, stall);
+        let began = tokio::time::Instant::now();
+        let wrote = within(stall * 3, conn.write_all(&[7u8; 4096])).await;
+        assert_eq!(
+            wrote.unwrap_err().kind(),
+            std::io::ErrorKind::TimedOut,
+            "the write that stalled"
+        );
+        assert_eq!(began.elapsed(), stall);
+        let again = within(stall * 3, conn.write_all(b"x")).await;
+        assert_eq!(again.unwrap_err().kind(), std::io::ErrorKind::TimedOut);
+        assert_eq!(began.elapsed(), stall, "a write after the stall waited");
+    }
+
+    /// The wait of [`StalledWrites`] is between two bytes taken, not for
+    /// the whole answer: a slow reader keeps its answer. A reader that
+    /// takes 100 bytes from a full pipe of 1 KiB at 10 s and at 20 s, then
+    /// nothing: the write of 8 KiB does not fail at 30 s, it fails 30 s
+    /// after the last byte taken, at 50 s. And the wait ends with the
+    /// bytes: a write of 2 KiB whose second half is taken at 20 s succeeds
+    /// then, a write 25 s later is not timed, and the next stall has its
+    /// own 30 s. Paused clock. A failure is a wait counted from an answer's
+    /// first full socket, which cuts every answer that is produced faster
+    /// than its reader takes it for more than 30 s.
+    #[tokio::test(start_paused = true)]
+    async fn a_stalled_writes_wait_is_between_two_bytes_taken() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let stall = std::time::Duration::from_secs(30);
+        let secs = std::time::Duration::from_secs;
+        let (near, mut far) = tokio::io::duplex(1024);
+        let mut conn = StalledWrites::new(near, stall);
+        let began = tokio::time::Instant::now();
+        let writer = tokio::spawn(async move { conn.write_all(&[7u8; 8192]).await });
+        let mut little = [0u8; 100];
+        for _ in 0..2 {
+            tokio::time::sleep(secs(10)).await;
+            far.read_exact(&mut little).await.unwrap();
+        }
+        let wrote = within(stall * 3, writer).await.unwrap();
+        assert_eq!(wrote.unwrap_err().kind(), std::io::ErrorKind::TimedOut);
+        assert_eq!(
+            began.elapsed(),
+            secs(20) + stall,
+            "30 s after the last byte"
+        );
+
+        let (near, mut far) = tokio::io::duplex(1024);
+        let mut conn = StalledWrites::new(near, stall);
+        let began = tokio::time::Instant::now();
+        let reader = tokio::spawn(async move {
+            tokio::time::sleep(secs(20)).await;
+            let mut all = vec![0u8; 2048 + 512];
+            far.read_exact(&mut all).await.unwrap();
+            far
+        });
+        conn.write_all(&[7u8; 2048])
+            .await
+            .expect("all taken at 20 s");
+        assert_eq!(began.elapsed(), secs(20));
+        tokio::time::sleep(secs(25)).await;
+        conn.write_all(&[7u8; 512])
+            .await
+            .expect("a write taken whole, 45 s after the first stall began");
+        let _far = reader.await.unwrap();
+        assert_eq!(began.elapsed(), secs(45));
+        let wrote = within(stall * 3, conn.write_all(&[7u8; 4096])).await;
+        assert_eq!(wrote.unwrap_err().kind(), std::io::ErrorKind::TimedOut);
+        assert_eq!(
+            began.elapsed(),
+            secs(45) + stall,
+            "the next stall's own wait"
+        );
+    }
+
+    /// A connection under [`StalledWrites`] that writes nothing is not
+    /// timed, and what it reads is not touched: silent for ten times the
+    /// stall, it then reads its peer's bytes and writes an answer that is
+    /// taken whole. Paused clock. A failure is an idle connection of a
+    /// client's pool closed at 30 s, or a long answer cut at its 31st second.
+    #[tokio::test(start_paused = true)]
+    async fn a_connection_that_writes_nothing_is_not_timed() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let stall = std::time::Duration::from_secs(30);
+        let (near, mut far) = tokio::io::duplex(1024);
+        let mut conn = StalledWrites::new(near, stall);
+        tokio::time::sleep(stall * 10).await;
+        far.write_all(b"ping").await.unwrap();
+        let mut ping = [0u8; 4];
+        conn.read_exact(&mut ping).await.unwrap();
+        assert_eq!(&ping, b"ping");
+        conn.write_all(b"pong").await.expect("a write taken whole");
+        tokio::time::sleep(stall * 10).await;
+        conn.write_all(b"pong")
+            .await
+            .expect("a second, 300 s later");
+        let mut pongs = [0u8; 8];
+        far.read_exact(&mut pongs).await.unwrap();
+        assert_eq!(&pongs, b"pongpong");
+    }
+
+    /// Qwen3 with its thinking mode: answers `.0` whatever it is asked, and
+    /// renders the thinking prompt as the served Qwen3 backends do.
+    struct Thinks(&'static str);
+    impl crate::backend::LoadedModel for Thinks {
+        fn generate(
+            &self,
+            _prompt: &crate::prompt::Prompt,
+            max_tokens: usize,
+        ) -> anyhow::Result<(String, (u32, u32))> {
+            Ok((self.0.into(), (1, max_tokens as u32 / 2)))
+        }
+        fn try_thinking_prompt(
+            &self,
+            messages: &[ChatMessage],
+        ) -> anyhow::Result<crate::prompt::Prompt> {
+            Ok(thinking_prompt(messages))
+        }
+        fn model_digest_hex(&self) -> String {
+            "deadbeef".into()
+        }
+        fn compute_device(&self) -> String {
+            "cpu".into()
+        }
+        fn isolation(&self) -> crate::backend::Isolation {
+            crate::backend::Isolation::NONE_OF_IT
+        }
+    }
+
+    const THOUGHT: &str = "<think>\nTwo and two.\n</think>\n\nFour.";
+
+    fn asked(thinking: Option<serde_json::Value>) -> serde_json::Value {
+        let mut body = serde_json::json!({"messages": [{"role": "user", "content": "2+2?"}],
+            "max_completion_tokens": 8});
+        if let Some(t) = thinking {
+            body["chat_template_kwargs"] = serde_json::json!({ "enable_thinking": t });
+        }
+        body
+    }
+
+    /// The session key `v`'s receipt names, as the SDK is handed it.
+    fn key_of(v: &serde_json::Value) -> [u8; 32] {
+        let hex = v["x0ne"]["receipt"]["session_public_key_hex"]
+            .as_str()
+            .unwrap();
+        let bytes: Vec<u8> = (0..32)
+            .map(|i| u8::from_str_radix(&hex[2 * i..2 * i + 2], 16).unwrap())
+            .collect();
+        bytes.try_into().unwrap()
+    }
+
+    /// The receipt of `v` (a whole answer, or a stream's final chunk) and its opening.
+    fn receipt_of(
+        v: &serde_json::Value,
+    ) -> (receipt::InferenceReceipt, receipt::CommitmentOpening) {
+        let rcpt: receipt::InferenceReceipt =
+            serde_json::from_value(v["x0ne"]["receipt"].clone()).unwrap();
+        let opening = serde_json::from_value(v["x0ne"]["opening"].clone()).unwrap();
+        assert!(receipt::verify_signed(&rcpt));
+        (rcpt, opening)
+    }
+
+    /// Qwen3's template with `enable_thinking=False` closes an empty block
+    /// after the generation prompt; with True it writes the generation prompt
+    /// alone (QwenLM/Qwen3 chat_template, `add_generation_prompt`).
+    #[test]
+    fn the_thinking_prompt_leaves_the_block_to_the_model() {
+        let hi = [ChatMessage {
+            role: "user".into(),
+            content: "hi".into(),
+        }];
+        let off = chat_prompt(&hi);
+        let on = thinking_prompt(&hi);
+        let (off_s, on_s) = (off.as_str(), on.as_str());
+        assert!(
+            off_s.ends_with("<|im_start|>assistant\n<think>\n\n</think>\n\n"),
+            "{off_s}"
+        );
+        assert!(
+            on_s.ends_with("<|im_end|>\n<|im_start|>assistant\n"),
+            "{on_s}"
+        );
+        assert_eq!(on.markers(), off.markers());
+        assert_eq!(
+            on.as_str(),
+            off.as_str()
+                .strip_suffix("<think>\n\n</think>\n\n")
+                .unwrap()
+        );
+    }
+
+    /// Off by default and when asked off: the block is closed in the prompt
+    /// and the text is the answer, as before 2026-12-18. On: the model's
+    /// block is `reasoning_content`, never `content`, and the receipt commits
+    /// to each apart.
+    #[tokio::test]
+    async fn thinking_is_off_unless_asked_and_its_text_never_reaches_content() {
+        let addr = spawn_serving(Box::new(Thinks(THOUGHT)), short_tick()).await;
+        for off in [
+            None,
+            Some(serde_json::json!(false)),
+            Some(serde_json::Value::Null),
+        ] {
+            let (status, v) = post_json(addr, &asked(off.clone())).await;
+            assert_eq!(status, 200, "{off:?}: {v}");
+            let message = &v["choices"][0]["message"];
+            assert_eq!(message["content"], THOUGHT, "{off:?}");
+            assert!(message.get("reasoning_content").is_none(), "{off:?}: {v}");
+            assert!(message.get("reasoning").is_none(), "{off:?}: {v}");
+            let (rcpt, opening) = receipt_of(&v);
+            assert!(rcpt.reasoning_commitment_hex.is_none(), "{off:?}");
+            assert!(receipt::verify_commitment(
+                receipt::CommitmentKind::Output,
+                &rcpt.output_commitment_hex,
+                &opening,
+                THOUGHT
+            ));
+        }
+        let (status, v) = post_json(addr, &asked(Some(serde_json::json!(true)))).await;
+        assert_eq!(status, 200, "{v}");
+        let message = &v["choices"][0]["message"];
+        assert_eq!(message["content"], "Four.", "{v}");
+        assert_eq!(message["reasoning_content"], "Two and two.\n", "{v}");
+        // vLLM's and OpenRouter's name for it, the same text: the receipt
+        // commits to `reasoning_content`, which the alias repeats.
+        assert_eq!(message["reasoning"], message["reasoning_content"], "{v}");
+        let (rcpt, opening) = receipt_of(&v);
+        assert!(receipt::verify_commitment(
+            receipt::CommitmentKind::Output,
+            &rcpt.output_commitment_hex,
+            &opening,
+            "Four."
+        ));
+        assert_eq!(
+            receipt::CommitmentKind::Reasoning.label(),
+            x0ne_sdk::receipt::REASONING_LABEL,
+            "the SDK opens what the TD commits"
+        );
+        let checked =
+            x0ne_sdk::receipt::check_answer(&serde_json::to_vec(&v).unwrap(), &key_of(&v), None)
+                .expect("the SDK checks a thinking answer");
+        assert_eq!(checked.text, "Four.");
+        assert_eq!(checked.reasoning.as_deref(), Some("Two and two.\n"));
+        let reasoning = rcpt.reasoning_commitment_hex.clone().expect("committed");
+        assert!(receipt::verify_commitment(
+            receipt::CommitmentKind::Reasoning,
+            &reasoning,
+            &opening,
+            "Two and two.\n"
+        ));
+        assert!(!receipt::verify_commitment(
+            receipt::CommitmentKind::Output,
+            &reasoning,
+            &opening,
+            "Two and two.\n"
+        ));
+    }
+
+    /// The stream says it as the whole answer does: reasoning deltas first,
+    /// then content deltas, never one delta with both, the same texts; each
+    /// reasoning delta carries its `reasoning` alias.
+    #[tokio::test]
+    async fn a_thinking_stream_splits_as_the_whole_answer() {
+        // Long enough for several frames of each, with characters JSON escapes.
+        let long: &'static str = Box::leak(
+            format!(
+                "<think>\n{}\n</think>\n\n{}",
+                "é\"x".repeat(150),
+                "ü\\y".repeat(120)
+            )
+            .into_boxed_str(),
+        );
+        let long_r = format!("{}\n", "é\"x".repeat(150));
+        let long_c = "ü\\y".repeat(120);
+        let mut frame_sizes = std::collections::BTreeSet::new();
+        for (text, thinking, want_r, want_c) in [
+            (THOUGHT, true, Some("Two and two.\n"), "Four."),
+            (THOUGHT, false, None, THOUGHT),
+            (long, true, Some(long_r.as_str()), long_c.as_str()),
+            (long, false, None, long),
+        ] {
+            let addr = spawn_serving(Box::new(Thinks(text)), short_tick()).await;
+            let mut body = asked(Some(serde_json::json!(thinking)));
+            body["stream"] = serde_json::json!(true);
+            let read = read_stream(addr, body).await;
+            assert_eq!(read.status, 200);
+            // Every frame but the last is of the stream's one size, thinking or not.
+            let raw = std::str::from_utf8(&read.bytes).unwrap();
+            let frames: Vec<&str> = raw.split_inclusive("\n\n").collect();
+            let last = frames.iter().position(|f| f.contains("\"x0ne\":")).unwrap();
+            frame_sizes.extend(frames[..last].iter().map(|f| f.len()));
+            let events = events_of(&read.bytes);
+            assert_eq!(events.last().map(String::as_str), Some("[DONE]"));
+            let chunks: Vec<serde_json::Value> = events[..events.len() - 1]
+                .iter()
+                .map(|e| serde_json::from_str(e).unwrap())
+                .collect();
+            let (mut r, mut c, mut saw_r) = (String::new(), String::new(), false);
+            for chunk in &chunks {
+                let delta = &chunk["choices"][0]["delta"];
+                let rd = delta.get("reasoning_content").and_then(|v| v.as_str());
+                // The alias rides in the same delta, the same text, or not at all.
+                assert_eq!(
+                    delta.get("reasoning").and_then(|v| v.as_str()),
+                    rd,
+                    "{thinking}: {chunk}"
+                );
+                let cd = delta
+                    .get("content")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty());
+                assert!(rd.is_none() || cd.is_none(), "{thinking}: {chunk}");
+                if let Some(rd) = rd {
+                    assert!(c.is_empty(), "{thinking}: reasoning after content");
+                    r.push_str(rd);
+                    saw_r = true;
+                }
+                if let Some(cd) = cd {
+                    c.push_str(cd);
+                }
+            }
+            assert_eq!(saw_r.then_some(r.as_str()), want_r, "{thinking}");
+            assert_eq!(c, want_c, "{thinking}");
+            let last = chunks
+                .iter()
+                .rev()
+                .find(|c| c.get("x0ne").is_some())
+                .unwrap();
+            let (rcpt, opening) = receipt_of(last);
+            assert!(receipt::verify_commitment(
+                receipt::CommitmentKind::Output,
+                &rcpt.output_commitment_hex,
+                &opening,
+                want_c
+            ));
+            assert_eq!(
+                rcpt.reasoning_commitment_hex.is_some(),
+                thinking,
+                "{thinking}"
+            );
+        }
+        assert_eq!(frame_sizes.len(), 1, "{frame_sizes:?}");
+    }
+
+    /// A model whose template has no thinking mode refuses it on, 400 and
+    /// the field's name, whole or streamed; off is what it does anyway.
+    #[tokio::test]
+    async fn a_model_without_thinking_refuses_it_on_and_serves_it_off() {
+        let addr = spawn_serving(Box::new(Says(THOUGHT)), short_tick()).await;
+        for stream in [false, true] {
+            let mut on = asked(Some(serde_json::json!(true)));
+            on["stream"] = serde_json::json!(stream);
+            let (status, v) = post_json(addr, &on).await;
+            assert_eq!(status, 400, "{stream}: {v}");
+            let said = v["error"]["message"].as_str().unwrap();
+            assert!(
+                said.contains("chat_template_kwargs.enable_thinking"),
+                "{said}"
+            );
+        }
+        let (status, v) = post_json(addr, &asked(Some(serde_json::json!(false)))).await;
+        assert_eq!(status, 200, "{v}");
+        assert_eq!(v["choices"][0]["message"]["content"], THOUGHT);
+    }
+
+    /// `max_completion_tokens` bounds reasoning and answer together, as on
+    /// OpenAI's reasoning models: thinking is handed the same budget, and a
+    /// block the budget cut is all reasoning, `content` empty, `length`.
+    #[tokio::test]
+    async fn the_budget_counts_the_reasoning() {
+        let asked_for = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let addr =
+            spawn_serving(Box::new(ThinksOnItsBudget(asked_for.clone())), short_tick()).await;
+        let (status, v) = post_json(addr, &asked(Some(serde_json::json!(true)))).await;
+        assert_eq!(status, 200, "{v}");
+        assert_eq!(asked_for.load(std::sync::atomic::Ordering::SeqCst), 8);
+        assert_eq!(v["choices"][0]["finish_reason"], "length", "{v}");
+        assert_eq!(v["choices"][0]["message"]["content"], "", "{v}");
+        assert_eq!(
+            v["choices"][0]["message"]["reasoning_content"], "half a thou",
+            "{v}"
+        );
+        assert_eq!(v["usage"]["completion_tokens"], 8, "{v}");
+    }
+
+    /// Thinks until its budget: a block never closed.
+    struct ThinksOnItsBudget(Arc<std::sync::atomic::AtomicUsize>);
+    impl crate::backend::LoadedModel for ThinksOnItsBudget {
+        fn generate(
+            &self,
+            _prompt: &crate::prompt::Prompt,
+            max_tokens: usize,
+        ) -> anyhow::Result<(String, (u32, u32))> {
+            self.0
+                .store(max_tokens, std::sync::atomic::Ordering::SeqCst);
+            Ok(("<think>\nhalf a thou".into(), (1, max_tokens as u32)))
+        }
+        fn try_thinking_prompt(
+            &self,
+            messages: &[ChatMessage],
+        ) -> anyhow::Result<crate::prompt::Prompt> {
+            Ok(thinking_prompt(messages))
+        }
+        fn model_digest_hex(&self) -> String {
+            "deadbeef".into()
+        }
+        fn compute_device(&self) -> String {
+            "cpu".into()
+        }
+        fn isolation(&self) -> crate::backend::Isolation {
+            crate::backend::Isolation::NONE_OF_IT
+        }
+    }
+
+    /// `chat_template_kwargs` takes `enable_thinking`, a boolean or null, and
+    /// nothing else; not with a `response_format` schema, which would mask
+    /// the reasoning too. Each refusal names the field.
+    #[test]
+    fn chat_template_kwargs_takes_enable_thinking_alone() {
+        let parse = |kwargs: serde_json::Value, extra: serde_json::Value| {
+            let mut body = serde_json::json!({"messages": [{"role": "user", "content": "hi"}],
+                "chat_template_kwargs": kwargs});
+            for (k, v) in extra.as_object().unwrap() {
+                body[k] = v.clone();
+            }
+            parse_chat_request(body)
+        };
+        let none = serde_json::json!({});
+        assert!(
+            parse(serde_json::json!({"enable_thinking": true}), none.clone())
+                .unwrap()
+                .thinking
+        );
+        for off in [
+            serde_json::json!({"enable_thinking": false}),
+            serde_json::json!({"enable_thinking": null}),
+            serde_json::json!({}),
+            serde_json::Value::Null,
+        ] {
+            assert!(!parse(off.clone(), none.clone()).unwrap().thinking, "{off}");
+        }
+        let schema = serde_json::json!({"response_format": {"type": "json_schema",
+            "json_schema": {"name": "x", "schema": {"type": "object"}}}});
+        for (kwargs, extra, names) in [
+            (
+                serde_json::json!({"enable_thinking": "yes"}),
+                none.clone(),
+                "chat_template_kwargs.enable_thinking",
+            ),
+            (
+                serde_json::json!({"enable_thinking": 1}),
+                none.clone(),
+                "chat_template_kwargs.enable_thinking",
+            ),
+            (
+                serde_json::json!({"thinking_budget": 9}),
+                none.clone(),
+                "chat_template_kwargs.thinking_budget",
+            ),
+            (
+                serde_json::json!(true),
+                none.clone(),
+                "chat_template_kwargs",
+            ),
+            (
+                serde_json::json!({"enable_thinking": true}),
+                schema.clone(),
+                "chat_template_kwargs.enable_thinking",
+            ),
+        ] {
+            let (status, said) = parse(kwargs.clone(), extra).expect_err("refused");
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{kwargs}");
+            assert!(said.contains(names), "{kwargs}: {said}");
+        }
+        assert!(parse(serde_json::json!({"enable_thinking": false}), schema).is_ok());
     }
 }

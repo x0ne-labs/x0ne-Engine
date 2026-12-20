@@ -41,9 +41,10 @@ x0ne-engine cloud run qwen3:32b --max-run 45m  # 17 shards, 61.0 GiB
 ```
 
 A cloud session serves a catalog model whose served-model digest the catalog
-pins: `qwen3:0.6b`, `qwen3:1.7b`, `qwen3:8b`, `qwen3:14b` and `qwen3:32b`
-in this version, Qwen3 only ([docs/models.md](models.md)). Any other is
-refused before the quote (exit 2).
+pins: `qwen3:0.6b`, `qwen3:1.7b`, `qwen3:8b`, `qwen3:14b`, `qwen3:32b`
+and `ministral3:14b` in this version, Qwen3 and Ministral 3
+([docs/models.md](models.md)). Any other is refused before the quote
+(exit 2).
 A sharded model is checked file by file against the catalog, its shards are
 mapped as published (no merge), the index must agree with them (exit 72), and
 it is served only if the
@@ -172,7 +173,12 @@ in this order (`remote_verify::verify_document`):
    tokens taken for another connection, for a TD on another machine or for
    the boot document are refused (75). Every later connection is quoted and
    checked the same way before its first request; a failed check stops the
-   session.
+   session: from the instant it is recorded no request is handed to a
+   connection, one already checked included, and every connection is
+   closed, those in use too (since 2026-12-12 read at each hand-out, since
+   2026-12-13 with the relay's own stops and every connection closed at
+   once, `remote_verify::Halt`;
+   [api.md](api.md#what-the-api-honours-and-what-it-refuses)).
 
 Only then does `POST /v2/key` release the session key (for a model owner's
 sealed weights: the owner's policy, a recipient quote over a fresh nonce and
@@ -183,7 +189,9 @@ model, and `/v1/chat/completions` opens on `127.0.0.1:8478` (Bearer in
 directory is created 0700, or must be a directory of the caller's uid, not
 a symbolic link, that no other account can write, the key's own 0700:
 otherwise the relay stops with 98 before writing the key; `Host` limited
-to the loopback). The relay verifies every answer's receipt against the verdict's
+to the loopback; a request that carries `Origin`, as a browser sends it from a
+web page, refused with 403 before the bearer is read, whatever the origin:
+the CLI, x0ne-sdk run in Node, curl and server-side clients send none). The relay verifies every answer's receipt against the verdict's
 session key and model digest (`x0ne.receipt_verified`), and answers `tools`
 with a 400. A whole answer is returned once its receipt verifies. A streamed
 one (`stream: true`) passes its text on as it comes, before its receipt
@@ -242,6 +250,44 @@ registers differ is refused (88); a later connection steered to a second
 TD booted with the same config dies at the handshake, the server key being
 pinned, before any route of that TD runs.
 
+Key exchange, tested by handshakes in memory and over TCP (`tls.rs`): since
+2026-12-11 a relay and a TD of this version negotiate a hybrid post-quantum
+key exchange (X25519MLKEM768, RFC 10024) on the attested TLS channel. It is
+there for one adversary: the host or the network keeping the bytes of this
+channel today, to read them once X25519 can be broken. With X25519 alone a
+session's keys come from one secret; with the hybrid group they come from
+two, X25519's and the group's other one (RFC 10024).
+
+The relay lists the hybrid group first and X25519 second, and its first
+ClientHello carries a key share for each, the X25519 one being the X25519
+half of the hybrid one. The TD has these two groups and no other: P-256 and
+P-384, which the channel also took until then, get no session at either end.
+rustls' server takes the first group of its client's list that it has, so
+the group of a connection is its client's choice. A relay built before
+2026-12-11, on rustls' ring provider, lists X25519 first: it still gets its
+session, with X25519; and the relay of this version still reaches a TD built
+before, with X25519 and no second round trip. `x0ne-infer --tls-key-exchange
+hybrid-only` makes the TD take the hybrid group alone: a relay that does not
+offer it gets a `handshake_failure` alert and no session, and a relay that
+lists X25519 first is asked again for the hybrid group. It is off by
+default, for the day every relay that reaches the TD offers the group. A
+machine on the path that takes the hybrid group out of the relay's
+ClientHello gets no X25519 session: the TD answers, and the relay cannot read
+the answer's next record, whose keys cover the ClientHello each end saw.
+
+Each end says which group it computed a connection's keys with: the relay in
+its `verifying` line; the TD at start-up, for the groups its listener takes,
+then in its journal for a connection made without the hybrid group (the 1st,
+the 2nd, the 4th, the 8th...), and in two counters.
+
+What the hybrid group does not change: each end is authenticated by a P-256
+certificate and an ECDSA signature in the handshake, the quote is Intel's
+ECDSA P-256 quote, and the receipts are Ed25519. Whoever can forge one of
+these while a session runs is not stopped by its key exchange. The model
+key's HPKE ([model-key.md](model-key.md)) and the caller-sealed path of the
+SDK ([sdk-e2e.md](sdk-e2e.md)) wrap to X25519 alone. No run on real hardware
+has used this version's channel yet.
+
 The TD process is not dumpable and has no core file from the first line of
 `main` (`harden::process`): processes of the same user can neither ptrace it
 nor open `/proc/<pid>/mem`, measured from outside on the real binary
@@ -253,8 +299,9 @@ pages are returned (`harden::SecretBytes`). Other copies are ordinary
 memory: the relay's request body (`remote_verify.rs`, `post_key`), the TD's
 `axum` body and the 32-byte array it parses the key into, none zeroed; the
 heap copy the model loader gets (`ReleasedKey`, zeroized when dropped once
-the weights are loaded); the copies ring and rustls make when they parse the
-TLS key; and the per-boot signing key that signs receipts, ordinary heap.
+the weights are loaded); the copies ring, aws-lc and rustls make when they
+generate and parse the TLS key; and the per-boot signing key that signs
+receipts, ordinary heap.
 Nothing a process does stands against root or the kernel inside the guest.
 
 One connection is one full TLS handshake: session resumption and 0-RTT are
@@ -268,9 +315,12 @@ guard the quoting hardware, not the model: they are fixed
 cloud TD refuses (since 2026-11-23). A failed quote answers a fixed
 message, the cause stays in the TD's log. The relay opens one connection
 per local request in flight when none is free, so a burst of local requests
-can meet these limits: the request the TD turned away is a 503 with
-`Retry-After: 1`, and the session goes on. A failed quote still loses the
-session.
+can meet these limits: a request the TD turns away this way waits in the
+relay's line and opens its connection once the `Retry-After` of the TD's
+answer has passed, within its own wait ([api.md](api.md); until
+2026-12-11 for a chat request, and 2026-12-13 for the model owner's
+routes, it was a 503 with `Retry-After: 1`), and the session goes on. A
+failed quote still loses the session.
 
 Before mutual TLS has identified anyone, the TD bounds the handshakes: each
 has 10 s to finish, and at most `--max-handshakes` (256) are in flight. One

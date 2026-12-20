@@ -281,3 +281,104 @@ fn an_answer_to_a_conversation_must_sign_its_context() {
     let e = check_for(&made(Some(&opened), true, true), &none).unwrap_err();
     assert!(e.contains("no conversation"), "{e}");
 }
+
+/// A thinking answer as the TD shapes it: `content` under the output
+/// commitment, `reasoning_content` under the reasoning one, both signed.
+fn thinking(content: &str, reasoning: &str, shown: Option<&str>) -> Made {
+    let salt = [9u8; 32];
+    let mut m = answer(content, &attested(), RECEIPT_DOMAIN, |p| {
+        p["reasoning_commitment_hex"] = json!(commit(receipt::REASONING_LABEL, &salt, reasoning));
+    });
+    if let Some(shown) = shown {
+        m.answer["choices"][0]["message"]["reasoning_content"] = json!(shown);
+    }
+    m
+}
+
+#[test]
+fn a_thinking_answer_opens_both_commitments_and_returns_its_reasoning() {
+    let c = check(
+        &thinking("4", "two and two", Some("two and two")),
+        Some(DIGEST),
+    )
+    .unwrap();
+    assert_eq!(c.text, "4");
+    assert_eq!(c.reasoning.as_deref(), Some("two and two"));
+    let plain = check(&answer("4", &attested(), RECEIPT_DOMAIN, |_| {}), None).unwrap();
+    assert_eq!(plain.reasoning, None);
+}
+
+#[test]
+fn reasoning_other_than_the_committed_one_is_refused() {
+    let e = check(&thinking("4", "two and two", Some("five")), None).unwrap_err();
+    assert!(e.contains("reasoning"), "{e}");
+}
+
+#[test]
+fn reasoning_committed_but_not_shown_or_shown_but_not_committed_is_refused() {
+    let hidden = check(&thinking("4", "two and two", None), None).unwrap_err();
+    assert!(hidden.contains("reasoning"), "{hidden}");
+    let mut extra = answer("4", &attested(), RECEIPT_DOMAIN, |_| {});
+    extra.answer["choices"][0]["message"]["reasoning_content"] = json!("unsigned");
+    let e = check(&extra, None).unwrap_err();
+    assert!(e.contains("reasoning"), "{e}");
+    let mut typed = thinking("4", "two and two", None);
+    typed.answer["choices"][0]["message"]["reasoning_content"] = json!(4);
+    assert!(check(&typed, None).is_err());
+}
+
+/// The labels are not interchangeable: a reasoning commitment does not
+/// open as the output, nor the output as the reasoning.
+#[test]
+fn the_reasoning_label_is_its_own() {
+    assert_ne!(receipt::REASONING_LABEL, receipt::OUTPUT_LABEL);
+    let swapped = check(&thinking("same", "same", Some("same")), None);
+    assert!(swapped.is_ok());
+    let salt = [9u8; 32];
+    let mut m = answer("4", &attested(), RECEIPT_DOMAIN, |p| {
+        p["reasoning_commitment_hex"] = json!(commit(receipt::OUTPUT_LABEL, &salt, "r"));
+    });
+    m.answer["choices"][0]["message"]["reasoning_content"] = json!("r");
+    assert!(check(&m, None).is_err());
+}
+
+/// A stream's text is checked alone: a receipt that also commits to a
+/// reasoning text it cannot check is refused, never half checked.
+#[test]
+fn a_streamed_text_whose_receipt_commits_to_reasoning_is_refused() {
+    let m = thinking("4", "r", Some("r"));
+    let e = receipt::check_text("4", &m.answer, &m.key, None).unwrap_err();
+    assert!(e.contains("reasoning"), "{e}");
+}
+
+/// `reasoning`, vLLM's and OpenRouter's name, is read as `reasoning_content`:
+/// either alone is the reasoning shown; both must be the same text, or the
+/// answer is refused, whichever of them opens the commitment.
+#[test]
+fn the_reasoning_alias_is_the_reasoning_and_must_equal_reasoning_content() {
+    let alias = |m: &mut Made, v: Value| m.answer["choices"][0]["message"]["reasoning"] = v;
+    let mut both = thinking("4", "two and two", Some("two and two"));
+    alias(&mut both, json!("two and two"));
+    assert_eq!(
+        check(&both, None).unwrap().reasoning.as_deref(),
+        Some("two and two")
+    );
+    let mut alone = thinking("4", "two and two", None);
+    alias(&mut alone, json!("two and two"));
+    assert_eq!(
+        check(&alone, None).unwrap().reasoning.as_deref(),
+        Some("two and two")
+    );
+    for (content, alias_text) in [("two and two", "five"), ("five", "two and two")] {
+        let mut differ = thinking("4", "two and two", Some(content));
+        alias(&mut differ, json!(alias_text));
+        let e = check(&differ, None).unwrap_err();
+        assert!(e.contains("reasoning"), "{e}");
+    }
+    let mut typed = thinking("4", "two and two", Some("two and two"));
+    alias(&mut typed, json!(4));
+    assert!(check(&typed, None).unwrap_err().contains("reasoning"));
+    let mut unsigned = answer("4", &attested(), RECEIPT_DOMAIN, |_| {});
+    alias(&mut unsigned, json!("unsigned"));
+    assert!(check(&unsigned, None).unwrap_err().contains("reasoning"));
+}

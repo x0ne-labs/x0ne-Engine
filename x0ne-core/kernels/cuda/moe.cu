@@ -152,3 +152,43 @@ extern "C" __global__ void x0ne_moe_combine_bf16(const float* __restrict__ y, co
     for (uint32_t s = 0; s < top_k; ++s) acc = fmaf(wr[s], yr[(size_t)s * hidden], acc);
     out[(size_t)r * hidden + i] = f2bf(acc);
 }
+
+// grid (ceil(hidden / 256), rows), block 256. The combination of the dense path, where every
+// expert has run on every row: y [rows][experts][hidden] f32, ids and weights [rows][top_k].
+// Each slot takes by selection, never by a product, the value of the expert it names among the
+// row's experts, read once each in index order; an unchosen expert's value, finite or not, never
+// enters the sum. A slot that names no expert (X0NE_MOE_NO_EXPERT, or an index past the last)
+// keeps its NaN, as the sparse path's expert kernels write it. The sum is that of
+// x0ne_moe_combine_bf16: f32 fused multiply-adds in slot order, one rounding, so the same bits
+// given the same chosen values. No address and no branch depend on the ids. top_k <= 32.
+extern "C" __global__ void x0ne_moe_combine_dense_bf16(const float* __restrict__ y, const uint32_t* __restrict__ ids,
+                                                       const float* __restrict__ weights, bf16* __restrict__ out,
+                                                       uint32_t hidden, uint32_t experts, uint32_t top_k) {
+    const uint32_t i = blockIdx.x * blockDim.x + threadIdx.x, r = blockIdx.y;
+    if (i >= hidden) return;
+    const uint32_t* idr = ids + (size_t)r * top_k;
+    const float* wr = weights + (size_t)r * top_k;
+    const float* yr = y + (size_t)r * experts * hidden + i;
+    uint32_t id[32];
+    float sel[32];
+#pragma unroll
+    for (uint32_t s = 0; s < 32; ++s) {
+        id[s] = s < top_k ? idr[s] : X0NE_MOE_NO_EXPERT;
+        sel[s] = __int_as_float(0x7fc00000);
+    }
+    for (uint32_t e = 0; e < experts; ++e) {
+        const float v = yr[(size_t)e * hidden];
+#pragma unroll
+        for (uint32_t s = 0; s < 32; ++s) {
+            if (s == top_k) break;
+            sel[s] = (id[s] == e) ? v : sel[s];
+        }
+    }
+    float acc = 0.f;
+#pragma unroll
+    for (uint32_t s = 0; s < 32; ++s) {
+        if (s == top_k) break;
+        acc = fmaf(wr[s], sel[s], acc);
+    }
+    out[(size_t)r * hidden + i] = f2bf(acc);
+}

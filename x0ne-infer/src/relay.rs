@@ -34,9 +34,16 @@
 //! `loading`, then `serving` with the TD's limits once it is ready, or
 //! `refused` with the TD's code. The events and their fields are protocol
 //! 1's.
+//!
+//! With a session batch (`Args::session_batch`, `--session-batch`)
+//! the config names the scope `sealed_caller` and the shape asked:
+//! the TD serves its callers' sealed requests in steps of one batch secret
+//! each. A model x0ne Core's session engine does not take is refused with
+//! 96 before the config, so before any VM. Nothing in this tree asks for
+//! one.
 
 use crate::attest_v2::{b64, Document};
-use crate::cloud_config::{hex, CloudConfig, Loaded};
+use crate::cloud_config::{hex, CloudConfig, Loaded, ScopedBatch, SessionBatch};
 use crate::local_api::{self, LocalState, Session};
 use crate::local_chat;
 use crate::remote_verify::{
@@ -76,6 +83,11 @@ pub struct Args {
     pub attest: String,
     pub td_port: u16,
     pub max_completion_tokens: usize,
+    /// SECURITY: the session batch the config asks of the TD,
+    /// under the scope `sealed_caller` (`--session-batch`): its sealed
+    /// callers' requests served in steps of one batch secret each. `None`,
+    /// the default: one request at a time, as every config of before.
+    pub session_batch: Option<SessionBatch>,
 }
 
 /// What the relay runs with; production values in `src/bin/proxy.rs`.
@@ -287,7 +299,9 @@ where
         color: env.color,
         quiet: env.quiet,
     };
-    let code = match session(&args, &env, rx, &mut out).await {
+    // Boxed: the session's future is past clippy's bound for one held on
+    // the stack (its relay's TD client and local endpoint).
+    let code = match Box::pin(session(&args, &env, rx, &mut out)).await {
         Ok(code) | Err(code) => code,
     };
     reader.abort();
@@ -362,6 +376,9 @@ fn prepare(args: &Args, env: &Env) -> Result<(TlsIdentity, Loaded), (i32, String
         None => None,
         Some(policy) => Some(sealed_weights(policy, args, now)?),
     };
+    if let Some(shape) = args.session_batch {
+        session_batch_taken(&args.model, shape)?;
+    }
     let tls = TlsIdentity::generate("x0ne-engine-proxy")
         .map_err(|e| (97, format!("TLS identity: {e:#}")))?;
     let mut config = CloudConfig::new(
@@ -376,10 +393,40 @@ fn prepare(args: &Args, env: &Env) -> Result<(TlsIdentity, Loaded), (i32, String
     if let Some(s) = sealed {
         config = config.with_sealed(s);
     }
+    if let Some(shape) = args.session_batch {
+        config = config.with_batch(ScopedBatch::SealedCaller(shape));
+    }
     let config = config
         .to_loaded()
         .map_err(|e| (EXIT_PROTOCOL, format!("config: {e}")))?;
     Ok((tls, config))
+}
+
+/// SECURITY (invariant 8): a session batch is asked only for
+/// a model x0ne Core's session engine takes (`CoreEngine::admits`: Qwen3
+/// dense), judged from the catalog's entry before the config, so before any
+/// VM: the TD would refuse any other at its load, after the VM is paid for.
+/// 96, as for a model cloud mode does not serve.
+fn session_batch_taken(model: &str, shape: SessionBatch) -> Result<(), (i32, String)> {
+    let no = |why: String| {
+        (
+            96,
+            format!("{model}: {why}; asked with a session batch, nothing was created"),
+        )
+    };
+    let catalog = crate::registry::Catalog::embedded();
+    let entry = catalog
+        .get(model)
+        .map_err(|e| (EXIT_PROTOCOL, format!("config: model: {e}")))?;
+    let arch = crate::arch::Architecture::from_name(&entry.architecture).ok_or_else(|| {
+        no(format!(
+            "architecture {:?} is not one this engine reads",
+            entry.architecture
+        ))
+    })?;
+    crate::core_backend::CoreEngine::of(Some(&ScopedBatch::SealedCaller(shape)))
+        .admits(arch)
+        .map_err(no)
 }
 
 /// What the config says of the owner's sealed weights, from the policy;
@@ -412,6 +459,16 @@ fn sealed_weights(
         digest_hex: policy.served_digest().map_err(no)?,
         source: policy.sealed_source.clone(),
     })
+}
+
+/// The `verifying` line. `group` is what this relay computed the connection's
+/// keys with, not what the TD says: the hybrid group with a TD that has it,
+/// X25519 with an older one.
+fn verifying_detail(group: Option<rustls::NamedGroup>) -> String {
+    let key_exchange = group.map_or_else(|| "no group".to_string(), |g| format!("{g:?}"));
+    format!(
+        "attestation document received (TLS 1.3, key exchange {key_exchange}); checking it on this machine, no question and no session key sent yet"
+    )
 }
 
 /// The key, once the verdict and (for sealed weights) the owner's policy
@@ -604,12 +661,8 @@ async fn session<W: AsyncWrite + Unpin>(
             )
             .await);
     };
-    out.progress(
-        "verifying",
-        "attestation document received; checking it on this machine, no question and no session key sent yet"
-            .into(),
-    )
-    .await?;
+    out.progress("verifying", verifying_detail(client.key_exchange_group()))
+        .await?;
     let http = match reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(15))
         .timeout(Duration::from_secs(60))
@@ -764,7 +817,7 @@ async fn session<W: AsyncWrite + Unpin>(
         let follow = follow_owner_release(&mut rx, &mut fatal, &mut posts, &state, env, out);
         match follow.await? {
             Load::Ready(l) => {
-                let _ = state.session.limits.set(l);
+                state.td_ready(l);
                 // Lost while it loaded: no `serving` for that session. A
                 // loss after the limits are set ends it after `serving`.
                 let lost = fatal.borrow_and_update().clone();
@@ -788,6 +841,11 @@ async fn session<W: AsyncWrite + Unpin>(
         }
     }
     let limits = state.session.limits();
+    // Said once, before `serving`: the lanes the relay gives are fewer than
+    // the TD named (`local_api::MAX_TD_LANES`).
+    if let Some(said) = local_api::lanes_beyond(limits) {
+        out.progress("loading", said).await?;
+    }
     out.emit(json!({
         "event": "serving",
         "listen": server.listen.to_string(),
@@ -866,6 +924,7 @@ async fn follow_load(rx: &mut mpsc::Receiver<Cmd>, client: &TdClient, env: &Env)
                     streaming: s.streaming,
                     prefill_chunk: s.prefill_chunk,
                     prefill_chunks: s.prefill_chunks,
+                    lanes: s.lanes,
                 }),
                 Ok(s) if s.state == "failed" => return load_failed(s),
                 Ok(s) => Step::Retry(format!("state {}", s.state)),

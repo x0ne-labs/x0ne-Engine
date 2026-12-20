@@ -143,7 +143,51 @@ clippy_ci() {
 # scripts/pkg-infer-cuda.sh), which needs nvcc; the release switch is the same code without them.
 release_refusal() {
   cargo build --release --locked --offline -p x0ne-infer --bin x0ne-infer || return 2
-  bash /src/ci/release-refusal.sh "$CARGO_TARGET_DIR/release/x0ne-infer"
+  bash /src/ci/release-refusal.sh "$CARGO_TARGET_DIR/release/x0ne-infer" || return 1
+  step_keys_refusal
+}
+# step_keys_refusal: the session batch's history of launches (x0ne-infer's step-keys feature) is
+# for test builds alone: the lib built with the release profile and the feature must not compile,
+# and must say why (x0ne-infer/src/step_keys.rs, x0ne-infer/build.rs; tests/served_build.rs reads
+# the first build line), with the profile's debug assertions off (its default) and on: the build script
+# judges the profile, whatever the assertions say. Only x0ne-infer is built again in the first
+# case: its dependencies are those of the build above. The second, whose dependencies would be
+# others, builds in /target/step-keys, which no other step writes: run in /target/release on
+# 2026-12-17, the next step there (two-modes) could not find x0ne-infer's lib.
+# Then a debug binary with the hook, in that directory too, must serve nothing: exit 88 before
+# anything, whatever it is asked. Then (stage 4a) x0ne-infer's lib test binary with the
+# feature, in that directory too, whose whole answers of a recording batch name their request: its
+# cross-process test runs a TD in a child process and joins its answers to the history file the
+# child writes.
+step_keys_refusal() {
+  local out case rc
+  for case in "" "CARGO_PROFILE_RELEASE_DEBUG_ASSERTIONS=true CARGO_TARGET_DIR=/target/step-keys"; do
+    # shellcheck disable=SC2086
+    if out=$(env $case cargo build --release --locked --offline -p x0ne-infer --lib --features step-keys 2>&1); then
+      echo "step-keys: a release build of x0ne-infer with the hook compiled (${case:-the profile as it is})" >&2
+      return 1
+    fi
+    if ! grep -qF "the step-keys hook is for test builds" <<< "$out"; then
+      printf '%s\n' "$out" | tail -n 30 >&2
+      echo "step-keys: the release build failed, not on the hook's refusal (${case:-the profile as it is})" >&2
+      return 1
+    fi
+    echo "step-keys: a release build with the hook is refused (${case:-the profile as it is})"
+  done
+  CARGO_TARGET_DIR=/target/step-keys cargo build --locked --offline -p x0ne-infer --bin x0ne-infer --features step-keys || return 2
+  for case in "" "--cloud-config /dev/null" "--listen 127.0.0.1:0"; do
+    rc=0
+    # shellcheck disable=SC2086
+    out=$(cd /tmp && timeout 60 /target/step-keys/debug/x0ne-infer $case 2>&1 < /dev/null) || rc=$?
+    if [ "$rc" != 88 ] || ! grep -qF "carries the step-keys hook" <<< "$out"; then
+      printf '%s\n' "$out" | tail -n 10 >&2
+      echo "step-keys: a debug binary with the hook, asked '${case}', exited $rc, not 88 on the hook" >&2
+      return 1
+    fi
+  done
+  echo "step-keys: a debug binary with the hook serves nothing (exit 88)"
+  CARGO_TARGET_DIR=/target/step-keys cargo test --locked --offline -p x0ne-infer --lib --features step-keys -- session_batch::tests::keys::answers_name_their_request_and_another_process_joins_them_to_the_history --exact || return 1
+  echo "step-keys: the test binary with the hook joins a TD's answers to its history from another process"
 }
 gitleaks_all() {
   gitleaks dir /src --redact --no-banner --exit-code 1 || return 1

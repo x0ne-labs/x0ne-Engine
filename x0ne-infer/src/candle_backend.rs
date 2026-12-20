@@ -787,6 +787,13 @@ impl LoadedModel for Loaded {
         self.arch.chat_prompt_with(messages, self.default_system)
     }
 
+    fn try_thinking_prompt(
+        &self,
+        messages: &[crate::server::ChatMessage],
+    ) -> anyhow::Result<Prompt> {
+        self.arch.try_thinking_prompt(messages)
+    }
+
     /// Read from the tensors' own device, not from the `--device` argument:
     /// the receipt must say where the arithmetic HAPPENED. The two agree
     /// today; asking the argument would make them agree by construction,
@@ -904,6 +911,16 @@ impl CandleBackend {
         if spec.arch == Architecture::Qwen3Moe {
             anyhow::bail!(
                 "{} is not implemented by the candle reference; --backend core takes it",
+                spec.arch.name()
+            );
+        }
+        // Ministral 3 is served by x0ne Core alone: with the release's tokenizer.json and
+        // the refusals of its template, which candle does not apply. The fork
+        // `crate::ministral3` stays the CPU reference of its computation.
+        if spec.arch == Architecture::Ministral3 {
+            anyhow::bail!(
+                "{} is not served by the candle reference: x0ne Core serves it, with the \
+                 release's tokenizer.json and its template's refusals (--backend core)",
                 spec.arch.name()
             );
         }
@@ -1434,12 +1451,13 @@ pub(crate) mod tests {
     }
 
     /// A template marker that is not a special added token is refused at
-    /// load, in every family: a message could type it and write a turn. Both
-    /// forms: absent, and an added token with `special: false`.
+    /// load, in every family candle serves (Ministral 3 is x0ne Core's alone,
+    /// with the release's tokenizer): a message could type it and write a
+    /// turn. Both forms: absent, and an added token with `special: false`.
     #[test]
     fn a_template_marker_that_is_not_a_special_token_is_refused() {
         let key = crate::keys::test_released_key(vec![7u8; 32]);
-        for family in ["qwen3", "olmo2", "olmo3", "ministral3"] {
+        for family in ["qwen3", "olmo2", "olmo3"] {
             let (config, weights, _) = fixture(family);
             let arch = ModelSpec::parse(&config).unwrap().arch;
             let load = |tokenizer: Vec<u8>| {
@@ -1464,7 +1482,7 @@ pub(crate) mod tests {
 
     /// Ministral 3's six markers as vocabulary words a Split isolates: a
     /// message typing them gave the ids of a real three-turn conversation
-    /// (measured 2026-10-28). Such a tokenizer is refused.
+    /// (measured 2026-10-28). Such a tokenizer fails the markers' check.
     #[test]
     fn a_tokenizer_whose_markers_are_plain_words_is_refused() {
         let list = [
@@ -1492,16 +1510,9 @@ pub(crate) mod tests {
             "model": {"type": "WordLevel", "vocab": vocab, "unk_token": "t0"},
         }))
         .unwrap();
-        let (config, weights, _) = fixture("ministral3");
-        let err = match CandleBackend::cpu(ModelArtifacts {
-            config_json: config,
-            tokenizer_json: plain,
-        })
-        .load(&weights, &crate::keys::test_released_key(vec![7u8; 32]))
-        {
-            Err(e) => format!("{e:#}"),
-            Ok(_) => panic!("loaded: the template's markers would be text"),
-        };
+        let tokenizer = Tokenizer::from_bytes(plain).unwrap();
+        let err = crate::prompt::require_control_markers(&tokenizer, Architecture::Ministral3)
+            .expect_err("the template's markers would be text");
         assert!(
             err.contains("[INST]") && err.contains("not a special"),
             "{err}"
@@ -2468,7 +2479,8 @@ pub(crate) mod tests {
         safetensors::serialize(views, None).unwrap()
     }
 
-    /// A weight stored as an integer or FP8 is refused, in every family:
+    /// A weight stored as an integer or FP8 is refused, in every family candle
+    /// serves:
     /// quantized storage this engine does not dequantize, which a cast to
     /// F32 served as another model (measured 2026-10-28). F16 is read.
     #[test]
@@ -2478,16 +2490,10 @@ pub(crate) mod tests {
             ("qwen3", "model.layers.0.self_attn.q_proj.weight"),
             ("olmo2", "model.layers.0.mlp.down_proj.weight"),
             ("olmo3", "model.embed_tokens.weight"),
-            ("ministral3", "model.layers.0.self_attn.q_proj.weight"),
-            ("ministral3", "model.layers.0.mlp.down_proj.weight"),
         ];
         for (family, target) in cases {
             let (config, _, _) = fixture(family);
-            let tokenizer = if family == "ministral3" {
-                ministral3_words()
-            } else {
-                word_tokenizer(40)
-            };
+            let tokenizer = word_tokenizer(40);
             let load = |weights: Vec<u8>| {
                 CandleBackend::cpu(ModelArtifacts {
                     config_json: config.clone(),
@@ -2540,47 +2546,30 @@ pub(crate) mod tests {
         }
     }
 
-    /// Ministral 3 served end to end, the text model alone and inside its
-    /// envelope: transformers' greedy tokens, twice (the KV cache is cleared).
+    /// candle does not serve Ministral 3, whatever its files: x0ne Core
+    /// alone does, with the release's tokenizer.json and the refusals of its
+    /// template (`core_backend::core_tokenizer_check`,
+    /// `core_backend::core_try_chat_prompt`), neither of which candle had.
+    /// The fork `crate::ministral3` stays the CPU reference of the model's
+    /// computation, held to transformers by its own tests.
     #[test]
-    fn ministral3_generates_what_transformers_generates() {
-        let (config, weights, reference) = fixture("ministral3");
+    fn candle_does_not_serve_ministral3() {
+        let (config, weights, _) = fixture("ministral3");
         let (envelope, wrapped) = ministral3_envelope(&[]);
-        let prompt: Vec<u32> = serde_json::from_value(reference["prompt"].clone()).unwrap();
-        let want: Vec<u32> = serde_json::from_value(reference["generated"].clone()).unwrap();
         let key = crate::keys::test_released_key(vec![7u8; 32]);
         for (config, weights) in [(config, weights), (envelope, wrapped)] {
             let backend = CandleBackend::cpu(ModelArtifacts {
                 config_json: config,
                 tokenizer_json: ministral3_words(),
             });
-            assert_eq!(backend.name(), "candle-ministral3");
-            let model = backend.load(&weights, &key).unwrap();
-            let (text, _) = model.generate(&words(&prompt), want.len()).unwrap();
-            assert_eq!(text, words(&want).as_str());
-            assert_eq!(model.generate(&words(&prompt), want.len()).unwrap().0, text);
-        }
-    }
-
-    /// A tensor beside the text model that it does not read is refused at
-    /// load: an FP8 scale left unread would leave the weights unscaled.
-    #[test]
-    fn ministral3_refuses_a_tensor_it_does_not_compute() {
-        let key = crate::keys::test_released_key(vec![7u8; 32]);
-        for extra in [
-            "language_model.model.layers.0.self_attn.q_proj.weight_scale",
-            "language_model.model.layers.0.self_attn.q_proj.bias",
-        ] {
-            let (config, weights) = ministral3_envelope(&[extra]);
-            let backend = CandleBackend::cpu(ModelArtifacts {
-                config_json: config,
-                tokenizer_json: ministral3_words(),
-            });
             let err = match backend.load(&weights, &key) {
                 Err(e) => format!("{e:#}"),
-                Ok(_) => panic!("{extra}: loaded"),
+                Ok(_) => panic!("candle loaded Ministral 3"),
             };
-            assert!(err.contains(extra), "{err}");
+            assert!(
+                err.contains("ministral3") && err.contains("--backend core"),
+                "{err}"
+            );
         }
     }
 
@@ -2606,51 +2595,10 @@ pub(crate) mod tests {
         renamed(40, 39, "</s>")
     }
 
-    /// `</s>` ends a Ministral 3 answer (id 2 of the published tokenizer.json;
-    /// its config.json names no EOS). The fixture's second greedy token is
-    /// given each name in turn: Qwen's do not end it. A tokenizer without a
-    /// special `</s>` is refused at load (control_markers).
-    #[test]
-    fn ministral3_stops_on_its_end_of_sequence_token() {
-        let (config, weights, reference) = fixture("ministral3");
-        let prompt: Vec<u32> = serde_json::from_value(reference["prompt"].clone()).unwrap();
-        let want: Vec<u32> = serde_json::from_value(reference["generated"].clone()).unwrap();
-        let key = crate::keys::test_released_key(vec![7u8; 32]);
-        let load = |name: &str| {
-            CandleBackend::cpu(ModelArtifacts {
-                config_json: config.clone(),
-                tokenizer_json: renamed(40, want[1], name),
-            })
-            .load(&weights, &key)
-        };
-        let g = load("</s>")
-            .unwrap()
-            .generate_with(&words(&prompt), &GenerationParams::greedy(10))
-            .unwrap();
-        assert_eq!((g.completion_tokens, g.length), (1, false));
-        for name in ["<|im_end|>", "<|endoftext|>"] {
-            let g = load(name)
-                .unwrap()
-                .generate_with(&words(&prompt), &GenerationParams::greedy(10))
-                .unwrap();
-            assert_eq!((g.completion_tokens, g.length), (10, true), "{name}");
-        }
-        let err = match CandleBackend::cpu(ModelArtifacts {
-            config_json: config.clone(),
-            tokenizer_json: without_special(&renamed(40, want[1], "</s>"), "</s>", false),
-        })
-        .load(&weights, &key)
-        {
-            Err(e) => format!("{e:#}"),
-            Ok(_) => panic!("loaded without </s>"),
-        };
-        assert!(err.contains("</s> not a special"), "{err}");
-    }
-
     /// The default system message is the release's: the served digest picks
-    /// it at load, and the loaded model prompts with it.
+    /// it (`ModelSpec::served_as`), and the load line names it.
     #[test]
-    fn a_pinned_ministral3_release_prompts_with_its_default_system_message() {
+    fn a_pinned_ministral3_release_names_its_default_system_message() {
         let real = include_bytes!("../tests/arch/real/ministral3-14b-instruct-2512.json");
         let pin = "ba565c1c9abcd7ef89a0c9e9ffbf66fc7cfee4a0a7e7d39caba4857d6b2d169b";
         let spec = ModelSpec::parse(real).unwrap().served_as(pin);
@@ -2674,40 +2622,6 @@ pub(crate) mod tests {
         assert!(line.contains(&format!("{} bytes", d.len())), "{line}");
         let none = other.default_system_line(&"0".repeat(64));
         assert!(none.contains("none for release 000000000000;"), "{none}");
-        let (config, weights, _) = fixture("ministral3");
-        let mut spec = ModelSpec::parse(&config).unwrap().served_as(pin);
-        assert_eq!(spec.default_system.map(|s| s.len()), Some(d.len()));
-        let hi = [crate::server::ChatMessage {
-            role: "user".into(),
-            content: "hi".into(),
-        }];
-        let tokenizer = Arc::new(crate::prompt::text_only(
-            Tokenizer::from_bytes(ministral3_words()).unwrap(),
-        ));
-        let mut rendered = Vec::new();
-        for system in [None, Some("Be brief.")] {
-            spec.default_system = system;
-            let vb =
-                VarBuilder::from_slice_safetensors(&weights, DType::F32, &Device::Cpu).unwrap();
-            let model = spec.build(vb, Projections::Fused).unwrap();
-            let loaded = finish(model, tokenizer.clone(), "d".into(), &spec, &Device::Cpu).unwrap();
-            rendered.push(loaded.chat_prompt(&hi).as_str().to_string());
-        }
-        assert_eq!(
-            rendered,
-            [
-                "<s>[INST]hi[/INST]",
-                "<s>[SYSTEM_PROMPT]Be brief.[/SYSTEM_PROMPT][INST]hi[/INST]"
-            ]
-        );
-        // The tiny fixture is no release: loaded, it has no default.
-        let key = crate::keys::test_released_key(vec![7u8; 32]);
-        let backend = CandleBackend::cpu(ModelArtifacts {
-            config_json: config,
-            tokenizer_json: ministral3_words(),
-        });
-        let loaded = backend.load(&weights, &key).unwrap();
-        assert_eq!(loaded.chat_prompt(&hi).as_str(), "<s>[INST]hi[/INST]");
     }
 
     use std::ops::ControlFlow;

@@ -13,7 +13,14 @@
 //!   and `[DONE]`, an error event, or a refusal's JSON error. Refused before
 //!   the model (a bad request, a full queue, a session about to end), the
 //!   answer is a status and its JSON error at 16 chunks; failed after it
-//!   was admitted, an error event in a 200, at the next size;
+//!   was admitted, an error event in a 200, at the next size. Over a model
+//!   that keeps a line of its own (a session batch) the stream begins only
+//!   once the model has decided of the request (`server::sealed_stream_start`):
+//!   in its lane, the 200; refused in the line, its status (503 with
+//!   `retry-after` when the line is full or the wait in it ended, 413 past
+//!   the class), never an error event in a 200. Its first chunk then leaves
+//!   on the first tick, counted from the one after the request, at or after
+//!   that decision: its time tells how long the request waited;
 //! - a stream is [`cap`](crate::e2e_stream::cap) chunks at most: past the 15 minutes the relay
 //!   waits, or past the session's end less the relay's 60 s, it ends at its
 //!   cap with an error event, its generation cancelled: no receipt is ever
@@ -49,10 +56,14 @@ use crate::stream::{
 pub enum Start {
     /// Refused before the model: a status and its JSON error.
     Refused(ApiError),
-    /// Admitted: the generation's events and the stream's shape.
+    /// Admitted: the generation's events and the stream's shape. `started`:
+    /// the start has read the generation's [`Event::Started`] from `rx`
+    /// already: it waited for it, over a model that keeps a line of its
+    /// own, and chose the 200 with the request in its lane.
     Running {
         rx: UnboundedReceiver<Event>,
         shape: Shape,
+        started: bool,
     },
 }
 
@@ -94,6 +105,20 @@ pub use x0ne_sdk::sealed_stream::cap;
 /// `supervise` keeps the turn ([`TurnEnd::keeping`]) and tells it what the
 /// generation sent ([`Keeping::ends`]); the body builds each chunk under it,
 /// and tells it when its last leaves ([`SealedStream::ending`]).
+///
+/// A stream that waits for its place in a model's own line does not know
+/// when its clock starts ([`TurnEnd::unanchored`]): a turn kept meanwhile (a
+/// refusal the line decided) is held, and ends on the stream's clock once
+/// that clock is set ([`TurnEnd::begins`]).
+///
+/// SECURITY: to project the stream's count the turn keeps private copies:
+/// of the stream's plan (its queue, its text not yet queued) and of what
+/// the generation sent. It keeps them only while a chunk built later could
+/// change the count, and never past the body: once the last chunk is built
+/// or the count is final they are let go, and the drop of the stream's body
+/// (`TurnEnd::left`) ends them at once, the turn kept or not. What holds
+/// the turn's time from then on is counts alone: the chunk it ends at, the
+/// same as with the copies kept.
 #[derive(Clone)]
 pub struct TurnEnd(std::sync::Arc<std::sync::Mutex<Ending>>);
 
@@ -123,6 +148,12 @@ struct Ending {
     /// The chunk the turn ended at, on the clock, before the stream built
     /// its last: the stream ends there at the earliest.
     floor: u64,
+    /// Whether the stream's clock is set (`next`, `cap`): until then no
+    /// turn ends on it ([`TurnEnd::unanchored`]).
+    begun: bool,
+    /// The stream's body is dropped ([`TurnEnd::left`]): it builds no other
+    /// chunk, and no copy of its text is kept from then on.
+    left: bool,
 }
 
 impl Ending {
@@ -150,6 +181,9 @@ impl Ending {
     /// When the kept turn ends, unless the last chunk ends it first, and the
     /// chunk the clock sends then (0: none, past the cap).
     fn end(&self) -> Option<(Instant, u64)> {
+        if !self.begun {
+            return None;
+        }
         self.turn.as_ref()?;
         let kept = self.kept?;
         let (past, count) = match self.last {
@@ -170,22 +204,59 @@ impl Ending {
     /// Projects the stream's count once the turn is kept, again at each
     /// chunk built until the plan has heard the generation's end; then lets
     /// the copies go.
+    ///
+    /// SECURITY: no copy of the stream's text outlives what it counts for.
+    /// The last chunk built, or the count final: there is nothing left to
+    /// project, and what the generation sent, told after that, is not kept.
+    /// The body dropped ([`TurnEnd::left`]): no chunk is built after it, so
+    /// the count projected then is final and the copies go with it; before
+    /// the turn is kept, the plan is cut to what it counts
+    /// ([`Plan::counts_only`]) until the turn is, and what the generation
+    /// sent is counted as it is told and not kept. The count is the one the
+    /// copies gave, kept as they were.
     fn project(&mut self) {
-        if self.kept.is_none() || self.last.is_some() || matches!(self.count, Some((_, true))) {
+        if self.last.is_some() || matches!(self.count, Some((_, true))) {
+            self.plan = None;
+            self.rest = None;
+            return;
+        }
+        let Some((plan, listening)) = &mut self.plan else {
+            if self.kept.is_some() {
+                self.count = None;
+            }
+            // No plan comes after the body: nothing to count this on.
+            if self.left {
+                self.rest = None;
+            }
+            return;
+        };
+        let heard = !*listening || plan.finale.is_some() || plan.failure.is_some();
+        if self.kept.is_none() {
+            // Not kept yet: the plan waits for what the generation sent. A
+            // plan that heard the end counts by itself, now; another keeps
+            // its counts and none of its text.
+            if self.left && heard {
+                self.count = plan.clone().last_chunk(None).map(|n| (n, true));
+                self.plan = None;
+            } else if self.left {
+                plan.counts_only();
+            }
             return;
         }
         self.count = None;
-        let Some((plan, listening)) = &self.plan else {
-            return;
-        };
-        let heard = !listening || plan.finale.is_some() || plan.failure.is_some();
         let rest = match &self.rest {
             _ if heard => None,
             Some(rest) => Some(rest),
-            None => return,
+            None => {
+                if self.left {
+                    self.plan = None;
+                }
+                return;
+            }
         };
-        self.count = plan.clone().last_chunk(rest).map(|n| (n, heard));
-        if heard {
+        let last = heard || self.left;
+        self.count = plan.clone().last_chunk(rest).map(|n| (n, last));
+        if last {
             self.plan = None;
             self.rest = None;
         }
@@ -208,7 +279,28 @@ impl TurnEnd {
             rest: None,
             count: None,
             floor: 0,
+            begun: true,
+            left: false,
         })))
+    }
+
+    /// The turn of a stream whose clock is not set yet: one that waits for
+    /// its place in a model's own line before it begins. A turn kept
+    /// meanwhile is held, not ended; [`TurnEnd::begins`] sets the clock.
+    pub fn unanchored(tick: Duration, cap: u64) -> Self {
+        let end = Self::new(Instant::now(), tick, cap);
+        end.lock().begun = false;
+        end
+    }
+
+    /// The stream's clock builds its first chunk at `first`, `cap` chunks
+    /// at most: a turn kept before, or after, ends on that clock.
+    pub fn begins(&self, first: Instant, cap: u64) {
+        self.update(|e| {
+            e.next = first;
+            e.cap = cap.max(MIN_CHUNKS);
+            e.begun = true;
+        });
     }
 
     /// Keeps `turn` now: a refusal's place at once, an answer's turn as its
@@ -273,6 +365,15 @@ impl TurnEnd {
             }
             chunk
         })
+    }
+
+    /// SECURITY: the stream's body is dropped, read to its end or not (a
+    /// reader gone, its connection closed): it builds no other chunk. The
+    /// turn lets go, now, of its copies of the stream's text and of what
+    /// the generation sent, and keeps none told after ([`Ending::project`]);
+    /// it ends at the chunk it would have ended at.
+    fn left(&self) {
+        self.update(|e| e.left = true);
     }
 
     /// The last chunk leaves: a turn kept before it was built ends now.
@@ -347,6 +448,40 @@ impl TurnEnd {
         self.0
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
+#[cfg(test)]
+impl TurnEnd {
+    /// Whether the turn keeps `needle` in a copy of its stream's text: what
+    /// the generation sent, the text the stream's plan had not queued, or
+    /// that plan's queue, read as its chunks would carry it.
+    fn keeps_text(&self, needle: &[u8]) -> bool {
+        let has = |hay: &[u8]| hay.windows(needle.len()).any(|w| w == needle);
+        let e = self.lock();
+        if e.rest
+            .as_ref()
+            .is_some_and(|rest| has(rest.text.as_bytes()))
+        {
+            return true;
+        }
+        let Some((plan, _)) = &e.plan else {
+            return false;
+        };
+        if has(plan.pending.as_bytes()) {
+            return true;
+        }
+        let Some(mut framer) = plan.framer.clone() else {
+            return false;
+        };
+        while framer.queued() > 0 {
+            match framer.chunk() {
+                Ok(chunk) if has(&chunk) => return true,
+                Ok(_) => {}
+                Err(_) => return false,
+            }
+        }
+        false
     }
 }
 
@@ -496,7 +631,41 @@ struct Plan {
     floor: u64,
 }
 
+/// The framer of a stream that runs: a 200 of server-sent events.
+fn stream_framer(tick: E2eStream) -> Framer {
+    Framer::new(tick, 200, "text/event-stream", &[])
+}
+
 impl Plan {
+    /// SECURITY: lets go of every byte of the answer's text this plan
+    /// holds, and keeps what counts, for the turn of a stream whose body is
+    /// dropped before its generation is over ([`Ending::project`]): a plan
+    /// that runs and has heard neither its generation's end nor a failure.
+    /// The text not yet queued is dropped, zeroed, and where it began in
+    /// the generation's text is kept instead (`heard_text` moves back to
+    /// it): [`Plan::last_chunk`] hears it again from what the generation
+    /// sent. The queue, which holds whole events of text, becomes as many
+    /// line feeds once its head is written; before any chunk is built it
+    /// holds no text. The count projected from what is left is the count
+    /// the plan gave: a chunk is built from how many bytes are queued, and
+    /// from the text not yet queued, which is the same text.
+    fn counts_only(&mut self) {
+        self.heard_text = self.heard_text.saturating_sub(self.pending.len());
+        self.pending = crate::wiped::Text::default();
+        let queued = match &self.framer {
+            Some(framer) if self.built > 0 => framer.queued(),
+            _ => return,
+        };
+        // Its head written, as the first chunk built wrote this one's. (A
+        // cadence too small for the head built no chunk at all: no queue
+        // is kept then, and no count comes of it.)
+        let mut blank = stream_framer(self.tick);
+        self.framer = blank.chunk().ok().map(|_| {
+            blank.push(&vec![sealed_stream::FILL; queued]);
+            blank
+        });
+    }
+
     /// Ends the stream with `event`: the text not queued is dropped. The
     /// queue stays: it holds whole events, some maybe half sent.
     fn fail(&mut self, event: Vec<u8>) {
@@ -520,10 +689,15 @@ impl Plan {
                 self.heard_text = self.heard_text.saturating_add(text.len());
                 crate::wiped::push_str(&mut self.pending, &text);
             }
+            // Never sent here: the sealed stream refuses thinking
+            // (`server::sealed_stream_start`).
+            Event::Reasoning(_) => self.fail(error_event(INTERNAL, None)),
             Event::Final(finale) => self.finale = Some(finale),
             Event::Failed(status, message) => {
                 self.fail(error_event(&message, Some(status.as_u16())));
             }
+            // A model's busy refusal: the 503 it is, in the stream's error.
+            Event::Busy(message) => self.fail(error_event(message, Some(503))),
             Event::Error(message) => self.fail(error_event(message, None)),
         }
     }
@@ -678,9 +852,14 @@ impl<C: Cadence> SealedStream<C> {
                 body.plan.framer = Some(framer);
                 body.plan.failure = Some(Vec::new());
             }
-            Start::Running { rx, shape } => {
-                body.plan.framer = Some(Framer::new(tick, 200, "text/event-stream", &[]));
+            Start::Running { rx, shape, started } => {
+                body.plan.framer = Some(stream_framer(tick));
                 body.plan.events = Some(Events::new(&shape));
+                // Heard by the start, which waited for it: heard here now.
+                if started {
+                    body.heard = Some(Instant::now());
+                    body.plan.hear(Event::Started);
+                }
                 body.rx = Some(rx);
             }
         }
@@ -688,12 +867,12 @@ impl<C: Cadence> SealedStream<C> {
     }
 
     /// The body holds `place`, a place among the open streams, to its end.
+    // `_place` is held until the drop, never read.
     #[must_use]
-    pub fn holding(self, place: Option<tokio::sync::OwnedSemaphorePermit>) -> Self {
-        Self {
-            _place: place,
-            ..self
-        }
+    #[allow(clippy::used_underscore_binding)]
+    pub fn holding(mut self, place: Option<tokio::sync::OwnedSemaphorePermit>) -> Self {
+        self._place = place;
+        self
     }
 
     /// The body builds each chunk under `turn`, on its clock, which tells
@@ -702,12 +881,10 @@ impl<C: Cadence> SealedStream<C> {
     /// chunk leaves, if the turn was kept before that chunk was built: the
     /// queue place is back before the caller reads the end.
     #[must_use]
-    pub fn ending(self, turn: TurnEnd) -> Self {
+    pub fn ending(mut self, turn: TurnEnd) -> Self {
         turn.holds(&self.plan, self.rx.is_some());
-        Self {
-            turn: Some(turn),
-            ..self
-        }
+        self.turn = Some(turn);
+        self
     }
 
     /// Ends the stream with `event`, its generation cancelled (its channel
@@ -771,6 +948,17 @@ impl<C: Cadence> SealedStream<C> {
             self.writer.as_mut().ok_or(Broken)?.chunk(&pt)
         };
         Ok((Bytes::from(bytes.map_err(|_| Broken)?), last))
+    }
+}
+
+/// SECURITY: the body dropped, its turn keeps no copy of the stream's text
+/// (`TurnEnd::left`): the turn may outlive it by the whole projected
+/// stream.
+impl<C: Cadence> Drop for SealedStream<C> {
+    fn drop(&mut self) {
+        if let Some(turn) = &self.turn {
+            turn.left();
+        }
     }
 }
 
@@ -956,7 +1144,71 @@ mod tests {
     }
 
     fn running(rx: UnboundedReceiver<Event>) -> Start {
-        Start::Running { rx, shape: shape() }
+        Start::Running {
+            rx,
+            shape: shape(),
+            started: false,
+        }
+    }
+
+    /// As a start that waited for the generation's `Started` hands it over
+    /// (`server::sealed_stream_start` over a model that keeps a line).
+    fn running_started(rx: UnboundedReceiver<Event>) -> Start {
+        Start::Running {
+            rx,
+            shape: shape(),
+            started: true,
+        }
+    }
+
+    /// A stream whose start has read the generation's `Started` already is
+    /// the stream of one that reads it itself: the same events (the role,
+    /// the text, the receipt) in chunks of the same sizes at the same
+    /// times; its role chunk is in its first chunk, the start having heard
+    /// it before the stream began. A failure is a role chunk lost with the
+    /// event the start took.
+    #[tokio::test(start_paused = true)]
+    async fn a_start_that_read_the_started_event_gives_the_same_stream() {
+        fn events(content: &str) -> Vec<&str> {
+            content.lines().filter(|l| !l.is_empty()).collect()
+        }
+        let script = tokens("4 and 4", ms(150), ms(50));
+        let itself = run(running, script.clone(), ms(0), 8192).await;
+        let after: Vec<_> = script.into_iter().skip(1).collect();
+        let told = run(running_started, after, ms(0), 8192).await;
+        assert_eq!(told.trace, itself.trace);
+        assert_eq!((told.status, itself.status), (200, 200));
+        assert_eq!(events(&told.content), events(&itself.content));
+        assert!(told.content.starts_with("data: {"), "{}", told.content);
+        assert!(told.content.contains(r#""role":"assistant""#));
+        assert_eq!(deltas(&told.content), "4 and 4");
+    }
+
+    /// A stream that waits for its place in a model's own line: a refusal
+    /// the line decided keeps its turn while the stream's clock is not set,
+    /// and the turn ends as a 16-chunk answer's on the clock once it is.
+    /// The turn is kept 300 ms after the request; nothing gives its place
+    /// back for the 40 s the request is said to wait; the stream then
+    /// begins, and the place is back when its clock sends chunk 16. A
+    /// failure is a place given back on a clock that has not started, or
+    /// kept past the refusal's 16 chunks.
+    #[tokio::test(start_paused = true)]
+    async fn a_turn_kept_before_its_stream_begins_ends_on_the_stream_s_clock() {
+        let asked = Instant::now();
+        let place = std::sync::Arc::new(tokio::sync::Semaphore::new(1));
+        let end = TurnEnd::unanchored(T, 8192);
+        tokio::time::sleep(ms(300)).await;
+        keep(&end, place.clone().try_acquire_owned().unwrap());
+        tokio::time::sleep_until(asked + Duration::from_secs(40)).await;
+        assert_eq!(place.available_permits(), 0, "back before its stream began");
+        let first = Instant::now() + T;
+        end.begins(first, 8192);
+        let _back = place.acquire().await.unwrap();
+        assert_eq!(
+            Instant::now(),
+            first + T * 15 + PREPARE_AHEAD,
+            "chunk 16's time"
+        );
     }
 
     /// Tokens of `text`, `every` apart from `from`, then the finale.
@@ -1068,6 +1320,12 @@ mod tests {
         .await;
         assert_eq!((busy.trace.clone(), busy.status), (want.clone(), 503));
 
+        // A model of one request at a time finds its prompt too long in
+        // its turn, once the 200 has left with the first chunk: the error
+        // event names the status. A model that keeps a line of its own
+        // refuses before the stream begins, and the status is the stream's
+        // (`server::sealed_stream_start`,
+        // `session_batch::tests::a_sealed_stream_past_the_class_is_a_413_before_any_header`).
         let too_long = run(
             running,
             vec![(
@@ -1204,8 +1462,11 @@ mod tests {
         let (widest, real) = (margin(&"m".repeat(256)), margin("qwen3:0.6b"));
         // Measured 2026-10-30: 10025 B, margins -3236 and -2498 B; on
         // 2026-10-31, a conversation's context and handle counted: 10747 B;
-        // on 2026-11-18, the caller's reference too: 10938 B.
-        assert_eq!((block, widest, real), (10_938, -4149, -3411));
+        // on 2026-11-18, the caller's reference too: 10938 B; on 2026-12-18,
+        // a thinking answer's reasoning commitment (refused on this stream,
+        // counted all the same): 11160 B; gpt-oss's reasoning effort too:
+        // 11224 B.
+        assert_eq!((block, widest, real), (11_224, -4435, -3697));
     }
 
     /// A finale whose `x0ne` block is `bytes` long.
@@ -1220,7 +1481,7 @@ mod tests {
     }
 
     /// At L = 4096, texts of 16, 31 and 62 events of L bytes, the model
-    /// faster than a tick: the largest real receipt (10938 bytes) does not
+    /// faster than a tick: the largest real receipt (11224 bytes) does not
     /// fit behind the queue left at 16, 32 and 64 chunks, and the stream
     /// ends a size later, its text, receipt and `[DONE]` whole; the H100's
     /// block (7322 bytes) and a small one fit. A failure is a receipt lost,
@@ -1737,6 +1998,269 @@ mod tests {
             let _back = place.acquire().await.unwrap();
             assert_eq!(asked.elapsed(), back, "cap {cap}: the place");
         }
+    }
+
+    /// A word of the text of [`unread`]'s streams: what a copy of it holds.
+    const WORD: &[u8] = b"word";
+
+    /// One stream whose generation sends the first half of `text` 1 ms
+    /// after the request and the rest at 900 ms, and is over at 1 s with its
+    /// receipt, its turn kept as the TD keeps it ([`over`]); its reader
+    /// takes five chunks and no more: the stream has not heard the second
+    /// half, nor the generation's end. Its body is dropped `dropped` after
+    /// the request, or kept to the turn's end and never read again (`None`:
+    /// a reader that stops reading, its connection kept). Gives when the
+    /// queue place came back, after the request, and whether the turn kept
+    /// a copy of the text at each of `looks` after the request
+    /// ([`TurnEnd::keeps_text`]).
+    async fn unread(
+        text: &str,
+        dropped: Option<Duration>,
+        looks: &[Duration],
+    ) -> (Duration, Vec<bool>) {
+        let asked = Instant::now();
+        let place = std::sync::Arc::new(tokio::sync::Semaphore::new(1));
+        let held = place.clone().try_acquire_owned().unwrap();
+        let back = tokio::spawn(async move {
+            let _back = place.acquire().await.unwrap();
+            asked.elapsed()
+        });
+        let (writer, _client) = exchange();
+        let (tx, rx) = unbounded_channel();
+        let end = turn_end(asked, 8192);
+        {
+            let (end, text) = (end.clone(), text.to_string());
+            tokio::spawn(async move {
+                let (first, second) = text.split_at(text.len() / 2);
+                tokio::time::sleep_until(asked + ms(1)).await;
+                let _ = tx.send(Event::Started);
+                let _ = tx.send(Event::Delta(crate::wiped::text(first)));
+                tokio::time::sleep_until(asked + ms(900)).await;
+                let _ = tx.send(Event::Delta(crate::wiped::text(second)));
+                tokio::time::sleep_until(asked + ms(1_000)).await;
+                let last = finale(1);
+                over(&end, held, &text, &last).await;
+                let _ = tx.send(last);
+            });
+        }
+        let clock = Clock::every(asked + T, T);
+        let body = SealedStream::new(running(rx), E2eStream::DEFAULT, 8192, writer, clock);
+        let mut body = Some(Box::pin(body.ending(end.clone())));
+        for _ in 0..5 {
+            let read = body.as_mut().unwrap();
+            let frame = std::future::poll_fn(|cx| read.as_mut().poll_frame(cx)).await;
+            assert!(matches!(frame, Some(Ok(_))));
+        }
+        // The drop and the looks, in the order of their times.
+        let mut acts: Vec<(Duration, bool)> = looks.iter().map(|at| (*at, false)).collect();
+        acts.extend(dropped.map(|at| (at, true)));
+        acts.sort();
+        let mut kept = Vec::new();
+        for (at, drops) in acts {
+            tokio::time::sleep_until(asked + at).await;
+            if drops {
+                body = None;
+            } else {
+                kept.push(end.keeps_text(WORD));
+            }
+        }
+        let back = back.await.unwrap();
+        drop(body);
+        (back, kept)
+    }
+
+    /// SECURITY: a stream's body dropped before it heard its generation's
+    /// end leaves its turn no copy of the answer's text, and the turn ends
+    /// at the chunk it would have ended at with its body kept. The
+    /// generation is over at 1 s with 130 kB the stream has not sent, half
+    /// of them not heard: its turn projects 1024 chunks, 102.4 s. Kept and
+    /// never read again, the body's turn keeps its copies (the count is
+    /// projected again at each chunk built) and the place is back when the
+    /// clock sends chunk 1024. Dropped at 30 s, as a connection closed for a
+    /// reader that stopped reading: from the drop on the turn keeps no copy
+    /// of the text, the plan's or the generation's, and the place is back
+    /// at that same chunk. A failure is the answer's text kept by a turn
+    /// for up to 102 s after its stream's body is gone, or a drop that
+    /// moves the turn's end.
+    #[tokio::test(start_paused = true)]
+    async fn a_body_dropped_unread_leaves_its_turn_no_copy_of_the_text() {
+        let text = "word ".repeat(26_000);
+        let looks = [ms(1_500), ms(31_000)];
+        let (kept_back, kept) = unread(&text, None, &looks).await;
+        assert_eq!(
+            kept_back,
+            T * 1024 + PREPARE_AHEAD,
+            "the turn of a body kept unread does not end at chunk 1024"
+        );
+        assert_eq!(kept, [true, true], "a body kept unread: its turn's copies");
+        let (back, kept) = unread(&text, Some(ms(30_000)), &looks).await;
+        assert!(
+            kept[0],
+            "no copy to project from before the body is dropped"
+        );
+        assert!(
+            !kept[1],
+            "the turn keeps a copy of the answer's text after its stream's body is dropped"
+        );
+        assert_eq!(
+            back, kept_back,
+            "the turn of a body dropped does not end at the chunk of a body kept"
+        );
+    }
+
+    /// SECURITY: the same when the body is dropped before its turn is kept
+    /// (a reader gone while its generation ends). Dropped at 600 ms, the
+    /// turn kept at 1 s with the generation's whole text: no copy of the
+    /// text is kept from the drop on, neither the plan's before the turn is
+    /// kept (700 ms) nor the generation's after it (1.5 s), and the place is
+    /// back at chunk 1024, as with the body kept: the count is projected
+    /// from what the plan counted, once, as the turn is kept. A failure is
+    /// the text kept by the turn of a body gone, or a turn that ends on the
+    /// generation's clock for it.
+    #[tokio::test(start_paused = true)]
+    async fn a_body_dropped_before_its_turn_is_kept_leaves_it_no_copy_either() {
+        let text = "word ".repeat(26_000);
+        let (kept_back, _) = unread(&text, None, &[]).await;
+        assert_eq!(kept_back, T * 1024 + PREPARE_AHEAD);
+        let (back, kept) = unread(&text, Some(ms(600)), &[ms(700), ms(1_500)]).await;
+        assert_eq!(
+            kept,
+            [false, false],
+            "the turn keeps a copy of the answer's text after its stream's body is dropped \
+             (before the turn is kept, after it)"
+        );
+        assert_eq!(
+            back, kept_back,
+            "the turn of a body dropped does not end at the chunk of a body kept"
+        );
+    }
+
+    /// SECURITY: a stream that ended before its generation (90 s without a
+    /// token: its last chunk is the 1024th) keeps no copy of what the
+    /// generation sent once its turn is kept, its body dropped or not: its
+    /// count of chunks is known, nothing is left to project. The generation
+    /// is over at 150 s; the turn ends when the clock sends chunk 2048, as
+    /// before. A failure is the generation's text kept from 150 s to 204 s
+    /// by a turn that counts nothing from it.
+    #[tokio::test(start_paused = true)]
+    async fn a_stream_ended_before_its_generation_keeps_no_copy_of_its_text() {
+        let asked = Instant::now();
+        let place = std::sync::Arc::new(tokio::sync::Semaphore::new(1));
+        let held = place.clone().try_acquire_owned().unwrap();
+        let (writer, _client) = exchange();
+        let (tx, rx) = unbounded_channel();
+        let end = turn_end(asked, 8192);
+        let clock = Clock::every(asked + T, T);
+        let body = SealedStream::new(running(rx), E2eStream::DEFAULT, 8192, writer, clock);
+        let mut body = Box::pin(body.ending(end.clone()));
+        tx.send(Event::Started).unwrap();
+        let mut sent = Duration::ZERO;
+        while let Some(frame) = std::future::poll_fn(|cx| body.as_mut().poll_frame(cx)).await {
+            frame.unwrap();
+            sent = asked.elapsed();
+        }
+        assert_eq!(sent, T * 1024 + PREPARE_AHEAD, "the last chunk");
+        tokio::time::sleep_until(asked + ms(150_000)).await;
+        over(&end, held, "word word", &finale(2)).await;
+        tokio::time::sleep_until(asked + ms(151_000)).await;
+        assert!(
+            !end.keeps_text(WORD),
+            "the turn of a stream that ended keeps a copy of what its generation sent"
+        );
+        let _back = place.acquire().await.unwrap();
+        assert_eq!(asked.elapsed(), T * 2048 + PREPARE_AHEAD, "the place");
+        drop(body);
+    }
+
+    /// SECURITY: a plan cut to what it counts ([`Plan::counts_only`]) holds
+    /// no byte of the answer's text and projects the count of chunks it
+    /// gave. Swept over answers of 0 to 12 kB (quotes, line feeds and
+    /// two-byte letters among them, which a chunk's room cuts at whole
+    /// characters), heard to a third, two thirds or whole by a plan that has
+    /// built 0 to 9 chunks, and over the three ways a generation ends: its
+    /// receipt, an error, cancelled. A failure is a count that moves when
+    /// the text is let go (the turn of a body dropped would end at another
+    /// chunk), or text left in the plan.
+    #[test]
+    fn a_plan_cut_to_its_counts_projects_the_count_it_gave() {
+        let unit = "w\u{f6}rd \"q\"\n ";
+        let (mut cases, mut counts) = (0, std::collections::BTreeSet::new());
+        let plans = [
+            (1, 0),
+            (1, 1),
+            (1, 4),
+            (2, 2),
+            (2, 9),
+            (3, 0),
+            (3, 3),
+            (3, 7),
+        ];
+        for units in (0..=1200).step_by(7) {
+            let text = unit.repeat(units);
+            for (thirds, built) in plans {
+                // Heard to a whole number of units: a whole number of characters.
+                let heard = units * thirds / 3 * unit.len();
+                let mut plan = Plan {
+                    tick: E2eStream::DEFAULT,
+                    framer: Some(stream_framer(E2eStream::DEFAULT)),
+                    events: Some(Events::new(&shape())),
+                    pending: crate::wiped::Text::default(),
+                    finale: None,
+                    failure: None,
+                    started: false,
+                    heard_text: 0,
+                    built: 0,
+                    cap: 8192,
+                    floor: 0,
+                };
+                plan.hear(Event::Started);
+                if heard > 0 {
+                    plan.hear(Event::Delta(crate::wiped::text(&text[..heard])));
+                }
+                for _ in 0..built {
+                    assert!(matches!(plan.step(), Ok((_, false))));
+                }
+                let mut cut = plan.clone();
+                cut.counts_only();
+                assert!(cut.pending.is_empty(), "text not yet queued is kept");
+                let mut queue = cut.framer.clone().unwrap();
+                assert_eq!(queue.queued(), plan.framer.as_ref().unwrap().queued());
+                while queue.queued() > 0 {
+                    let chunk = queue.chunk().unwrap();
+                    assert!(
+                        !chunk.windows(2).any(|w| w == b"rd"),
+                        "text is kept in the queue"
+                    );
+                }
+                let lasts = [
+                    Some(finale(3)),
+                    Some(Event::Error(crate::stream::GENERATION_FAILED)),
+                    None,
+                ];
+                for last in lasts {
+                    let rest = Rest {
+                        started: true,
+                        text: crate::wiped::text(&text),
+                        last,
+                    };
+                    let gave = plan.clone().last_chunk(Some(&rest));
+                    assert!(gave.is_some());
+                    assert_eq!(
+                        cut.clone().last_chunk(Some(&rest)),
+                        gave,
+                        "{} bytes, {heard} heard, {built} chunks built",
+                        text.len()
+                    );
+                    counts.extend(gave);
+                    cases += 1;
+                }
+            }
+        }
+        assert!(cases > 4000, "{cases} cases");
+        assert!(
+            [16, 32, 64, 128].iter().all(|n| counts.contains(n)),
+            "counts reached: {counts:?}"
+        );
     }
 
     /// The cap: the largest power of two whose last chunk leaves before the

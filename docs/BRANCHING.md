@@ -45,8 +45,10 @@ workspace; tag `vX.Y.Z` equals it. Pre-releases: `-alpha.N`, `-beta.N`, `-rc.N`.
    refuses dots: `chore/release-0-2-0-beta-7`); `cargo release version X.Y.Z --execute`.
    Set `VERSION="X.Y.Z"` in `install.sh`, `Version: X.Y.Z` (Debian form:
    `0.2.0-beta.7` gives `0.2.0~beta.7`) in `ci/deb/x0ne-engine.ctl`, and the
-   tag in the two blocks of [install.md](install.md): the release workflow refuses a tag
-   that `install.sh` or the control file does not name.
+   tag in the three blocks of [install.md](install.md), in its one-line command, and in the
+   README's two commands (the block that verifies the installer, and the one-line command): the release
+   workflow refuses a tag that `install.sh` or the control file does not name, and
+   `ci/tests/installer.sh` a command or a block that names another.
 2. Move `## [Unreleased]` to `## [X.Y.Z] - YYYY-MM-DD` in `CHANGELOG.md`
    ([Keep a Changelog](https://keepachangelog.com/en/1.1.0/)); update `CITATION.cff` if present.
    Add `measurements/X.Y.Z.json` ([pinning.md](pinning.md)): the build
@@ -79,7 +81,9 @@ workspace; tag `vX.Y.Z` equals it. Pre-releases: `-alpha.N`, `-beta.N`, `-rc.N`.
    - checks its first line, `# x0ne-Engine vX.Y.Z`;
    - signs that same file, never a second download, and uploads the
      signature (no `--clobber`: a `SHA256SUMS.sig` already in the draft
-     stops it);
+     stops it). A tag's list is signed once and never signed again:
+     `install.sh` binds a list to its tag alone, and would take an older
+     one signed for the same tag. A fix is a new version, under a new tag;
    - downloads both back into another new directory: the list must be the
      bytes signed (`cmp`), start with the same line, and verify against the
      key of `install.sh`, as the script does.
