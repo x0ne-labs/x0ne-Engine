@@ -44,6 +44,22 @@ documentation that can drift. It does not carry all of the list below. Today:
   CRL, not OCSP: measured on 2026-08-22, the Intel SGX TCB Signing
   certificate carries a CRL distribution point and no OCSP responder at all.
   TCB recovery is carried by the live tcbInfo levels.
+- The later quotes of a session are held to the document's verdict, not
+  judged against Intel's collateral again. Each connection's session quote
+  and the recipient quote of a model key's release are verified to the
+  pinned Intel root (`pcs::verify_tdx_chain`), then must show the document's
+  PCK, its TD report up to `report_data`, and its quoting enclave, read in
+  the QE report the PCK signs: MRSIGNER, ISVPRODID, ATTRIBUTES and
+  MISCSELECT equal to those of the document's QE report, which Intel's
+  signed QE identity was judged on, and an ISVSVN that is not lower
+  (`tcb::same_quoting_enclave`, in the relay and in x0ne-sdk; 88 otherwise).
+  MRENCLAVE is not compared: Intel's QE identity names none, and an update
+  of the QE on the host changes it. What that leaves: a status Intel gives
+  the platform or the QE after the document's verdict, and a PCK revoked
+  after it, are read at the next verdict on a document, not at a session
+  quote; and ATTRIBUTES is compared whole, XFRM included, where Intel's
+  identity masks XFRM, so a QE restarted with other XSAVE features is
+  refused until a new document is verified.
 - TCB policy (`tcb::TcbPolicy`: a floor since 2026-10-22, two modes since
   2026-10-28). Intel PCS publishes two tcbInfo answers for a platform:
   `standard`, its default, which follows a TCB recovery "commonly 12 months

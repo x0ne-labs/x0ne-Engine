@@ -1044,6 +1044,99 @@ pub fn tdx_tcb_level(
     Err(TcbRejected::BelowEveryLevel)
 }
 
+/// Where a QE report (an SGX report body, 384 bytes) says which enclave it
+/// is: read by [`qe_level`] against Intel's QE identity and by
+/// [`same_quoting_enclave`] against another QE report.
+const QE_REPORT_LEN: usize = 384;
+const QE_AT_MISCSELECT: std::ops::Range<usize> = 16..20;
+const QE_AT_ATTRIBUTES: std::ops::Range<usize> = 48..64;
+const QE_AT_MRSIGNER: std::ops::Range<usize> = 128..160;
+const QE_AT_ISVPRODID: std::ops::Range<usize> = 256..258;
+const QE_AT_ISVSVN: std::ops::Range<usize> = 258..260;
+
+/// The quoting enclave of a quote [`judge_live`] accepted: the QE report
+/// Intel's signed QE identity was judged on, kept so that every later quote
+/// of the same session is held to it ([`JudgedQe::holds`]). The chain of a
+/// quote (`pcs::verify_tdx_chain`) says that its PCK signed its QE report,
+/// not which enclave that report names: this does. Only [`judge_live`]
+/// builds one, on the report it accepted.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JudgedQe {
+    report: Box<[u8; QE_REPORT_LEN]>,
+}
+
+impl JudgedQe {
+    /// Whether `quote`, whose chain the caller verified
+    /// (`pcs::verify_tdx_chain`), is signed by this quoting enclave
+    /// ([`same_quoting_enclave`]). The reason it is not, in words a
+    /// refusal can carry.
+    pub fn holds(&self, quote: &[u8]) -> Result<(), String> {
+        same_quoting_enclave(&self.report, quote)
+    }
+
+    /// Whether the QE report judged is the one `quote` carries, every byte of
+    /// it: `quote` is the quote it was judged on, not a later one
+    /// ([`JudgedQe::holds`]). The reason it is not, in words a refusal can
+    /// carry.
+    pub fn is_of(&self, quote: &[u8]) -> Result<(), String> {
+        let sig =
+            parse_sig_section(quote).map_err(|e| format!("its QE report cannot be read: {e}"))?;
+        if sig.qe_report != &self.report[..] {
+            return Err("its QE report is another one".into());
+        }
+        Ok(())
+    }
+
+    /// A QE report nothing judged, for the tests that build by hand what a
+    /// verdict holds.
+    #[cfg(test)]
+    pub(crate) fn unjudged_for_tests(report: &[u8; QE_REPORT_LEN]) -> Self {
+        Self {
+            report: Box::new(*report),
+        }
+    }
+}
+
+/// Whether the QE report of `quote` names the quoting enclave the QE report
+/// `kept` names: MRSIGNER, ISVPRODID, ATTRIBUTES (its 16 bytes, flags and
+/// XFRM) and MISCSELECT equal, ISVSVN at least `kept`'s. No collateral is
+/// read: `kept` stands for it, when Intel's QE identity was judged on it.
+///
+/// MRENCLAVE is not compared: Intel's QE identity names no MRENCLAVE, and an
+/// update of the QE on the host changes it. The same update raises ISVSVN,
+/// which is why one above `kept`'s passes; one below does not.
+pub fn same_quoting_enclave(kept: &[u8; QE_REPORT_LEN], quote: &[u8]) -> Result<(), String> {
+    let sig = parse_sig_section(quote).map_err(|e| format!("its QE report cannot be read: {e}"))?;
+    let later = sig.qe_report;
+    if later.len() != QE_REPORT_LEN {
+        return Err(format!(
+            "its QE report is {} bytes, expected {QE_REPORT_LEN}",
+            later.len()
+        ));
+    }
+    for (name, at) in [
+        ("MRSIGNER", QE_AT_MRSIGNER),
+        ("ISVPRODID", QE_AT_ISVPRODID),
+        ("ATTRIBUTES", QE_AT_ATTRIBUTES),
+        ("MISCSELECT", QE_AT_MISCSELECT),
+    ] {
+        if later[at.clone()] != kept[at] {
+            return Err(format!("{name} differs"));
+        }
+    }
+    let isvsvn = |report: &[u8]| {
+        u16::from_le_bytes([report[QE_AT_ISVSVN.start], report[QE_AT_ISVSVN.start + 1]])
+    };
+    if isvsvn(later) < isvsvn(kept) {
+        return Err(format!(
+            "ISVSVN {} is below the {} it is held to",
+            isvsvn(later),
+            isvsvn(kept)
+        ));
+    }
+    Ok(())
+}
+
 /// The QE's status against the published TD_QE identity, schema 2: MRSIGNER,
 /// ISVPRODID, MISCSELECT/ATTRIBUTES under their masks, then the ISVSVN
 /// level. Field offsets are the SGX report body layout (384 bytes).
@@ -1054,7 +1147,7 @@ pub fn qe_status(identity: &serde_json::Value, qe_report: &[u8]) -> Result<TcbSt
 /// [`qe_status`], with the level's date and advisories.
 pub fn qe_level(identity: &serde_json::Value, qe_report: &[u8]) -> Result<Rating, TcbRejected> {
     let err = |m: String| TcbRejected::Qe(m);
-    if qe_report.len() != 384 {
+    if qe_report.len() != QE_REPORT_LEN {
         return Err(err(format!(
             "QE report is {} bytes, expected 384",
             qe_report.len()
@@ -1100,26 +1193,32 @@ pub fn qe_level(identity: &serde_json::Value, qe_report: &[u8]) -> Result<Rating
         // passed by accident (both sides zero on most platforms) while the
         // real MISCSELECT was never compared. The test encoded the same
         // wrong index — fixed together, pinned on the vendored quote.
-        &qe_report[16..20],
+        &qe_report[QE_AT_MISCSELECT],
         &field("miscselect")?,
         &field("miscselectMask")?,
         "MISCSELECT",
     )?;
     masked_eq(
-        &qe_report[48..64],
+        &qe_report[QE_AT_ATTRIBUTES],
         &field("attributes")?,
         &field("attributesMask")?,
         "ATTRIBUTES",
     )?;
     let mrsigner = field("mrsigner")?;
-    if qe_report[128..160] != mrsigner[..] {
+    if qe_report[QE_AT_MRSIGNER] != mrsigner[..] {
         return Err(err("MRSIGNER does not match the published identity".into()));
     }
-    let isvprodid = u16::from_le_bytes([qe_report[256], qe_report[257]]);
+    let isvprodid = u16::from_le_bytes([
+        qe_report[QE_AT_ISVPRODID.start],
+        qe_report[QE_AT_ISVPRODID.start + 1],
+    ]);
     if u64::from(isvprodid) != identity["isvprodid"].as_u64().unwrap_or(u64::MAX) {
         return Err(err(format!("ISVPRODID {isvprodid} does not match")));
     }
-    let isvsvn = u16::from_le_bytes([qe_report[258], qe_report[259]]);
+    let isvsvn = u16::from_le_bytes([
+        qe_report[QE_AT_ISVSVN.start],
+        qe_report[QE_AT_ISVSVN.start + 1],
+    ]);
     let levels = identity["tcbLevels"]
         .as_array()
         .ok_or_else(|| err("no tcbLevels".into()))?;
@@ -1213,7 +1312,7 @@ fn rate(
     now_unix: u64,
     policy: &TcbPolicy,
     refuse: bool,
-) -> Result<RatedTcb, TcbRejected> {
+) -> Result<(RatedTcb, JudgedQe), TcbRejected> {
     let pck = pck_tcb(quote)?;
     let tee = tee_tcb_svn(quote)?;
     let tcb = verify_collateral(
@@ -1263,9 +1362,17 @@ fn rate(
             level_date: "-".into(),
         });
     }
+    // The report `qe_level` just matched to Intel's identity, and no other.
+    let judged = JudgedQe {
+        report: Box::new(
+            sig.qe_report
+                .try_into()
+                .map_err(|_| TcbRejected::Quote("QE report is not 384 bytes".into()))?,
+        ),
+    };
     // verify_collateral read both numbers and dates: unreadable is refused there.
     let number = |v: &serde_json::Value| v["tcbEvaluationDataNumber"].as_u64().unwrap_or(0);
-    Ok(RatedTcb {
+    let rated = RatedTcb {
         tcb_evaluation: number(tcb_info),
         qe_evaluation: number(identity),
         issued_unix: tcb.issued_unix.min(qe_identity.issued_unix),
@@ -1276,7 +1383,8 @@ fn rate(
         platform,
         tdx_module: module,
         qe,
-    })
+    };
+    Ok((rated, judged))
 }
 
 /// Everything, end to end: parse the platform identity out of the quote,
@@ -1301,7 +1409,7 @@ pub fn verify_live(
         qe_body,
         qe_chain_pem,
     };
-    let rated = rate(quote, &c, anchor, now_unix, policy, true)?;
+    let (rated, _) = rate(quote, &c, anchor, now_unix, policy, true)?;
     Ok((rated.platform.status, rated.qe.status))
 }
 
@@ -1315,7 +1423,7 @@ pub fn rate_latest(
     now_unix: u64,
     policy: &TcbPolicy,
 ) -> Result<RatedTcb, TcbRejected> {
-    rate(quote, c, anchor, now_unix, policy, false)
+    rate(quote, c, anchor, now_unix, policy, false).map(|(rated, _)| rated)
 }
 
 /// One live verdict on the platform, under a [`TcbMode`].
@@ -1328,6 +1436,9 @@ pub struct LiveJudgement {
     /// Intel's latest (`early`) collateral, rated; or why it could not be
     /// fetched, verified or rated. Never read as "up to date" when absent.
     pub latest: Result<RatedTcb, String>,
+    /// The quote's quoting enclave, as `accepted` took it: what the later
+    /// quotes of the session are held to.
+    pub quoting_enclave: JudgedQe,
 }
 
 impl LiveJudgement {
@@ -1357,17 +1468,19 @@ pub fn judge_live(
 ) -> Result<LiveJudgement, TcbRejected> {
     match policy.mode {
         TcbMode::Strict => {
-            let accepted = rate(quote, accept, anchor, now_unix, policy, true)?;
+            let (accepted, quoting_enclave) = rate(quote, accept, anchor, now_unix, policy, true)?;
             Ok(LiveJudgement {
                 mode: policy.mode,
                 accepted_under: PcsUpdate::Early,
                 latest: Ok(accepted.clone()),
                 accepted,
+                quoting_enclave,
             })
         }
         TcbMode::Transparent => {
             let on_standard = policy.on_standard();
-            let accepted = rate(quote, accept, anchor, now_unix, &on_standard, true)?;
+            let (accepted, quoting_enclave) =
+                rate(quote, accept, anchor, now_unix, &on_standard, true)?;
             let latest = match latest {
                 Some(Ok(c)) => {
                     rate_latest(quote, &c, anchor, now_unix, policy).map_err(|e| e.to_string())
@@ -1380,6 +1493,7 @@ pub fn judge_live(
                 accepted_under: PcsUpdate::Standard,
                 accepted,
                 latest,
+                quoting_enclave,
             })
         }
     }
@@ -2515,6 +2629,111 @@ mod tests {
             .find(|l| l["tcbDate"] == date)
             .cloned()
             .unwrap_or_else(|| panic!("no level of {date}"))
+    }
+
+    /// [`same_quoting_enclave`], field by field, on two quotes of the lab's
+    /// PCK whose QE reports differ by that field alone: each difference is
+    /// named, an ISVSVN above the kept one and another MRENCLAVE are taken.
+    #[test]
+    fn a_quote_is_held_to_a_kept_qe_report_field_by_field() {
+        use crate::attest_v2::fixtures::QeField;
+        let intel = FakeIntel::new();
+        let kept = qe_report(&quote(&intel)).unwrap();
+        same_quoting_enclave(&kept, &quote(&intel)).expect("its own quote");
+        let says = |field| {
+            let other = intel.quote_with_qe(&[0x5a; 64], &[7; 48], &[[0; 48]; 4], [0; 8], field);
+            same_quoting_enclave(&kept, &other)
+        };
+        for (field, why) in [
+            (QeField::Mrsigner, "MRSIGNER differs"),
+            (QeField::Isvprodid, "ISVPRODID differs"),
+            (QeField::AttributesFlags, "ATTRIBUTES differs"),
+            (QeField::AttributesXfrm, "ATTRIBUTES differs"),
+            (QeField::Miscselect, "MISCSELECT differs"),
+            (
+                QeField::IsvsvnBelow,
+                "ISVSVN 0 is below the 1 it is held to",
+            ),
+        ] {
+            assert_eq!(says(field).unwrap_err(), why, "{field:?}");
+        }
+        for field in [QeField::IsvsvnAbove, QeField::Mrenclave] {
+            says(field).unwrap_or_else(|e| panic!("{field:?}: {e}"));
+        }
+        // The lab's list says the same of each field.
+        for (field, taken) in QeField::ALL {
+            assert_eq!(says(field).is_ok(), taken, "{field:?}");
+        }
+        // ISVSVN is read as a number, low byte first: 0x0100 is above 0x00ff.
+        let (mut low, mut high) = (kept, kept);
+        low[QE_AT_ISVSVN].copy_from_slice(&0x00ffu16.to_le_bytes());
+        high[QE_AT_ISVSVN].copy_from_slice(&0x0100u16.to_le_bytes());
+        // The QE report of a v4 quote: after the header and the TD report
+        // (632), the signature data's length (4), the quote's signature
+        // and the attestation key (64 each), the certification data's type
+        // (2) and size (4).
+        let with = |report: &[u8; 384]| {
+            let mut q = quote(&intel);
+            let at = 632 + 4 + 64 + 64 + 2 + 4;
+            assert_eq!(q[at..at + 384], kept, "the QE report is not there");
+            q[at..at + 384].copy_from_slice(report);
+            q
+        };
+        same_quoting_enclave(&low, &with(&high)).expect("256 is above 255");
+        assert_eq!(
+            same_quoting_enclave(&high, &with(&low)).unwrap_err(),
+            "ISVSVN 255 is below the 256 it is held to"
+        );
+        // A quote too short to hold a QE report is refused, not read past.
+        let e = same_quoting_enclave(&kept, &quote(&intel)[..700]).unwrap_err();
+        assert!(e.contains("its QE report cannot be read"), "{e}");
+    }
+
+    /// [`judge_live`] keeps the QE report of the quote it accepted, under
+    /// either mode, and nothing of a quote it refused.
+    #[test]
+    fn a_judgement_keeps_the_quoting_enclave_of_the_quote_it_accepted() {
+        use crate::attest_v2::fixtures::QeField;
+        let intel = FakeIntel::new();
+        let chain = intel.collateral_chain_pem();
+        let issued = fresh(NOW).0;
+        let (early_tcb, early_qe) = (intel.tcb_info(issued), intel.qe_identity(issued));
+        let early = Collateral {
+            tcb_body: &early_tcb,
+            tcb_chain_pem: &chain,
+            qe_body: &early_qe,
+            qe_chain_pem: &chain,
+        };
+        let q = quote(&intel);
+        let judge = |quote: &[u8]| {
+            judge_live(
+                quote,
+                &early,
+                None,
+                &intel.anchor(),
+                NOW,
+                &TcbPolicy::strict(),
+            )
+        };
+        let judged = judge(&q).expect("the lab's quote, on the lab's early collateral");
+        assert_eq!(
+            judged.quoting_enclave,
+            JudgedQe::unjudged_for_tests(&qe_report(&q).unwrap())
+        );
+        judged.quoting_enclave.holds(&q).expect("its own quote");
+        let other =
+            |field| intel.quote_with_qe(&[0x5a; 64], &[7; 48], &[[0; 48]; 4], [0; 8], field);
+        assert_eq!(
+            judged
+                .quoting_enclave
+                .holds(&other(QeField::Mrsigner))
+                .unwrap_err(),
+            "MRSIGNER differs"
+        );
+        // A quote whose QE is not Intel's is refused by the judgement: there
+        // is no quoting enclave of it to keep.
+        let e = judge(&other(QeField::Mrsigner)).unwrap_err();
+        assert!(matches!(e, TcbRejected::Qe(_)), "{e}");
     }
 
     /// 2026-10-28, on Intel's signed bytes: a platform at the SVNs of the early

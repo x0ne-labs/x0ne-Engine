@@ -159,7 +159,11 @@ in this order (`remote_verify::verify_document`):
    SHA-256, and nothing else (75);
 7. the model is the one you asked for, with the catalog's files (77);
 8. the session quote of THIS TLS connection (`GET /v2/attestation/session`,
-   binding v3): same TD and platform as the document's quote, and
+   binding v3): same TD and platform as the document's quote, signed by the
+   same quoting enclave (the MRSIGNER, ISVPRODID, ATTRIBUTES and MISCSELECT
+   of its QE report equal those of the document's, which step 2 judged
+   against Intel's QE identity, and its ISVSVN is not lower: 88 otherwise;
+   MRENCLAVE is not compared, Intel's QE identity names none), and
    `report_data` = SHA-512 over the connection's TLS exporter (RFC 8446
    §7.5, label `EXPORTER-x0ne-infer-attest/v3`, context = the config's
    nonce), the session key, the TLS key and the config hash. A party that
@@ -181,8 +185,9 @@ in this order (`remote_verify::verify_document`):
    [api.md](api.md#what-the-api-honours-and-what-it-refuses)).
 
 Only then does `POST /v2/key` release the session key (for a model owner's
-sealed weights: the owner's policy, a recipient quote over a fresh nonce and
-`POST /v2/model-key`, [docs/model-key.md](model-key.md)); the TD loads the
+sealed weights: the owner's policy, a recipient quote over a fresh nonce,
+held to the document's TD, platform and quoting enclave as a session quote
+is, and `POST /v2/model-key`, [docs/model-key.md](model-key.md)); the TD loads the
 model, and `/v1/chat/completions` opens on `127.0.0.1:8478` (Bearer in
 `x0ne-engine/local.key`, mode 0600, under `$XDG_RUNTIME_DIR`, else
 `/run/user/<uid>`, else `<temp dir>/x0ne-engine-<uid>`, as on macOS; each
@@ -246,7 +251,12 @@ document or a session quote under any other schema version is refused (88);
 a TD that serves the document but no session quote gets no key, with no
 fallback to the v2 binding; a session quote from the same image on another
 platform (another PCK under the same Intel root) or from a TD whose
-registers differ is refused (88); a later connection steered to a second
+registers differ is refused (88); a session quote or a recipient quote with
+the TD's own report and binding under the same PCK, whose QE report names
+another quoting enclave than the document's (another MRSIGNER, ISVPRODID,
+ATTRIBUTES or MISCSELECT, or a lower ISVSVN), is refused (88), and a party
+that answers every session quote that way gets neither the key nor a
+question; a later connection steered to a second
 TD booted with the same config dies at the handshake, the server key being
 pinned, before any route of that TD runs.
 

@@ -1588,6 +1588,29 @@ pub(crate) mod fixtures {
             )
         }
 
+        /// [`Self::quote`], its QE report naming another enclave by `field`
+        /// alone: this PCK signs that report as it signs the others, and the
+        /// attestation key the report binds signs the quote.
+        pub(crate) fn quote_with_qe(
+            &self,
+            report_data: &[u8; 64],
+            mrtd: &[u8; 48],
+            rtmr: &[[u8; 48]; 4],
+            td_attributes: [u8; 8],
+            field: QeField,
+        ) -> Vec<u8> {
+            let chain_pem = format!("{}{}{}", self.pck_pem, self.pck_ca_pem, self.root_pem);
+            Self::quote_signed_with(
+                report_data,
+                mrtd,
+                rtmr,
+                td_attributes,
+                &self.pck_key,
+                &chain_pem,
+                |qe_report| field.change(qe_report),
+            )
+        }
+
         /// The attack of a holder of this PCK's private key (TEE.fail): a
         /// leaf of its own making, issued by the PCK, carrying this platform's
         /// SGX extension, signs the QE report; the chain is that leaf, the
@@ -1782,6 +1805,29 @@ pub(crate) mod fixtures {
             qe_signer: &SigningKey,
             chain_pem: &str,
         ) -> Vec<u8> {
+            Self::quote_signed_with(
+                report_data,
+                mrtd,
+                rtmr,
+                td_attributes,
+                qe_signer,
+                chain_pem,
+                |_| {},
+            )
+        }
+
+        /// [`Self::quote_signed`], `qe` changing the QE report before it
+        /// binds the attestation key and is signed.
+        #[allow(clippy::too_many_arguments)]
+        fn quote_signed_with(
+            report_data: &[u8; 64],
+            mrtd: &[u8; 48],
+            rtmr: &[[u8; 48]; 4],
+            td_attributes: [u8; 8],
+            qe_signer: &SigningKey,
+            chain_pem: &str,
+            qe: impl FnOnce(&mut [u8]),
+        ) -> Vec<u8> {
             let att_sk = SigningKey::from_slice(&[0x42u8; 32]).unwrap();
             let att_vk_xy = att_sk.verifying_key().to_sec1_bytes()[1..].to_vec();
             let qe_auth: &[u8] = b"synthetic-qe-auth";
@@ -1789,6 +1835,7 @@ pub(crate) mod fixtures {
             qe_report[128..160].copy_from_slice(&QE_MRSIGNER);
             qe_report[256..258].copy_from_slice(&QE_ISVPRODID.to_le_bytes());
             qe_report[258..260].copy_from_slice(&QE_ISVSVN.to_le_bytes());
+            qe(&mut qe_report);
             let mut h = Sha256::new();
             h.update(&att_vk_xy);
             h.update(qe_auth);
@@ -1819,6 +1866,63 @@ pub(crate) mod fixtures {
             quote.extend_from_slice(&(sig_data.len() as u32).to_le_bytes());
             quote.extend_from_slice(&sig_data);
             quote
+        }
+    }
+
+    /// One field of a QE report (an SGX report body), changed from what
+    /// [`FakeIntel::quote`] writes: [`FakeIntel::quote_with_qe`].
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(crate) enum QeField {
+        /// The last byte of MRSIGNER, the enclave's signer.
+        Mrsigner,
+        Isvprodid,
+        /// ATTRIBUTES, its flags (the first 8 bytes): the DEBUG bit.
+        AttributesFlags,
+        /// ATTRIBUTES, its XFRM (the last 8 bytes): the last bit.
+        AttributesXfrm,
+        Miscselect,
+        /// ISVSVN one below [`QE_ISVSVN`].
+        IsvsvnBelow,
+        /// ISVSVN one above [`QE_ISVSVN`].
+        IsvsvnAbove,
+        /// The first byte of MRENCLAVE, the enclave's measurement.
+        Mrenclave,
+    }
+
+    impl QeField {
+        /// Every field, with whether a verifier holding a later quote to the
+        /// quoting enclave of [`FakeIntel::quote`] takes the change.
+        pub(crate) const ALL: [(QeField, bool); 8] = [
+            (QeField::Mrsigner, false),
+            (QeField::Isvprodid, false),
+            (QeField::AttributesFlags, false),
+            (QeField::AttributesXfrm, false),
+            (QeField::Miscselect, false),
+            (QeField::IsvsvnBelow, false),
+            (QeField::IsvsvnAbove, true),
+            (QeField::Mrenclave, true),
+        ];
+
+        /// The change, on an SGX report body (384 bytes: MISCSELECT at 16,
+        /// ATTRIBUTES at 48, MRENCLAVE at 64, MRSIGNER at 128, ISVPRODID at
+        /// 256, ISVSVN at 258).
+        fn change(self, qe_report: &mut [u8]) {
+            match self {
+                Self::Mrsigner => qe_report[159] ^= 1,
+                Self::Isvprodid => {
+                    qe_report[256..258].copy_from_slice(&(QE_ISVPRODID + 1).to_le_bytes());
+                }
+                Self::AttributesFlags => qe_report[48] ^= 0x02,
+                Self::AttributesXfrm => qe_report[63] ^= 0x80,
+                Self::Miscselect => qe_report[19] ^= 1,
+                Self::IsvsvnBelow => {
+                    qe_report[258..260].copy_from_slice(&(QE_ISVSVN - 1).to_le_bytes());
+                }
+                Self::IsvsvnAbove => {
+                    qe_report[258..260].copy_from_slice(&(QE_ISVSVN + 1).to_le_bytes());
+                }
+                Self::Mrenclave => qe_report[64] ^= 1,
+            }
         }
     }
 
@@ -2287,6 +2391,55 @@ pub(crate) mod fixtures {
                     jwks: self.nvidia.jwks(),
                 })
             })
+        }
+    }
+
+    /// [`FakeTd`], every quote of it signed for another enclave under the
+    /// same PCK ([`FakeIntel::quote_with_qe`]): the TD report, the platform
+    /// and the `report_data` asked for are the TD's own.
+    pub(crate) struct TdUnderAnotherQe {
+        pub(crate) td: FakeTd,
+        pub(crate) field: QeField,
+    }
+
+    impl TdEvidence for TdUnderAnotherQe {
+        fn tdx(&self, report_data: &[u8; 64], now_unix: u64) -> anyhow::Result<Collected> {
+            let mut collected = self.td.tdx(report_data, now_unix)?;
+            let rd = self.td.report_data_override.unwrap_or(*report_data);
+            collected.evidence.payload = self.td.intel.quote_with_qe(
+                &rd,
+                &self.td.mrtd,
+                &self.td.rtmr(),
+                self.td.td_attributes,
+                self.field,
+            );
+            Ok(collected)
+        }
+
+        fn ccel(&self) -> anyhow::Result<Vec<u8>> {
+            self.td.ccel()
+        }
+
+        fn gpu<'a>(
+            &'a self,
+            gpu_nonce: &'a [u8; 32],
+        ) -> BoxFuture<'a, Result<GpuAttested, GpuError>> {
+            self.td.gpu(gpu_nonce)
+        }
+
+        fn gpu_evidence(
+            &self,
+            gpu_nonce: &[u8; 32],
+        ) -> Result<Vec<crate::nras_client::GpuEvidence>, GpuError> {
+            self.td.gpu_evidence(gpu_nonce)
+        }
+
+        fn nras<'a>(
+            &'a self,
+            gpu_nonce: &'a [u8; 32],
+            evidence: &'a [crate::nras_client::GpuEvidence],
+        ) -> BoxFuture<'a, Result<NrasVerdict, GpuError>> {
+            self.td.nras(gpu_nonce, evidence)
         }
     }
 

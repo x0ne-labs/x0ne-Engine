@@ -9,7 +9,10 @@
 //!    [`Policy`]: a [`VerifiedKey`];
 //! 2. the owner draws a release nonce, the TD answers a [`RecipientDoc`]
 //!    (`GET /v2/model-key/recipient?nonce=`), and [`verify_recipient`] holds
-//!    it to that verified key: the same platform (PCK), the same TD and TCB
+//!    it to that verified key: the same platform (PCK), the same quoting
+//!    enclave (the QE report's MRSIGNER, ISVPRODID, ATTRIBUTES and
+//!    MISCSELECT equal to those Intel's QE identity was judged on for the
+//!    key document, its ISVSVN not lower), the same TD and TCB
 //!    (the quote byte for byte up to `report_data`), a `report_data` over
 //!    this release nonce, the X25519 key it names, and the session the key
 //!    document bound. 88 if not, as the relay
@@ -41,6 +44,10 @@ const EXIT_WRAP: i32 = 70;
 pub struct RecipientBinding {
     wire: wire::RecipientBinding,
     pck_sha256_hex: String,
+    /// The quoting enclave judged on that document's quote: the recipient
+    /// quote was held to it, and may not pass under a document judged on
+    /// another.
+    qe: crate::tcb::JudgedQe,
     quote_prefix: Vec<u8>,
 }
 
@@ -63,8 +70,8 @@ fn refused(step: &'static str, code: i32, reason: String) -> Refusal {
 /// The recipient document `doc`, answered for `release_nonce`, held to the
 /// TD `verified` accepted, its quote under `policy`'s Intel root at `now`.
 /// Every no is at `recipient`, with the relay's code and reason: 88 schema,
-/// suite, release nonce, key, platform, TD or binding; 65 the quote itself,
-/// and a quote whose base64 could hold more than
+/// suite, release nonce, key, platform, quoting enclave, TD or binding; 65
+/// the quote itself, and a quote whose base64 could hold more than
 /// [`crate::attest::MAX_COLLATERAL_BYTES`], refused unread as
 /// [`crate::attest::verify_key`] refuses one.
 pub fn verify_recipient(
@@ -86,15 +93,18 @@ pub fn verify_recipient(
     Ok(RecipientBinding {
         wire: binding,
         pck_sha256_hex: accepted.pck_sha256_hex.to_string(),
+        qe: accepted.qe.clone(),
         quote_prefix: accepted.quote_prefix.to_vec(),
     })
 }
 
 /// Whether `binding` was checked under the key document `accepted` describes:
-/// the same platform (PCK), the same quote up to `report_data`, and the same
-/// session key, TLS SPKI digest and config digest. Each one alone decides.
+/// the same platform (PCK), the same quoting enclave (its whole QE report),
+/// the same quote up to `report_data`, and the same session key, TLS SPKI
+/// digest and config digest. Each one alone decides.
 fn checked_under(binding: &RecipientBinding, accepted: &wire::Accepted<'_>) -> bool {
     binding.pck_sha256_hex == accepted.pck_sha256_hex
+        && binding.qe == *accepted.qe
         && binding.quote_prefix == accepted.quote_prefix
         && binding.wire.session_pubkey == accepted.session_pubkey
         && binding.wire.tls_spki_sha256 == accepted.tls_spki_sha256
@@ -172,19 +182,22 @@ mod tests {
     use super::*;
 
     /// `release` wraps only to a binding checked under the key document it
-    /// is given: each of the five things that identify that document,
+    /// is given: each of the six things that identify that document,
     /// changed alone, makes `checked_under` say no; unchanged, yes.
     #[test]
     fn a_binding_is_checked_under_one_document_by_each_field_alone() {
         let pck = "ab".repeat(32);
+        let qe = crate::tcb::JudgedQe::unjudged_for_tests(&[0; 384]);
         let prefix = vec![0x07; wire::TDX_QUOTE_REPORT_DATA_AT];
         let binding = RecipientBinding {
             wire: wire::RecipientBinding::from_parts([1; 32], [2; 32], [3; 32], [4; 32], [5; 32]),
             pck_sha256_hex: pck.clone(),
+            qe: qe.clone(),
             quote_prefix: prefix.clone(),
         };
         let same = wire::Accepted {
             pck_sha256_hex: &pck,
+            qe: &qe,
             quote_prefix: &prefix,
             session_pubkey: [3; 32],
             tls_spki_sha256: [4; 32],
@@ -195,6 +208,10 @@ mod tests {
             "the document it was checked under"
         );
         let other_pck = "ac".repeat(32);
+        // An ISVSVN of 1 for 0, in the QE report, which is past the prefix.
+        let mut newer = [0; 384];
+        newer[258] = 1;
+        let other_qe = crate::tcb::JudgedQe::unjudged_for_tests(&newer);
         let mut other_prefix = prefix.clone();
         other_prefix[wire::TDX_QUOTE_REPORT_DATA_AT - 1] ^= 1;
         let cases = [
@@ -202,6 +219,13 @@ mod tests {
                 "another PCK",
                 wire::Accepted {
                     pck_sha256_hex: &other_pck,
+                    ..same
+                },
+            ),
+            (
+                "another quoting enclave",
+                wire::Accepted {
+                    qe: &other_qe,
                     ..same
                 },
             ),

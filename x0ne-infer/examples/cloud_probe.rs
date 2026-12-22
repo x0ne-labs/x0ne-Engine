@@ -213,7 +213,7 @@ async fn main() {
     let t = Instant::now();
     let verdict = remote_verify::verify_document(&doc, &exp, &anchors, &http, now_unix()).await;
     let verify_ms = ms(t.elapsed());
-    let rep = match verdict {
+    let (rep, quoting_enclave) = match verdict {
         Ok(r) => r,
         Err(refusal) => {
             log(format!("REFUSED {}: {}", refusal.code, refusal.reason));
@@ -236,9 +236,11 @@ async fn main() {
 
     let clock: Arc<dyn Fn() -> u64 + Send + Sync> = Arc::new(now_unix);
     let check_raw =
-        remote_verify::SessionCheck::new(&doc, &exp, &anchors, clock.clone()).expect("check");
+        remote_verify::SessionCheck::new(&doc, &exp, &anchors, &quoting_enclave, clock.clone())
+            .expect("check");
     let check =
-        remote_verify::SessionCheck::new(&doc, &exp, &anchors, clock.clone()).expect("check");
+        remote_verify::SessionCheck::new(&doc, &exp, &anchors, &quoting_enclave, clock.clone())
+            .expect("check");
     let t = Instant::now();
     if let Err(r) = client.establish(check).await {
         log(format!("establish REFUSED {}: {}", r.code, r.reason));

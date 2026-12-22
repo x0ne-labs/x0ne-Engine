@@ -470,23 +470,27 @@ pub(crate) fn wrap_key(
 }
 
 /// What a verified key document established about its TD, which the
-/// recipient quote is held to: its platform (the PCK's SHA-256), its quote
-/// up to `report_data` (header and TD report body: the TD and its TCB), and
-/// the session's key, the SHA-256 of its TLS SPKI and of its config, as the
-/// document's quote bound them.
+/// recipient quote is held to: its platform (the PCK's SHA-256), its
+/// quoting enclave (the QE report Intel's QE identity was judged on), its
+/// quote up to `report_data` (header and TD report body: the TD and its
+/// TCB), and the session's key, the SHA-256 of its TLS SPKI and of its
+/// config, as the document's quote bound them.
 pub(crate) struct Accepted<'a> {
     pub(crate) pck_sha256_hex: &'a str,
+    /// Built by `tcb::judge_live` alone: an `Accepted` stands on a judged
+    /// document.
+    pub(crate) qe: &'a crate::tcb::JudgedQe,
     pub(crate) quote_prefix: &'a [u8],
     pub(crate) session_pubkey: [u8; 32],
     pub(crate) tls_spki_sha256: [u8; 32],
     pub(crate) config_sha256: [u8; 32],
 }
 
-/// The recipient quote for `release_nonce`: the same TD and platform as the
-/// accepted document's, under the Intel root `anchor` at `now_unix`, over
-/// THIS release, THIS session and the X25519 key it names. What it returns
-/// is what the model key may be wrapped to. Every no is a code and a reason:
-/// 88 channel not bound, 65 quote.
+/// The recipient quote for `release_nonce`: the same TD, platform and
+/// quoting enclave as the accepted document's, under the Intel root `anchor`
+/// at `now_unix`, over THIS release, THIS session and the X25519 key it
+/// names. What it returns is what the model key may be wrapped to. Every no
+/// is a code and a reason: 88 channel not bound, 65 quote.
 pub(crate) fn verify_recipient(
     accepted: &Accepted<'_>,
     doc: &RecipientDoc,
@@ -525,6 +529,17 @@ pub(crate) fn verify_recipient(
             "the recipient quote comes from another platform than the document's".into(),
         ));
     }
+    // SECURITY: the PCK signs the report of an enclave; which enclave is in
+    // that report. The document's was judged against Intel's QE identity, and
+    // the quote a key is wrapped on must be signed by the same one.
+    accepted.qe.holds(&quote).map_err(|e| {
+        (
+            88,
+            format!(
+                "the recipient quote comes from another quoting enclave than the document's: {e}"
+            ),
+        )
+    })?;
     if quote.get(..TDX_QUOTE_REPORT_DATA_AT) != Some(accepted.quote_prefix) {
         return Err((
             88,

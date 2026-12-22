@@ -216,7 +216,9 @@ impl Scene {
         anchors.pcs_base_url = self.pcs.clone();
         anchors.root_crl_url = self.root_crl_url();
         anchors.gce_bucket_base_url = self.bucket.clone();
-        crate::remote_verify::verify_document(&self.doc, &exp, &anchors, &http(), now()).await
+        crate::remote_verify::verify_document(&self.doc, &exp, &anchors, &http(), now())
+            .await
+            .map(|(report, _)| report)
     }
 
     /// The TD's own live check of its quote, through the wire.

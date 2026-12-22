@@ -981,11 +981,13 @@ impl VerifiedKey {
         &self.session_pubkey
     }
 
-    /// The TD as its recipient quote must show it again: platform, quote up
-    /// to `report_data`, and the session the key document's quote bound.
+    /// The TD as its recipient quote must show it again: platform, quoting
+    /// enclave, quote up to `report_data`, and the session the key
+    /// document's quote bound.
     pub(crate) fn accepted(&self) -> crate::model_key_wire::Accepted<'_> {
         crate::model_key_wire::Accepted {
             pck_sha256_hex: &self.attested.pck_sha256_hex,
+            qe: &self.attested.qe,
             quote_prefix: &self.attested.quote_prefix,
             session_pubkey: self.session_pubkey,
             tls_spki_sha256: self.attested.tls_spki_sha256,
@@ -1013,12 +1015,13 @@ impl VerifiedKey {
 
 /// What [`verify_key`] attested about the TD, as the model key's release
 /// reads it: the quote's registers and its bytes up to `report_data`, the
-/// PCK, the verdicts, and the session config and boot binding the quote
-/// bound.
+/// PCK, the quoting enclave Intel's QE identity was judged on, the
+/// verdicts, and the session config and boot binding the quote bound.
 #[derive(Debug, Clone)]
 struct Attested {
     quote_prefix: Vec<u8>,
     pck_sha256_hex: String,
+    qe: tcb::JudgedQe,
     mrtd: [u8; 48],
     rtmr: [[u8; 48]; 4],
     rtmr0_pinned: bool,
@@ -1034,6 +1037,8 @@ struct Attested {
 /// [`Attested`]; and the deadlines and Intel's documents it accepted.
 struct QuoteFacts {
     prefix: Vec<u8>,
+    /// The quote's quoting enclave, as the `tcb` step judged it.
+    qe: tcb::JudgedQe,
     mrtd: [u8; 48],
     rtmr: [[u8; 48]; 4],
     rtmr0_pinned: bool,
@@ -1186,6 +1191,7 @@ pub fn verify_key_remembered(
     let attested = Attested {
         quote_prefix: facts.prefix,
         pck_sha256_hex: checked.pck_sha256_hex.clone(),
+        qe: facts.qe,
         mrtd: facts.mrtd,
         rtmr: facts.rtmr,
         rtmr0_pinned: facts.rtmr0_pinned,
@@ -1736,6 +1742,7 @@ fn checked_quote(
     debug_assert!(image.rtmr0_pinned);
     let facts = QuoteFacts {
         prefix,
+        qe: judgement.quoting_enclave.clone(),
         mrtd: claims.mr_td,
         rtmr: claims.rtmr,
         rtmr0_pinned: image.rtmr0_pinned,

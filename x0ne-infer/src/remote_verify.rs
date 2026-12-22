@@ -596,7 +596,7 @@ pub async fn verify_document(
     anchors: &Anchors,
     http: &reqwest::Client,
     now: u64,
-) -> Result<Report, Refusal> {
+) -> Result<(Report, crate::tcb::JudgedQe), Refusal> {
     // 0. The reference's log proof, admitted when the relay started: past
     // its date a new admission is refused as stale, and so is this verdict.
     exp.reference.logged().fresh_at(now).map_err(|why| {
@@ -941,7 +941,7 @@ pub async fn verify_document(
         ),
     ];
     summary.push(format!("TCB   {}", disclosure.line));
-    Ok(Report {
+    let report = Report {
         verdict: serde_json::to_value(&verdict).unwrap_or_default(),
         environment: format!("{:?}", identity.environment),
         session_pubkey_hex: doc.binding.session_pubkey_hex.clone(),
@@ -970,7 +970,10 @@ pub async fn verify_document(
         limitations,
         snp: None,
         tcb: Some(disclosure),
-    })
+    };
+    // The quoting enclave Intel's QE identity was judged on at step 4: every
+    // later quote of the session is held to it (`SessionCheck::new`).
+    Ok((report, judgement.quoting_enclave))
 }
 
 /// Steps 2 and 3, the same for every TEE: the config bytes this session
@@ -1165,14 +1168,19 @@ fn clone_anchor(a: &TrustAnchor) -> TrustAnchor {
 
 /// What every connection's session quote must show, fixed by a verified
 /// document: the same TD (header and body up to `report_data` byte for
-/// byte), the same platform (PCK), and `BindingV3` over THIS connection's
-/// exporter. With the GPU product, also that connection's GPU evidence: NRAS
-/// tokens for `session_gpu_nonce(exporter, the session quote's TD report)`,
-/// naming the GPUs the document attested.
+/// byte), the same platform (PCK), the same quoting enclave (the QE report
+/// Intel's QE identity was judged on, `tcb::JudgedQe`), and `BindingV3` over
+/// THIS connection's exporter. With the GPU product, also that connection's
+/// GPU evidence: NRAS tokens for `session_gpu_nonce(exporter, the session
+/// quote's TD report)`, naming the GPUs the document attested.
 struct TdxSessionCheck {
     binding: BindingV2,
     doc_quote_prefix: Vec<u8>,
     doc_pck_sha256_hex: String,
+    /// The document's quoting enclave, as [`verify_document`] judged it. The
+    /// chain of a session quote says its PCK signed its QE report, not which
+    /// enclave the report names.
+    doc_qe: crate::tcb::JudgedQe,
     anchor: TrustAnchor,
     gpu: Option<SessionGpuCheck>,
     clock: Arc<dyn Fn() -> u64 + Send + Sync>,
@@ -1245,16 +1253,26 @@ impl SessionGpuCheck {
 }
 
 impl TdxSessionCheck {
-    /// `doc` must already have passed [`verify_document`] with `exp`.
+    /// `doc` passed [`verify_document`] with `exp`, which returned
+    /// `quoting_enclave`: the quoting enclave of `doc`'s quote, judged
+    /// against Intel's QE identity. A quoting enclave judged on another
+    /// document's quote is refused (88).
     pub fn new(
         doc: &Document,
         exp: &Expectations<'_>,
         anchors: &Anchors,
+        quoting_enclave: &crate::tcb::JudgedQe,
         clock: Arc<dyn Fn() -> u64 + Send + Sync>,
     ) -> Result<Self, Refusal> {
         let quote = unb64(&doc.tdx.quote_b64).map_err(|e| refuse(65, format!("quote_b64: {e}")))?;
         let chain = crate::pcs::verify_tdx_chain(&quote, &anchors.tdx, clock())
             .map_err(|e| refuse(65, format!("TDX quote: {e}")))?;
+        quoting_enclave.is_of(&quote).map_err(|e| {
+            refuse(
+                88,
+                format!("the quoting enclave judged is not the one of this document's quote: {e}"),
+            )
+        })?;
         let prefix = quote
             .get(..TDX_QUOTE_REPORT_DATA_AT)
             .ok_or_else(|| refuse(65, "TDX quote too short"))?
@@ -1295,6 +1313,7 @@ impl TdxSessionCheck {
             },
             doc_quote_prefix: prefix,
             doc_pck_sha256_hex: chain.pck_sha256_hex,
+            doc_qe: quoting_enclave.clone(),
             anchor: clone_anchor(&anchors.tdx),
             gpu,
             clock,
@@ -1333,6 +1352,17 @@ impl TdxSessionCheck {
                 "the session quote comes from another platform than the document's",
             ));
         }
+        // SECURITY: the PCK signs the report of an enclave; which enclave
+        // is in that report. The document's was judged against Intel's QE
+        // identity, and this quote must be signed by the same one.
+        self.doc_qe.holds(&quote).map_err(|e| {
+            refuse(
+                88,
+                format!(
+                    "the session quote comes from another quoting enclave than the document's: {e}"
+                ),
+            )
+        })?;
         if quote.get(..TDX_QUOTE_REPORT_DATA_AT) != Some(&self.doc_quote_prefix[..]) {
             return Err(refuse(
                 88,
@@ -1354,9 +1384,10 @@ impl TdxSessionCheck {
         Ok(())
     }
 
-    /// The recipient quote for `release_nonce`: the same TD and platform as
-    /// the document's, over THIS release, THIS session and the X25519 key
-    /// it names. What it returns is what the model key may be wrapped to.
+    /// The recipient quote for `release_nonce`: the same TD, platform and
+    /// quoting enclave as the document's, over THIS release, THIS session
+    /// and the X25519 key it names. What it returns is what the model key
+    /// may be wrapped to.
     pub fn verify_recipient(
         &self,
         doc: &crate::model_key::RecipientDoc,
@@ -1365,6 +1396,7 @@ impl TdxSessionCheck {
         // The model owner's SDK checks a recipient with this same code.
         let accepted = crate::model_key_wire::Accepted {
             pck_sha256_hex: &self.doc_pck_sha256_hex,
+            qe: &self.doc_qe,
             quote_prefix: &self.doc_quote_prefix,
             session_pubkey: self.binding.session_pubkey,
             tls_spki_sha256: self.binding.tls_spki_sha256,
@@ -1392,14 +1424,17 @@ enum SessionKind {
 }
 
 impl SessionCheck {
-    /// `doc` must already have passed [`verify_document`] with `exp`.
+    /// `doc` passed [`verify_document`] with `exp`, which returned
+    /// `quoting_enclave`: the session's later quotes are held to it.
     pub fn new(
         doc: &Document,
         exp: &Expectations<'_>,
         anchors: &Anchors,
+        quoting_enclave: &crate::tcb::JudgedQe,
         clock: Arc<dyn Fn() -> u64 + Send + Sync>,
     ) -> Result<Self, Refusal> {
-        TdxSessionCheck::new(doc, exp, anchors, clock).map(|c| Self(SessionKind::Tdx(c)))
+        TdxSessionCheck::new(doc, exp, anchors, quoting_enclave, clock)
+            .map(|c| Self(SessionKind::Tdx(c)))
     }
 
     /// `doc` must already have passed [`verify_snp_document`] with `exp`,

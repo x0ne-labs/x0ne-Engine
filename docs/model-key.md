@@ -108,8 +108,8 @@ relay (the owner's machine)                              TD
   GET /v2/model-key/recipient?nonce=N ──────────────────▶ quote over SHA-512(CONTEXT ‖ N
                                                            ‖ kem_pk ‖ session key ‖ TLS key ‖ config)
   ◀──────────────────────────────────── {kem_pk, quote}
-  same TD and platform as the document's quote; report_data
-  binds N and kem_pk ────────────────────────────────── 88 if not
+  same TD, platform and quoting enclave as the document's
+  quote; report_data binds N and kem_pk ─────────────── 88 if not
   HPKE to kem_pk: info = the same fields, aad = the grant
   POST /v2/model-key {N, enc, grant, ct} ───────────────▶ N issued here, used once; HPKE open
                                                            with kem_sk; the grant names this
@@ -137,7 +137,10 @@ SHA-512("x0ne-infer/model-key/v1" ‖ N ‖ kem_pk ‖ session_pubkey ‖ SHA-25
 
 every field 32 bytes. The relay recomputes it from the binding it already
 verified on the document and from the nonce it just drew. The quote must also
-come from the same platform (same PCK certificate) and carry the same TD
+come from the same platform (same PCK certificate), be signed by the same
+quoting enclave (the MRSIGNER, ISVPRODID, ATTRIBUTES and MISCSELECT of its QE
+report equal those of the document's, which Intel's QE identity was judged
+on, and its ISVSVN is not lower) and carry the same TD
 report up to `report_data` as the document's quote: same MRTD, RTMRs and TCB.
 The public key is named in the quote itself, as Trustee's KBS protocol binds
 its `tee-pubkey` [1].

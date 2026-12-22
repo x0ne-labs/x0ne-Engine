@@ -22,8 +22,8 @@
 //! build in Node (`scripts/sdk-wasm.sh`).
 
 use crate::attest_v2::fixtures::{
-    fresh, synthetic_report, years, FakeIntel, FakeNvidia, NrasLie, OTHER_GPU_SERIAL_BYTES,
-    STANDARD_EVALUATION,
+    fresh, synthetic_report, years, FakeIntel, FakeNvidia, NrasLie, QeField,
+    OTHER_GPU_SERIAL_BYTES, SIGNED_LEN, STANDARD_EVALUATION,
 };
 use crate::backend::{EchoBackend, InferenceBackend as _};
 use crate::binding::{BindingV2, SessionIdentity};
@@ -5374,6 +5374,9 @@ enum RecipientLie {
     ReplayedRelabelled,
     /// A key its host holds, in place of the one the quote names.
     HostKey,
+    /// This TD's report, platform and binding, its QE report naming another
+    /// enclave by one field (`FakeIntel::quote_with_qe`).
+    OtherQe(QeField),
 }
 
 /// A simulated TD booted for the owner's sealed weights: the binary's
@@ -5417,12 +5420,21 @@ impl KeyTd {
             let kem_pk = self.recipient.public_key();
             let report_data = crate::model_key::RecipientBinding::of(&self.boot, *nonce, kem_pk)
                 .tdx_report_data();
+            let own = intel.quote(&report_data, &mrtd, &rtmr(), [0; 8]);
+            let quote = match self.lie {
+                RecipientLie::OtherQe(field) => {
+                    let other = intel.quote_with_qe(&report_data, &mrtd, &rtmr(), [0; 8], field);
+                    assert_eq!(other[..SIGNED_LEN], own[..SIGNED_LEN], "{field:?}");
+                    other
+                }
+                _ => own,
+            };
             crate::model_key::RecipientDoc {
                 schema: crate::model_key::RECIPIENT_SCHEMA.into(),
                 suite: crate::hpke::SUITE.into(),
                 release_nonce_hex: hex(nonce),
                 kem_pk_hex: hex(&kem_pk),
-                quote_b64: b64(&intel.quote(&report_data, &mrtd, &rtmr(), [0; 8])),
+                quote_b64: b64(&quote),
             }
         };
         let earlier = [0xE1; 32];
@@ -5430,7 +5442,7 @@ impl KeyTd {
         one_off[0] ^= 1;
         let (this, other) = (&*self.td.intel, &*self.other_platform);
         match self.lie {
-            RecipientLie::None => quoted(nonce, this, mrtd()),
+            RecipientLie::None | RecipientLie::OtherQe(_) => quoted(nonce, this, mrtd()),
             RecipientLie::OtherPlatform => quoted(nonce, other, mrtd()),
             RecipientLie::OtherTd => quoted(nonce, this, one_off),
             RecipientLie::Replayed => quoted(&earlier, this, mrtd()),
@@ -5663,6 +5675,35 @@ async fn the_recipient_must_be_the_verified_td() {
         assert_eq!((e.step, e.code), ("recipient", 88), "{lie:?}: {e}");
         assert!(e.reason.contains(says), "{lie:?}: {e}");
     }
+}
+
+/// The recipient quote must show the quoting enclave of the key document's
+/// quote, the one Intel's QE identity was judged on, as the relay requires
+/// it (`cloud_e2e_tests::a_recipient_quote_must_show_the_documents_quoting_enclave`,
+/// the same code). Here it has the key document's PCK, its TD report and
+/// this release's binding, under a QE report that differs by one field:
+/// refused at `recipient` with the relay's 88, and no binding to wrap to,
+/// but for an ISVSVN above the key document's and for another MRENCLAVE.
+#[tokio::test]
+async fn the_recipient_quote_must_show_the_key_documents_quoting_enclave() {
+    let mut wrong = Vec::new();
+    for (field, taken) in QeField::ALL {
+        let r = key_bench(5, RecipientLie::OtherQe(field)).await;
+        let verified = owner_verified(&r, [0x61; 32]).await;
+        let doc = recipient_of(&r, &RELEASE_NONCE).await;
+        let got = sdk_key::verify_recipient(&verified, &doc, &RELEASE_NONCE, &r.policy(), now());
+        match (got, taken) {
+            (Ok(binding), true) if binding.release_nonce() == &RELEASE_NONCE => {}
+            (Err(e), false)
+                if (e.step, e.code) == ("recipient", 88)
+                    && e.reason.contains(
+                        "the recipient quote comes from another quoting enclave than the document's",
+                    ) => {}
+            (Ok(_), _) => wrong.push(format!("{field:?}: accepted")),
+            (Err(e), _) => wrong.push(format!("{field:?}: {e}")),
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
 /// SECURITY: a recipient checked under one TD's key document is wrapped to

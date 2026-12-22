@@ -479,6 +479,7 @@ mod tests {
             accepted_under: PcsUpdate::Early,
             latest: Ok(rated.clone()),
             accepted: rated,
+            quoting_enclave: tcb::JudgedQe::unjudged_for_tests(&[0; 384]),
         }
     }
 

@@ -495,9 +495,15 @@ async fn verify_pinned(
                 reference,
                 catalog_entry: entry,
             };
-            let report = remote_verify::verify_document(doc, &exp, &env.anchors, http, now).await?;
-            let check =
-                remote_verify::SessionCheck::new(doc, &exp, &env.anchors, env.clock.clone())?;
+            let (report, quoting_enclave) =
+                remote_verify::verify_document(doc, &exp, &env.anchors, http, now).await?;
+            let check = remote_verify::SessionCheck::new(
+                doc,
+                &exp,
+                &env.anchors,
+                &quoting_enclave,
+                env.clock.clone(),
+            )?;
             Ok((report, check))
         }
         Pinned::Snp(reference) => {

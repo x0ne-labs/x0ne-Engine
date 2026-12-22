@@ -82,6 +82,78 @@ fn the_gce_host_passes_the_production_policy_on_intels_latest_recovery() {
     assert_eq!(module.status, Some(TcbStatus::UpToDate));
 }
 
+/// The quoting enclave a judgement keeps, on real bytes. The GCE quote of
+/// 2026-10-18, judged on Intel's QE identity of 2026-10-22, is held to its
+/// own QE. Intel's older sample quote (`pcs_live/quote.dat`) is signed by
+/// the same TD QE one ISVSVN earlier, on another platform: the two QE
+/// reports have the same MRSIGNER, ISVPRODID, ATTRIBUTES and MISCSELECT,
+/// another MRENCLAVE, and ISVSVN 5 against 6 (read with Python on
+/// 2026-12-22). So the older one is not held to the GCE host's, and the GCE
+/// host's is held to the older one, as a QE updated on a host is.
+#[test]
+fn the_quoting_enclave_kept_from_the_gce_quote_takes_a_later_qe_and_no_earlier_one() {
+    let judged = tcb::judge_live(
+        GCE_QUOTE,
+        &tcb::Collateral {
+            tcb_body: TCB_EARLY,
+            tcb_chain_pem: TCB_CHAIN,
+            qe_body: QE_EARLY,
+            qe_chain_pem: QE_CHAIN,
+        },
+        None,
+        &TrustAnchor::intel_production(),
+        NOW,
+        &TcbPolicy::strict(),
+    )
+    .expect("the GCE host on Intel's early collateral");
+    judged
+        .quoting_enclave
+        .holds(GCE_QUOTE)
+        .expect("the quote it was judged on");
+    let (gce, old) = (
+        tcb::qe_report(GCE_QUOTE).unwrap(),
+        tcb::qe_report(OLD_SAMPLE_QUOTE).unwrap(),
+    );
+    // What the comparison reads, where Intel's layout puts it.
+    let intel_td_qe = "dc9e2a7c6f948f17474e34a7fc43ed030f7c1563f1babddf6340c82e0e54a8c5";
+    let hex = |b: &[u8]| b.iter().map(|x| format!("{x:02x}")).collect::<String>();
+    for report in [&gce, &old] {
+        assert_eq!(hex(&report[128..160]), intel_td_qe, "MRSIGNER");
+        assert_eq!(report[256..258], [2, 0], "ISVPRODID");
+        assert_eq!(
+            hex(&report[48..64]),
+            "1500000000000000e700000000000000",
+            "ATTRIBUTES"
+        );
+        assert_eq!(report[16..20], [0; 4], "MISCSELECT");
+    }
+    assert_eq!(old[258..260], [5, 0], "ISVSVN");
+    assert_eq!(gce[258..260], [6, 0], "ISVSVN");
+    assert_ne!(old[64..96], gce[64..96], "MRENCLAVE");
+    let e = judged.quoting_enclave.holds(OLD_SAMPLE_QUOTE).unwrap_err();
+    assert_eq!(e, "ISVSVN 5 is below the 6 it is held to");
+    tcb::same_quoting_enclave(&old, GCE_QUOTE).expect("a later QE of the same signer");
+    assert_eq!(
+        tcb::same_quoting_enclave(&gce, OLD_SAMPLE_QUOTE).unwrap_err(),
+        e
+    );
+    for (name, at) in [
+        ("MRSIGNER", 128 + 31),
+        ("ISVPRODID", 257),
+        ("ATTRIBUTES", 48),
+        ("ATTRIBUTES", 63),
+        ("MISCSELECT", 19),
+    ] {
+        let mut other = gce;
+        other[at] ^= 1;
+        assert_eq!(
+            tcb::same_quoting_enclave(&other, GCE_QUOTE).unwrap_err(),
+            format!("{name} differs"),
+            "byte {at}"
+        );
+    }
+}
+
 /// A QE identity rewritten to name another quoting enclave is refused at its
 /// signature, on the very quote and collateral that pass when it is intact:
 /// the identity is never read before Intel's signature over its raw bytes

@@ -2246,7 +2246,15 @@ fn cases() -> Vec<Case> {
 }
 
 /// Run one scenario to its refusal: the event, the exit code, the TD.
-async fn refusal(lab: &Lab, mut s: Scenario) -> (Value, i32, Td) {
+async fn refusal(lab: &Lab, s: Scenario) -> (Value, i32, Td) {
+    let (outcome, relay, td) = outcome(lab, s).await;
+    let exit = relay.exit().await;
+    (outcome, exit, td)
+}
+
+/// Run one scenario to the relay's first event after `verified`: the event,
+/// the relay still running, the TD.
+async fn outcome(lab: &Lab, mut s: Scenario) -> (Value, Relay, Td) {
     let attacker = TlsIdentity::generate("attacker").unwrap();
     if s.mitm {
         s.td_opts.accept_client_spki = Some(attacker.spki_sha256());
@@ -2285,8 +2293,7 @@ async fn refusal(lab: &Lab, mut s: Scenario) -> (Value, i32, Td) {
             break v;
         }
     };
-    let exit = relay.exit().await;
-    (outcome, exit, td)
+    (outcome, relay, td)
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -3069,8 +3076,7 @@ async fn every_new_connection_is_checked_and_a_replayed_quote_stops_the_session(
         catalog_entry: catalog.get(MODEL).unwrap(),
     };
     let anchors = lab.anchors();
-    let check =
-        crate::remote_verify::SessionCheck::new(&doc, &exp, &anchors, Arc::new(now)).unwrap();
+    let check = session_check(&doc, &exp, &anchors).await;
     // Before the check, a request has no connection to go on.
     assert!(client.ready().await.is_err());
     assert_eq!(td.state.stats.session_quotes.load(SeqCst), 0);
@@ -3158,8 +3164,7 @@ async fn session_quote_cost() {
         catalog_entry: catalog.get(MODEL).unwrap(),
     };
     let anchors = lab.anchors();
-    let check =
-        crate::remote_verify::SessionCheck::new(&doc, &exp, &anchors, Arc::new(now)).unwrap();
+    let check = session_check(&doc, &exp, &anchors).await;
     let binding = BindingV2 {
         session_nonce: crate::cloud_config::unhex32(&doc.binding.session_nonce_hex).unwrap(),
         session_pubkey: crate::cloud_config::unhex32(&doc.binding.session_pubkey_hex).unwrap(),
@@ -3768,8 +3773,7 @@ async fn two_clients_at_once_are_served_and_priced() {
         reference: &reference,
         catalog_entry: catalog.get(MODEL).unwrap(),
     };
-    let check =
-        crate::remote_verify::SessionCheck::new(&doc, &exp, &lab.anchors(), Arc::new(now)).unwrap();
+    let check = session_check(&doc, &exp, &lab.anchors()).await;
     client.establish(check).await.unwrap();
     client.post_key(&[7u8; 32]).await.unwrap();
     let t = std::time::Instant::now();
@@ -4230,8 +4234,7 @@ async fn a_connection_idle_past_the_head_timeout_closes_and_the_session_goes_on(
         catalog_entry: catalog.get(MODEL).unwrap(),
     };
     let anchors = lab.anchors();
-    let check =
-        crate::remote_verify::SessionCheck::new(&doc, &exp, &anchors, Arc::new(now)).unwrap();
+    let check = session_check(&doc, &exp, &anchors).await;
     client.establish(check).await.unwrap();
     assert_eq!(client.ready().await.unwrap().state, "attested");
     let st = &td.state.stats;
@@ -4274,8 +4277,7 @@ async fn measure_a_request_racing_the_close_of_an_idle_connection() {
         catalog_entry: catalog.get(MODEL).unwrap(),
     };
     let anchors = lab.anchors();
-    let check =
-        crate::remote_verify::SessionCheck::new(&doc, &exp, &anchors, Arc::new(now)).unwrap();
+    let check = session_check(&doc, &exp, &anchors).await;
     client.establish(check).await.unwrap();
     let (mut failed, mut first) = (0, None);
     const N: u32 = 1000;
@@ -4361,6 +4363,22 @@ async fn an_answer_longer_than_the_head_timeout_is_not_cut() {
 }
 
 // ── Downgrade and diversion ──────────────────────────────────────────────────
+
+/// The check of every connection of a session, built as the relay builds it
+/// (`relay::verify_pinned`): `doc` judged first, then each later quote held
+/// to the quoting enclave that verdict took.
+async fn session_check(
+    doc: &crate::attest_v2::Document,
+    exp: &crate::remote_verify::Expectations<'_>,
+    anchors: &Anchors,
+) -> crate::remote_verify::SessionCheck {
+    let (_, quoting_enclave) =
+        crate::remote_verify::verify_document(doc, exp, anchors, &http(), now())
+            .await
+            .expect("the document passes");
+    crate::remote_verify::SessionCheck::new(doc, exp, anchors, &quoting_enclave, Arc::new(now))
+        .unwrap()
+}
 
 /// An honest TD on a `cpu` config of `relay_tls`, and a client that fetched
 /// its document on the first connection, no question and no key sent.
@@ -4514,7 +4532,7 @@ async fn verdict_under(
     };
     let verdict = crate::remote_verify::verify_document(&doc, &exp, &anchors, &http(), now()).await;
     assert_eq!(td.state.stats.key_posts.load(SeqCst), 0);
-    verdict
+    verdict.map(|(report, _)| report)
 }
 
 /// Under a `gce-endorsed` reference the client fetches the binary Google's
@@ -5053,7 +5071,9 @@ async fn a_document_judged_on_collateral_below_the_tcb_policy_is_refused() {
         let mut anchors = lab.anchors();
         anchors.pcs_base_url = pcs.base_url.clone();
         anchors.tcb_policy = crate::tcb::TcbPolicy::strict();
-        let got = crate::remote_verify::verify_document(&doc, &exp, &anchors, &http(), t).await;
+        let got = crate::remote_verify::verify_document(&doc, &exp, &anchors, &http(), t)
+            .await
+            .map(|(report, _)| report);
         match (got, strict) {
             (Ok(r), None) => {
                 assert_eq!(r.tcb.as_ref().unwrap().policy, "strict", "{name}");
@@ -5066,7 +5086,9 @@ async fn a_document_judged_on_collateral_below_the_tcb_policy_is_refused() {
             (Err(r), None) => panic!("strict, {name}: refused: {r}"),
         }
         anchors.tcb_policy = crate::tcb::TcbPolicy::production();
-        let got = crate::remote_verify::verify_document(&doc, &exp, &anchors, &http(), t).await;
+        let got = crate::remote_verify::verify_document(&doc, &exp, &anchors, &http(), t)
+            .await
+            .map(|(report, _)| report);
         match (got, transparent) {
             (Ok(r), Ok(says)) => {
                 let line = r.summary.last().unwrap();
@@ -5577,8 +5599,7 @@ async fn a_session_quote_of_another_schema_version_is_refused() {
         reference: &reference,
         catalog_entry: catalog.get(MODEL).unwrap(),
     };
-    let check =
-        crate::remote_verify::SessionCheck::new(&doc, &exp, &lab.anchors(), Arc::new(now)).unwrap();
+    let check = session_check(&doc, &exp, &lab.anchors()).await;
     let binding = BindingV2 {
         session_nonce: crate::cloud_config::unhex32(&doc.binding.session_nonce_hex).unwrap(),
         session_pubkey: crate::cloud_config::unhex32(&doc.binding.session_pubkey_hex).unwrap(),
@@ -5676,6 +5697,180 @@ async fn a_session_quote_from_another_td_on_the_same_platform_is_refused() {
     assert_nothing_sent("another TD", &event, exit, &td, "another TD or TCB");
 }
 
+/// Every connection's session quote must show the quoting enclave of the
+/// document's quote, the one Intel's QE identity was judged on. Here the
+/// session quote has the document's PCK, its TD report up to `report_data`
+/// and the binding of THIS connection, and a QE report that differs from the
+/// document's by one field. Another MRSIGNER, ISVPRODID, ATTRIBUTES (flags
+/// or XFRM) or MISCSELECT, or an ISVSVN below the document's, is refused
+/// (88). An ISVSVN above the document's and another MRENCLAVE pass: Intel's
+/// QE identity names no MRENCLAVE, and an update of the QE changes both.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_session_quote_must_show_the_documents_quoting_enclave() {
+    let lab = Lab::new().await;
+    let relay_tls = TlsIdentity::generate("relay").unwrap();
+    let (_td, client, config) = honest_session(&lab, &relay_tls, TdOpts::default()).await;
+    let doc = client.attestation().await.unwrap();
+    let reference = lab.reference();
+    let catalog = crate::registry::Catalog::embedded();
+    let exp = crate::remote_verify::Expectations {
+        config: &config,
+        tls_spki_sha256: client.pinned_spki().unwrap(),
+        machine_type: MACHINE,
+        reference: &reference,
+        catalog_entry: catalog.get(MODEL).unwrap(),
+    };
+    let check = session_check(&doc, &exp, &lab.anchors()).await;
+    let binding = BindingV2 {
+        session_nonce: crate::cloud_config::unhex32(&doc.binding.session_nonce_hex).unwrap(),
+        session_pubkey: crate::cloud_config::unhex32(&doc.binding.session_pubkey_hex).unwrap(),
+        tls_spki_sha256: client.pinned_spki().unwrap(),
+        config_sha256: config.sha256,
+    };
+    let exporter = [9u8; 32];
+    let rd = crate::binding::BindingV3::of(&binding, exporter).tdx_report_data();
+    let td = FakeTd::honest(lab.intel.clone(), lab.nvidia.clone(), now());
+    let session = |quote: &[u8]| crate::attest_v2::SessionDoc {
+        schema: crate::attest_v2::SESSION_SCHEMA.into(),
+        quote_b64: crate::attest_v2::b64(quote),
+        snp: None,
+        gpu: None,
+    };
+    let own = lab.intel.quote(&rd, &td.mrtd, &td.rtmr(), td.td_attributes);
+    check
+        .verify(&session(&own), &exporter)
+        .expect("control: the TD's own session quote passes");
+    let mut wrong = Vec::new();
+    for (field, taken) in QeField::ALL {
+        let quote = lab
+            .intel
+            .quote_with_qe(&rd, &td.mrtd, &td.rtmr(), td.td_attributes, field);
+        // The change is in the QE report alone: the signed TD report is the
+        // TD's own, and so are the PCK chain and the attestation key.
+        assert_eq!(quote[..SIGNED_LEN], own[..SIGNED_LEN], "{field:?}");
+        assert_eq!(quote.len(), own.len(), "{field:?}");
+        assert_ne!(
+            crate::tcb::qe_report(&quote).unwrap(),
+            crate::tcb::qe_report(&own).unwrap(),
+            "{field:?}"
+        );
+        match (check.verify(&session(&quote), &exporter), taken) {
+            (Ok(()), true) => {}
+            (Err(r), false)
+                if r.code == 88
+                    && r.reason
+                        .contains("another quoting enclave than the document's") => {}
+            (Ok(()), false) => wrong.push(format!("{field:?}: accepted")),
+            (Err(r), _) => wrong.push(format!("{field:?}: {r}")),
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// The check of a session's connections is built on the quoting enclave its
+/// own document was judged on, and on that report alone: with one that
+/// another quote was judged on, nothing is built (88). Another MRSIGNER; an
+/// ISVSVN below the document's, which would hold the later quotes to less
+/// than the document showed; another MRENCLAVE.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_session_check_is_built_on_the_quoting_enclave_of_its_own_document() {
+    let lab = Lab::new().await;
+    let relay_tls = TlsIdentity::generate("relay").unwrap();
+    let (_td, client, config) = honest_session(&lab, &relay_tls, TdOpts::default()).await;
+    let doc = client.attestation().await.unwrap();
+    let reference = lab.reference();
+    let catalog = crate::registry::Catalog::embedded();
+    let exp = crate::remote_verify::Expectations {
+        config: &config,
+        tls_spki_sha256: client.pinned_spki().unwrap(),
+        machine_type: MACHINE,
+        reference: &reference,
+        catalog_entry: catalog.get(MODEL).unwrap(),
+    };
+    let anchors = lab.anchors();
+    let (_, judged) = crate::remote_verify::verify_document(&doc, &exp, &anchors, &http(), now())
+        .await
+        .expect("the document passes");
+    let report = crate::tcb::qe_report(&unb64(&doc.tdx.quote_b64).unwrap()).unwrap();
+    assert_eq!(
+        judged,
+        crate::tcb::JudgedQe::unjudged_for_tests(&report),
+        "the verdict keeps the QE report of the document's quote"
+    );
+    crate::remote_verify::SessionCheck::new(&doc, &exp, &anchors, &judged, Arc::new(now))
+        .map(|_| ())
+        .expect("control: on its own document's quoting enclave");
+    let isvsvn = u16::from_le_bytes([report[258], report[259]]);
+    let below = isvsvn
+        .checked_sub(1)
+        .expect("an ISVSVN above 0")
+        .to_le_bytes();
+    let changed = |at: usize, bytes: &[u8]| {
+        let mut other = report;
+        other[at..at + bytes.len()].copy_from_slice(bytes);
+        other
+    };
+    let mut wrong = Vec::new();
+    for (name, other) in [
+        ("another MRSIGNER", changed(128, &[report[128] ^ 1])),
+        ("an ISVSVN below", changed(258, &below)),
+        ("another MRENCLAVE", changed(64, &[report[64] ^ 1])),
+    ] {
+        let other = crate::tcb::JudgedQe::unjudged_for_tests(&other);
+        let built =
+            crate::remote_verify::SessionCheck::new(&doc, &exp, &anchors, &other, Arc::new(now));
+        match built.map(|_| ()) {
+            Err(r)
+                if r.code == 88
+                    && r.reason.contains(
+                        "the quoting enclave judged is not the one of this document's quote",
+                    ) => {}
+            Err(r) => wrong.push(format!("{name}: {r}")),
+            Ok(()) => wrong.push(format!("{name}: built")),
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// SECURITY (the session quote's signer): a party that answers for the TD
+/// with the TD's TLS key and a quoting enclave of its own on the TD's
+/// platform. The document is the TD's; each session quote has the document's
+/// PCK, its TD report byte for byte and the binding of the connection it is
+/// asked on, under a QE report with another MRSIGNER. Refused (88) on that
+/// report: the relay sends neither the session key nor a question.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stand_in_for_the_td_with_a_quoting_enclave_of_its_own_gets_no_key_and_no_question() {
+    let lab = Lab::new().await;
+    let mut s = Scenario::honest(&lab);
+    let (intel, nvidia) = (lab.intel.clone(), lab.nvidia.clone());
+    s.td_opts.session_source = Some(Box::new(move |_| {
+        Arc::new(TdUnderAnotherQe {
+            td: FakeTd::honest(intel, nvidia, now()),
+            field: QeField::Mrsigner,
+        }) as Arc<dyn crate::attest_v2::TdEvidence>
+    }));
+    let (event, relay, td) = outcome(&lab, s).await;
+    // Read before the relay's exit is waited for: a relay that goes on does not exit.
+    assert_eq!(
+        (
+            event["event"].as_str(),
+            td.state.stats.key_posts.load(SeqCst),
+            td.state.stats.chat_posts.load(SeqCst)
+        ),
+        (Some("refused"), 0, 0),
+        "(event, keys posted, questions posted); {event}"
+    );
+    let exit = relay.exit().await;
+    assert_nothing_sent(
+        "a quoting enclave of its own",
+        &event,
+        exit,
+        &td,
+        "the session quote comes from another quoting enclave than the document's",
+    );
+    assert_eq!(td.state.stats.session_quotes.load(SeqCst), 1);
+}
+
 /// A loopback forwarder whose upstream the test can switch: the host
 /// steering a session's later connections to another machine.
 async fn switchable_forwarder(first: String) -> (String, Arc<std::sync::Mutex<String>>) {
@@ -5728,8 +5923,7 @@ async fn a_connection_steered_to_a_twin_td_of_the_same_config_is_refused() {
         reference: &reference,
         catalog_entry: catalog.get(MODEL).unwrap(),
     };
-    let check =
-        crate::remote_verify::SessionCheck::new(&doc, &exp, &lab.anchors(), Arc::new(now)).unwrap();
+    let check = session_check(&doc, &exp, &lab.anchors()).await;
     client.establish(check).await.unwrap();
     // Control: through the forwarder, a new connection to the first TD passes.
     client.connect_verified().await.unwrap();
@@ -5827,7 +6021,7 @@ async fn gpu_check(
         reference: &reference,
         catalog_entry: catalog.get(MODEL).unwrap(),
     };
-    crate::remote_verify::SessionCheck::new(&doc, &exp, &lab.anchors(), Arc::new(now)).unwrap()
+    session_check(&doc, &exp, &lab.anchors()).await
 }
 
 /// With the GPU product, every connection brings its own GPU evidence: one
@@ -5889,8 +6083,7 @@ async fn the_cpu_product_takes_no_gpu_evidence_per_connection() {
         reference: &reference,
         catalog_entry: catalog.get(MODEL).unwrap(),
     };
-    let check =
-        crate::remote_verify::SessionCheck::new(&doc, &exp, &lab.anchors(), Arc::new(now)).unwrap();
+    let check = session_check(&doc, &exp, &lab.anchors()).await;
     client.establish(check).await.unwrap();
     client.connect_verified().await.unwrap();
     assert_eq!(td.state.stats.session_quotes.load(SeqCst), 2);
@@ -6048,7 +6241,7 @@ async fn the_session_gpu_section_is_required_and_bound_to_its_connection() {
             reference: &reference,
             catalog_entry: catalog.get(MODEL).unwrap(),
         };
-        crate::remote_verify::SessionCheck::new(&doc, &exp, &lab.anchors(), Arc::new(now)).unwrap()
+        session_check(&doc, &exp, &lab.anchors()).await
     };
     let binding = BindingV2 {
         session_nonce: crate::cloud_config::unhex32(&doc.binding.session_nonce_hex).unwrap(),
@@ -11116,6 +11309,52 @@ async fn a_recipient_quote_from_another_td_platform_or_signer_gets_nothing() {
         assert_eq!((posts, key_posts, chats), (0, 0, 0), "{name}: nothing sent");
         assert_eq!(td.state.phase_name(), "attested", "{name}");
     }
+}
+
+/// The recipient quote of a model key's release must show the quoting
+/// enclave of the document's quote, as every session quote must
+/// (`a_session_quote_must_show_the_documents_quoting_enclave`). Here it is
+/// the TD's own answer, requoted with the same report, platform and binding
+/// under a QE report that differs by one field: refused (88) and nothing
+/// wrapped to the key it names, but for an ISVSVN above the document's and
+/// for another MRENCLAVE, which get the owner's key as the TD's own quote.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_recipient_quote_must_show_the_documents_quoting_enclave() {
+    let lab = Lab::new().await;
+    let o = Owned::honest();
+    let mut wrong = Vec::new();
+    for (field, taken) in QeField::ALL {
+        let intel = lab.intel.clone();
+        let opts = recipient_rewrite(move |_asked: &str, mut own: Value| {
+            let quote = unb64(own["quote_b64"].as_str().unwrap()).unwrap();
+            let c = x0ne_confidential::tdx_quote::parse(&quote).unwrap();
+            let requoted =
+                intel.quote_with_qe(&c.report_data, &c.mr_td, &c.rtmr, c.td_attributes, field);
+            assert_eq!(requoted[..SIGNED_LEN], quote[..SIGNED_LEN], "{field:?}");
+            own["quote_b64"] = json!(crate::attest_v2::b64(&requoted));
+            own
+        });
+        let (relay, td, next) = sealed_after_verdict(&lab, &o, opts).await;
+        let counts = model_key_counts(&td);
+        let reason = next["reason"].as_str().unwrap_or("");
+        match (next["event"].as_str(), taken) {
+            (Some("serving"), true) if counts == (1, 1, 0, 0) => {}
+            (Some("refused"), false)
+                if next["code"] == 88
+                    && reason.contains(
+                        "the recipient quote comes from another quoting enclave than the document's",
+                    )
+                    && counts == (1, 0, 0, 0)
+                    && td.state.phase_name() == "attested" =>
+            {
+                assert_eq!(relay.exit().await, 88, "{field:?}");
+            }
+            _ => wrong.push(format!(
+                "{field:?}: {next}; (recipient quotes, model keys, keys, questions) {counts:?}"
+            )),
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
 /// SECURITY (grant): the owner's key wrapped to this TD for a nonce it issued

@@ -189,6 +189,13 @@ pub fn verify_attestation_document(
     .map_err(|e| format!("{e} — the document was not taken for this client"))?;
     let fresh_chain = crate::pcs::verify_tdx_chain(&fresh, anchor, now_unix)
         .map_err(|e| format!("challenge quote: {e}"))?;
+    // Under the quoting enclave of the boot quote, which nothing here judged ([`LIMITATIONS`]).
+    crate::tcb::qe_report(&quote)
+        .map_err(|e| e.to_string())
+        .and_then(|boot| crate::tcb::same_quoting_enclave(&boot, &fresh))
+        .map_err(|e| {
+            format!("challenge quote: another quoting enclave than the session quote's: {e}")
+        })?;
     if crate::binding::expected_tdx_report_data(challenge.as_bytes(), &key)
         != fresh_chain.report_data
     {
@@ -302,6 +309,45 @@ mod tests {
             .expect("verifies");
         assert_eq!(v.measurements[0].register, "mrtd");
         assert!(v.pinned.is_empty());
+    }
+
+    /// The quote that answers the challenge is held to the quoting enclave
+    /// of the boot quote (`tcb::same_quoting_enclave`): under the same PCK,
+    /// for the same key and this client's challenge, a QE report that
+    /// differs by one field is refused, but for a higher ISVSVN and another
+    /// MRENCLAVE. Neither quote's QE is judged here ([`LIMITATIONS`]).
+    #[test]
+    fn the_challenge_quote_is_held_to_the_quoting_enclave_of_the_boot_quote() {
+        use crate::attest_v2::fixtures::{FakeIntel, QeField};
+        let intel = FakeIntel::new();
+        let id = SessionIdentity::generate([1u8; 32], [2u8; 32]);
+        let key = hex(id.public_key().as_bytes());
+        let b64 = |quote: Vec<u8>| base64::engine::general_purpose::STANDARD.encode(quote);
+        let (mrtd, rtmr) = ([7u8; 48], [[0u8; 48]; 4]);
+        let answer = id.tdx_report_data_for(challenge().as_bytes());
+        let doc = |fresh: Vec<u8>| {
+            serde_json::json!({
+                "session_public_key_hex": key,
+                "session_nonce_hex": hex(id.session_nonce()),
+                "evidence": {
+                    "tdx_quote_b64": b64(intel.quote(&id.tdx_report_data(), &mrtd, &rtmr, [0; 8])),
+                },
+                "challenge": { "nonce_hex": challenge().hex(), "tdx_quote_b64": b64(fresh) },
+            })
+        };
+        let check = |fresh: Vec<u8>| {
+            verify_attestation_document(&doc(fresh), &key, &challenge(), &[], &intel.anchor(), NOW)
+        };
+        check(intel.quote(&answer, &mrtd, &rtmr, [0; 8])).expect("control: the same QE");
+        for (field, taken) in QeField::ALL {
+            let got = check(intel.quote_with_qe(&answer, &mrtd, &rtmr, [0; 8], field));
+            match (got, taken) {
+                (Ok(_), true) => {}
+                (Err(e), false)
+                    if e.contains("another quoting enclave than the session quote's") => {}
+                (got, _) => panic!("{field:?}: {got:?}"),
+            }
+        }
     }
 
     /// Two fresh challenges never coincide, and a challenge round-trips hex.
