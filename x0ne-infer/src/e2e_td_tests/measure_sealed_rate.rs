@@ -150,7 +150,7 @@ fn print_keys(what: &str, asked: &[Asked], secs: u64) {
     );
 }
 
-/// 1. The key documents of one TD at its defaults
+/// 1. The key documents of one TD without lanes
 ///    (`QuoteLimits::default()`: burst 10, then one a second): one caller
 ///    back to back; one that waits the `Retry-After` it is given; eight at
 ///    once, each every 10 ms.
@@ -730,6 +730,17 @@ struct Timed {
 }
 
 impl LoadedModel for Timed {
+    fn speaks_harmony(&self) -> bool {
+        self.inner.speaks_harmony()
+    }
+    fn generate_harmony(
+        &self,
+        prompt: &crate::prompt::Prompt,
+        params: &crate::backend::GenerationParams,
+        sink: &mut dyn crate::backend::TokenSink,
+    ) -> anyhow::Result<crate::harmony::Answer> {
+        self.inner.generate_harmony(prompt, params, sink)
+    }
     fn generate(
         &self,
         prompt: &crate::prompt::Prompt,

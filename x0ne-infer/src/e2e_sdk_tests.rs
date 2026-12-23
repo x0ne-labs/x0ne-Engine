@@ -880,6 +880,17 @@ async fn a_sealed_reference_binds_the_carrier_and_a_refused_chat_gets_the_zero_r
 struct Untemplated(Box<dyn crate::backend::LoadedModel>);
 
 impl crate::backend::LoadedModel for Untemplated {
+    fn speaks_harmony(&self) -> bool {
+        self.0.speaks_harmony()
+    }
+    fn generate_harmony(
+        &self,
+        prompt: &crate::prompt::Prompt,
+        params: &crate::backend::GenerationParams,
+        sink: &mut dyn crate::backend::TokenSink,
+    ) -> anyhow::Result<crate::harmony::Answer> {
+        self.0.generate_harmony(prompt, params, sink)
+    }
     fn generate(
         &self,
         prompt: &crate::prompt::Prompt,
@@ -3982,7 +3993,7 @@ fn gpu_case_for(nonce: [u8; 32], gpu_lie: GpuLie, nras_lie: NrasLie) -> GpuCase 
     // the honest one's request.
     let asked = attest::nras_request(&doc, &nonce).unwrap_or_else(|_| {
         json!({ "nonce": hex(&gpu_nonce), "evidence_list": evidence,
-                "arch": "HOPPER", "claims_version": "3.0" })
+                "arch": "HOPPER", "claims_version": crate::nras::CLAIMS_VERSION })
     });
     collateral.nras_answer = nvidia.answer(&asked, now(), nras_lie).to_string();
     collateral.nras_jwks = nvidia.jwks().to_string();
@@ -4183,6 +4194,7 @@ fn an_nras_token_under_an_unpinned_key_or_intermediate_is_refused() {
 fn a_gpu_nras_judged_failing_or_in_debug_is_refused() {
     for (lie, says) in [
         (NrasLie::OverallFalse, "x-nvidia-overall-att-result"),
+        (NrasLie::Error4024, "NRAS error 4024"),
         (NrasLie::MeasresFail, "measres"),
         (NrasLie::DebugEnabled, "dbgstat"),
     ] {

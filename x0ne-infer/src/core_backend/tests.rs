@@ -66,7 +66,7 @@ fn the_config_is_read_by_engine_then_normalized_for_core() {
     assert!(core_config(&yarn).is_err(), "yarn");
     let other = core_config(&config(olmo)).unwrap_err().to_string();
     assert!(
-        other.contains("Qwen3 dense, Qwen3-MoE and Ministral 3 only, not olmo2"),
+        other.contains("Qwen3 dense, Qwen3-MoE, Ministral 3 and gpt-oss only, not olmo2"),
         "{other}"
     );
     assert!(core_config(b"{").is_err());
@@ -239,15 +239,15 @@ fn a_chat_its_template_refuses_is_refused_on_core() {
         ),
         (
             vec![chat("user", "a"), chat("tool", "t")],
-            "Unexpected role 'tool' after role 'user'",
+            "Unexpected role after role 'user': the template takes assistant, system or user there.",
         ),
         (
             vec![chat("assistant", "a"), chat("system", "s")],
-            "Unexpected role 'system' after role 'assistant'",
+            "Unexpected role after role 'assistant': the template takes assistant, user or tool there.",
         ),
         (
             vec![chat("observer", "o"), chat("user", "u")],
-            "Conversation must start with a user, system or assistant message, got observer.",
+            "Conversation must start with a user, system or assistant message.",
         ),
     ] {
         let e = core_try_chat_prompt(m, &messages).expect_err(why);
@@ -397,15 +397,23 @@ fn batch_flag_off_uses_core_model() {
     );
 }
 
+/// openai/gpt-oss-20b's `config.json` at the catalog's revision (6cee5e81).
+const GPT_OSS_20B: &[u8] = include_bytes!("../../tests/arch/real/gpt-oss-20b.json");
+
+/// openai/gpt-oss-120b's `config.json` at the catalog's revision (b5c939de).
+const GPT_OSS_120B: &[u8] = include_bytes!("../../tests/arch/real/gpt-oss-120b.json");
+
 /// The `config.json` of each model of the catalog, the bytes it pins (their
 /// sha256 is held to the pin by the test that reads them).
-const CATALOG_CONFIGS: [&[u8]; 6] = [
+const CATALOG_CONFIGS: [&[u8]; 8] = [
     include_bytes!("../../tests/arch/real/qwen3-0.6b.json"),
     include_bytes!("../../tests/arch/real/qwen3-1.7b.json"),
     include_bytes!("../../tests/arch/real/qwen3-8b.json"),
     include_bytes!("../../tests/arch/real/qwen3-14b.json"),
     include_bytes!("../../tests/arch/real/qwen3-32b.json"),
     MINISTRAL3_14B,
+    GPT_OSS_20B,
+    GPT_OSS_120B,
 ];
 
 /// A session batch within x0ne Core's bounds, as the bench names one.
@@ -531,10 +539,11 @@ fn a_config_names_its_engine_and_never_falls_on_the_blind_batch() {
 /// The engines of each model of the catalog, judged from the config.json the
 /// catalog pins (its bytes, their sha256 held to the pin) by the family Engine
 /// reads in it, as `open_engine` judges before anything is loaded. One answer
-/// at a time takes every model. The blind batch and the session batch take the
-/// Qwen3 dense models alone: Ministral 3, whose layers have no q and k norms,
-/// is refused by both, by name, and stays one answer at a time, the engine a
-/// config that names no batch gets. A
+/// at a time takes every model. The blind batch and the session batch take
+/// the Qwen3 dense models alone: Ministral 3, whose layers have no q and k
+/// norms, and gpt-oss are refused by both, by name, and stay one answer at a
+/// time, the engine a config that names no batch gets
+/// (`gpt_oss_is_served_one_answer_at_a_time_and_refused_by_both_batches`). A
 /// model added to the catalog without its config here, or without its line
 /// below, fails this test.
 #[test]
@@ -555,6 +564,8 @@ fn each_catalog_model_goes_to_the_engines_of_its_family() {
         ("qwen3:14b", [true, true, true]),
         ("qwen3:32b", [true, true, true]),
         ("ministral3:14b", [true, false, false]),
+        ("gpt-oss:20b", [true, false, false]),
+        ("gpt-oss:120b", [true, false, false]),
     ];
     let catalog = crate::registry::catalog::Catalog::embedded();
     let names: Vec<&str> = catalog.models.iter().map(|e| e.name.as_str()).collect();
@@ -577,7 +588,18 @@ fn each_catalog_model_goes_to_the_engines_of_its_family() {
             .iter()
             .find(|c| sha256(c) == *pin)
             .unwrap_or_else(|| panic!("{name}: no config.json here whose sha256 is {pin}"));
-        core_config(config).unwrap_or_else(|e| panic!("{name}: {e:#}"));
+        // The config goes to x0ne Core exactly when one answer at a time takes the model.
+        match (core_config(config), takes[0]) {
+            (Ok(_), true) => {}
+            (Err(e), true) => panic!("{name}: {e:#}"),
+            (Ok(_), false) => {
+                panic!("{name}: its config goes to x0ne Core, no engine of which takes it")
+            }
+            (Err(e), false) => {
+                let why = format!("{e:#}");
+                assert!(why.contains(&entry.architecture), "{name}: {why}");
+            }
+        }
         let arch = ModelSpec::parse(config).unwrap().arch;
         assert_eq!(arch.name(), entry.architecture, "{name}");
         for (engine, take) in engines.iter().zip(takes) {
@@ -601,6 +623,262 @@ fn each_catalog_model_goes_to_the_engines_of_its_family() {
         assert!(
             refused.ends_with("serves dense models only, not Qwen3-MoE"),
             "{refused}"
+        );
+    }
+}
+
+/// gpt-oss is a family Engine reads (its config, harmony's markers and the
+/// tokens that end its answer) and that x0ne Core serves through Engine one
+/// answer at a time: Engine's decode loop drives Core's gpt-oss session
+/// (`GptOssEngine::session`, `core_backend::gpt_oss`). Its config goes to
+/// Core as published, as Ministral 3's: Core's reader takes it as the
+/// release writes it. One answer at a time takes it; the blind batch and the
+/// session batch refuse it by name, their reader taking the two Qwen3
+/// families alone, and a batch splitting no channel (`harmony::servable`).
+/// The relay asks the engine's before any VM (`relay::engine_takes`): one
+/// answer at a time gets its config, a session batch 96. A failure means a
+/// gpt-oss config reached a batch, or one answer at a time refused it.
+#[test]
+fn gpt_oss_is_served_one_answer_at_a_time_and_refused_by_both_batches() {
+    let arch = Architecture::from_name("gpt_oss").expect("a family Engine reads");
+    assert_eq!(arch.name(), "gpt_oss");
+    assert_eq!(ModelSpec::parse(GPT_OSS_20B).unwrap().arch, arch);
+    assert_eq!(arch.control_markers(), crate::harmony::CONTROL_MARKERS);
+    assert_eq!(core_eos_names(arch), crate::harmony::EOS_NAMES);
+    assert_eq!(
+        core_config(GPT_OSS_20B).unwrap().as_bytes(),
+        GPT_OSS_20B,
+        "the config as published"
+    );
+    assert_eq!(CoreEngine::One.admits(arch), Ok(()));
+    assert_eq!(
+        a_blind_batch().admits(arch),
+        Err("the blind batch serves Qwen3 dense only, not gpt_oss".into())
+    );
+    assert_eq!(
+        a_session().admits(arch),
+        Err("the session batch serves Qwen3 dense only, not gpt_oss".into())
+    );
+    // What Engine's parser refuses of the family is refused before Core.
+    let mut fp: serde_json::Value = serde_json::from_slice(GPT_OSS_20B).unwrap();
+    fp.as_object_mut().unwrap().remove("quantization_config");
+    assert!(
+        core_config(&serde_json::to_vec(&fp).unwrap()).is_err(),
+        "experts that are not MXFP4 reached Core"
+    );
+}
+
+/// gpt-oss is served with a bounded context (decided on 2026-12-20): the
+/// context served is `GPT_OSS_CONTEXT`, 2048 tokens of the 20B's and the
+/// 120B's 131 072, and never more than the model's own. A context counts the prompt and the completion together. A
+/// prompt of that many tokens or more is a 413, as past any model's context.
+/// A failure means a longer prompt reaches the engine, or the bound moved
+/// without this test.
+#[test]
+fn gpt_oss_is_served_with_a_bounded_context() {
+    assert_eq!(GPT_OSS_CONTEXT, 2048);
+    // The default pass fits the context: a start without the flag loads.
+    assert!((1..=GPT_OSS_CONTEXT).contains(&GPT_OSS_PREFILL_CHUNK));
+    let spec = |c: &[u8]| ModelSpec::parse(c).unwrap();
+    for config in [GPT_OSS_20B, GPT_OSS_120B] {
+        let g = spec(config);
+        assert_eq!(g.decoder.max_position_embeddings, 131_072);
+        assert_eq!(core_context(&g), 2048);
+        let mut short: serde_json::Value = serde_json::from_slice(config).unwrap();
+        short["max_position_embeddings"] = 1024.into();
+        assert_eq!(
+            core_context(&spec(&serde_json::to_vec(&short).unwrap())),
+            1024,
+            "the model's own bound"
+        );
+        // The budget at the bound: a prompt one token under it gets one token,
+        // a prompt of the bound none (crate::backend::generation_budget).
+        assert_eq!(
+            crate::backend::generation_budget(2047, 64, core_context(&g)).unwrap(),
+            1
+        );
+        assert!(crate::backend::generation_budget(2048, 64, core_context(&g)).is_err());
+    }
+}
+
+/// The bound at its edge on the two paths that serve gpt-oss, each from the
+/// request's ids as `GptOssModel` prepares them (`stepped::prepare`, with the
+/// context `core_context` gives the 20B's and the 120B's configs): Engine's
+/// decode loop (`stepped::run`) and harmony's (`harmony::generate`). A prompt
+/// of 2047 tokens is answered with one token, 2048 in all; one of 2048 is
+/// refused before any session opens (`PromptTooLong`, the 413); a shorter
+/// prompt that asks for more stops where the prompt and the completion fill
+/// 2048. The positions the engine is fed, the prompt's and one per token
+/// stepped, stay under 2048, where x0ne Core's session would refuse a step
+/// (`GptOssCursor::step`, max_ctx the same context). A failure means a
+/// gpt-oss answer runs past 2048 tokens or stops short of them.
+#[test]
+fn gpt_oss_answers_within_2048_tokens_prompt_and_completion_together() {
+    use crate::backend::{GenerationParams, NoSink, PromptTooLong};
+    use std::cell::Cell;
+
+    /// A session that always prefers token 1 and counts the positions fed.
+    struct Counted<'a> {
+        row: Vec<f32>,
+        fed: &'a Cell<usize>,
+    }
+    impl crate::stepped::LogitsSession for Counted<'_> {
+        fn logits(&self) -> &[f32] {
+            &self.row
+        }
+        fn step(&mut self, _token: u32) -> anyhow::Result<()> {
+            self.fed.set(self.fed.get() + 1);
+            Ok(())
+        }
+        fn finish(self) -> anyhow::Result<()> {
+            Ok(())
+        }
+    }
+
+    let tk = crate::stepped::tests::tokenizer(16);
+    let words = |n: usize| vec!["t1"; n].join(" ");
+    for config in [GPT_OSS_20B, GPT_OSS_120B] {
+        let context = core_context(&ModelSpec::parse(config).unwrap());
+        assert_eq!(context, 2048);
+        let answer = |prompt: usize, max_tokens: usize| {
+            let req = crate::stepped::prepare(&tk, &words(prompt).into(), max_tokens, context)?;
+            let fed = Cell::new(0);
+            let c = crate::stepped::run(
+                &tk,
+                &[],
+                &req,
+                &GenerationParams::greedy(max_tokens),
+                &mut NoSink,
+                |ids: &[u32]| {
+                    fed.set(ids.len());
+                    let mut row = vec![0.0f32; 16];
+                    row[1] = 1.0;
+                    Ok(Counted { row, fed: &fed })
+                },
+            )?;
+            anyhow::Ok((c.prompt_tokens, c.completion_tokens, c.length, fed.get()))
+        };
+        // One token under the bound: answered with one token, nothing stepped.
+        assert_eq!(answer(2047, 64).unwrap(), (2047, 1, true, 2047));
+        // At the bound and past it: refused before any session opens.
+        for prompt in [2048, 2049] {
+            let refused = answer(prompt, 64).expect_err("at or past the bound");
+            assert_eq!(
+                refused.downcast_ref::<PromptTooLong>(),
+                Some(&PromptTooLong {
+                    prompt_tokens: prompt,
+                    context_tokens: 2048
+                }),
+                "{refused:#}"
+            );
+        }
+        // Asked for more than is left: the completion fills the context, the
+        // engine fed at most 2047 positions.
+        assert_eq!(answer(1000, 4096).unwrap(), (1000, 1048, true, 2047));
+        assert_eq!(answer(1, 4096).unwrap(), (1, 2047, true, 2047));
+        assert_eq!(answer(1000, 16).unwrap(), (1000, 16, true, 1015));
+    }
+
+    // harmony's path: the same rule on a harmony prompt of exactly 2047 and
+    // 2048 tokens.
+    use crate::harmony::{scripted, Day, Effort, Ending};
+    let tok = scripted::tokenizer();
+    let today = Day::parse("2026-12-20").unwrap();
+    let asked = |n: usize| {
+        let text = vec!["river"; n].join(" ");
+        let m = crate::server::ChatMessage {
+            role: "user".into(),
+            content: text,
+        };
+        crate::harmony::prompt(&[m], Effort::Low, &today).unwrap()
+    };
+    let count = |p: &crate::prompt::Prompt| crate::prompt::encode(&tok, p).unwrap().len();
+    let frame = count(&asked(1)) - 1;
+    let of = |tokens: usize| asked(tokens - frame);
+    assert_eq!(count(&of(2047)), 2047);
+    assert_eq!(count(&of(2048)), 2048);
+    let context = core_context(&ModelSpec::parse(GPT_OSS_120B).unwrap());
+    let req = crate::stepped::prepare(&tok, &of(2047), 64, context).unwrap();
+    assert_eq!(req.max_tokens, 1);
+    let a = crate::harmony::generate(
+        &tok,
+        &scripted::eos(&tok),
+        &req,
+        &GenerationParams::greedy(64),
+        &mut NoSink,
+        |_| {
+            Ok(scripted::Session::new(
+                &tok,
+                scripted::ids(&tok, scripted::ANSWERED),
+            ))
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        (a.tokens(), a.channels().ending()),
+        ((2047, 1), Ending::Length)
+    );
+    let Err(refused) = crate::stepped::prepare(&tok, &of(2048), 64, context) else {
+        panic!("a harmony prompt of 2048 tokens was prepared");
+    };
+    assert_eq!(
+        refused.downcast_ref::<PromptTooLong>(),
+        Some(&PromptTooLong {
+            prompt_tokens: 2048,
+            context_tokens: 2048
+        })
+    );
+}
+
+/// gpt-oss on Core takes the release's tokenizer.json and no other, as
+/// Ministral 3: the catalog's of `gpt-oss:20b`, the file harmony's golden
+/// prompts were tokenized with, which `gpt-oss:120b` pins too, the same
+/// bytes; checked by its SHA-256 before it is parsed.
+/// That file reads no marker a message types as harmony's control token
+/// (`tests/harmony_tokens.rs`, with the file); another file could.
+#[test]
+fn gpt_oss_on_core_takes_the_pinned_tokenizer_alone() {
+    let catalog = crate::registry::catalog::Catalog::embedded();
+    let entry = catalog.get("gpt-oss:20b").unwrap();
+    let pinned = &entry
+        .files
+        .iter()
+        .find(|f| f.path == "tokenizer.json")
+        .unwrap()
+        .sha256;
+    assert_eq!(
+        pinned,
+        "0614fe83cadab421296e664e1f48f4261fa8fef6e03e63bb75c20f38e37d07d3"
+    );
+    let golden: serde_json::Value =
+        serde_json::from_str(include_str!("../../tests/arch/gpt_oss/harmony_golden.json")).unwrap();
+    assert_eq!(golden["files"][0]["path"], "tokenizer.json");
+    assert_eq!(golden["files"][0]["sha256"], pinned.as_str());
+    let e = core_tokenizer_check(Architecture::GptOss, br#"{"version": "1.0"}"#)
+        .expect_err("another tokenizer");
+    let text = e.to_string();
+    assert!(text.contains("tokenizer.json"), "{text}");
+    assert!(text.contains(pinned.as_str()), "{text}");
+    assert!(text.contains("gpt-oss"), "{text}");
+    // Ministral 3's pin is not gpt-oss's.
+    assert!(core_tokenizer_check(Architecture::Ministral3, &[]).is_err());
+    assert_ne!(pinned, MINISTRAL3_TOKENIZER_SHA256);
+    // One pin for every gpt-oss of the catalog: the 120B's tokenizer.json is
+    // the 20B's, byte for byte.
+    let gpt_oss: Vec<&str> = catalog
+        .models
+        .iter()
+        .filter(|e| e.architecture == "gpt_oss")
+        .map(|e| e.name.as_str())
+        .collect();
+    assert_eq!(gpt_oss, ["gpt-oss:20b", "gpt-oss:120b"]);
+    for name in gpt_oss {
+        let e = catalog.get(name).unwrap();
+        let t = e.files.iter().find(|f| f.path == "tokenizer.json").unwrap();
+        assert_eq!(
+            (t.sha256.as_str(), t.size),
+            (GPT_OSS_TOKENIZER_SHA256, 27_868_174),
+            "{name}"
         );
     }
 }
@@ -634,23 +912,57 @@ fn listed() -> Vec<String> {
 }
 
 /// The copy of Core is the one PROVENANCE.md fingerprints, and the build
-/// prints: `sha256sum <files> | sha256sum`, recomputed from the files.
+/// prints: `sha256sum <files> | sha256sum`, recomputed from the files. It is
+/// x0ne Core's gpt-oss engine with a session Engine's decode loop can drive,
+/// its prompts prefilled in passes of rows: the kernels, the reader of the
+/// config and the engine are three of the 43 files, and the fingerprint is the one x0ne Core's own tree gives that list
+/// in that version, written here in full, so that a list, a constant and a
+/// PROVENANCE.md moved together to another copy still fail here.
+/// PROVENANCE.md names the copy by that fingerprint alone: no other word of
+/// seven hex digits or more, so no commit of x0ne Core's history, which is
+/// not public.
 #[test]
 fn the_copy_of_core_is_the_one_provenance_fingerprints() {
     use sha2::{Digest, Sha256};
     let hex = |b: &[u8]| -> String { b.iter().map(|x| format!("{x:02x}")).collect() };
     let files = listed();
-    assert_eq!(files.len(), 36, "{files:?}");
+    assert_eq!(files.len(), 43, "{files:?}");
+    for f in [
+        "kernels/cuda/gpt_oss.cu",
+        "runtime/src/gpt_oss.rs",
+        "runtime/src/gpt_oss_engine.rs",
+    ] {
+        assert!(files.iter().any(|l| l == f), "{f} is not in the list");
+    }
     let mut lines = String::new();
     for f in &files {
         let bytes = std::fs::read(core_dir().join(f)).unwrap_or_else(|e| panic!("{f}: {e}"));
         lines.push_str(&format!("{}  {f}\n", hex(&Sha256::digest(&bytes))));
     }
-    assert_eq!(hex(&Sha256::digest(lines.as_bytes())), CORE_COPY_SHA256);
+    let fingerprint = hex(&Sha256::digest(lines.as_bytes()));
+    assert_eq!(
+        fingerprint, "7b33bc0e19fa9d953032573e33a41333d6084b2c9de26355213aef258726b85b",
+        "the files are not x0ne Core's gpt-oss engine with a prefill in passes"
+    );
+    assert_eq!(fingerprint, CORE_COPY_SHA256);
     let text = std::fs::read_to_string(core_dir().join("PROVENANCE.md")).unwrap();
     assert!(
         text.contains(CORE_COPY_SHA256),
         "PROVENANCE.md prints another fingerprint"
+    );
+    let hex_words: Vec<&str> = text
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|w| {
+            w.len() >= 7
+                && w.bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+                && w.bytes().any(|b| b.is_ascii_digit())
+        })
+        .collect();
+    assert_eq!(
+        hex_words,
+        [CORE_COPY_SHA256],
+        "PROVENANCE.md names the copy by something else than its fingerprint"
     );
 }
 
@@ -1312,5 +1624,52 @@ mod linked_tests {
             }
             assert_eq!(same, prompts.len());
         }
+    }
+}
+
+/// SECURITY: gpt-oss is loaded under a served digest the catalog pins for the
+/// family, or not at all: its receipt's reservation is found by that digest.
+/// The two pins pass, in either case; another digest, one of the catalog's
+/// other models and none are refused by name. A failure: a gpt-oss of other
+/// bytes served, its reservation gone from its receipts.
+#[test]
+fn a_gpt_oss_the_catalog_does_not_pin_is_refused_by_name() {
+    let catalog = crate::registry::Catalog::embedded();
+    let pin = |name: &str| catalog.get(name).unwrap().digest_sha256.clone().unwrap();
+    for name in ["gpt-oss:20b", "gpt-oss:120b"] {
+        assert_eq!(super::gpt_oss::pinned(&pin(name)), Ok(()), "{name}");
+        assert_eq!(super::gpt_oss::pinned(&pin(name).to_uppercase()), Ok(()));
+    }
+    for other in ["ab".repeat(32), pin("qwen3:0.6b"), String::new()] {
+        let why = super::gpt_oss::pinned(&other).expect_err(&other);
+        assert!(
+            why.starts_with("gpt-oss: ") && why.contains("catalog"),
+            "{why}"
+        );
+    }
+}
+
+/// SECURITY: the one load of x0ne Core's gpt-oss engine asks the rule above
+/// first, of the digest of the files it was given, with nothing between that
+/// could skip it: every start path (`--model-dir`, the store, a TD, sealed
+/// weights) loads through it. Read in the source, which a build without
+/// `cuda` does not compile. A failure: a path that puts unpinned weights on
+/// the card.
+#[test]
+fn the_gpt_oss_loader_asks_the_catalogs_pin_before_any_weight() {
+    let src = include_str!("gpt_oss.rs");
+    let at = "GptOssEngine::load_from(";
+    assert_eq!(src.matches(at).count(), 1, "one load of the engine");
+    let load = &src[src.find("pub fn load(").unwrap()..src.find(at).unwrap()];
+    assert!(
+        load.contains("super::pinned(&opened.digest_hex).map_err(anyhow::Error::msg)?;"),
+        "the engine is loaded without the catalog's pin"
+    );
+    for file in ["../core_backend.rs", "../main.rs", "../backend.rs"] {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("src/core_backend")
+            .join(file);
+        let other = std::fs::read_to_string(path).unwrap();
+        assert!(!other.contains(at), "{file} loads the engine itself");
     }
 }

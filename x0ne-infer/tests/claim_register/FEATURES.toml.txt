@@ -165,10 +165,10 @@ Schema subset per docs/api.md; a schema using pattern is refused with 400. Run o
 CHANGELOG 0.2.0-beta.6 (model_digest.rs, pin table v1 to v2); every run since 2026-10-18 (model digest in the verdict); CHANGELOG 0.2.0-beta.7 (in local mode --expected-model-digest is compared on the plaintext weights before a backend opens them, exit 77, 2026-11-04)
 
 -- none key key+log: the feature's record in FEATURES.toml; the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
-6 models, pinned file by file
+8 models, pinned file by file
 
--- none key key+log: x0ne-infer/catalog/models.toml pins 6 models (5 Qwen3, ministral3:14b) to one commit, each file's size and SHA-256 (registry/catalog.rs reads it); no pin changes it: the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
-The built-in catalog pins 6 Apache-2.0 models (5 Qwen3, Ministral 3 14B) to one Hugging Face commit, with every file's size and SHA-256.
+-- none key key+log: x0ne-infer/catalog/models.toml pins 8 models (5 Qwen3, ministral3:14b, gpt-oss:20b, gpt-oss:120b) to one commit, each file's size and SHA-256 (registry/catalog.rs reads it, tests gpt_oss_20b_is_pinned_and_served_one_answer_at_a_time, gpt_oss_120b_is_pinned_as_the_20b_is_with_the_same_tokenizer and ministral3_14b_is_pinned_and_served_by_core); no pin changes it: the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+The catalog pins 8 Apache-2.0 models (5 Qwen3, Ministral 3 14B, 2 gpt-oss) to one Hugging Face commit, with every file's size and SHA-256.
 
 -- none key key+log: x0ne-engine-cloud/src/up.rs creates, waits, chats and deletes; tests/chaos.rs holds the delete on exit, signal and panic; no pin changes it: the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
 x0ne-engine cloud creates the confidential VM, waits until it serves, chats, and always deletes the VM on exit or signal.
@@ -209,8 +209,8 @@ A hardware proof whose debug flag is set is refused by the VM, by your machine a
 -- none key key+log: the feature's record in FEATURES.toml (docs/limitations.md); the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
 CHANGELOG 2026-09-23 (debug TDs refused); docs/limitations.md (TD attributes)
 
--- none key key+log: x0ne-infer/src/cloud_serve.rs fixes QuoteLimits (8 waiting, a burst of 10) since 2026-11-23, and x0ne-infer/src/main.rs refuses --max-queue above 0 in the cloud VM; no pin changes it: the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
-Eight simultaneous local requests against --max-queue 2 lost the session on 2026-10-22, before the relay's 503 fix. Since 2026-11-23 the proof limits are fixed (8 waiting, a burst of 10) and no longer follow --max-queue, which the cloud VM refuses above 0.
+-- none key key+log: x0ne-infer/src/cloud_serve.rs QuoteLimits::default() (8 waiting, a burst of 10) since 2026-11-23 and GateLimits::for_lanes since 2026-12-19 (QuoteLimits::for_session_quotes, for_key_documents, LANES_AT_MOST 32), which x0ne-infer/src/main.rs run_cloud takes from the engine's lanes (tests/cloud_source_sweep.rs), and x0ne-infer/src/main.rs refuses --max-queue above 0 in the cloud VM; no pin changes it: the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+Eight simultaneous local requests against --max-queue 2 lost the session on 2026-10-22, before the relay's 503 fix. Since 2026-11-23 the proof limits no longer follow --max-queue, which the cloud VM refuses above 0: 8 waiting and a burst of 10; since 2026-12-19, for a VM whose batch has more than 8 lanes or slots, a burst of two more than its lanes (34 at most), and for the SDK's key documents as many waiting as it has lanes (32 at most).
 
 -- none key key+log: x0ne-infer/src/main.rs refuses those variables in a release build with 73, and ci/release-refusal.sh plays it (CHANGELOG 0.2.0-beta.7); no pin changes it: the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log; a release relay or build here: one built without debug assertions and without test-archive-key (Anchor::production needs both to pin the TEST key)
 CHANGELOG 2026-10-13 (harden::process, harden::SecretBytes, measured on the real binary); CHANGELOG 0.2.0-beta.7 (LD_PRELOAD exit 73, 2026-10-23; a release build also refuses LD_LIBRARY_PATH, CUDA_INJECTION64_PATH and NVTX_INJECTION64_PATH, exit 73, 2026-11-04, played by ci/release-refusal.sh)

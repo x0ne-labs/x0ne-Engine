@@ -319,10 +319,17 @@ off at both ends (a resumption would skip the certificate checks), so every
 connection is quoted. The TD takes one quote at a time; behind it, 8
 session requests wait at most 10 s and the next get 503; each connection
 gets one session quote (then 429), and a global bucket allows 10 quotes at
-once, refilled at one per second (429 with `Retry-After`). These limits
-guard the quoting hardware, not the model: they are fixed
-(`QuoteLimits::default()`) and no longer follow `--max-queue`, which the
-cloud TD refuses (since 2026-11-23). A failed quote answers a fixed
+once, refilled at one per second (429 with `Retry-After`). A TD whose
+config names a batch of more than 8 lanes or slots sizes that bucket on
+them (since 2026-12-19): two quotes more than its lanes at once, 34 at most
+(32 lanes, or more slots); the 8 that wait and the refill of one per second
+do not move. Key documents (`GET /v2/e2e/key`) pass a gate of their own: a
+bucket of the same size, and as many waiting as the TD has lanes, 8 at
+least and 32 at most ([sdk-e2e.md](sdk-e2e.md)). These limits guard the
+quoting hardware, not the model: the TD takes them from its config's batch
+alone (`GateLimits::for_lanes`), no flag moves them, and they no longer
+follow `--max-queue`, which the cloud TD refuses (since 2026-11-23). A
+failed quote answers a fixed
 message, the cause stays in the TD's log. The relay opens one connection
 per local request in flight when none is free, so a burst of local requests
 can meet these limits: a request the TD turns away this way waits in the

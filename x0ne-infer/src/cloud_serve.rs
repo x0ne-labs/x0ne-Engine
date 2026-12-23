@@ -53,15 +53,16 @@ pub const SERVER_TIMING: &str = "server-timing";
 /// `nvmlSystemGetConfComputeGpusReadyState`: 1 = accepting client requests.
 pub const NVML_CC_ACCEPTING_CLIENT_REQUESTS_TRUE: u32 = 1;
 
-/// The bounds on quote taking, per gate: session quotes
-/// (`GET /v2/attestation/session`, and the document refresh) and key
-/// documents (`GET /v2/e2e/key`) each have their own. See
-/// [`QuoteLimits::for_queue`] for the numbers.
+/// The bounds on quote taking at one gate. The TD has two gates, each with
+/// its own ([`GateLimits`]): session quotes (`GET /v2/attestation/session`,
+/// and the TD's own quotes behind them) and key documents
+/// (`GET /v2/e2e/key`). See [`QuoteLimits::for_queue`] for the numbers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct QuoteLimits {
     /// Session quotes one TLS connection may take.
     pub per_connection: u32,
-    /// Global bucket: quotes that may start back to back.
+    /// Global bucket: the quotes it holds full. Quotes taken back to back
+    /// also take what refills while they run ([`GateLimits::for_lanes`]).
     pub burst: u32,
     /// Global bucket: one quote more per this interval.
     pub refill_every: Duration,
@@ -87,13 +88,186 @@ impl QuoteLimits {
             wait_at_most: Duration::from_secs(10),
         }
     }
+
+    /// The most lanes the cloud TD's limits follow. The relay gives a TD no
+    /// more at once (`local_api::MAX_TD_LANES`) and a session batch has no
+    /// more (`SessionBatch::LANES_AT_MOST`); a blind batch names its slots
+    /// without a bound, and counts for these and no more. Past them the
+    /// limits stop growing: a bucket of 34, a line of 32.
+    pub const LANES_AT_MOST: usize = 32;
+
+    /// The lanes a cloud TD's limits are sized on (a session batch's lanes,
+    /// a blind batch's slots): its engine's, 8 at least, the limits of a TD
+    /// without lanes ([`QuoteLimits::default`]), and
+    /// [`QuoteLimits::LANES_AT_MOST`] at most.
+    fn lanes_sized_on(lanes: Option<usize>) -> usize {
+        lanes
+            .unwrap_or(0)
+            .clamp(crate::server::DEFAULT_MAX_QUEUE, Self::LANES_AT_MOST)
+    }
+
+    /// The session quotes' gate of a cloud TD of `lanes` lanes or slots: the
+    /// bucket of [`QuoteLimits::for_queue`] for as many, and the line of a
+    /// TD without lanes.
+    ///
+    /// The bucket follows the lanes. The cloud TD keeps no chat queue; what
+    /// reaches it at once is its lanes: the relay opens a connection for
+    /// each request in flight, each attested by a session quote of its own,
+    /// so a first wave as wide as the lanes asks as many quotes back to
+    /// back. A bucket narrower than the lanes refuses part of that wave: 16
+    /// first requests to a TD of 32 lanes against a bucket of 10 had 4 of
+    /// their session quotes refused (5 in one pass of six on the RTX 5090),
+    /// the late ones a second apart and out of the steps of the first (RTX
+    /// 5090 on 2026-12-18, H100 on 2026-12-19).
+    ///
+    /// SECURITY: the line does not follow them: 8 requests wait behind the
+    /// quote in flight, whatever the lanes. The relay opens its connections
+    /// one at a time and never asks two session quotes at once
+    /// (`remote_verify::TdClient::checked`), so its lanes need no line. And
+    /// the TD's own quotes (the document's refresh, the model owner's
+    /// recipient quote: `QuoteGate::own`) take their turn in that same
+    /// line, behind whoever waits there: a line as long as the lanes would
+    /// hold them behind 32 quotes where it is 8.
+    #[must_use]
+    pub fn for_session_quotes(lanes: Option<usize>) -> Self {
+        Self {
+            waiting: crate::server::DEFAULT_MAX_QUEUE,
+            ..Self::for_queue(Self::lanes_sized_on(lanes))
+        }
+    }
+
+    /// The key documents' gate of a cloud TD of `lanes` lanes or slots:
+    /// [`QuoteLimits::for_queue`] for as many, the bucket and the line. A
+    /// caller's session starts with a key document, each on a connection of
+    /// its own, and the callers behind a TD's lanes may ask theirs at once:
+    /// as many wait behind the one in flight as the TD has lanes. Nothing of
+    /// the TD's own waits in this line, and a key document's NRAS call is
+    /// made once its place is given back (`e2e_key`).
+    #[must_use]
+    pub fn for_key_documents(lanes: Option<usize>) -> Self {
+        Self::for_queue(Self::lanes_sized_on(lanes))
+    }
+
+    /// The first count on which these limits are looser than `ceiling`:
+    /// its name, its value here and the ceiling's.
+    fn looser_than(&self, ceiling: &Self) -> Option<String> {
+        if self.burst > ceiling.burst {
+            return Some(format!("burst {}, {} at most", self.burst, ceiling.burst));
+        }
+        if self.waiting > ceiling.waiting {
+            return Some(format!(
+                "waiting {}, {} at most",
+                self.waiting, ceiling.waiting
+            ));
+        }
+        if self.per_connection > ceiling.per_connection {
+            return Some(format!(
+                "per_connection {}, {} at most",
+                self.per_connection, ceiling.per_connection
+            ));
+        }
+        if self.refill_every < ceiling.refill_every {
+            return Some(format!(
+                "refill_every {:?}, {:?} at least",
+                self.refill_every, ceiling.refill_every
+            ));
+        }
+        if self.wait_at_most > ceiling.wait_at_most {
+            return Some(format!(
+                "wait_at_most {:?}, {:?} at most",
+                self.wait_at_most, ceiling.wait_at_most
+            ));
+        }
+        None
+    }
 }
 
-/// The cloud TD's: it keeps no chat queue, and these guard the quoting
-/// hardware, 8 waiting and a burst of 10, not the model.
+/// A TD without lanes', at either gate, and the least
+/// [`GateLimits::for_lanes`] gives: 8 waiting and a burst of 10. They guard
+/// the quoting hardware, not the model.
 impl Default for QuoteLimits {
     fn default() -> Self {
         Self::for_queue(crate::server::DEFAULT_MAX_QUEUE)
+    }
+}
+
+/// The limits of the cloud TD's two quote gates. They differ in their line
+/// alone ([`QuoteLimits::for_session_quotes`],
+/// [`QuoteLimits::for_key_documents`]): the session quotes' is where the
+/// TD's own quotes wait, and no relay fills it; the key documents' is filled
+/// by the callers behind the lanes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GateLimits {
+    /// `GET /v2/attestation/session`, and the TD's own quotes behind it.
+    pub session: QuoteLimits,
+    /// `GET /v2/e2e/key`.
+    pub key_documents: QuoteLimits,
+}
+
+impl GateLimits {
+    /// The cloud TD's, sized on the lanes of its engine (a session batch's
+    /// lanes, a blind batch's slots). No lanes, or 8 at most, are
+    /// [`QuoteLimits::default`] at both gates; 32 lanes, or more slots, are
+    /// a bucket of 34 at both, 32 waiting for a key document and 8 for a
+    /// session quote.
+    ///
+    /// SECURITY: the bound. A peer that passed mutual TLS finds a bucket of
+    /// 34 quotes at each gate where it was 10, still taken one at a time,
+    /// and a bucket refills while they run: over any t seconds a gate
+    /// admits at most its bucket and t quotes more, t rounded down (34 + t),
+    /// one a second once the bucket is spent. From full buckets, quotes of
+    /// 75 ms one after the other are 36 at one gate before its first
+    /// refusal, 2.7 s of quoting, and 39 + 39 at both gates in turn, 5.85 s;
+    /// quotes of 39 ms, 35 (1.365 s) and 36 + 36 (2.808 s); a bucket of 10
+    /// gave 10 at one gate, and 10 + 10 or 11 + 11 at both
+    /// (`tests::the_quotes_a_gate_takes_back_to_back_at_its_refill_of_a_second`).
+    /// Both gates take their quotes under one lock (`server::CHALLENGE_LOCK`),
+    /// which new sessions, key documents and the model owner's recipient
+    /// quote wait for, and the document's refresh waits behind the session
+    /// gate's line. Past the buckets nothing moves: one quote more a second
+    /// at each gate, one quote a connection, 10 s of wait at most, and 8
+    /// session quotes waiting at most, the line the TD's own quotes share.
+    /// The lanes come from the cloud config's batch alone
+    /// (`core_backend::CoreEngine::of`); no flag and no variable of the TD
+    /// moves them, and `main.rs` takes both gates' limits here, in one call
+    /// (`tests/cloud_source_sweep.rs`).
+    #[must_use]
+    pub fn for_lanes(lanes: Option<usize>) -> Self {
+        Self {
+            session: QuoteLimits::for_session_quotes(lanes),
+            key_documents: QuoteLimits::for_key_documents(lanes),
+        }
+    }
+
+    /// SECURITY: whether no gate is looser than the widest
+    /// [`GateLimits::for_lanes`] gives, count by count: a bucket of 34, a
+    /// line of 8 for session quotes and of 32 for key documents, one quote
+    /// a connection, one more a second, 10 s of wait. [`CloudState::new`]
+    /// builds no state past it: the ceiling is not the constructor's alone.
+    ///
+    /// # Errors
+    /// The gate and the first count past the ceiling, with both values.
+    pub fn within_the_ceiling(&self) -> Result<(), String> {
+        let widest = Self::for_lanes(Some(QuoteLimits::LANES_AT_MOST));
+        for (gate, limits, ceiling) in [
+            ("session quotes", &self.session, &widest.session),
+            ("key documents", &self.key_documents, &widest.key_documents),
+        ] {
+            if let Some(count) = limits.looser_than(ceiling) {
+                return Err(format!("{gate}: {count}"));
+            }
+        }
+        Ok(())
+    }
+
+    /// Both gates on `limits`: a test that names one gate's limits gives
+    /// them to both, as every TD did before its gates had each their own.
+    #[cfg(test)]
+    pub(crate) fn both(limits: QuoteLimits) -> Self {
+        Self {
+            session: limits,
+            key_documents: limits,
+        }
     }
 }
 
@@ -280,6 +454,10 @@ pub struct QuoteGate {
     in_flight: Arc<tokio::sync::Semaphore>,
     waiting: AtomicUsize,
     bucket: Mutex<(f64, Instant)>,
+    /// The time the bucket reads, set by a test that drives its refill;
+    /// none, the clock's. Not compiled in a build that serves.
+    #[cfg(test)]
+    clock: Mutex<Option<Instant>>,
 }
 
 impl QuoteGate {
@@ -290,6 +468,8 @@ impl QuoteGate {
             in_flight: Arc::new(tokio::sync::Semaphore::new(1)),
             waiting: AtomicUsize::new(0),
             bucket: Mutex::new((f64::from(limits.burst), Instant::now())),
+            #[cfg(test)]
+            clock: Mutex::new(None),
         }
     }
 
@@ -304,6 +484,12 @@ impl QuoteGate {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let now = Instant::now();
+        #[cfg(test)]
+        let now = (*self
+            .clock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner))
+        .unwrap_or(now);
         let every = self.limits.refill_every.as_secs_f64();
         if every > 0.0 {
             let gained = now.duration_since(b.1).as_secs_f64() / every;
@@ -373,6 +559,8 @@ impl QuoteGate {
 }
 
 pub type Refresh = Box<dyn Fn() -> BoxFuture<'static, Result<Attestation, Failure>> + Send + Sync>;
+/// Loads the model under the released key. Of its failure `/v2/ready` says
+/// what [`crate::backend::disclosed`] lets through.
 pub type Loader =
     Box<dyn Fn(&ReleasedKey) -> anyhow::Result<Box<dyn crate::backend::LoadedModel>> + Send + Sync>;
 pub type GpuReady = Box<dyn Fn() -> Option<u32> + Send + Sync>;
@@ -455,7 +643,9 @@ pub struct CloudParts {
     pub serving: Serving,
     pub salt_source: Arc<dyn Fn() -> [u8; 32] + Send + Sync>,
     pub clock: Arc<dyn Fn() -> u64 + Send + Sync>,
-    pub quote_limits: QuoteLimits,
+    /// The limits of the two quote gates, within their ceiling
+    /// ([`GateLimits::within_the_ceiling`]).
+    pub quote_limits: GateLimits,
     pub handshake_limits: HandshakeLimits,
     /// The platform's standing under Intel's live verdict, renewed by
     /// `tcb_standing::revalidate` while serving; the served model's lease
@@ -492,9 +682,10 @@ pub struct CloudState {
     pub(crate) serving: Arc<Serving>,
     salt_source: Arc<dyn Fn() -> [u8; 32] + Send + Sync>,
     clock: Arc<dyn Fn() -> u64 + Send + Sync>,
+    /// Session quotes' gate; the TD's own quotes wait in its line.
     quotes: QuoteGate,
     /// Key documents' own gate: a flood of them leaves session quotes, and
-    /// so new `/v1` connections, their bucket.
+    /// so new `/v1` connections, their bucket and their line.
     e2e_quotes: QuoteGate,
     handshakes: Handshakes,
     /// The write delay of its connections: its handshake limits', else its
@@ -538,7 +729,29 @@ impl CloudState {
             .clone()
     }
 
+    /// The state of a TD that serves `p`.
+    ///
+    /// # Panics
+    /// On quote limits past their ceiling ([`GateLimits::within_the_ceiling`]):
+    /// they come from [`GateLimits::for_lanes`], which stays within it, so
+    /// limits past it are a fault of the build, not an input to answer.
     pub fn new(p: CloudParts) -> Arc<Self> {
+        // SECURITY: the ceiling is held here, not in the limits' constructor alone.
+        if let Err(why) = p.quote_limits.within_the_ceiling() {
+            panic!("the TD's quote limits are past their ceiling: {why}");
+        }
+        Self::build(p)
+    }
+
+    /// A state on quote limits past the ceiling of a served TD: for a test
+    /// that takes a bucket out of its way, or a longer line. Not compiled
+    /// in a build that serves.
+    #[cfg(test)]
+    pub(crate) fn past_the_ceiling(p: CloudParts) -> Arc<Self> {
+        Self::build(p)
+    }
+
+    fn build(p: CloudParts) -> Arc<Self> {
         let document = Document::build(
             &p.attestation,
             &p.identity,
@@ -572,8 +785,8 @@ impl CloudState {
             serving: Arc::new(p.serving),
             salt_source: p.salt_source,
             clock: p.clock,
-            quotes: QuoteGate::new(p.quote_limits),
-            e2e_quotes: QuoteGate::new(p.quote_limits),
+            quotes: QuoteGate::new(p.quote_limits.session),
+            e2e_quotes: QuoteGate::new(p.quote_limits.key_documents),
             standing: p.standing,
             handshakes: Handshakes {
                 limits: p.handshake_limits,
@@ -606,6 +819,17 @@ impl CloudState {
 
     pub fn phase_name(&self) -> &'static str {
         self.phase.read().unwrap_or_else(|e| e.into_inner()).name()
+    }
+
+    /// The requests waiting behind the quote in flight, at the session
+    /// quotes' gate and at the key documents': what a test waits for before
+    /// it asks one more.
+    #[cfg(test)]
+    pub(crate) fn quotes_waiting(&self) -> (usize, usize) {
+        (
+            self.quotes.waiting.load(Ordering::SeqCst),
+            self.e2e_quotes.waiting.load(Ordering::SeqCst),
+        )
     }
 
     pub fn attestation_gets(&self) -> u64 {
@@ -1191,7 +1415,11 @@ async fn load(
     })
     .await
     .map_err(|_| (72, "model load panicked".to_string()))?;
-    let (model, key) = loaded.map_err(|e| (72, format!("model load failed: {e:#}")))?;
+    // SECURITY: the loader held the key: only what it may say reaches /v2/ready.
+    let (model, key) = loaded.map_err(|e| {
+        let said = crate::backend::disclosed(&e);
+        (72, format!("model load failed: {said}"))
+    })?;
     st.timeline.mark(Stage::ModelLoad);
     crate::backend::enforce_expected_digest(Some(&st.model.digest_hex), &model.model_digest_hex())
         .map_err(|e| (77, format!("{e:#}")))?;
@@ -1203,6 +1431,9 @@ async fn load(
         .map_err(|e| (72, format!("model load refused: {e}")))?;
     serves_within_the_write_delay(&*model, st.write_delay)
         .map_err(|e| (72, format!("model load refused: {e}")))?;
+    // A model this TD would prompt or step otherwise than its format asks.
+    crate::harmony::servable(&st.model.name, &*model)
+        .map_err(|e| (72, format!("model load refused: {e}")))?;
     let model = tokio::task::spawn_blocking(move || {
         model
             .generate(&crate::prompt::Prompt::text(WARM_UP_PROMPT), WARM_UP_TOKENS)
@@ -1210,7 +1441,10 @@ async fn load(
     })
     .await
     .map_err(|_| (72, "warm-up generation panicked".to_string()))?
-    .map_err(|e| (72, format!("warm-up generation failed: {e:#}")))?;
+    .map_err(|e| {
+        let said = crate::backend::disclosed(&e);
+        (72, format!("warm-up generation failed: {said}"))
+    })?;
     st.timeline.mark(Stage::WarmUp);
     // The owner's grant ends the lease at its own expiry, if sooner.
     let lease = match not_after_unix {
@@ -1283,6 +1517,9 @@ async fn ready(State(st): State<Arc<CloudState>>) -> Json<serde_json::Value> {
     } else {
         (ready, detail, phase.name())
     };
+    let whole_only = crate::harmony::is_gpt_oss(&st.model.name)
+        || matches!(&*phase, Phase::Ready(s) if s.model.speaks_harmony());
+    let streaming = !whole_only;
     // A prompt of context_tokens or more is a 413 and a completion stops at the
     // context (backend.rs): the client reads the bound here, not by failing.
     // max_completion_tokens is the ceiling a request's is cut to: the relay
@@ -1298,7 +1535,8 @@ async fn ready(State(st): State<Arc<CloudState>>) -> Json<serde_json::Value> {
         "prefill_chunk": limits.map(|l| l.1),
         "max_completion_tokens": ceiling,
         // A relay streams only from a TD that says so; an older one is emulated.
-        "streaming": true,
+        // gpt-oss is served whole only.
+        "streaming": streaming,
         "prefill_chunks": chunks,
         // The answers computed at once: the relay sends that many together.
         "lanes": lanes,
@@ -1625,6 +1863,7 @@ pub(crate) fn v1_on_edges(config: &crate::cloud_config::CloudConfig) -> bool {
 }
 
 pub fn router(state: Arc<CloudState>) -> Router {
+    crate::server::withhold_at_entry();
     let admitted =
         axum::middleware::from_fn_with_state(state.serving.clone(), crate::server::admit);
     // A batch's lanes read a chat's body in its turn; without, as ever.
@@ -1667,6 +1906,7 @@ pub async fn serve_tls(
     tls: Arc<rustls::ServerConfig>,
     state: Arc<CloudState>,
 ) -> std::io::Result<()> {
+    crate::server::withhold_at_entry();
     let app = router(state.clone());
     serve_tls_app(listener, tls, state, app).await
 }
@@ -1889,6 +2129,271 @@ mod tests {
             (t.by_age.len(), t.per_source[&a], t.per_source[&b]),
             (3, 2, 1)
         );
+    }
+
+    /// The limits of the cloud TD's two gates follow its lanes and nothing
+    /// else, each its own way. The bucket of both is two quotes more than
+    /// the lanes: 10 at least (no lanes, or 8 at most: the limits of a TD
+    /// without lanes) and 34 at most (32 lanes, or the slots a blind batch
+    /// names beyond). The line behind the quote in flight is as long as the
+    /// lanes at the key documents' gate, and 8 at the session quotes',
+    /// whatever the lanes. The refill, the one quote of a connection and
+    /// the wait never move: the sustained rate stays one quote a second.
+    #[test]
+    fn the_limits_of_the_two_gates_follow_the_lanes_each_its_own_way() {
+        let fixed = |l: &QuoteLimits| (l.per_connection, l.refill_every, l.wait_at_most);
+        let alone = QuoteLimits::default();
+        assert_eq!((alone.burst, alone.waiting), (10, 8));
+        assert_eq!(
+            fixed(&alone),
+            (1, Duration::from_secs(1), Duration::from_secs(10))
+        );
+        for lanes in [None, Some(0), Some(1), Some(8)] {
+            let both = GateLimits::for_lanes(lanes);
+            assert_eq!(
+                (both.session, both.key_documents),
+                (alone, alone),
+                "{lanes:?}"
+            );
+        }
+        for (lanes, burst, waiting) in [
+            (9, 11, 9),
+            (16, 18, 16),
+            (32, 34, 32),
+            (33, 34, 32),
+            (64, 34, 32),
+            (1000, 34, 32),
+            (usize::MAX, 34, 32),
+        ] {
+            let both = GateLimits::for_lanes(Some(lanes));
+            assert_eq!(
+                (both.session.burst, both.session.waiting),
+                (burst, 8),
+                "{lanes} lanes, session quotes"
+            );
+            assert_eq!(
+                (both.key_documents.burst, both.key_documents.waiting),
+                (burst, waiting),
+                "{lanes} lanes, key documents"
+            );
+            assert_eq!(fixed(&both.session), fixed(&alone), "{lanes} lanes");
+            assert_eq!(fixed(&both.key_documents), fixed(&alone), "{lanes} lanes");
+            assert_eq!(
+                both.session,
+                QuoteLimits::for_session_quotes(Some(lanes)),
+                "{lanes} lanes"
+            );
+            assert_eq!(
+                both.key_documents,
+                QuoteLimits::for_key_documents(Some(lanes)),
+                "{lanes} lanes"
+            );
+            assert_eq!(
+                both.key_documents,
+                QuoteLimits::for_queue(waiting),
+                "{lanes} lanes"
+            );
+            assert_eq!(both.within_the_ceiling(), Ok(()), "{lanes} lanes");
+        }
+    }
+
+    /// SECURITY: the ceiling a state is held to (`CloudState::new`) is the
+    /// widest the limits of 32 lanes are, gate by gate and count by count:
+    /// one quote more in a bucket, one more request in a line (the session
+    /// quotes' is 8, so the key documents' 32 are past it there), a second
+    /// quote on a connection, a faster refill or a longer wait is refused,
+    /// naming the gate and the count. Narrower limits pass. A failure is a
+    /// gate looser than any `GateLimits::for_lanes` gives, built by hand.
+    #[test]
+    fn limits_past_the_ceiling_are_refused_gate_by_gate_and_count_by_count() {
+        let widest = GateLimits::for_lanes(Some(QuoteLimits::LANES_AT_MOST));
+        assert_eq!(widest, GateLimits::for_lanes(Some(usize::MAX)));
+        assert_eq!(widest.within_the_ceiling(), Ok(()));
+        assert_eq!(GateLimits::for_lanes(None).within_the_ceiling(), Ok(()));
+        let narrow = QuoteLimits {
+            burst: 1,
+            waiting: 0,
+            refill_every: Duration::from_hours(1),
+            wait_at_most: Duration::ZERO,
+            per_connection: 0,
+        };
+        assert_eq!(GateLimits::both(narrow).within_the_ceiling(), Ok(()));
+        let looser: [(&str, fn(&mut QuoteLimits)); 5] = [
+            ("burst", |l| l.burst += 1),
+            ("waiting", |l| l.waiting += 1),
+            ("per_connection", |l| l.per_connection += 1),
+            ("refill_every", |l| {
+                l.refill_every -= Duration::from_millis(1)
+            }),
+            ("wait_at_most", |l| {
+                l.wait_at_most += Duration::from_millis(1)
+            }),
+        ];
+        for (count, loosen) in looser {
+            let mut past = widest;
+            loosen(&mut past.session);
+            let why = past.within_the_ceiling().expect_err(count);
+            assert!(
+                why.starts_with(&format!("session quotes: {count} ")),
+                "{why}"
+            );
+            let mut past = widest;
+            loosen(&mut past.key_documents);
+            let why = past.within_the_ceiling().expect_err(count);
+            assert!(
+                why.starts_with(&format!("key documents: {count} ")),
+                "{why}"
+            );
+        }
+        let why = GateLimits::both(widest.key_documents)
+            .within_the_ceiling()
+            .expect_err("a line of 32 at the session quotes' gate");
+        assert_eq!(why, "session quotes: waiting 32, 8 at most");
+        assert_eq!(
+            GateLimits::both(widest.session).within_the_ceiling(),
+            Ok(())
+        );
+    }
+
+    /// SECURITY: the ceiling of the lanes the quote limits follow is the
+    /// most lanes the relay gives a TD and the most a session batch has. A
+    /// failure is a ceiling that moved alone: above them, a TD would hold
+    /// quotes for connections no relay opens at once.
+    #[test]
+    fn the_lanes_the_quote_limits_follow_stop_at_the_relays_and_the_session_batchs() {
+        assert_eq!(QuoteLimits::LANES_AT_MOST, crate::local_api::MAX_TD_LANES);
+        assert_eq!(
+            QuoteLimits::LANES_AT_MOST,
+            crate::session_batch::LANES_AT_MOST
+        );
+        assert_eq!(
+            u32::try_from(QuoteLimits::LANES_AT_MOST),
+            Ok(crate::cloud_config::SessionBatch::LANES_AT_MOST)
+        );
+    }
+
+    /// The bucket's capacity, at each gate: a TD of 32 lanes takes 34
+    /// quotes from a full bucket and refuses the 35th, and so does a TD of
+    /// 1000 slots. The refill is stretched to an hour here, so that no slow
+    /// run gains one; what the refill of a second adds while quotes run is
+    /// `the_quotes_a_gate_takes_back_to_back_at_its_refill_of_a_second`.
+    #[test]
+    fn the_bucket_of_a_td_with_lanes_gives_its_burst_and_refuses_the_next() {
+        for lanes in [32, 1000] {
+            let both = GateLimits::for_lanes(Some(lanes));
+            for limits in [both.session, both.key_documents] {
+                let gate = QuoteGate::new(QuoteLimits {
+                    refill_every: Duration::from_hours(1),
+                    ..limits
+                });
+                for quote in 1..=34 {
+                    assert_eq!(gate.take_token(), Ok(()), "{lanes} lanes, quote {quote}");
+                }
+                assert!(
+                    matches!(gate.take_token(), Err(QuoteRefusal::Rate(_))),
+                    "{lanes} lanes: a quote past the burst of 34"
+                );
+            }
+        }
+    }
+
+    /// Quotes taken one after the other, each `cost` long, at `gates` in
+    /// turn, from full buckets, on a clock the test drives
+    /// (`QuoteGate::clock`): what each gate admitted before the first
+    /// refusal. Each take is held to the bucket as time accrues: the k-th
+    /// at a gate, t after its first, is admitted if and only if
+    /// k <= burst + floor(t / refill).
+    fn admitted_back_to_back(gates: &[QuoteGate], cost: Duration) -> Vec<u32> {
+        let t0 = gates
+            .iter()
+            .map(|g| g.bucket.lock().unwrap().1)
+            .max()
+            .unwrap();
+        let at_quote = |quote: usize| t0 + cost * u32::try_from(quote).unwrap();
+        let mut admitted = vec![0u32; gates.len()];
+        for quote in 0..10_000usize {
+            let at = quote % gates.len();
+            let limits = gates[at].limits;
+            // A gate's first take is quote `at`: its bucket was full until then.
+            let t = at_quote(quote) - at_quote(at);
+            let k = u128::from(admitted[at]) + 1;
+            let envelope = u128::from(limits.burst) + t.as_nanos() / limits.refill_every.as_nanos();
+            *gates[at].clock.lock().unwrap() = Some(at_quote(quote));
+            let taken = gates[at].take_token();
+            assert_eq!(
+                taken.is_ok(),
+                k <= envelope,
+                "quote {quote}: take {k} at gate {at}, {t:?} after its first, against {envelope}"
+            );
+            match taken {
+                Ok(()) => admitted[at] += 1,
+                Err(QuoteRefusal::Rate(_)) => return admitted,
+                Err(other) => panic!("{other:?}"),
+            }
+        }
+        panic!("no refusal in 10000 quotes of {cost:?}");
+    }
+
+    /// SECURITY (denial of service, the bound): a gate's bucket is no count
+    /// of quotes back to back; what refills while quotes run is taken too.
+    /// At the production refill, r = 1 s, quotes of d = 39 or 75 ms one
+    /// after the other (x0ne's measurements on GCP TDX: a raw quote in 39 to
+    /// 41 ms on 2026-12-18, a session quote in 66 to 75 ms on 2026-10-27),
+    /// at one gate or at both in turn (g gates, so a take every g·d at
+    /// each), from full buckets of C: the k-th take at a gate, t after its
+    /// first, is admitted while k <= C + floor(t / r), so each gate admits
+    /// N = 1 + floor((C - 1)·r / (r - g·d)) before the first refusal. A TD
+    /// of 32 lanes (C = 34): 35 at 39 ms (1.365 s of quoting) and 36 at
+    /// 75 ms (2.7 s) at one gate, 36 + 36 (2.808 s) and 39 + 39 (5.85 s) at
+    /// both in turn. Without lanes (C = 10): 10, 10, 10 + 10 and 11 + 11
+    /// (1.65 s). No case is within a tenth of a quote of a boundary. A
+    /// failure is a refill or a bucket that moved, and the texts that give
+    /// these numbers to correct with it.
+    #[test]
+    fn the_quotes_a_gate_takes_back_to_back_at_its_refill_of_a_second() {
+        for (lanes, ms, in_turn, each, quoting_ms) in [
+            (Some(32), 39, false, 35, 1365),
+            (Some(32), 75, false, 36, 2700),
+            (Some(32), 39, true, 36, 2808),
+            (Some(32), 75, true, 39, 5850),
+            (None, 39, false, 10, 390),
+            (None, 75, false, 10, 750),
+            (None, 39, true, 10, 780),
+            (None, 75, true, 11, 1650),
+        ] {
+            let case = format!("{lanes:?} lanes, quotes of {ms} ms, in turn: {in_turn}");
+            let both = GateLimits::for_lanes(lanes);
+            for limits in [both.session, both.key_documents] {
+                assert_eq!(limits.refill_every, Duration::from_secs(1), "{case}");
+            }
+            let runs = if in_turn {
+                vec![vec![
+                    QuoteGate::new(both.session),
+                    QuoteGate::new(both.key_documents),
+                ]]
+            } else {
+                vec![
+                    vec![QuoteGate::new(both.session)],
+                    vec![QuoteGate::new(both.key_documents)],
+                ]
+            };
+            for gates in runs {
+                let cost = Duration::from_millis(u64::from(ms));
+                let g = u32::try_from(gates.len()).unwrap();
+                let closed: Vec<u32> = gates
+                    .iter()
+                    .map(|gate| {
+                        let r = u32::try_from(gate.limits.refill_every.as_millis()).unwrap();
+                        1 + (gate.limits.burst - 1) * r / (r - g * ms)
+                    })
+                    .collect();
+                let admitted = admitted_back_to_back(&gates, cost);
+                assert_eq!(admitted, closed, "{case}");
+                assert_eq!(admitted, vec![each; gates.len()], "{case}");
+                let quoting = cost * admitted.iter().sum::<u32>();
+                assert_eq!(quoting, Duration::from_millis(quoting_ms), "{case}");
+            }
+        }
     }
 
     fn ready_at_once(f: impl std::future::Future<Output = ()>) -> bool {

@@ -376,6 +376,7 @@ mod tests {
                 // The mock checks what NRAS would check first: our shape.
                 assert_eq!(body["arch"], "HOPPER");
                 assert_eq!(body["nonce"].as_str().unwrap().len(), 64);
+                assert_eq!(body["claims_version"], "4.0");
                 axum::Json(serde_json::json!([
                     ["JWT", "overall.jwt.here"],
                     {"GPU-0": "gpu0.jwt.here"}

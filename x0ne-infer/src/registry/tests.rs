@@ -1166,28 +1166,6 @@ fn a_loopback_prefix_before_userinfo_is_not_the_loopback() {
     }
 }
 
-/// qwen3:0.6b and qwen3:1.7b list the same tokenizer.json: two names, one
-/// partial file. The second pull must not write into the first one's partial.
-#[tokio::test]
-async fn two_names_sharing_a_file_never_download_it_at_once() {
-    let files = model_files();
-    let (a, b) = (entry_for(&files, "m:1"), entry_for(&files, "m:2"));
-    let fx = fixture(files, Mode::Slow).await;
-    let (mut q1, mut q2) = (Quiet, Quiet);
-    let first = pull(&fx.store, &fx.source, &a, &mut q1);
-    let second = async {
-        // config.json done, model.safetensors in flight.
-        while fx.hub.seen.lock().unwrap().gets < 2 {
-            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
-        }
-        pull(&fx.store, &fx.source, &b, &mut q2).await
-    };
-    let (first, second) = tokio::join!(first, second);
-    let err = second.expect_err("second pull ran alongside the first");
-    assert!(err.to_string().contains("another x0ne-engine"), "{err}");
-    first.unwrap();
-}
-
 #[tokio::test]
 async fn a_failed_pull_keeps_verified_partials_and_no_staging() {
     let files = model_files();
@@ -2809,4 +2787,34 @@ async fn a_fetch_restarts_whole_from_a_source_that_ignores_ranges() {
     assert_eq!(got, files["model.safetensors"]);
     assert_eq!(in_order(&w.sha256).len(), 1);
     assert_eq!(crate::hash_passes::of(&w.sha256), 0);
+}
+
+/// The tests of this module held on the host's clock: `make ci` runs them
+/// alone, one at a time, in steps of their own (`test-timing*`,
+/// ci/inside.sh); the steps that run tests at once skip them: a host whose
+/// CPUs are all taken can fail them with nothing wrong in the code.
+mod host_clock {
+    use super::*;
+
+    /// qwen3:0.6b and qwen3:1.7b list the same tokenizer.json: two names, one
+    /// partial file. The second pull must not write into the first one's partial.
+    #[tokio::test]
+    async fn two_names_sharing_a_file_never_download_it_at_once() {
+        let files = model_files();
+        let (a, b) = (entry_for(&files, "m:1"), entry_for(&files, "m:2"));
+        let fx = fixture(files, Mode::Slow).await;
+        let (mut q1, mut q2) = (Quiet, Quiet);
+        let first = pull(&fx.store, &fx.source, &a, &mut q1);
+        let second = async {
+            // config.json done, model.safetensors in flight.
+            while fx.hub.seen.lock().unwrap().gets < 2 {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+            pull(&fx.store, &fx.source, &b, &mut q2).await
+        };
+        let (first, second) = tokio::join!(first, second);
+        let err = second.expect_err("second pull ran alongside the first");
+        assert!(err.to_string().contains("another x0ne-engine"), "{err}");
+        first.unwrap();
+    }
 }

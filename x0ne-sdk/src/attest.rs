@@ -1511,7 +1511,7 @@ pub fn nras_request(
         "nonce": hex(&gpu_nonce(&config, client_nonce, &pubkey)),
         "evidence_list": list,
         "arch": NRAS_ARCH,
-        "claims_version": "3.0",
+        "claims_version": crate::nras::CLAIMS_VERSION,
     }))
 }
 

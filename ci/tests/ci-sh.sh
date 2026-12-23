@@ -574,6 +574,22 @@ pedantic_refuses "a lint name with a shell character" '      PEDANTIC: >-\n     
 rc=0; bash "$CP" "$T/no-such.yml" > /dev/null 2>&1 || rc=$?
 if [ "$rc" = 2 ]; then pass "clippy-pedantic refuses a missing file"; else fail "clippy-pedantic refuses a missing file" "exit $rc"; fi
 
+# ---- workflow-yaml: a plain value that YAML reads as a mapping stops every job of the workflow on GitHub.
+WY=$T/wy.yml
+# wy <case> <lines refused, by number> <yaml, printf %b>
+wy() {
+  printf '%b\n' "$3" > "$WY"
+  local o; o=$(python3 -I "$SRC/ci/workflow-yaml.py" "$WY" | cut -d: -f2 | tr '\n' ' ') || true
+  if [ "$o" = "$2" ]; then pass "workflow-yaml: $1"; else fail "workflow-yaml: $1" "lines [$o], not [$2]"; fi
+}
+wy "a plain value that ends in a colon, one that holds ': '" "2 3 " 'steps:\n  - run: cargo test -- --skip ::a::\n  - run: cargo test -- ::a:: --test-threads=1\n  - run: x a::b'
+wy "the same words in a block or in quotes are taken" "" 'steps:\n  - run: |\n      cargo test -- --skip ::a::\n      echo b: c\n  - run: "x ::a::"\n  - name: >-\n      y: z\n  - env: {A: b}'
+wy "the line after a block is read again" "4 " 'steps:\n  - run: |\n      a: b\n    name: c: d'
+wy "a comment is no value, a tab is no indentation" "3 " 'on: push # when: always\n# a: b: c\n\tjobs: x'
+GOT=$(python3 -I "$SRC/ci/workflow-yaml.py" "$SRC"/.github/workflows/*.yml) || true
+if [ -z "$GOT" ]; then pass "workflow-yaml: every workflow of the tree"
+else fail "workflow-yaml: every workflow of the tree" "$(tr '\n' '|' <<< "$GOT")"; fi
+
 # has <name> <text> <line>: the text has the exact line; hasnt: the text does not hold the string.
 has() { if grep -qxF -- "$3" <<< "$2"; then pass "$1"; else fail "$1" "no line '$3' in: $(tr '\n' '|' <<< "$2")"; fi; }
 hasnt() { if grep -qF -- "$3" <<< "$2"; then fail "$1" "'$3' in: $(tr '\n' '|' <<< "$2")"; else pass "$1"; fi; }

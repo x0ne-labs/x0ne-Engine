@@ -240,7 +240,7 @@ const ALLOWED: &[(&str, &str, &str)] = &[
     ),
     (
         "x0ne-infer/src/core_batch.rs",
-        r#"eprintln!("x0ne-infer: the batch engine's slots were not cleared: {e:#}")"#,
+        r#"eprintln!("x0ne-infer: the batch engine's slots were not cleared: {why}")"#,
         BATCH_STOP,
     ),
     (
@@ -261,6 +261,11 @@ const ALLOWED: &[(&str, &str, &str)] = &[
     (
         "x0ne-infer/src/core_backend.rs",
         r#"eprintln!("x0ne-infer: core: copy {}, kernels {}, {}; {}", &CORE_COPY_SHA256[..12], &kernel_set_sha256[..12.min(kernel_set_sha256.len())], nvcc_release, engine.describe())"#,
+        CORE_LOAD,
+    ),
+    (
+        "x0ne-infer/src/core_backend/gpt_oss.rs",
+        r#"eprintln!("x0ne-infer: core: copy {}, kernels {}, {}; {}", &facts.core_copy_sha256[..12], &facts.kernel_set_sha256[..12.min(facts.kernel_set_sha256.len())], facts.nvcc_release, facts.decode)"#,
         CORE_LOAD,
     ),
     (
@@ -649,7 +654,7 @@ const ALLOWED: &[(&str, &str, &str)] = &[
     ),
     (
         "x0ne-infer/src/session_batch.rs",
-        r#"eprintln!("x0ne-infer: the session engine's lanes were not cleared: {e:#}")"#,
+        r#"eprintln!("x0ne-infer: the session engine's lanes were not cleared: {why}")"#,
         SESSION_STOP,
     ),
     (
@@ -712,11 +717,13 @@ const CORE_UNZEROED: &str = "Core's error of a failed zeroing: a region's label,
     texts carry no value of a request (x0ne-core/runtime/src/error.rs)";
 const BATCH_STOP: &str = "the batch's step thread stopped or ended: a fixed text, a slot's \
     index, or the error of the engine's step or clear, which by the contract of \
-    core_batch::BatchStep names no value of a request; the panic's payload withheld";
+    core_batch::BatchStep names no value of a request, a formatted one withheld \
+    (backend::disclosed); the panic's payload withheld";
 const SESSION_STOP: &str = "the session batch's step thread stopped or ended: a fixed text, a \
     lane's index, or the error of the engine's open, step or clear, which by the contract of \
-    session_batch::SessionStep names no value of a request (x0ne Core's errors reach it through \
-    core_backend's step_error); the panic's payload withheld";
+    session_batch::SessionStep names no value of a request, a formatted one withheld \
+    (backend::disclosed; x0ne Core's errors reach it through core_backend's step_error); the \
+    panic's payload withheld";
 const CANDLE: &str = "candle-reference at load: the tests' CPU reference, in no served build \
     (tests/served_build.rs)";
 const GATE: &str = "a tracing event, and no subscriber is installed (none in Cargo.lock): the \
@@ -1323,6 +1330,52 @@ fn the_core_backend_writes_only_in_load() {
     let outside: Vec<String> = found
         .iter()
         .filter(|site| site.file == file && !bodies.iter().any(|body| body.contains(&site.start)))
+        .map(|site| format!("{file}:{}: {}", site.line, site.text))
+        .collect();
+    assert!(outside.is_empty(), "outside load:\n{}", outside.join("\n"));
+}
+
+/// SECURITY: gpt-oss on Core (`core_backend/gpt_oss.rs`), which serves in the
+/// TD, writes only while it loads (`GptOssModel::load`: the copy, its kernels
+/// and the device, before any chat request): its session's steps, the
+/// harmony split and their errors write nothing. A failure names the site
+/// outside `load`.
+#[test]
+fn the_gpt_oss_model_writes_only_in_load() {
+    let (found, sources) = all_sites();
+    let file = "x0ne-infer/src/core_backend/gpt_oss.rs";
+    let src = sources.get(file).expect("gpt_oss.rs is read");
+    let (s, b, kind) = (&src.text, src.text.as_bytes(), &src.kind);
+    let code_at = |needle: &str| -> Vec<usize> {
+        s.match_indices(needle)
+            .map(|(i, _)| i)
+            .filter(|&i| kind[i] == Kind::Code)
+            .collect()
+    };
+    let model = code_at("impl GptOssModel {");
+    assert_eq!(
+        model.len(),
+        1,
+        "gpt_oss.rs: one impl GptOssModel, found {model:?}"
+    );
+    let load = code_at("fn load(")
+        .into_iter()
+        .find(|&i| i > model[0])
+        .expect("GptOssModel::load");
+    let open = (load..b.len())
+        .find(|&j| kind[j] == Kind::Code && b[j] == b'{')
+        .expect("load has a body");
+    let body = open..matching(b, kind, open);
+    let sites: Vec<_> = found.iter().filter(|site| site.file == file).collect();
+    assert_eq!(
+        sites.len(),
+        1,
+        "gpt_oss.rs writes once, at load: {}",
+        sites.len()
+    );
+    let outside: Vec<String> = sites
+        .iter()
+        .filter(|site| !body.contains(&site.start))
         .map(|site| format!("{file}:{}: {}", site.line, site.text))
         .collect();
     assert!(outside.is_empty(), "outside load:\n{}", outside.join("\n"));

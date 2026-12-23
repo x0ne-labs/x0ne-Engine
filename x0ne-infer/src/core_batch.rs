@@ -269,6 +269,11 @@ pub struct StepIn<'a> {
     /// for the tests to check it looked once and went on.
     #[cfg(test)]
     pub(crate) empties: usize,
+    /// The slots whose release the drain before the step took, a bit each: for
+    /// the tests to check each is released at the step that took it. One whose
+    /// request failed is released at the next step, its message come or not.
+    #[cfg(test)]
+    pub(crate) releases: u64,
 }
 
 /// What the launch of a prepared step is handed: nothing outside the tests.
@@ -315,7 +320,8 @@ pub trait BatchStep: Send {
     /// the step's boundary, its first work a call to the device. An error
     /// stops the batch, and its text goes to the TD's log, which the host
     /// reads, and to no session: it names no value of a request (no token,
-    /// nor a length or an offset of one).
+    /// nor a length or an offset of one). A formatted text is withheld there
+    /// ([`crate::backend::disclosed`]).
     fn launch(&mut self, at: LaunchIn) -> anyhow::Result<StepOut<'_>>;
     /// Whether `slot` holds nothing: never used, or cleared by its release.
     fn slot_free(&self, slot: usize) -> bool;
@@ -425,8 +431,8 @@ fn op_for(lane: Option<&mut Lane>) -> SlotOp {
 
 /// Ends the batch: every request in it or waiting for it is told
 /// [`STOPPED`], and nothing else. A failure's `why` goes to the TD's log
-/// alone: a fixed text, a slot's index, or the engine's error, which names
-/// no value of a request ([`BatchStep::launch`]). The slots are cleared when
+/// alone: a fixed text, a slot's index, or the engine's error as far as
+/// [`crate::backend::disclosed`] says it. The slots are cleared when
 /// the thread ends ([`steps_then_scrub`]).
 fn stop(lanes: &mut [Option<Lane>], waiting: &mut VecDeque<Lane>, why: Option<&str>) {
     if let Some(why) = why {
@@ -463,7 +469,10 @@ fn steps_then_scrub(
     let scrubbed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| engine.scrub_all()));
     match scrubbed {
         Ok(Ok(())) => {}
-        Ok(Err(e)) => eprintln!("x0ne-infer: the batch engine's slots were not cleared: {e:#}"),
+        Ok(Err(e)) => {
+            let why = crate::backend::disclosed(&e);
+            eprintln!("x0ne-infer: the batch engine's slots were not cleared: {why}");
+        }
         Err(_) => eprintln!("x0ne-infer: the batch engine panicked clearing its slots"),
     }
 }
@@ -551,10 +560,10 @@ fn run_steps(
     loop {
         let at = boundary(origin, window, k);
         sleep_until(at.checked_sub(work).unwrap_or(at));
-        // The host tokens this drain takes, and how often it finds its
-        // channel empty, for the tests.
+        // The host tokens this drain takes, how often it finds its channel
+        // empty, and the slots whose release it takes, for the tests.
         #[cfg(test)]
-        let (mut tokens, mut empties) = (0, 0);
+        let (mut tokens, mut empties, mut releases) = (0, 0, 0u64);
         // What the sessions handed over since the last drain.
         loop {
             let next = from.try_recv();
@@ -606,6 +615,10 @@ fn run_steps(
                         prefill.retain(|&s| s != slot);
                         if let Some(lane) = lanes[slot].as_mut() {
                             lane.release = true;
+                        }
+                        #[cfg(test)]
+                        {
+                            releases |= 1 << slot;
                         }
                     }
                 }
@@ -671,6 +684,8 @@ fn run_steps(
             tokens,
             #[cfg(test)]
             empties,
+            #[cfg(test)]
+            releases,
         };
         // The engine's preparation of the step is the thread's own work too:
         // it ends before the clock read that puts the step on its boundary.
@@ -690,7 +705,7 @@ fn run_steps(
             })
         });
         let failed = match launched {
-            Err(e) => Some(format!("a step failed: {e}")),
+            Err(e) => Some(format!("a step failed: {}", crate::backend::disclosed(&e))),
             Ok(out) => {
                 let vocab = out.rows.len() / shape.host_rows;
                 if out.words.len() != n
@@ -1175,7 +1190,7 @@ mod tests {
         BatchKey, Cancelled, GenerationParams, Isolation, LoadedModel, NoSink, Sampling, TokenSink,
     };
     use sha2::{Digest, Sha256};
-    use std::cell::Cell;
+    use std::cell::{Cell, RefCell};
     use std::ops::ControlFlow;
     use std::sync::{Arc, Mutex};
     use std::time::{Duration, Instant};
@@ -1196,6 +1211,11 @@ mod tests {
         tokens: usize,
         /// How many times that drain found its channel empty.
         empties: usize,
+        /// The slots whose release that drain took, a bit each.
+        releases: u64,
+        /// Whether the caller the fake follows ([`Fake::follows`]) had left
+        /// when the step ran.
+        left: bool,
         kind: StepKind,
         ops: Vec<SlotOp>,
         /// Slot, offset, tokens, last, mode.
@@ -1285,6 +1305,19 @@ mod tests {
         /// The preparation of step `.0` takes `.1` longer, once.
         prepare_nap: Option<(u64, Duration)>,
         prepare_napped: bool,
+        /// A caller whose thread the steps wait for, while a slot holds a
+        /// request: each runs once that thread sleeps, or is over.
+        follows: Option<Arc<Followed>>,
+        /// A caller that joins the batch second: with one request in, no step
+        /// runs until this one's is sent too: until the relay holds it, or,
+        /// with no relay, until its thread sleeps, on its answer.
+        second: Option<Arc<Followed>>,
+        /// What the sessions send, on its way to the step thread: a step
+        /// passes it on as it runs, for the drain of the next one.
+        relay: Option<Relay>,
+        /// How many requests the relay is to hold before it passes on what it
+        /// has: one drain then takes them all.
+        joins: usize,
         /// The step prepared and not yet launched.
         pending: Option<Pending>,
         /// What step `.0` does instead of running.
@@ -1305,12 +1338,59 @@ mod tests {
         PrepareFail(&'static str),
     }
 
+    /// Where the sessions' messages come from, and the step thread's channel.
+    type Relay = (Receiver<In>, Sender<In>);
+
+    /// A caller whose thread the fake's steps follow ([`Fake::follows`]).
+    #[derive(Default)]
+    struct Followed {
+        /// The relay, until the fake's next step takes it.
+        relay: Mutex<Option<Relay>>,
+        /// The kernel's account of its thread, `/proc/<pid>/task/<tid>/stat`,
+        /// once that thread runs.
+        stat: std::sync::OnceLock<std::path::PathBuf>,
+        /// Its sink has said that it is gone.
+        left: std::sync::atomic::AtomicBool,
+        /// Its request has returned.
+        over: std::sync::atomic::AtomicBool,
+    }
+
+    impl Followed {
+        /// Puts the fake between the sessions of `model` and its step thread.
+        fn relays(&self, model: &mut CoreBatchModel) {
+            let (to, from) = std::sync::mpsc::channel();
+            let steps = std::mem::replace(&mut model.to, to);
+            *self.relay.lock().unwrap() = Some((from, steps));
+        }
+
+        /// The thread that calls this is the one to follow.
+        fn begins(&self) {
+            // `/proc/thread-self` names the thread as `<pid>/task/<tid>`.
+            let task = std::fs::read_link("/proc/thread-self").unwrap();
+            let stat = std::path::Path::new("/proc").join(task).join("stat");
+            self.stat.set(stat).unwrap();
+        }
+
+        /// Whether its thread sleeps, all it can do with the steps so far
+        /// done. One that waits for a CPU does not (its state is `R`), nor
+        /// one a message woke, from before the send returns: load is no sleep.
+        fn sleeps(&self) -> bool {
+            let stat = self.stat.get().map(std::fs::read_to_string);
+            // `<tid> (<name>) <state> ...`: a name may hold a parenthesis.
+            stat.and_then(Result::ok).is_some_and(|s| {
+                s.rsplit_once(") ")
+                    .is_some_and(|(_, after)| after.starts_with('S'))
+            })
+        }
+    }
+
     /// A step as its preparation copied it, for its launch.
     struct Pending {
         ops: Vec<SlotOp>,
         chunk: Option<(usize, usize, Vec<u32>, bool, Mode)>,
         tokens: usize,
         empties: usize,
+        releases: u64,
         prepared: Instant,
     }
 
@@ -1332,6 +1412,10 @@ mod tests {
                 napped: Cell::new(false),
                 prepare_nap: None,
                 prepare_napped: false,
+                follows: None,
+                second: None,
+                relay: None,
+                joins: 0,
                 pending: None,
                 fault: None,
                 scrubs: Arc::default(),
@@ -1383,6 +1467,7 @@ mod tests {
                     .map(|c| (c.slot, c.offset, c.tokens.to_vec(), c.last, c.mode)),
                 tokens: input.tokens,
                 empties: input.empties,
+                releases: input.releases,
                 prepared: Instant::now(),
             });
             Ok(())
@@ -1391,6 +1476,7 @@ mod tests {
             let Some(p) = self.pending.take() else {
                 anyhow::bail!("no prepared step");
             };
+            self.follow();
             let chunk = p
                 .chunk
                 .as_ref()
@@ -1406,6 +1492,7 @@ mod tests {
                 chunk,
                 tokens: p.tokens,
                 empties: p.empties,
+                releases: p.releases,
             };
             self.run(&input, at.on, p.prepared)
         }
@@ -1419,11 +1506,75 @@ mod tests {
             self.slots.fill(FakeSlot::default());
             self.queue.clear();
             self.pending = None;
+            if let Some((_, Fault::Fail(text) | Fault::PrepareFail(text))) = self.fault {
+                anyhow::bail!("{text}");
+            }
             Ok(())
         }
     }
 
     impl Fake {
+        /// Waits for the second caller, if one is to join, once a slot holds
+        /// the first; for the caller it follows, if any; for the requests one
+        /// drain is to take, if any; then passes on all that the sessions have
+        /// sent by then: the next drain takes that, and nothing sent later.
+        fn follow(&mut self) {
+            if self.slots.iter().any(|s| !s.cleared) {
+                match self.second.take() {
+                    Some(_) if self.follows.is_some() => self.joins = 1,
+                    Some(second) => wait_for(
+                        "the second caller, asleep or over",
+                        || second.sleeps(),
+                        || second.over.load(Ordering::SeqCst),
+                    ),
+                    None => {}
+                }
+            }
+            let Some(caller) = self.follows.as_ref() else {
+                return;
+            };
+            if self.slots.iter().any(|s| !s.cleared) {
+                wait_for(
+                    "the caller the steps follow, asleep or over",
+                    || caller.sleeps(),
+                    || caller.over.load(Ordering::SeqCst),
+                );
+            }
+            if let Some(relay) = caller.relay.lock().unwrap().take() {
+                self.relay = Some(relay);
+            }
+            let Some((from, to)) = &self.relay else {
+                return;
+            };
+            let due = std::mem::take(&mut self.joins);
+            let (held, closed) = (RefCell::new(Vec::new()), Cell::new(false));
+            wait_for(
+                "the requests one drain is to take, sent",
+                || {
+                    let mut held = held.borrow_mut();
+                    loop {
+                        match from.try_recv() {
+                            Ok(message) => held.push(message),
+                            Err(end) => {
+                                closed.set(end == TryRecvError::Disconnected);
+                                break;
+                            }
+                        }
+                    }
+                    let joins = held.iter().filter(|m| matches!(m, In::Join { .. }));
+                    joins.count() >= due
+                },
+                || closed.get(),
+            );
+            for message in held.into_inner() {
+                let _ = to.send(message);
+            }
+            // The model is gone: the step thread's channel closes with it.
+            if closed.get() {
+                self.relay = None;
+            }
+        }
+
         /// The step `launch` runs, as its preparation copied it, on the
         /// boundary `on`, its preparation ended at `prepared`.
         fn run(
@@ -1434,6 +1585,8 @@ mod tests {
         ) -> anyhow::Result<StepOut<'_>> {
             let at = Instant::now();
             let holding: Vec<bool> = self.slots.iter().map(|s| !s.cleared).collect();
+            let follows = self.follows.as_ref();
+            let left = follows.is_some_and(|c| c.left.load(Ordering::SeqCst));
             match self.fault {
                 Some((at, Fault::Panic)) if at == self.index => panic!("step {at} panicked"),
                 Some((at, Fault::Fail(text))) if at == self.index => anyhow::bail!("{text}"),
@@ -1541,6 +1694,8 @@ mod tests {
                 on,
                 tokens: input.tokens,
                 empties: input.empties,
+                releases: input.releases,
+                left,
                 kind,
                 ops: input.ops.to_vec(),
                 chunk: input
@@ -1585,7 +1740,7 @@ mod tests {
     /// of the scope has ended, and a request waiting in the model
     /// (`SlotSession::recv`) for a step thread that stopped never does. Such
     /// a wait has no end of its own: it ends here only when one of the
-    /// tests' waits stalls with it. No test here takes three seconds.
+    /// tests' waits stalls with it. A test here takes a few seconds at most.
     const STALLED: Duration = Duration::from_secs(30);
 
     /// Waits until `event`, or until `over`: the thread or the request it
@@ -1927,6 +2082,25 @@ mod tests {
         }
     }
 
+    /// [`Leaves`], and says in the flag when it has left.
+    struct Tells<'a>(Leaves, &'a std::sync::atomic::AtomicBool);
+
+    impl TokenSink for Tells<'_> {
+        fn started(&mut self) -> ControlFlow<()> {
+            self.0.started()
+        }
+        fn delta(&mut self, piece: &str) -> ControlFlow<()> {
+            self.0.delta(piece)
+        }
+        fn alive(&self) -> bool {
+            let alive = self.0.alive();
+            if !alive {
+                self.1.store(true, Ordering::SeqCst);
+            }
+            alive
+        }
+    }
+
     /// Who each step served, as the engine saw the steps: a slot holds the
     /// request whose first chunk (offset 0) it took, from that step until the
     /// engine filled it again (`Seen::holding`). For each step, the requests
@@ -1999,114 +2173,6 @@ mod tests {
             });
         }
         out
-    }
-
-    /// SECURITY, the rule of a batch of one client: over drawn
-    /// schedules of 2 to 4 keys, 2 to 4 slots, sends at drawn times and
-    /// callers who leave mid-answer, (1) no step holds requests of two keys,
-    /// counting a slot until the engine filled it again after its release;
-    /// (2) every request ends as its caller made it end, none told the batch
-    /// stopped; (3) first come, first served: of two requests sent ten
-    /// windows apart or more, the earlier takes its first step first, whatever
-    /// their keys; (4) once all have ended, every slot is filled again. A
-    /// failure prints its seed. A failure is a step that computes two clients'
-    /// requests together, a client starved behind another, a slot that keeps
-    /// a request's data, or a request lost.
-    #[test]
-    fn admission_keeps_one_key_per_step_over_drawn_schedules() {
-        let cases = 24
-            * std::env::var("X0NE_PROP_DEEP")
-                .ok()
-                .and_then(|v| v.parse::<usize>().ok())
-                .unwrap_or(1);
-        let window = ms(2);
-        for seed in 0..cases as u64 {
-            let mut rng = crate::prop_kit_tests::Rng::new(0xB1_0578_0000 + seed);
-            let slots = rng.between(2, 4);
-            let keys = rng.between(2, 4);
-            let s = shape(slots);
-            let drawn = draw(&mut rng, keys, s.chunk);
-            let tokenizer = crate::stepped::tests::tokenizer(VOCAB);
-            let text = |d: &Drawn| -> String {
-                d.words
-                    .iter()
-                    .map(|w| format!("t{w}"))
-                    .collect::<Vec<_>>()
-                    .join(" ")
-            };
-            let mut first = std::collections::HashMap::new();
-            for (i, d) in drawn.iter().enumerate() {
-                let ids = crate::prompt::encode(&tokenizer, &text(d).as_str().into()).unwrap();
-                first.insert(ids[..ids.len().min(s.chunk)].to_vec(), i);
-            }
-            let rig = Rig::new(s, window);
-            let t0 = Instant::now();
-            let outcomes: Vec<(Instant, anyhow::Result<Completion>)> =
-                std::thread::scope(|scope| {
-                    let runs: Vec<_> = drawn
-                        .iter()
-                        .map(|d| {
-                            let (rig, prompt) = (&rig, text(d));
-                            scope.spawn(move || {
-                                std::thread::sleep(
-                                    (t0 + window * d.at).saturating_duration_since(Instant::now()),
-                                );
-                                let sent = Instant::now();
-                                let mut sink = Leaves {
-                                    after: d.leaves,
-                                    reads: Cell::new(0),
-                                };
-                                let got = rig.model.generate_turn_as(
-                                    client(d.key),
-                                    &prompt.as_str().into(),
-                                    &GenerationParams::greedy(d.max_tokens),
-                                    None,
-                                    &mut sink,
-                                );
-                                (sent, got)
-                            })
-                        })
-                        .collect();
-                    runs.into_iter().map(|r| r.join().unwrap()).collect()
-                });
-            steps_go_on(&format!("seed {seed}"), &rig);
-            let steps = rig.steps();
-            let (per_step, began) = served(&steps, &first);
-            for (i, here) in per_step.iter().enumerate() {
-                let mut ks: Vec<usize> = here.iter().map(|&r| drawn[r].key).collect();
-                ks.sort_unstable();
-                ks.dedup();
-                assert!(
-                    ks.len() <= 1,
-                    "seed {seed}: step {i} holds keys {ks:?}: {drawn:?}"
-                );
-            }
-            for (i, ((sent, got), d)) in outcomes.iter().zip(&drawn).enumerate() {
-                match got {
-                    Ok(c) => assert!(
-                        c.completion_tokens as usize <= d.max_tokens,
-                        "seed {seed}: request {i}"
-                    ),
-                    Err(e) => assert!(
-                        d.leaves.is_some() && e.downcast_ref::<Cancelled>().is_some(),
-                        "seed {seed}: request {i} failed: {e:#}"
-                    ),
-                }
-                for (j, ((later, _), _)) in outcomes.iter().zip(&drawn).enumerate() {
-                    if *later >= *sent + window * 10 {
-                        assert!(
-                            began[i] <= began[j] || began[j].is_none(),
-                            "seed {seed}: request {j}, sent 10 windows after {i}, began first: {began:?}"
-                        );
-                    }
-                }
-            }
-            let last = steps.last().expect("steps");
-            assert!(
-                last.holding.iter().all(|h| !h),
-                "seed {seed}: a slot still holds data after every answer"
-            );
-        }
     }
 
     /// How the caller of a request of a flood ends.
@@ -2194,293 +2260,144 @@ mod tests {
         out
     }
 
-    /// SECURITY, the rule of a batch of one client under the relay's worst
-    /// days: floods of two to four times as many requests
-    /// as slots sent in one window, by 1 to 3 clients, with callers who
-    /// leave mid-answer and callers cut at an instant of the clock, in the
-    /// line or mid-answer, as the relay cuts a reader that stopped. Over
-    /// the drawn schedules, the four properties of
-    /// [`admission_keeps_one_key_per_step_over_drawn_schedules`] hold: no
-    /// step holds two keys; every request ends as its caller made it end,
-    /// answered, or cancelled when its caller left or was cut; of two
-    /// requests sent ten windows apart or more, the earlier takes its first
-    /// step first; once all have ended, every slot is filled again and the
-    /// steps go on. A failure prints its seed. A failure is a cut or a
-    /// flood that leaves a slot taken, lets a later burst pass an earlier
-    /// one, or puts two clients' requests in one step.
-    #[test]
-    fn admission_holds_under_floods_cuts_and_callers_who_leave() {
-        let cases = 12
-            * std::env::var("X0NE_PROP_DEEP")
-                .ok()
-                .and_then(|v| v.parse::<usize>().ok())
-                .unwrap_or(1);
-        let window = ms(2);
-        for seed in 0..cases as u64 {
-            let mut rng = crate::prop_kit_tests::Rng::new(0xB2_1588_0000 + seed);
-            let slots = rng.between(2, 4);
-            let keys = rng.between(1, 3);
-            let s = shape(slots);
-            let flood = draw_floods(&mut rng, keys, slots, s.chunk);
-            let tokenizer = crate::stepped::tests::tokenizer(VOCAB);
-            let text = |d: &Drawn| -> String {
-                d.words
-                    .iter()
-                    .map(|w| format!("t{w}"))
-                    .collect::<Vec<_>>()
-                    .join(" ")
-            };
-            let mut first = std::collections::HashMap::new();
-            for (i, (d, _)) in flood.iter().enumerate() {
-                let ids = crate::prompt::encode(&tokenizer, &text(d).as_str().into()).unwrap();
-                first.insert(ids[..ids.len().min(s.chunk)].to_vec(), i);
-            }
-            let rig = Rig::new(s, window);
-            let t0 = Instant::now();
-            let all_ended = std::sync::atomic::AtomicBool::new(false);
-            let outcomes: Vec<(Instant, anyhow::Result<Completion>)> =
-                std::thread::scope(|scope| {
-                    // A request that never ends would keep the scope open: named, then the
-                    // test binary ends (`wait_for`). Raised on a panic too, which is then read.
-                    let _ended = Raise(&all_ended);
-                    scope.spawn(|| {
-                        wait_for(
-                            &format!("seed {seed}: every request of the flood ended"),
-                            || all_ended.load(Ordering::SeqCst),
-                            || false,
-                        );
-                    });
-                    let runs: Vec<_> = flood
-                        .iter()
-                        .map(|(d, ends)| {
-                            let (rig, prompt, ends) = (&rig, text(d), *ends);
-                            scope.spawn(move || {
-                                std::thread::sleep(
-                                    (t0 + window * d.at).saturating_duration_since(Instant::now()),
-                                );
-                                let sent = Instant::now();
-                                let mut leaves = Leaves {
-                                    after: match ends {
-                                        Ends::Leaves(after) => Some(after),
-                                        _ => None,
-                                    },
-                                    reads: Cell::new(0),
-                                };
-                                let mut cut = CutAt(match ends {
-                                    Ends::Cut(windows) => sent + window * windows,
-                                    _ => sent,
-                                });
-                                let sink: &mut dyn TokenSink = match ends {
-                                    Ends::Cut(_) => &mut cut,
-                                    _ => &mut leaves,
-                                };
-                                let got = rig.model.generate_turn_as(
-                                    client(d.key),
-                                    &prompt.as_str().into(),
-                                    &GenerationParams::greedy(d.max_tokens),
-                                    None,
-                                    sink,
-                                );
-                                (sent, got)
-                            })
-                        })
-                        .collect();
-                    runs.into_iter().map(|r| r.join().unwrap()).collect()
-                });
-            steps_go_on(&format!("seed {seed}"), &rig);
-            let steps = rig.steps();
-            let (per_step, began) = served(&steps, &first);
-            for (i, here) in per_step.iter().enumerate() {
-                let mut ks: Vec<usize> = here.iter().map(|&r| flood[r].0.key).collect();
-                ks.sort_unstable();
-                ks.dedup();
-                assert!(
-                    ks.len() <= 1,
-                    "seed {seed}: step {i} holds keys {ks:?}: {flood:?}"
-                );
-            }
-            for (i, ((sent, got), (d, ends))) in outcomes.iter().zip(&flood).enumerate() {
-                match got {
-                    Ok(c) => assert!(
-                        c.completion_tokens as usize <= d.max_tokens,
-                        "seed {seed}: request {i}"
-                    ),
-                    Err(e) => assert!(
-                        *ends != Ends::Stays && e.downcast_ref::<Cancelled>().is_some(),
-                        "seed {seed}: request {i}, whose caller {ends:?}, failed: {e:#}"
-                    ),
-                }
-                for (j, (later, _)) in outcomes.iter().enumerate() {
-                    if *later >= *sent + window * 10 {
-                        assert!(
-                            began[i] <= began[j] || began[j].is_none(),
-                            "seed {seed}: request {j}, sent 10 windows after {i}, began first: {began:?}"
-                        );
-                    }
-                }
-            }
-            let last = steps.last().expect("steps");
-            assert!(
-                last.holding.iter().all(|h| !h),
-                "seed {seed}: a slot still holds data after every answer"
-            );
-        }
-    }
-
-    /// SECURITY: a client that waits is not starved by the one in the
-    /// batch, and the batch drains before it changes hands. Client 0's long
-    /// answer holds one slot of two; client 1's request comes, then client 0
-    /// sends two more. Client 1's request takes its first step only once
-    /// client 0's slot is filled again, and before either later request of
-    /// client 0, though a slot stood free all along; those two come after
-    /// client 1's slot is filled again. A failure is a client whose wait
-    /// grows with the other's traffic, or a slot of one client still holding
-    /// its data in the step another client's request begins.
-    #[test]
-    fn the_batch_drains_then_serves_the_waiting_client_first() {
-        // Steps of 4 ms and sends 10 windows apart: client 0's long answer (30
-        // tokens, more than 120 ms) still runs when its two later requests come.
-        let window = ms(4);
-        let s = shape(2);
-        let rig = Rig::new(s, window);
-        let tokenizer = crate::stepped::tests::tokenizer(VOCAB);
-        let prompts = ["t1 t2 t3", "t4 t5 t6", "t7 t8 t9", "t10 t11 t12"];
-        let mut first = std::collections::HashMap::new();
-        for (i, p) in prompts.iter().enumerate() {
-            first.insert(crate::prompt::encode(&tokenizer, &(*p).into()).unwrap(), i);
-        }
-        let plan = [(0, 30), (1, 3), (0, 3), (0, 3)];
-        let began_first = || {
-            let seen = rig.seen.lock().unwrap();
-            seen.iter()
-                .any(|st| st.chunk.as_ref().is_some_and(|c| c.1 == 0))
-        };
-        std::thread::scope(|scope| {
-            let mut runs = Vec::new();
-            for (i, &(k, max)) in plan.iter().enumerate() {
-                if i == 1 {
-                    wait_for("client 0's first step", began_first, || rig.ended());
-                }
-                if i >= 1 {
-                    std::thread::sleep(window * 10);
-                }
-                let rig = &rig;
-                let prompt = prompts[i];
-                runs.push(scope.spawn(move || {
-                    rig.model
-                        .generate_turn_as(
-                            client(k),
-                            &prompt.into(),
-                            &GenerationParams::greedy(max),
-                            None,
-                            &mut NoSink,
-                        )
-                        .unwrap()
-                }));
-            }
-            for r in runs {
-                r.join().unwrap();
-            }
-        });
-        steps_go_on("drain", &rig);
-        let steps = rig.steps();
-        let (per_step, began) = served(&steps, &first);
-        let began: Vec<usize> = began.into_iter().map(Option::unwrap).collect();
-        assert!(
-            began[0] < began[1] && began[1] < began[2] && began[1] < began[3],
-            "first steps {began:?}"
-        );
-        for (i, here) in per_step.iter().enumerate() {
-            let mut ks: Vec<usize> = here.iter().map(|&r| plan[r].0).collect();
-            ks.sort_unstable();
-            ks.dedup();
-            assert!(ks.len() <= 1, "step {i} holds clients {ks:?}");
-        }
-        // Client 0's slot holds no data in client 1's first step, and client
-        // 1's none in the first steps of client 0's later requests.
-        assert!(!per_step[began[1]].contains(&0), "{:?}", per_step[began[1]]);
-        assert!(!per_step[began[2]].contains(&1), "{:?}", per_step[began[2]]);
-    }
-
-    /// A caller who leaves frees its slot: client 0's two requests share the
-    /// batch, the first one's caller leaving after three reads of `alive`.
-    /// Its slot is released (`SlotOp::Release`) a few steps after, never fed
-    /// again, and filled; the neighbour's answer is the one it gets alone, bit
-    /// for bit, and it is computed to its end. A failure is a slot kept by a
-    /// request nobody reads (the batch's slots leak, the next client never
-    /// served), or a neighbour whose answer follows a cancellation.
-    #[test]
-    fn a_caller_who_leaves_frees_its_slot_and_changes_no_neighbour() {
-        let window = ms(2);
-        // Its answer alone, through the tests' stall guard too: a release
-        // never answered fails the test rather than hangs it.
-        let alone = {
-            let rig = Rig::new(shape(2), window);
-            let done = std::sync::atomic::AtomicBool::new(false);
-            let c = std::thread::scope(|scope| {
-                let run = scope.spawn(|| {
-                    let _raise = Raise(&done);
-                    rig.model
-                        .generate_turn_as(
-                            client(0),
-                            &prompt(1),
-                            &GenerationParams::greedy(12),
-                            None,
-                            &mut NoSink,
-                        )
-                        .unwrap()
-                });
-                wait_for(
-                    "the neighbour's answer alone, its release included",
-                    || done.load(Ordering::SeqCst),
-                    || rig.ended(),
-                );
-                run.join().unwrap()
-            });
-            (c.text.clone(), c.completion_tokens)
-        };
+    /// The answer to `prompt(1)` of `budget` tokens by itself, through the
+    /// tests' stall guard too: a release never answered fails the test rather
+    /// than hangs it.
+    fn neighbour_alone(window: Duration, budget: usize) -> (String, u32) {
         let rig = Rig::new(shape(2), window);
-        let tokenizer = crate::stepped::tests::tokenizer(VOCAB);
-        let first_of = |i: usize| {
-            let ids = crate::prompt::encode(&tokenizer, &prompt(i)).unwrap();
-            ids[..ids.len().min(shape(2).chunk)].to_vec()
-        };
-        let (gone, kept) = (
-            std::sync::atomic::AtomicBool::new(false),
-            std::sync::atomic::AtomicBool::new(false),
-        );
-        let (left, stayed) = std::thread::scope(|scope| {
-            let r = &rig;
-            let (gone, kept) = (&gone, &kept);
-            let leaving = scope.spawn(move || {
-                let _raise = Raise(gone);
-                let mut sink = Leaves {
-                    after: Some(3),
-                    reads: Cell::new(0),
-                };
-                r.model.generate_turn_as(
-                    client(0),
-                    &prompt(0),
-                    &GenerationParams::greedy(40),
-                    None,
-                    &mut sink,
-                )
-            });
-            let staying = scope.spawn(move || {
-                let _raise = Raise(kept);
-                r.model
+        let done = std::sync::atomic::AtomicBool::new(false);
+        let c = std::thread::scope(|scope| {
+            let run = scope.spawn(|| {
+                let _raise = Raise(&done);
+                rig.model
                     .generate_turn_as(
                         client(0),
                         &prompt(1),
-                        &GenerationParams::greedy(12),
+                        &GenerationParams::greedy(budget),
                         None,
                         &mut NoSink,
                     )
                     .unwrap()
             });
             wait_for(
+                "the neighbour's answer alone, its release included",
+                || done.load(Ordering::SeqCst),
+                || rig.ended(),
+            );
+            run.join().unwrap()
+        });
+        (c.text.clone(), c.completion_tokens)
+    }
+
+    /// Who of a caller who leaves and its neighbour is in the batch first, and
+    /// so in slot 0, the other in slot 1.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum First {
+        Neighbour,
+        Leaver,
+        /// Neither: one drain takes both requests, in the order they came.
+        Both,
+    }
+
+    /// Run `run` of the two tests of a caller who leaves, and all they assert
+    /// of the slot and of the neighbour's answer, `alone` the one it gets by
+    /// itself. The steps follow the leaving caller's thread if `follow`; else
+    /// they go on as the served engine's do, whatever that thread does, but
+    /// for one wait, for the second caller's thread to sleep, on its answer: a
+    /// request sent later, its thread asleep before, would not have its prompt
+    /// read right after the first one's, which is asserted. [`First::Both`]
+    /// needs `follow`: the relay holds what the callers send.
+    fn left_beside_a_neighbour(
+        run: usize,
+        window: Duration,
+        budget: usize,
+        alone: &(String, u32),
+        first: First,
+        follow: bool,
+    ) {
+        let caller = Arc::new(Followed::default());
+        let neighbour = Arc::new(Followed::default());
+        let tokenizer = crate::stepped::tests::tokenizer(VOCAB);
+        let follows = follow.then(|| caller.clone());
+        let second = match first {
+            First::Neighbour => Some(caller.clone()),
+            First::Leaver => Some(neighbour.clone()),
+            First::Both => None,
+        };
+        assert!(follow || second.is_some(), "no relay to hold two joins in");
+        let mut rig = Rig::faking(shape(2), window, VOCAB, tokenizer.clone(), |fake| {
+            fake.follows = follows;
+            fake.joins = if second.is_none() { 2 } else { 0 };
+            fake.second = second;
+        });
+        if follow {
+            caller.relays(&mut rig.model);
+        }
+        let first_of = |i: usize| {
+            let ids = crate::prompt::encode(&tokenizer, &prompt(i)).unwrap();
+            ids[..ids.len().min(shape(2).chunk)].to_vec()
+        };
+        let chunks = [first_of(0), first_of(1)];
+        let ((left, reads), stayed) = std::thread::scope(|scope| {
+            let (r, caller, neighbour) = (&rig, &*caller, &*neighbour);
+            let staying = move || {
+                let _raise = Raise(&neighbour.over);
+                neighbour.begins();
+                r.model
+                    .generate_turn_as(
+                        client(0),
+                        &prompt(1),
+                        &GenerationParams::greedy(budget),
+                        None,
+                        &mut NoSink,
+                    )
+                    .unwrap()
+            };
+            let leaving = move || {
+                let _raise = Raise(&caller.over);
+                let leaves = Leaves {
+                    after: Some(3),
+                    reads: Cell::new(0),
+                };
+                let mut sink = Tells(leaves, &caller.left);
+                caller.begins();
+                let answer = r.model.generate_turn_as(
+                    client(0),
+                    &prompt(0),
+                    &GenerationParams::greedy(40),
+                    None,
+                    &mut sink,
+                );
+                (answer, sink.0.reads.get())
+            };
+            let is_in = |who: &Followed, first: &[u32]| {
+                wait_for(
+                    "the first caller's first chunk",
+                    || {
+                        let seen = r.seen.lock().unwrap();
+                        seen.iter()
+                            .filter_map(|st| st.chunk.as_ref())
+                            .any(|c| c.1 == 0 && c.2 == first)
+                    },
+                    || who.over.load(Ordering::SeqCst) || r.ended(),
+                );
+            };
+            let (leaving, staying) = match first {
+                First::Neighbour => {
+                    let staying = scope.spawn(staying);
+                    is_in(neighbour, &chunks[1]);
+                    (scope.spawn(leaving), staying)
+                }
+                First::Leaver => {
+                    let leaving = scope.spawn(leaving);
+                    is_in(caller, &chunks[0]);
+                    (leaving, scope.spawn(staying))
+                }
+                First::Both => (scope.spawn(leaving), scope.spawn(staying)),
+            };
+            wait_for(
                 "both answers, the leaving one's release included",
-                || gone.load(Ordering::SeqCst) && kept.load(Ordering::SeqCst),
+                || caller.over.load(Ordering::SeqCst) && neighbour.over.load(Ordering::SeqCst),
                 || r.ended(),
             );
             (leaving.join().unwrap(), staying.join().unwrap())
@@ -2489,31 +2406,63 @@ mod tests {
             left.unwrap_err().downcast_ref::<Cancelled>().is_some(),
             "the leaving request ends cancelled"
         );
-        assert_eq!((stayed.text.clone(), stayed.completion_tokens), alone);
+        assert_eq!(
+            &(stayed.text.clone(), stayed.completion_tokens),
+            alone,
+            "run {run}, {first:?} first: the neighbour's answer"
+        );
         steps_go_on("leave", &rig);
         let steps = rig.steps();
-        let slot = steps
+        let (began, slot) = steps
             .iter()
-            .find_map(|st| {
+            .enumerate()
+            .find_map(|(i, st)| {
                 st.chunk
                     .as_ref()
-                    .filter(|c| c.1 == 0 && c.2 == first_of(0))
-                    .map(|c| c.0)
+                    .filter(|c| c.1 == 0 && c.2 == chunks[0])
+                    .map(|c| (i, c.0))
             })
             .expect("the leaving request's first chunk");
-        let released = steps
+        let requests = [(chunks[0].clone(), 0), (chunks[1].clone(), 1)];
+        let requests = requests.into_iter().collect();
+        let (per_step, firsts) = served(&steps, &requests);
+        let stayer = firsts[1].expect("the neighbour's first chunk");
+        let leaver_first = began < stayer;
+        if first != First::Both {
+            assert_eq!(leaver_first, first == First::Leaver, "run {run}: the order");
+        }
+        assert_eq!(
+            slot,
+            usize::from(!leaver_first),
+            "run {run}, {first:?} first: the leaving request's slot"
+        );
+        // One prompt after the other, a chunk every `cadence` steps, none lost
+        // between the two: the second request was in the line by then.
+        let read = |i: usize| crate::prompt::encode(&tokenizer, &prompt(i)).unwrap().len();
+        let of_first = read(usize::from(!leaver_first)).div_ceil(shape(2).chunk);
+        assert_eq!(
+            began.abs_diff(stayer),
+            of_first * shape(2).cadence,
+            "run {run}, {first:?} first: the second prompt is not read right after the first"
+        );
+        // From its first chunk on.
+        let released = steps[began..]
             .iter()
             .position(|st| st.ops[slot] == SlotOp::Release)
+            .map(|i| began + i)
             .expect("the leaving request's slot is released");
-        let fed = steps
-            .iter()
-            .take(released)
-            .filter(|st| matches!(st.ops[slot], SlotOp::Next { .. }))
-            .count();
-        assert!(
-            fed <= 3 + 3,
-            "{fed} tokens fed to a caller who left after 3 reads"
-        );
+        // The caller stopped at the read that said so, and each release is
+        // acted on by the very step that took it.
+        assert_eq!(reads, 3 + 1, "the caller read on after it had left");
+        for (i, st) in steps.iter().enumerate() {
+            for (s, op) in st.ops.iter().enumerate() {
+                assert_eq!(
+                    *op == SlotOp::Release,
+                    st.releases >> s & 1 == 1,
+                    "step {i}, slot {s}: released at another step than the one that took it"
+                );
+            }
+        }
         assert!(
             steps[released + 1..]
                 .iter()
@@ -2521,6 +2470,31 @@ mod tests {
             "a released slot fed again"
         );
         assert!(steps.last().unwrap().holding.iter().all(|h| !h));
+        let fed = steps[began..released]
+            .iter()
+            .filter(|st| matches!(st.ops[slot], SlotOp::Next { .. }))
+            .count();
+        assert!(
+            fed <= 3 + 3,
+            "run {run}: {fed} tokens fed to a caller who left after 3 reads"
+        );
+        // The first step to run with the caller gone had its ops before it left:
+        // it feeds the slot once more. The release, sent before that step ran,
+        // is in the next one's drain: one token after the departure, never two.
+        if follow {
+            let parted = steps
+                .iter()
+                .position(|st| st.left)
+                .expect("a step after the caller left");
+            assert!(
+                released <= parted + 1,
+                "run {run}: gone by step {parted}, its slot released at step {released}"
+            );
+        }
+        assert!(
+            per_step[released].contains(&1),
+            "run {run}: the neighbour was over before the release"
+        );
     }
 
     /// Panics on its second piece of text: a caller's thread that dies
@@ -3021,7 +2995,7 @@ mod tests {
     /// and grid were last reviewed: the model's code (its functions, impls,
     /// attributes, imports and items) and these tests, comments and strings
     /// in, this hash itself written as 64 zeros.
-    const REVIEWED: &str = "dc6f22851ea8d6322715e59ea0f2608b976deed844fee9d812cbed85a4700827";
+    const REVIEWED: &str = "79574fca35f4fce5f2144f77f2ea23128bde74fba5c8aafe33e79c16bfb9b40e";
 
     /// What a failure of `the_step_thread_runs_the_code_reviewed` asks.
     const RE_REVIEW: &str = "core_batch.rs changed: re-review the step thread's waits and \
@@ -3320,100 +3294,6 @@ mod tests {
             );
         }
         assert!(overruns >= 2, "{overruns} boundaries counted");
-    }
-
-    /// SECURITY: the grid is the same however many slots are live. A fake
-    /// engine of 16 slots, a decode window of 5 ms, a prefill window of
-    /// 10 ms, a prefill step every four: served once with one request, once
-    /// with sixteen at once, all live together. Each run keeps to the grid
-    /// of its kinds (`fixed`), and the boundary each step went on, less the
-    /// boundaries counted as passed before it, is the same in both, step for
-    /// step: 1, 3, 4, 5, then 6, 8, 9, 10, and so on, five boundaries a
-    /// cycle; with no overrun, the boundaries themselves. A failure is a
-    /// boundary that how many slots are live moved, or a run in which they
-    /// were not one and sixteen.
-    #[test]
-    fn the_grid_is_the_same_whatever_the_slots_live() {
-        let windows = Windows::by_kind(ms(5), ms(10)).unwrap();
-        let s = BatchShape {
-            class: 128,
-            cadence: 4,
-            ..shape(16)
-        };
-        let run = |requests: usize| {
-            let rig = Rig::windowed(
-                s,
-                windows,
-                VOCAB,
-                crate::stepped::tests::tokenizer(VOCAB),
-                |_| {},
-            );
-            std::thread::scope(|scope| {
-                // One client's requests: a batch serves one key at a time.
-                for _ in 0..requests {
-                    let model = &rig.model;
-                    scope.spawn(move || {
-                        let c = model
-                            .generate_turn_as(
-                                client(0),
-                                &prompt(1),
-                                &GenerationParams::greedy(72),
-                                None,
-                                &mut NoSink,
-                            )
-                            .unwrap();
-                        assert_eq!(c.completion_tokens, 72);
-                    });
-                }
-            });
-            let grid = rig.grid();
-            let (steps, overruns) = rig.finish();
-            fixed(
-                &format!("{requests} live"),
-                &steps,
-                s,
-                VOCAB,
-                grid,
-                overruns,
-            );
-            let live = steps
-                .iter()
-                .map(|st| {
-                    st.ops
-                        .iter()
-                        .filter(|op| matches!(op, SlotOp::Next { .. } | SlotOp::Hold))
-                        .count()
-                })
-                .max();
-            // Each step's boundary, less the boundaries counted before it.
-            let (mut counted, mut due) = (0, 1);
-            let net: Vec<(StepKind, u64)> = steps
-                .iter()
-                .map(|st| {
-                    counted += st.on - due;
-                    due = st.on + grid.spans(st.kind);
-                    (st.kind, st.on - counted)
-                })
-                .collect();
-            (live, net)
-        };
-        let (one_live, one) = run(1);
-        let (all_live, all) = run(16);
-        assert_eq!((one_live, all_live), (Some(1), Some(16)));
-        let n = one.len().min(all.len());
-        assert!(n >= 60, "{} and {} steps", one.len(), all.len());
-        let want: Vec<(StepKind, u64)> = (0..n as u64)
-            .map(|i| {
-                let kind = if i % 4 == 0 {
-                    StepKind::Prefill
-                } else {
-                    StepKind::Decode
-                };
-                (kind, 1 + 5 * (i / 4) + [0, 2, 3, 4][(i % 4) as usize])
-            })
-            .collect();
-        assert_eq!(one[..n], want[..]);
-        assert_eq!(all[..n], want[..]);
     }
 
     /// SECURITY: the steps keep to one grid, a step every window, whatever
@@ -3780,12 +3660,22 @@ mod tests {
 
     /// SECURITY: a batch stopped by a step's error, in its preparation or in
     /// its launch, tells each request in it or waiting for it the one fixed
-    /// text, never the error, which names another request's chunk: that text
-    /// goes to the TD's log alone. A failure is one client's answer that
-    /// says why another's step failed.
+    /// text, never the error, which names another request's chunk. The TD's
+    /// log, which the host reads, says that the step and the clear failed and
+    /// withholds that text too. A failure is one client's answer that says
+    /// why another's step failed, or the host told a request's chunk.
     #[test]
     fn a_stop_tells_every_session_the_fixed_text_only() {
         const MARKER: &str = "MARKER-of-another-request-0x5eed";
+        let of = "core_batch::tests::a_stop_tells_every_session_the_fixed_text_only";
+        if crate::server::tests::child_case().is_none() {
+            let journal = crate::server::tests::journal_of(of, "1");
+            for said in ["a step failed: ", "slots were not cleared: "] {
+                let said = format!("{said}{}", crate::backend::WITHHELD);
+                assert_eq!(journal.matches(&said).count(), 2, "{said}: {journal}");
+            }
+            assert!(!journal.contains(MARKER), "the log quotes a request");
+        }
         for fault in [Fault::Fail(MARKER), Fault::PrepareFail(MARKER)] {
             let (failed, scrubs) = faulted(fault);
             assert!(scrubs >= 1, "the slots were not scrubbed");
@@ -3884,5 +3774,475 @@ mod tests {
             panic!("a later request: {e:#}");
         }
         assert!(!rig.ended(), "the batch stopped");
+    }
+
+    /// The tests of this module held on the host's clock: `make ci` runs them
+    /// alone, one at a time, in steps of their own (`test-timing*`,
+    /// ci/inside.sh); the steps that run tests at once skip them: a host whose
+    /// CPUs are all taken can fail them with nothing wrong in the code.
+    mod host_clock {
+        use super::*;
+
+        /// A caller who leaves frees its slot: client 0's two requests share the
+        /// batch, the first one's caller leaving after three reads of `alive`.
+        /// Its slot is released (`SlotOp::Release`) by the step that takes its
+        /// release, never fed again, and filled; the neighbour's answer is the one
+        /// it gets alone, bit for bit, and it is computed to its end. A failure is
+        /// a slot kept by a request nobody reads (the batch's slots leak, the next
+        /// client never served), or a neighbour whose answer follows a
+        /// cancellation.
+        ///
+        /// Both are in their slots before the caller leaves, the neighbour first
+        /// or second: one that came after the release would be given that very
+        /// slot, and its own tokens be read as the gone caller's. A step runs only once
+        /// the leaving caller's thread sleeps ([`Fake::follow`]), its release sent
+        /// if it has left: the bounds count steps, not time, and hold in every run
+        /// whatever the load. Twenty runs, for a fault that is not in each, of
+        /// each order: the slot released is the one after the neighbour's, then
+        /// the one before, then either, one drain having taken both requests,
+        /// the neighbour's budget not the leaving caller's.
+        #[test]
+        fn a_caller_who_leaves_frees_its_slot_and_changes_no_neighbour() {
+            const RUNS: usize = 20;
+            let window = ms(2);
+            let orders = [
+                (First::Neighbour, 40),
+                (First::Leaver, 40),
+                (First::Both, 12),
+            ];
+            let alone = orders.map(|(_, budget)| neighbour_alone(window, budget));
+            for run in 0..RUNS {
+                for ((first, budget), alone) in orders.iter().zip(&alone) {
+                    left_beside_a_neighbour(run, window, *budget, alone, *first, true);
+                }
+            }
+        }
+
+        /// The same caller beside the same neighbour, the steps going on every
+        /// 2 ms as the served engine's do, not waiting for its thread: the
+        /// time that thread takes to send its release shows, whether it sleeps
+        /// or computes. Six tokens fed at most. A failure is a release sent
+        /// late, or a host that gives the thread no CPU meanwhile.
+        #[test]
+        fn a_caller_who_leaves_is_soon_released_while_the_steps_go_on() {
+            const NEIGHBOUR: usize = 40;
+            let window = ms(2);
+            let alone = neighbour_alone(window, NEIGHBOUR);
+            for first in [First::Neighbour, First::Leaver] {
+                left_beside_a_neighbour(0, window, NEIGHBOUR, &alone, first, false);
+            }
+        }
+
+        /// SECURITY, the rule of a batch of one client under the relay's worst
+        /// days: floods of two to four times as many requests
+        /// as slots sent in one window, by 1 to 3 clients, with callers who
+        /// leave mid-answer and callers cut at an instant of the clock, in the
+        /// line or mid-answer, as the relay cuts a reader that stopped. Over
+        /// the drawn schedules, the four properties of
+        /// [`admission_keeps_one_key_per_step_over_drawn_schedules`] hold: no
+        /// step holds two keys; every request ends as its caller made it end,
+        /// answered, or cancelled when its caller left or was cut; of two
+        /// requests sent ten windows apart or more, the earlier takes its first
+        /// step first; once all have ended, every slot is filled again and the
+        /// steps go on. A failure prints its seed. A failure is a cut or a
+        /// flood that leaves a slot taken, lets a later burst pass an earlier
+        /// one, or puts two clients' requests in one step.
+        #[test]
+        fn admission_holds_under_floods_cuts_and_callers_who_leave() {
+            let cases = 12
+                * std::env::var("X0NE_PROP_DEEP")
+                    .ok()
+                    .and_then(|v| v.parse::<usize>().ok())
+                    .unwrap_or(1);
+            let window = ms(2);
+            for seed in 0..cases as u64 {
+                let mut rng = crate::prop_kit_tests::Rng::new(0xB2_1588_0000 + seed);
+                let slots = rng.between(2, 4);
+                let keys = rng.between(1, 3);
+                let s = shape(slots);
+                let flood = draw_floods(&mut rng, keys, slots, s.chunk);
+                let tokenizer = crate::stepped::tests::tokenizer(VOCAB);
+                let text = |d: &Drawn| -> String {
+                    d.words
+                        .iter()
+                        .map(|w| format!("t{w}"))
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                };
+                let mut first = std::collections::HashMap::new();
+                for (i, (d, _)) in flood.iter().enumerate() {
+                    let ids = crate::prompt::encode(&tokenizer, &text(d).as_str().into()).unwrap();
+                    first.insert(ids[..ids.len().min(s.chunk)].to_vec(), i);
+                }
+                let rig = Rig::new(s, window);
+                let t0 = Instant::now();
+                let all_ended = std::sync::atomic::AtomicBool::new(false);
+                let outcomes: Vec<(Instant, anyhow::Result<Completion>)> =
+                    std::thread::scope(|scope| {
+                        // A request that never ends would keep the scope open: named, then the
+                        // test binary ends (`wait_for`). Raised on a panic too, which is then read.
+                        let _ended = Raise(&all_ended);
+                        scope.spawn(|| {
+                            wait_for(
+                                &format!("seed {seed}: every request of the flood ended"),
+                                || all_ended.load(Ordering::SeqCst),
+                                || false,
+                            );
+                        });
+                        let runs: Vec<_> = flood
+                            .iter()
+                            .map(|(d, ends)| {
+                                let (rig, prompt, ends) = (&rig, text(d), *ends);
+                                scope.spawn(move || {
+                                    std::thread::sleep(
+                                        (t0 + window * d.at)
+                                            .saturating_duration_since(Instant::now()),
+                                    );
+                                    let sent = Instant::now();
+                                    let mut leaves = Leaves {
+                                        after: match ends {
+                                            Ends::Leaves(after) => Some(after),
+                                            _ => None,
+                                        },
+                                        reads: Cell::new(0),
+                                    };
+                                    let mut cut = CutAt(match ends {
+                                        Ends::Cut(windows) => sent + window * windows,
+                                        _ => sent,
+                                    });
+                                    let sink: &mut dyn TokenSink = match ends {
+                                        Ends::Cut(_) => &mut cut,
+                                        _ => &mut leaves,
+                                    };
+                                    let got = rig.model.generate_turn_as(
+                                        client(d.key),
+                                        &prompt.as_str().into(),
+                                        &GenerationParams::greedy(d.max_tokens),
+                                        None,
+                                        sink,
+                                    );
+                                    (sent, got)
+                                })
+                            })
+                            .collect();
+                        runs.into_iter().map(|r| r.join().unwrap()).collect()
+                    });
+                steps_go_on(&format!("seed {seed}"), &rig);
+                let steps = rig.steps();
+                let (per_step, began) = served(&steps, &first);
+                for (i, here) in per_step.iter().enumerate() {
+                    let mut ks: Vec<usize> = here.iter().map(|&r| flood[r].0.key).collect();
+                    ks.sort_unstable();
+                    ks.dedup();
+                    assert!(
+                        ks.len() <= 1,
+                        "seed {seed}: step {i} holds keys {ks:?}: {flood:?}"
+                    );
+                }
+                for (i, ((sent, got), (d, ends))) in outcomes.iter().zip(&flood).enumerate() {
+                    match got {
+                        Ok(c) => assert!(
+                            c.completion_tokens as usize <= d.max_tokens,
+                            "seed {seed}: request {i}"
+                        ),
+                        Err(e) => assert!(
+                            *ends != Ends::Stays && e.downcast_ref::<Cancelled>().is_some(),
+                            "seed {seed}: request {i}, whose caller {ends:?}, failed: {e:#}"
+                        ),
+                    }
+                    for (j, (later, _)) in outcomes.iter().enumerate() {
+                        if *later >= *sent + window * 10 {
+                            assert!(
+                                began[i] <= began[j] || began[j].is_none(),
+                                "seed {seed}: request {j}, sent 10 windows after {i}, began first: {began:?}"
+                            );
+                        }
+                    }
+                }
+                let last = steps.last().expect("steps");
+                assert!(
+                    last.holding.iter().all(|h| !h),
+                    "seed {seed}: a slot still holds data after every answer"
+                );
+            }
+        }
+
+        /// SECURITY, the rule of a batch of one client: over drawn
+        /// schedules of 2 to 4 keys, 2 to 4 slots, sends at drawn times and
+        /// callers who leave mid-answer, (1) no step holds requests of two keys,
+        /// counting a slot until the engine filled it again after its release;
+        /// (2) every request ends as its caller made it end, none told the batch
+        /// stopped; (3) first come, first served: of two requests sent ten
+        /// windows apart or more, the earlier takes its first step first, whatever
+        /// their keys; (4) once all have ended, every slot is filled again. A
+        /// failure prints its seed. A failure is a step that computes two clients'
+        /// requests together, a client starved behind another, a slot that keeps
+        /// a request's data, or a request lost.
+        #[test]
+        fn admission_keeps_one_key_per_step_over_drawn_schedules() {
+            let cases = 24
+                * std::env::var("X0NE_PROP_DEEP")
+                    .ok()
+                    .and_then(|v| v.parse::<usize>().ok())
+                    .unwrap_or(1);
+            let window = ms(2);
+            for seed in 0..cases as u64 {
+                let mut rng = crate::prop_kit_tests::Rng::new(0xB1_0578_0000 + seed);
+                let slots = rng.between(2, 4);
+                let keys = rng.between(2, 4);
+                let s = shape(slots);
+                let drawn = draw(&mut rng, keys, s.chunk);
+                let tokenizer = crate::stepped::tests::tokenizer(VOCAB);
+                let text = |d: &Drawn| -> String {
+                    d.words
+                        .iter()
+                        .map(|w| format!("t{w}"))
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                };
+                let mut first = std::collections::HashMap::new();
+                for (i, d) in drawn.iter().enumerate() {
+                    let ids = crate::prompt::encode(&tokenizer, &text(d).as_str().into()).unwrap();
+                    first.insert(ids[..ids.len().min(s.chunk)].to_vec(), i);
+                }
+                let rig = Rig::new(s, window);
+                let t0 = Instant::now();
+                let outcomes: Vec<(Instant, anyhow::Result<Completion>)> =
+                    std::thread::scope(|scope| {
+                        let runs: Vec<_> = drawn
+                            .iter()
+                            .map(|d| {
+                                let (rig, prompt) = (&rig, text(d));
+                                scope.spawn(move || {
+                                    std::thread::sleep(
+                                        (t0 + window * d.at)
+                                            .saturating_duration_since(Instant::now()),
+                                    );
+                                    let sent = Instant::now();
+                                    let mut sink = Leaves {
+                                        after: d.leaves,
+                                        reads: Cell::new(0),
+                                    };
+                                    let got = rig.model.generate_turn_as(
+                                        client(d.key),
+                                        &prompt.as_str().into(),
+                                        &GenerationParams::greedy(d.max_tokens),
+                                        None,
+                                        &mut sink,
+                                    );
+                                    (sent, got)
+                                })
+                            })
+                            .collect();
+                        runs.into_iter().map(|r| r.join().unwrap()).collect()
+                    });
+                steps_go_on(&format!("seed {seed}"), &rig);
+                let steps = rig.steps();
+                let (per_step, began) = served(&steps, &first);
+                for (i, here) in per_step.iter().enumerate() {
+                    let mut ks: Vec<usize> = here.iter().map(|&r| drawn[r].key).collect();
+                    ks.sort_unstable();
+                    ks.dedup();
+                    assert!(
+                        ks.len() <= 1,
+                        "seed {seed}: step {i} holds keys {ks:?}: {drawn:?}"
+                    );
+                }
+                for (i, ((sent, got), d)) in outcomes.iter().zip(&drawn).enumerate() {
+                    match got {
+                        Ok(c) => assert!(
+                            c.completion_tokens as usize <= d.max_tokens,
+                            "seed {seed}: request {i}"
+                        ),
+                        Err(e) => assert!(
+                            d.leaves.is_some() && e.downcast_ref::<Cancelled>().is_some(),
+                            "seed {seed}: request {i} failed: {e:#}"
+                        ),
+                    }
+                    for (j, ((later, _), _)) in outcomes.iter().zip(&drawn).enumerate() {
+                        if *later >= *sent + window * 10 {
+                            assert!(
+                                began[i] <= began[j] || began[j].is_none(),
+                                "seed {seed}: request {j}, sent 10 windows after {i}, began first: {began:?}"
+                            );
+                        }
+                    }
+                }
+                let last = steps.last().expect("steps");
+                assert!(
+                    last.holding.iter().all(|h| !h),
+                    "seed {seed}: a slot still holds data after every answer"
+                );
+            }
+        }
+
+        /// SECURITY: the grid is the same however many slots are live. A fake
+        /// engine of 16 slots, a decode window of 5 ms, a prefill window of
+        /// 10 ms, a prefill step every four: served once with one request, once
+        /// with sixteen at once, all live together. Each run keeps to the grid
+        /// of its kinds (`fixed`), and the boundary each step went on, less the
+        /// boundaries counted as passed before it, is the same in both, step for
+        /// step: 1, 3, 4, 5, then 6, 8, 9, 10, and so on, five boundaries a
+        /// cycle; with no overrun, the boundaries themselves. A failure is a
+        /// boundary that how many slots are live moved, or a run in which they
+        /// were not one and sixteen.
+        #[test]
+        fn the_grid_is_the_same_whatever_the_slots_live() {
+            let windows = Windows::by_kind(ms(5), ms(10)).unwrap();
+            let s = BatchShape {
+                class: 128,
+                cadence: 4,
+                ..shape(16)
+            };
+            let run = |requests: usize| {
+                let rig = Rig::windowed(
+                    s,
+                    windows,
+                    VOCAB,
+                    crate::stepped::tests::tokenizer(VOCAB),
+                    |_| {},
+                );
+                std::thread::scope(|scope| {
+                    // One client's requests: a batch serves one key at a time.
+                    for _ in 0..requests {
+                        let model = &rig.model;
+                        scope.spawn(move || {
+                            let c = model
+                                .generate_turn_as(
+                                    client(0),
+                                    &prompt(1),
+                                    &GenerationParams::greedy(72),
+                                    None,
+                                    &mut NoSink,
+                                )
+                                .unwrap();
+                            assert_eq!(c.completion_tokens, 72);
+                        });
+                    }
+                });
+                let grid = rig.grid();
+                let (steps, overruns) = rig.finish();
+                fixed(
+                    &format!("{requests} live"),
+                    &steps,
+                    s,
+                    VOCAB,
+                    grid,
+                    overruns,
+                );
+                let live = steps
+                    .iter()
+                    .map(|st| {
+                        st.ops
+                            .iter()
+                            .filter(|op| matches!(op, SlotOp::Next { .. } | SlotOp::Hold))
+                            .count()
+                    })
+                    .max();
+                // Each step's boundary, less the boundaries counted before it.
+                let (mut counted, mut due) = (0, 1);
+                let net: Vec<(StepKind, u64)> = steps
+                    .iter()
+                    .map(|st| {
+                        counted += st.on - due;
+                        due = st.on + grid.spans(st.kind);
+                        (st.kind, st.on - counted)
+                    })
+                    .collect();
+                (live, net)
+            };
+            let (one_live, one) = run(1);
+            let (all_live, all) = run(16);
+            assert_eq!((one_live, all_live), (Some(1), Some(16)));
+            let n = one.len().min(all.len());
+            assert!(n >= 60, "{} and {} steps", one.len(), all.len());
+            let want: Vec<(StepKind, u64)> = (0..n as u64)
+                .map(|i| {
+                    let kind = if i % 4 == 0 {
+                        StepKind::Prefill
+                    } else {
+                        StepKind::Decode
+                    };
+                    (kind, 1 + 5 * (i / 4) + [0, 2, 3, 4][(i % 4) as usize])
+                })
+                .collect();
+            assert_eq!(one[..n], want[..]);
+            assert_eq!(all[..n], want[..]);
+        }
+
+        /// SECURITY: a client that waits is not starved by the one in the
+        /// batch, and the batch drains before it changes hands. Client 0's long
+        /// answer holds one slot of two; client 1's request comes, then client 0
+        /// sends two more. Client 1's request takes its first step only once
+        /// client 0's slot is filled again, and before either later request of
+        /// client 0, though a slot stood free all along; those two come after
+        /// client 1's slot is filled again. A failure is a client whose wait
+        /// grows with the other's traffic, or a slot of one client still holding
+        /// its data in the step another client's request begins.
+        #[test]
+        fn the_batch_drains_then_serves_the_waiting_client_first() {
+            // Steps of 4 ms and sends 10 windows apart: client 0's long answer (30
+            // tokens, more than 120 ms) still runs when its two later requests come.
+            let window = ms(4);
+            let s = shape(2);
+            let rig = Rig::new(s, window);
+            let tokenizer = crate::stepped::tests::tokenizer(VOCAB);
+            let prompts = ["t1 t2 t3", "t4 t5 t6", "t7 t8 t9", "t10 t11 t12"];
+            let mut first = std::collections::HashMap::new();
+            for (i, p) in prompts.iter().enumerate() {
+                first.insert(crate::prompt::encode(&tokenizer, &(*p).into()).unwrap(), i);
+            }
+            let plan = [(0, 30), (1, 3), (0, 3), (0, 3)];
+            let began_first = || {
+                let seen = rig.seen.lock().unwrap();
+                seen.iter()
+                    .any(|st| st.chunk.as_ref().is_some_and(|c| c.1 == 0))
+            };
+            std::thread::scope(|scope| {
+                let mut runs = Vec::new();
+                for (i, &(k, max)) in plan.iter().enumerate() {
+                    if i == 1 {
+                        wait_for("client 0's first step", began_first, || rig.ended());
+                    }
+                    if i >= 1 {
+                        std::thread::sleep(window * 10);
+                    }
+                    let rig = &rig;
+                    let prompt = prompts[i];
+                    runs.push(scope.spawn(move || {
+                        rig.model
+                            .generate_turn_as(
+                                client(k),
+                                &prompt.into(),
+                                &GenerationParams::greedy(max),
+                                None,
+                                &mut NoSink,
+                            )
+                            .unwrap()
+                    }));
+                }
+                for r in runs {
+                    r.join().unwrap();
+                }
+            });
+            steps_go_on("drain", &rig);
+            let steps = rig.steps();
+            let (per_step, began) = served(&steps, &first);
+            let began: Vec<usize> = began.into_iter().map(Option::unwrap).collect();
+            assert!(
+                began[0] < began[1] && began[1] < began[2] && began[1] < began[3],
+                "first steps {began:?}"
+            );
+            for (i, here) in per_step.iter().enumerate() {
+                let mut ks: Vec<usize> = here.iter().map(|&r| plan[r].0).collect();
+                ks.sort_unstable();
+                ks.dedup();
+                assert!(ks.len() <= 1, "step {i} holds clients {ks:?}");
+            }
+            // Client 0's slot holds no data in client 1's first step, and client
+            // 1's none in the first steps of client 0's later requests.
+            assert!(!per_step[began[1]].contains(&0), "{:?}", per_step[began[1]]);
+            assert!(!per_step[began[2]].contains(&1), "{:?}", per_step[began[2]]);
+        }
     }
 }

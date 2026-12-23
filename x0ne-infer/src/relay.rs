@@ -372,13 +372,16 @@ fn prepare(args: &Args, env: &Env) -> Result<(TlsIdentity, Loaded), (i32, String
             format!("{flag}: sealed weights are released to Intel TDX guests only, and the image reference is AMD SEV-SNP"),
         ));
     }
+    if let Some(why) =
+        owner_policy(env).and_then(|_| crate::registry::catalog::sealed_refusal(&args.model))
+    {
+        return Err((96, format!("{why}; nothing was created")));
+    }
     let sealed = match owner_policy(env) {
         None => None,
         Some(policy) => Some(sealed_weights(policy, args, now)?),
     };
-    if let Some(shape) = args.session_batch {
-        session_batch_taken(&args.model, shape)?;
-    }
+    engine_takes(&args.model, args.session_batch)?;
     let tls = TlsIdentity::generate("x0ne-engine-proxy")
         .map_err(|e| (97, format!("TLS identity: {e:#}")))?;
     let mut config = CloudConfig::new(
@@ -402,18 +405,22 @@ fn prepare(args: &Args, env: &Env) -> Result<(TlsIdentity, Loaded), (i32, String
     Ok((tls, config))
 }
 
-/// SECURITY (invariant 8): a session batch is asked only for
-/// a model x0ne Core's session engine takes (`CoreEngine::admits`: Qwen3
-/// dense), judged from the catalog's entry before the config, so before any
-/// VM: the TD would refuse any other at its load, after the VM is paid for.
-/// 96, as for a model cloud mode does not serve.
-fn session_batch_taken(model: &str, shape: SessionBatch) -> Result<(), (i32, String)> {
-    let no = |why: String| {
-        (
-            96,
-            format!("{model}: {why}; asked with a session batch, nothing was created"),
-        )
+/// SECURITY (invariant 8): a session is asked only for a model the x0ne
+/// Core engine its config names takes (`CoreEngine::admits`, what the TD
+/// judges at its load): one answer at a time without `--session-batch`
+/// (Qwen3 dense, Qwen3-MoE, Ministral 3 and gpt-oss), the session batch with
+/// it (Qwen3 dense). Judged from the catalog's entry before the
+/// config, so before any VM, the catalog's weights or the owner's sealed
+/// ones: the TD would refuse any other at its load, after the VM is paid for.
+/// 96, the code of a model cloud mode does not serve, before the config as
+/// after it (the TD's).
+fn engine_takes(model: &str, batch: Option<SessionBatch>) -> Result<(), (i32, String)> {
+    let tail = if batch.is_some() {
+        "; asked with a session batch, nothing was created"
+    } else {
+        "; nothing was created"
     };
+    let no = |why: String| (96, format!("{model}: {why}{tail}"));
     let catalog = crate::registry::Catalog::embedded();
     let entry = catalog
         .get(model)
@@ -424,7 +431,8 @@ fn session_batch_taken(model: &str, shape: SessionBatch) -> Result<(), (i32, Str
             entry.architecture
         ))
     })?;
-    crate::core_backend::CoreEngine::of(Some(&ScopedBatch::SealedCaller(shape)))
+    let batch = batch.map(ScopedBatch::SealedCaller);
+    crate::core_backend::CoreEngine::of(batch.as_ref())
         .admits(arch)
         .map_err(no)
 }

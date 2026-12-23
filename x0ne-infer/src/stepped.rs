@@ -220,10 +220,17 @@ impl Watched<'_> {
     }
 }
 
-/// [`run_watched`] for a backend whose `open` does not wait and refuses
-/// nothing a caller may send again: the caller is told the request started
-/// before `open` (the 200 may go before the prefill), and is read from the
-/// first token on, as before.
+/// What a generation wrote, as ids: those it chose, and apart the end token
+/// that stopped it. Zeroed when dropped.
+pub struct Written {
+    /// Every id chosen but an end token, in order: the completion's tokens.
+    pub ids: wiped::Buf<u32>,
+    /// The end token (one of `eos_ids`) the loop stopped on; `None` when it
+    /// stopped otherwise: its budget, a stop sequence, a closed document.
+    pub end: Option<u32>,
+}
+
+/// [`run_written`] without what the loop wrote: the completion alone.
 pub fn run_with_table<S: LogitsSession>(
     tokenizer: &Tokenizer,
     eos_ids: &[u32],
@@ -233,6 +240,25 @@ pub fn run_with_table<S: LogitsSession>(
     sink: &mut dyn TokenSink,
     open: impl FnOnce(&[u32]) -> anyhow::Result<S>,
 ) -> anyhow::Result<Completion> {
+    run_written(tokenizer, eos_ids, table, req, params, sink, open)
+        .map(|(completion, _)| completion)
+}
+
+/// [`run_watched`] for a backend whose `open` does not wait and refuses
+/// nothing a caller may send again: the caller is told the request started
+/// before `open` (the 200 may go before the prefill), and is read from the
+/// first token on, as before. Gives the completion and what the loop wrote
+/// ([`Written`]): its ids, the special tokens among them, and the end token
+/// that stopped it, which a split by channel reads (`crate::harmony`).
+pub fn run_written<S: LogitsSession>(
+    tokenizer: &Tokenizer,
+    eos_ids: &[u32],
+    table: Option<&TokenTable>,
+    req: &Prepared,
+    params: &GenerationParams,
+    sink: &mut dyn TokenSink,
+    open: impl FnOnce(&[u32]) -> anyhow::Result<S>,
+) -> anyhow::Result<(Completion, Written)> {
     run_watched(
         tokenizer,
         eos_ids,
@@ -251,7 +277,6 @@ pub fn run_with_table<S: LogitsSession>(
             open(ids)
         },
     )
-    .map(|(completion, _ids)| completion)
 }
 
 /// Generates `req` through the session `open` returns, called with the
@@ -260,7 +285,7 @@ pub fn run_with_table<S: LogitsSession>(
 /// caller has: `open` tells the caller the request started
 /// ([`Watched::started`]) once its own refusals are past, and no sooner; an
 /// `open` that returns without having said so has it said here. Gives the
-/// completion and its token ids, in a wiped buffer. `eos_ids` end the
+/// completion and what the loop wrote ([`Written`]). `eos_ids` end the
 /// answer. `table` is the model's token table when `params` asks a
 /// `json_schema` ([`TableCache::get`], [`table_for`]); a schema without it
 /// is refused.
@@ -272,7 +297,7 @@ pub fn run_watched<S: LogitsSession>(
     params: &GenerationParams,
     sink: &mut dyn TokenSink,
     open: impl FnOnce(&[u32], &mut Watched<'_>) -> anyhow::Result<S>,
-) -> anyhow::Result<(Completion, wiped::Buf<u32>)> {
+) -> anyhow::Result<(Completion, Written)> {
     if params.json_schema.is_some() && table.is_none() {
         return Err(
             JsonSchemaUnsupported("json_schema: no token table for this model".into()).into(),
@@ -308,6 +333,8 @@ pub fn run_watched<S: LogitsSession>(
     // A closure, so that no `?` inside it can skip the finish below.
     // The document closed: no byte may follow, the answer ends without EOS.
     let mut closed = false;
+    // The end token the loop stopped on, handed over apart from the ids.
+    let mut end = None;
     let mut decide = || -> anyhow::Result<wiped::Buf<u32>> {
         let mut decoder = StreamDecoder::new(tokenizer, &params.stop);
         let mut generated = wiped::Buf::default();
@@ -327,6 +354,7 @@ pub fn run_watched<S: LogitsSession>(
                 }
             };
             if eos_ids.contains(&next) {
+                end = Some(next);
                 break;
             }
             if let Some(c) = constraint.as_mut() {
@@ -390,7 +418,13 @@ pub fn run_watched<S: LogitsSession>(
         stopped: stopped || closed,
         length: !closed && generated.len() >= req.max_tokens,
     };
-    Ok((completion, generated))
+    Ok((
+        completion,
+        Written {
+            ids: generated,
+            end,
+        },
+    ))
 }
 
 #[cfg(test)]
@@ -635,6 +669,65 @@ pub(crate) mod tests {
         assert!(!c.length && !c.stopped);
         assert_eq!(log.fed, vec![4, 5]);
         assert_eq!(log.finished, 1);
+    }
+
+    /// The loop hands over what it wrote: the ids it chose, the end token
+    /// apart, `None` when the budget or a stop sequence ended it. A failure:
+    /// a split by channel (`harmony::generate`) that cannot tell an answer
+    /// that returned from one that called a tool or stopped short.
+    #[test]
+    fn the_loop_hands_over_its_ids_and_the_end_token_that_stopped_it() {
+        let go_written = |c: &Case| {
+            let tk = tokenizer(16);
+            let req = prepare(&tk, &c.prompt.into(), c.max_tokens, c.context).unwrap();
+            let mut params = GenerationParams::greedy(c.max_tokens);
+            params.stop = c.stop.clone();
+            run_written(
+                &tk,
+                &c.eos,
+                None,
+                &req,
+                &params,
+                &mut NoSink,
+                |ids: &[u32]| {
+                    Ok(Scripted {
+                        vocab: 16,
+                        row: peak(16, (ids[ids.len() - 1] + 1) % 16),
+                        log: Rc::default(),
+                        fail_at: None,
+                        finish_fails: false,
+                        device: c.device,
+                    })
+                },
+            )
+            .unwrap()
+        };
+        for device in [false, true] {
+            let eos = Case {
+                eos: vec![6, 9],
+                device,
+                ..Case::default()
+            };
+            let (c, w) = go_written(&eos);
+            assert_eq!((c.text.as_str(), c.completion_tokens), ("t4 t5", 2));
+            assert_eq!((w.ids.to_vec(), w.end), (vec![4, 5], Some(6)), "{device}");
+            let budget = Case {
+                device,
+                ..Case::default()
+            };
+            let (c, w) = go_written(&budget);
+            assert!(c.length);
+            assert_eq!((w.ids.to_vec(), w.end), (vec![4, 5, 6, 7, 8], None));
+            let stop = Case {
+                stop: vec!["t6".into()],
+                eos: vec![7],
+                device,
+                ..Case::default()
+            };
+            let (c, w) = go_written(&stop);
+            assert!(c.stopped);
+            assert_eq!((w.ids.to_vec(), w.end), (vec![4, 5, 6], None));
+        }
     }
 
     /// A stop sequence ends the loop at the token that completed it.

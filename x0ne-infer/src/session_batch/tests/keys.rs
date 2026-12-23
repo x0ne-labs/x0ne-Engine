@@ -1457,83 +1457,91 @@ async fn sealed_fault_with_two_keys_in_the_line() {
     assert_eq!(history.entries(), entries, "it was launched");
 }
 
-/// SECURITY (invariant 9, an open that fails): an open the
-/// engine allowed and then failed stops the batch as a step's error does.
-/// A1 holds a lane; A2, of its key, is at the head of the line and B1, of
-/// another key, behind it; the open of A2 is launched and fails. A1, in a
-/// lane, and A2, whose open was launched, are told the batch stopped, the
-/// one fixed text; B1, which no launch held, is told the model is out of
-/// service and may be sent to another node. The history says the same: it
-/// names A1 and A2 and never B1. A failure is a request the history names
-/// told to send itself again, a request no launch held told the stop, or
-/// the engine's text reaching a request.
-#[test]
-fn an_open_that_fails_stops_the_batch_and_the_line_behind_it_is_out_of_service() {
-    const ENGINE_SAYS: &str = "the device took no open (token 9876)";
-    within(60, "an open that fails", || {
-        let (keys, history) = StepKeys::memory();
-        let mut fake = Fake::new(2, 16, 512, 64);
-        let (gate, gated) = std::sync::mpsc::channel();
-        fake.gate = Some(gated);
-        fake.open_fails = Some((1, ENGINE_SAYS));
-        let rig = Arc::new(Rig::recording(fake, Line::of(2), keys));
-        let ask = |key: BatchKey, seed: u64| {
-            let r = rig.clone();
-            std::thread::spawn(move || {
-                r.model.generate_turn_as(
-                    key,
-                    &prompt_of(seed, 10).as_str().into(),
-                    &params(30, None),
-                    None,
-                    &mut NoSink,
-                )
-            })
-        };
-        let a1 = ask(client(0), 601);
-        until("A1 in step 0", || rig.entered.load(Ordering::SeqCst) == 1);
-        let a2 = ask(client(0), 602);
-        until("A2's place in the line", || {
-            rig.model.queued.load(Ordering::SeqCst) == 1
+/// The tests of this module held on the host's clock: `make ci` runs them
+/// alone, one at a time, in steps of their own (`test-timing*`,
+/// ci/inside.sh); the steps that run tests at once skip them: a host whose
+/// CPUs are all taken can fail them with nothing wrong in the code.
+mod host_clock {
+    use super::*;
+
+    /// SECURITY (invariant 9, an open that fails): an open the
+    /// engine allowed and then failed stops the batch as a step's error does.
+    /// A1 holds a lane; A2, of its key, is at the head of the line and B1, of
+    /// another key, behind it; the open of A2 is launched and fails. A1, in a
+    /// lane, and A2, whose open was launched, are told the batch stopped, the
+    /// one fixed text; B1, which no launch held, is told the model is out of
+    /// service and may be sent to another node. The history says the same: it
+    /// names A1 and A2 and never B1. A failure is a request the history names
+    /// told to send itself again, a request no launch held told the stop, or
+    /// the engine's text reaching a request.
+    #[test]
+    fn an_open_that_fails_stops_the_batch_and_the_line_behind_it_is_out_of_service() {
+        const ENGINE_SAYS: &str = "the device took no open (token 9876)";
+        within(60, "an open that fails", || {
+            let (keys, history) = StepKeys::memory();
+            let mut fake = Fake::new(2, 16, 512, 64);
+            let (gate, gated) = std::sync::mpsc::channel();
+            fake.gate = Some(gated);
+            fake.open_fails = Some((1, ENGINE_SAYS));
+            let rig = Arc::new(Rig::recording(fake, Line::of(2), keys));
+            let ask = |key: BatchKey, seed: u64| {
+                let r = rig.clone();
+                std::thread::spawn(move || {
+                    r.model.generate_turn_as(
+                        key,
+                        &prompt_of(seed, 10).as_str().into(),
+                        &params(30, None),
+                        None,
+                        &mut NoSink,
+                    )
+                })
+            };
+            let a1 = ask(client(0), 601);
+            until("A1 in step 0", || rig.entered.load(Ordering::SeqCst) == 1);
+            let a2 = ask(client(0), 602);
+            until("A2's place in the line", || {
+                rig.model.queued.load(Ordering::SeqCst) == 1
+            });
+            std::thread::sleep(Duration::from_millis(50));
+            let b1 = ask(client(1), 603);
+            until("B1's place in the line", || {
+                rig.model.queued.load(Ordering::SeqCst) == 2
+            });
+            std::thread::sleep(Duration::from_millis(50));
+            // Step 0 ends; the thread reads the joins of A2 and B1, and the
+            // open of A2, at the head of the line, fails.
+            gate.send(()).unwrap();
+            for (who, t) in [("A1", a1), ("A2", a2)] {
+                let e = t.join().unwrap().expect_err("stopped");
+                assert_eq!(format!("{e:#}"), STOPPED, "{who}");
+            }
+            let b = b1.join().unwrap().expect_err("out of service");
+            assert!(b.downcast_ref::<OutOfService>().is_some(), "B1: {b:#}");
+            assert_eq!(format!("{b:#}"), crate::server::OUT_OF_SERVICE_MESSAGE);
+            assert!(rig.model.out_of_service());
+            assert_eq!(
+                rig.opens.lock().unwrap().len(),
+                1,
+                "an open after the first"
+            );
+            assert_eq!(rig.model.queued.load(Ordering::SeqCst), 0);
+            until("the count of launches at the thread's stop", || {
+                matches!(history.entries().last(), Some(Entry::Stop { .. }))
+            });
+            let records = whole_of(&history, "an open that fails");
+            let opened: Vec<u64> = records
+                .iter()
+                .flat_map(|r| r.lanes.iter().filter(|l| l.op == Op::Open))
+                .map(|l| l.request)
+                .collect();
+            let named: BTreeSet<u64> = records
+                .iter()
+                .flat_map(|r| r.lanes.iter().map(|l| l.request))
+                .collect();
+            // Requests are numbered as they join: A1 0, A2 1, B1 2.
+            assert_eq!(opened, [0, 1], "the opens launched");
+            assert_eq!(named, BTreeSet::from([0, 1]), "B1 is in the history");
+            assert_eq!(rig.scrubs.load(Ordering::SeqCst), 1);
         });
-        std::thread::sleep(Duration::from_millis(50));
-        let b1 = ask(client(1), 603);
-        until("B1's place in the line", || {
-            rig.model.queued.load(Ordering::SeqCst) == 2
-        });
-        std::thread::sleep(Duration::from_millis(50));
-        // Step 0 ends; the thread reads the joins of A2 and B1, and the
-        // open of A2, at the head of the line, fails.
-        gate.send(()).unwrap();
-        for (who, t) in [("A1", a1), ("A2", a2)] {
-            let e = t.join().unwrap().expect_err("stopped");
-            assert_eq!(format!("{e:#}"), STOPPED, "{who}");
-        }
-        let b = b1.join().unwrap().expect_err("out of service");
-        assert!(b.downcast_ref::<OutOfService>().is_some(), "B1: {b:#}");
-        assert_eq!(format!("{b:#}"), crate::server::OUT_OF_SERVICE_MESSAGE);
-        assert!(rig.model.out_of_service());
-        assert_eq!(
-            rig.opens.lock().unwrap().len(),
-            1,
-            "an open after the first"
-        );
-        assert_eq!(rig.model.queued.load(Ordering::SeqCst), 0);
-        until("the count of launches at the thread's stop", || {
-            matches!(history.entries().last(), Some(Entry::Stop { .. }))
-        });
-        let records = whole_of(&history, "an open that fails");
-        let opened: Vec<u64> = records
-            .iter()
-            .flat_map(|r| r.lanes.iter().filter(|l| l.op == Op::Open))
-            .map(|l| l.request)
-            .collect();
-        let named: BTreeSet<u64> = records
-            .iter()
-            .flat_map(|r| r.lanes.iter().map(|l| l.request))
-            .collect();
-        // Requests are numbered as they join: A1 0, A2 1, B1 2.
-        assert_eq!(opened, [0, 1], "the opens launched");
-        assert_eq!(named, BTreeSet::from([0, 1]), "B1 is in the history");
-        assert_eq!(rig.scrubs.load(Ordering::SeqCst), 1);
-    });
+    }
 }

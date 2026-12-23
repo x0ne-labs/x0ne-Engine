@@ -344,6 +344,14 @@ impl Arena<Building> {
         })
     }
 
+    /// An empty builder that counts from the end of this one: what is planned there takes the
+    /// offsets it would take here, and this one does not change. Its slices are its own.
+    pub(crate) fn after(&self) -> Self {
+        let mut next = Self::new();
+        next.state.size = self.state.size;
+        next
+    }
+
     /// Bytes the single allocation will take.
     pub fn planned_bytes(&self) -> u64 {
         self.state.size
@@ -389,6 +397,11 @@ impl<B: Backing> Arena<Frozen<B>> {
                 s.len
             ))),
         }
+    }
+
+    /// Refuses a slice this arena did not issue.
+    pub(crate) fn check_owned(&self, s: Slice) -> Result<()> {
+        self.check(s, 0, 0).map(drop)
     }
 
     pub fn write(&mut self, s: Slice, at: u64, data: &[u8]) -> Result<()> {
@@ -461,6 +474,66 @@ impl<B: Backing> Arena<Frozen<B>> {
 
     pub fn keeps_its_allocation(&self) -> bool {
         self.state.unzeroed
+    }
+
+    /// Labels of the `ClientData` regions that hold a byte other than zero, in the order they
+    /// were planned, every one read back from the backing: the arena's own list, so no region
+    /// can be left out. A read that fails is the error (it proves nothing).
+    pub fn client_regions_not_zero(&self) -> Result<Vec<String>> {
+        // The bytes read back are client data: zeroed before the buffer is freed.
+        let mut buf = Wiped::<u8>::zeroed(1 << 20);
+        let mut found = Vec::new();
+        for r in self
+            .state
+            .regions
+            .iter()
+            .filter(|r| r.class == Class::ClientData)
+        {
+            let mut at = 0u64;
+            while at < r.len {
+                let n = (r.len - at).min(buf.len() as u64) as usize;
+                self.state.mem.read(r.offset + at, &mut buf[..n])?;
+                if buf[..n].iter().any(|&b| b != 0) {
+                    found.push(r.label.clone());
+                    break;
+                }
+                at += n as u64;
+            }
+        }
+        Ok(found)
+    }
+
+    /// Writes `data` at byte `at` of the one `ClientData` region labelled `label`, as a request
+    /// would leave it there. Refused: a label that names no client region or several, bytes past
+    /// the region. For the tests of the zeroing checks; only with the `fault-hooks` feature.
+    #[cfg(feature = "fault-hooks")]
+    #[doc(hidden)]
+    pub fn write_client_region(&mut self, label: &str, at: u64, data: &[u8]) -> Result<()> {
+        let mut named = self
+            .state
+            .regions
+            .iter()
+            .filter(|r| r.class == Class::ClientData && r.label == label);
+        let r = match (named.next(), named.next()) {
+            (Some(r), None) => r,
+            _ => {
+                return Err(Error::Arena(format!(
+                    "{label}: not the label of one client region"
+                )))
+            }
+        };
+        match at.checked_add(data.len() as u64) {
+            Some(end) if end <= r.len => {}
+            _ => {
+                return Err(Error::Arena(format!(
+                    "{} bytes at {at} exceed the {}-byte region {label}",
+                    data.len(),
+                    r.len
+                )))
+            }
+        }
+        let offset = r.offset + at;
+        self.state.mem.write(offset, data)
     }
 
     pub fn regions(&self) -> &[Region] {

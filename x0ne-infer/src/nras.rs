@@ -25,7 +25,8 @@
 //! 3. the claims: issuer, expiry, our nonce echoed, and
 //!    `x-nvidia-overall-att-result == true`;
 //! 4. every PER-GPU token ([`verify_nras_attestation`]): same
-//!    signature chain, our nonce, `measres == "success"` and the claims
+//!    signature chain, our nonce, the claims version asked for
+//!    ([`CLAIMS_VERSION`]), `measres == "success"` and the claims
 //!    NVIDIA's own example relying-party policy requires
 //!    ([`REQUIRED_TRUE_PER_GPU`]), NVAT's default policy on its three
 //!    certificate chains plus `secboot` and `dbgstat` ([`gpu_policy`]), and
@@ -154,6 +155,24 @@ pub const LIMITATIONS: &[&str] = &[
 /// clocks (`remote_verify::CLOCK_SKEW_SECS`).
 pub const CLOCK_SKEW_SECS: u64 = 300;
 
+/// The version of NRAS's claims that `nras_client` and x0ne-sdk ask for
+/// (`claims_version`), and the one every per-GPU token must name. NRAS judged
+/// one H100's evidence twice on 2026-12-23, driver 595.112.13: error 4024 in
+/// 3.0, passed in 4.0.
+pub const CLAIMS_VERSION: &str = "4.0";
+
+/// What a refusal adds when NRAS signed an error in the token: its code
+/// alone, four digits (4024, read on an H100's token on 2026-12-23), never
+/// the text beside it. It decides nothing, and when the overall token is the
+/// one refused it proves nothing either: the token it comes from is NVIDIA's,
+/// but not checked against our nonce, so the host may show another's code.
+fn error_code_note(claims: &serde_json::Value) -> String {
+    match claims["x-nvidia-error-details"]["code"].as_u64() {
+        Some(code @ 1000..=9999) => format!(" (NRAS error {code})"),
+        _ => String::new(),
+    }
+}
+
 /// Per-GPU claims that must be literally `true`.
 ///
 /// MEASURED, not recalled (2026-09-18): the intersection of the
@@ -162,6 +181,8 @@ pub const CLOCK_SKEW_SECS: u64 = 300;
 /// The intersection, because the two versions rename the certificate-chain
 /// claims (a boolean in v3, a nested status object in v4) and requiring
 /// either spelling would refuse genuine hardware under the other.
+/// The last three were read by nothing here until 2026-12-23: true in the
+/// production tokens of that day and of 2026-10-17 and 2026-10-18.
 pub const REQUIRED_TRUE_PER_GPU: &[&str] = &[
     "x-nvidia-gpu-arch-check",
     "x-nvidia-gpu-attestation-report-parsed",
@@ -176,6 +197,9 @@ pub const REQUIRED_TRUE_PER_GPU: &[&str] = &[
     "x-nvidia-gpu-vbios-rim-signature-verified",
     "x-nvidia-gpu-vbios-rim-measurements-available",
     "x-nvidia-gpu-vbios-index-no-conflict",
+    "x-nvidia-gpu-attestation-report-cert-chain-fwid-match",
+    "x-nvidia-gpu-driver-rim-version-match",
+    "x-nvidia-gpu-vbios-rim-version-match",
 ];
 
 /// The GPU's attestation-certificate chain and the driver and VBIOS RIM
@@ -739,7 +763,21 @@ pub fn verify_nras_attestation(
     ocsp: &NrasOcspPolicy,
 ) -> Result<VerifiedGpu, NrasRejected> {
     let (mut verified, overall_kid) =
-        verified_overall(overall_token, jwks_json, expected_nonce_hex, now_unix, pins)?;
+        verified_overall(overall_token, jwks_json, expected_nonce_hex, now_unix, pins).map_err(
+            |e| match e {
+                // The first error code a token NVIDIA signed carries, of the
+                // overall one and eight GPUs at most.
+                NrasRejected::Claims(why) => {
+                    let note = std::iter::once(overall_token)
+                        .chain(per_gpu.iter().take(8).map(|(_, token)| token.as_str()))
+                        .filter_map(|t| verified_claims(t, jwks_json, now_unix, pins).ok())
+                        .map(|(claims, ..)| error_code_note(&claims))
+                        .find(|note| !note.is_empty());
+                    NrasRejected::Claims(why + &note.unwrap_or_default())
+                }
+                e => e,
+            },
+        )?;
     let mut kids = vec![overall_kid];
     if per_gpu.is_empty() || per_gpu.len() != local_gpu_serials.len() {
         return Err(NrasRejected::PerGpu(
@@ -766,9 +804,16 @@ pub fn verify_nras_attestation(
         let reject = |why: String| NrasRejected::PerGpu(name.clone(), why);
         let (claims, kid, until) =
             verified_claims(token, jwks_json, now_unix, pins).map_err(|e| reject(e.to_string()))?;
+        let reject = |why: String| reject(why + &error_code_note(&claims));
         verified.until_unix = verified.until_unix.min(until);
         kids.push(kid);
         check_nonce(&claims, expected_nonce_hex).map_err(|e| reject(e.to_string()))?;
+        let version = &claims["x-nvidia-gpu-claims-version"];
+        if *version != CLAIMS_VERSION {
+            return Err(reject(format!(
+                "x-nvidia-gpu-claims-version is {version}, not {CLAIMS_VERSION:?}"
+            )));
+        }
         if claims["measres"] != "success" {
             return Err(reject(format!("measres is {}", claims["measres"])));
         }
@@ -994,8 +1039,16 @@ pub(crate) mod tests {
     pub(crate) const GPU_SERIAL_BYTES: [u8; 9] = [1, 0, 0, 0, 0, 0, 0, 0, 0];
     pub(crate) const GPU_SERIAL_DECIMAL: &str = "18446744073709551616";
 
-    /// Per-GPU claims as NVIDIA's sample `detached_claims_remote.json` has
-    /// them, every required boolean true.
+    /// What claims 4.0 add per GPU to 3.0, every opaque value met: as NRAS's
+    /// token for an H100 has them (driver 595.112.13, 2026-12-23).
+    pub(crate) fn as_claims_4(claims: &mut serde_json::Value) {
+        claims["x-nvidia-gpu-claims-version"] = serde_json::json!("4.0");
+        claims["x-nvidia-attester-claims"] = serde_json::json!({});
+        claims["x-nvidia-mismatch-opaque-data-records"] = serde_json::Value::Null;
+    }
+
+    /// Per-GPU claims 4.0: NVIDIA's sample `detached_claims_remote.json`,
+    /// every required boolean true, and what 4.0 adds to it.
     pub(crate) fn gpu_claims(nonce_hex: &str, exp: u64, ueid: &str) -> serde_json::Value {
         let mut claims = serde_json::json!({
             "iss": "https://nras.attestation.nvidia.com",
@@ -1022,6 +1075,7 @@ pub(crate) mod tests {
         }
         claims["secboot"] = serde_json::json!(true);
         claims["dbgstat"] = serde_json::json!("disabled");
+        as_claims_4(&mut claims);
         claims
     }
 
@@ -1428,6 +1482,341 @@ pub(crate) mod tests {
                 "{what}"
             );
         }
+    }
+
+    /// One GPU's token over `claims`, with an overall token that covers it.
+    fn answer_over(fx: &Fixture, claims: &serde_json::Value) -> (String, Vec<(String, String)>) {
+        let per_gpu = vec![("GPU-0".to_string(), (fx.sign)(claims))];
+        (
+            overall_with_submods(fx, Some(submods_of(&per_gpu))),
+            per_gpu,
+        )
+    }
+
+    /// The verdict on one GPU's token over `claims`.
+    fn judged(fx: &Fixture, claims: &serde_json::Value) -> Result<VerifiedGpu, NrasRejected> {
+        let (overall, per_gpu) = answer_over(fx, claims);
+        attest_under(fx, &overall, &per_gpu)
+    }
+
+    /// SECURITY: a token in claims 4.0 is held to every requirement 3.0 was.
+    /// As it should be, it passes; each claim required of it, absent, null or
+    /// of another value, is refused by name. A failure means asking NRAS for
+    /// another version of its claims dropped a requirement.
+    #[test]
+    fn each_claim_required_of_a_4_0_token_refuses_absent_null_or_wrong() {
+        let fx = build_fixture(true, NONCE, 2_000);
+        let ok = gpu_claims(NONCE, 2_000, GPU_SERIAL_DECIMAL);
+        assert_eq!(ok["x-nvidia-gpu-claims-version"], "4.0");
+        assert_eq!(judged(&fx, &ok).unwrap().gpu_ueids, [GPU_SERIAL_DECIMAL]);
+
+        let no = || serde_json::json!(false);
+        // (chain or "", claim, a wrong value, the words that name it)
+        let mut required: Vec<(&str, &str, serde_json::Value, &[&str])> = vec![
+            ("", "iss", "https://example.net".into(), &["issuer"]),
+            ("", "exp", 1_500.into(), &["exp"]),
+            ("", "iat", 9_000.into(), &["no iat", "NVIDIA signed"]),
+            ("", "eat_nonce", "00".repeat(32).into(), &["eat_nonce"]),
+            ("", "measres", "fail".into(), &["measres"]),
+            ("", "secboot", no(), &["secboot"]),
+            ("", "dbgstat", "enabled".into(), &["dbgstat"]),
+            ("", "ueid", "7".into(), &["ueid"]),
+            (
+                "",
+                "x-nvidia-gpu-claims-version",
+                "3.0".into(),
+                &["x-nvidia-gpu-claims-version"],
+            ),
+        ];
+        for claim in REQUIRED_TRUE_PER_GPU {
+            required.push(("", claim, no(), std::slice::from_ref(claim)));
+        }
+        for chain in CERT_CHAINS_PER_GPU {
+            for (field, wrong) in [
+                ("x-nvidia-cert-status", "invalid".into()),
+                ("x-nvidia-cert-ocsp-status", "unknown".into()),
+                ("x-nvidia-cert-ocsp-nonce-matches", no()),
+                ("x-nvidia-cert-ocsp-response-valid", no()),
+                (CERT_CHAIN_EXPIRATION, "1970-01-01T00:00:01Z".into()),
+            ] {
+                required.push((chain, field, wrong, std::slice::from_ref(chain)));
+            }
+        }
+        assert_eq!(required.len(), 9 + 16 + 3 * 5);
+        for (chain, claim, wrong, named) in required {
+            for change in ["absent", "null", "wrong"] {
+                let mut claims = ok.clone();
+                let holder = if chain.is_empty() {
+                    &mut claims
+                } else {
+                    &mut claims[chain]
+                };
+                match change {
+                    "absent" => {
+                        let removed = holder.as_object_mut().unwrap().remove(claim);
+                        assert!(removed.is_some(), "{chain} {claim}: not in the fixture");
+                    }
+                    "null" => holder[claim] = serde_json::Value::Null,
+                    _ => holder[claim] = wrong.clone(),
+                }
+                let why = match judged(&fx, &claims) {
+                    Ok(_) => panic!("{chain} {claim} {change}: accepted"),
+                    Err(e) => e.to_string(),
+                };
+                assert!(
+                    named.iter().any(|n| why.contains(n)),
+                    "{chain} {claim} {change}: {why}"
+                );
+            }
+        }
+    }
+
+    /// SECURITY: a value of the GPU's opaque data its RIM does not allow is
+    /// listed there. Anything but null refuses, an empty list or another type
+    /// included.
+    #[test]
+    fn a_4_0_token_with_an_opaque_data_mismatch_is_refused_whatever_its_shape() {
+        let fx = build_fixture(true, NONCE, 2_000);
+        for records in [
+            serde_json::json!([{ "index": 1 }]),
+            serde_json::json!([]),
+            serde_json::json!({}),
+            serde_json::json!(""),
+            serde_json::json!(false),
+            serde_json::json!(0),
+        ] {
+            let mut claims = gpu_claims(NONCE, 2_000, GPU_SERIAL_DECIMAL);
+            claims["x-nvidia-mismatch-opaque-data-records"] = records.clone();
+            assert!(
+                matches!(judged(&fx, &claims),
+                    Err(NrasRejected::PerGpu(_, why)) if why.contains("opaque-data")),
+                "{records}"
+            );
+        }
+    }
+
+    /// Claims NRAS signed for an H100 (`tests/nras_live`), signed again here
+    /// for this nonce, time and GPU.
+    fn live_claims(json: &str) -> serde_json::Value {
+        let mut claims: serde_json::Value = serde_json::from_str(json).unwrap();
+        claims["eat_nonce"] = NONCE.into();
+        claims["ueid"] = GPU_SERIAL_DECIMAL.into();
+        claims["exp"] = 2_000.into();
+        claims["iat"] = 1_400.into();
+        claims["nbf"] = 1_400.into();
+        claims
+    }
+
+    const LIVE_3: [&str; 2] = [
+        include_str!("../tests/nras_live/gpu0_2026-10-17.claims.json"),
+        include_str!("../tests/nras_live/gpu0_2026-10-18.claims.json"),
+    ];
+    const LIVE_4: &str = include_str!("../tests/nras_live/gpu0_2026-12-23.claims.json");
+    const LIVE_ERROR_4024: &str =
+        include_str!("../tests/nras_live/gpu0_2026-12-23_error4024.claims.json");
+
+    /// SECURITY: a per-GPU token names the claims version asked for. One of
+    /// another version, or that names none as the 3.0 tokens do, says less
+    /// than this verifier asked, and is refused.
+    #[test]
+    fn a_token_of_another_claims_version_or_of_none_is_refused() {
+        let fx = build_fixture(true, NONCE, 2_000);
+        let refused = |claims: &serde_json::Value| {
+            let verdict = judged(&fx, claims);
+            assert!(
+                matches!(&verdict, Err(NrasRejected::PerGpu(gpu, why))
+                    if gpu == "GPU-0" && why.contains("x-nvidia-gpu-claims-version is ")),
+                "{}: {verdict:?}",
+                claims["x-nvidia-gpu-claims-version"]
+            );
+        };
+        for live in LIVE_3 {
+            let mut claims = live_claims(live);
+            assert!(claims.get("x-nvidia-gpu-claims-version").is_none());
+            refused(&claims);
+            as_claims_4(&mut claims);
+            judged(&fx, &claims).expect("the same claims in 4.0");
+        }
+        let mut claims = live_claims(LIVE_4);
+        judged(&fx, &claims).expect("NRAS's 4.0 token of 2026-12-23");
+        for other in [
+            serde_json::json!("3.0"),
+            serde_json::json!("4"),
+            serde_json::json!("5.0"),
+            serde_json::json!(4.0),
+            serde_json::json!(["4.0"]),
+            serde_json::Value::Null,
+        ] {
+            claims["x-nvidia-gpu-claims-version"] = other;
+            refused(&claims);
+        }
+    }
+
+    /// SECURITY: the GPU's certificate chain matches the firmware it reports
+    /// (FWID), and the driver and VBIOS RIMs are of the versions it runs. True
+    /// in the three production tokens; false or absent, refused by name.
+    #[test]
+    fn a_token_whose_fwid_or_rim_version_does_not_match_is_refused() {
+        let fx = build_fixture(true, NONCE, 2_000);
+        for claim in [
+            "x-nvidia-gpu-attestation-report-cert-chain-fwid-match",
+            "x-nvidia-gpu-driver-rim-version-match",
+            "x-nvidia-gpu-vbios-rim-version-match",
+        ] {
+            for live in LIVE_3 {
+                assert_eq!(live_claims(live)[claim], true, "{claim}");
+            }
+            let good = live_claims(LIVE_4);
+            let mut absent = good.clone();
+            assert_eq!(
+                absent.as_object_mut().unwrap().remove(claim),
+                Some(true.into())
+            );
+            let mut bad = good;
+            bad[claim] = false.into();
+            for claims in [absent, bad] {
+                let verdict = judged(&fx, &claims);
+                assert!(
+                    matches!(&verdict, Err(NrasRejected::PerGpu(_, why)) if why.contains(claim)),
+                    "{claim}: {verdict:?}"
+                );
+            }
+        }
+    }
+
+    /// The refusal of 2026-12-23, x0ne-cvm 0.2.16's code 65: NRAS's answer in
+    /// claims 3.0 for the driver 595.112.13 says error 4024 where the GPU's
+    /// token is, and the refusal now names it.
+    #[test]
+    fn the_refusal_of_2026_12_23_names_error_4024() {
+        let fx = build_fixture(true, NONCE, 2_000);
+        let claims = live_claims(LIVE_ERROR_4024);
+        let per_gpu = vec![("GPU-0".to_string(), (fx.sign)(&claims))];
+        let overall = (fx.sign)(&serde_json::json!({
+            "iss": "https://nras.attestation.nvidia.com",
+            "exp": 2_000,
+            "iat": 1_400,
+            "nbf": 1_400,
+            "eat_nonce": NONCE,
+            "x-nvidia-overall-att-result": false,
+            "submods": submods_of(&per_gpu),
+        }));
+        assert_eq!(
+            attest_under(&fx, &overall, &per_gpu)
+                .unwrap_err()
+                .to_string(),
+            "claims: x-nvidia-overall-att-result is not true (NRAS error 4024)"
+        );
+        // SECURITY: under an overall token that says true, refused all the same.
+        assert!(judged(&fx, &claims).is_err());
+    }
+
+    /// NRAS's own error code is named by the refusal it comes with, four
+    /// digits and nothing else of the field: the text beside it is not ours
+    /// to repeat. A failure means the next refusal says less than NRAS did.
+    #[test]
+    fn a_refusal_names_the_error_code_nras_signed_and_no_other_text() {
+        let fx = build_fixture(true, NONCE, 2_000);
+        let error = |code: serde_json::Value| {
+            serde_json::json!({
+                "code": code,
+                "httpStatus": "BAD_REQUEST",
+                "description": "EVIDENCE_REQUIRES_NEWER_CLAIMS_VERSION",
+                "message": "needle-from-nras",
+            })
+        };
+        let summary = |per_gpu: &[(String, String)], own: Option<serde_json::Value>| {
+            let mut claims = serde_json::json!({
+                "iss": "https://nras.attestation.nvidia.com",
+                "exp": 2_000,
+                "iat": 1_400,
+                "eat_nonce": NONCE,
+                "x-nvidia-overall-att-result": false,
+                "submods": submods_of(per_gpu),
+            });
+            if let Some(own) = own {
+                claims["x-nvidia-error-details"] = own;
+            }
+            (fx.sign)(&claims)
+        };
+        let refusal = |overall: &str, per_gpu: &[(String, String)]| {
+            let why = attest_under(&fx, overall, per_gpu).unwrap_err().to_string();
+            assert!(!why.contains("needle-from-nras") && !why.contains("REQUIRES"));
+            why
+        };
+        // The least such a token can say.
+        let empty = |details: serde_json::Value| {
+            serde_json::json!({
+                "iss": "https://nras.attestation.nvidia.com",
+                "exp": 2_000,
+                "iat": 1_400,
+                "eat_nonce": NONCE,
+                "x-nvidia-error-details": details,
+            })
+        };
+        let gpu = |claims: &serde_json::Value| vec![("GPU-0".to_string(), (fx.sign)(claims))];
+
+        let per_gpu = gpu(&empty(error(4024.into())));
+        assert_eq!(
+            refusal(&summary(&per_gpu, None), &per_gpu),
+            "claims: x-nvidia-overall-att-result is not true (NRAS error 4024)"
+        );
+        // Said by the overall token itself.
+        let plain = gpu(&gpu_claims(NONCE, 2_000, GPU_SERIAL_DECIMAL));
+        assert_eq!(
+            refusal(&summary(&plain, Some(error(5009.into()))), &plain),
+            "claims: x-nvidia-overall-att-result is not true (NRAS error 5009)"
+        );
+        // Under an overall token that is true, the GPU's own refusal names it.
+        assert_eq!(
+            refusal(
+                &overall_with_submods(&fx, Some(submods_of(&per_gpu))),
+                &per_gpu
+            ),
+            "per-GPU token GPU-0: x-nvidia-gpu-claims-version is null, not \"4.0\" (NRAS error 4024)"
+        );
+        // No code, or none of four digits: the refusal as it was.
+        for details in [
+            serde_json::Value::Null,
+            serde_json::json!({}),
+            serde_json::json!([4024]),
+            serde_json::json!("4024"),
+            error("4024".into()),
+            error("4024\nready".into()),
+            error(serde_json::json!(4024.5)),
+            error((-4024).into()),
+            error(999.into()),
+            error(10_000.into()),
+            error(u64::MAX.into()),
+        ] {
+            let per_gpu = gpu(&empty(details.clone()));
+            assert_eq!(
+                refusal(&summary(&per_gpu, None), &per_gpu),
+                "claims: x-nvidia-overall-att-result is not true",
+                "{details}"
+            );
+        }
+        // SECURITY: a code NVIDIA did not sign is not NRAS's.
+        let (name, token) = &per_gpu[0];
+        let (signed, _) = token.rsplit_once('.').unwrap();
+        let (_, other) = plain[0].1.rsplit_once('.').unwrap();
+        let forged = vec![(name.clone(), format!("{signed}.{other}"))];
+        assert_eq!(
+            refusal(&summary(&forged, None), &forged),
+            "claims: x-nvidia-overall-att-result is not true"
+        );
+    }
+
+    /// SECURITY: an error code changes no verdict: beside claims that pass it
+    /// refuses nothing by itself, and it turns no refusal into a pass.
+    #[test]
+    fn an_error_code_decides_nothing_by_itself() {
+        let fx = build_fixture(true, NONCE, 2_000);
+        let mut claims = gpu_claims(NONCE, 2_000, GPU_SERIAL_DECIMAL);
+        claims["x-nvidia-error-details"] = serde_json::json!({ "code": 4024 });
+        judged(&fx, &claims).expect("every requirement is met");
+        claims["secboot"] = false.into();
+        assert!(judged(&fx, &claims).is_err());
     }
 
     /// SECURITY: a failure means per-GPU claims are read without being

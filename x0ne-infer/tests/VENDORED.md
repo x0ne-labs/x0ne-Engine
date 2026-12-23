@@ -244,6 +244,21 @@ no `x-nvidia-mismatch-opaque-data-records`. No signature is checked here,
 only the claims are vendored; the relay checked the tokens on the run
 (verdict VERIFIED both days).
 
+## `nras_live/gpu0_2026-12-23.claims.json` and `nras_live/gpu0_2026-12-23_error4024.claims.json`
+
+The claims of NRAS's two per-GPU tokens for one evidence of an H100, driver
+595.112.13, VBIOS 96.00.DB.00.02, asked of
+`https://nras.attestation.nvidia.com/v4/attest/gpu` at 2026-12-23 10:06:59 UTC
+from a cloud VM: the first in claims 4.0, the second in 3.0, where NRAS
+answers HTTP 200 with error 4024. Not the bytes NRAS sent: `ueid`, `jti` and `eat_nonce` are
+taken out, the rest is written again as compact JSON in NRAS's order. Read
+by `nras_policy_live.rs`, `src/nras.rs` and `src/attest_v2.rs`.
+
+| File | SHA-256 of the file |
+|---|---|
+| `gpu0_2026-12-23.claims.json` | `7ac214653f7dbd33cdeacbd79885736f0e636e06883fb8d394f832f815dadf49` |
+| `gpu0_2026-12-23_error4024.claims.json` | `29d37f9eb7b96b7b062bcb459c256e804d99b6992a1fb94261163ef1da577639` |
+
 ## Rules
 
 1. Never update a vendored file and its pinned constant in the same commit
@@ -589,6 +604,14 @@ A receipt signed by `receipt::build_signed` on 2026-10-28, before the
 `tcb` field existed, with a test key, and the exact bytes it signed.
 `receipt::tests::a_receipt_from_before_the_tcb_disclosure_still_verifies`
 parses it with this build and checks the signature over those bytes.
+
+## `receipts/payloads_before_model_reservation.tsv` (test data, not trust material)
+
+The bytes `receipt::build_signed_output_judged` signed on 2026-12-22, before the
+`model_reservation` field existed, for each catalog model but `gpt-oss:120b`:
+its name, a tab, the payload; a test key, salt, proof, texts and times.
+`receipt::tests::every_other_models_receipt_keeps_the_bytes_it_had_before_reservations`
+builds them again and compares every byte.
 
 ## `snp/test_*.der` (TEST chains, not AMD)
 

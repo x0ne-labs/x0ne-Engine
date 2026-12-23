@@ -5,7 +5,6 @@
 use axum::http::StatusCode;
 use serde::{Deserialize, Serialize};
 
-use super::error::quoted;
 use crate::backend::{GenerationParams, Sampling};
 
 #[derive(Debug)]
@@ -28,6 +27,14 @@ pub struct ChatRequest {
     /// `chat_template_kwargs.enable_thinking`: Qwen3's thinking mode, off when
     /// absent ([`crate::reasoning`]).
     pub thinking: bool,
+    /// `chat_template_kwargs.enable_thinking` as given, `None` when absent or
+    /// `null`: gpt-oss reads `false` apart from absent
+    /// ([`crate::harmony::asked_effort`]).
+    pub enable_thinking: Option<bool>,
+    /// OpenAI's `reasoning_effort`, `low`, `medium` or `high`, `None` when
+    /// absent or `null`: gpt-oss's effort ([`crate::harmony::asked_effort`]);
+    /// every other model refuses it.
+    pub reasoning_effort: Option<crate::harmony::Effort>,
     /// The non-OpenAI part of the request: the conversation, and an adapter
     /// every server refuses by name (`server::admit_chat`).
     pub x0ne: ChatRequestOptions,
@@ -128,6 +135,68 @@ pub const HONOURED_FIELDS: &[&str] = &[
     "x0ne",
 ];
 
+/// The fields a model that speaks harmony reads beside [`HONOURED_FIELDS`]
+/// ([`Reads::Harmony`]): every other model refuses them by name, whatever
+/// their value ([`crate::harmony::NO_REASONING_EFFORT`]).
+pub const HARMONY_FIELDS: &[&str] = &["reasoning_effort"];
+
+/// The fields a refusal of an unknown one names, for a model that does not
+/// speak harmony: the sentence it was before gpt-oss was served.
+const SUPPORTED: &str = "not supported by this server (supported: model, messages, \
+    max_completion_tokens or max_tokens, temperature, top_p, seed, stop, response_format, \
+    stream, stream_options, chat_template_kwargs, and n 1)";
+
+/// [`SUPPORTED`] for a model that speaks harmony: without `stream`,
+/// `stream_options` and `stop`, which it refuses (`server::admit_chat`).
+const SUPPORTED_HARMONY: &str = "not supported by this server (supported: model, messages, \
+    max_completion_tokens or max_tokens, temperature, top_p, seed, response_format, \
+    chat_template_kwargs, reasoning_effort, and n 1)";
+
+/// Known fields this server does not take, by object, OpenAI's first: a
+/// refusal names one by these lists' word. Any other name is the caller's own, never
+/// repeated: it may hold an identifier ([`not_taken`]).
+const OPENAI_FIELDS: &[&str] = &[
+    "audio",
+    "frequency_penalty",
+    "logit_bias",
+    "logprobs",
+    "max_output_tokens",
+    "metadata",
+    "modalities",
+    "moderation",
+    "prediction",
+    "presence_penalty",
+    "prompt_cache_key",
+    "prompt_cache_options",
+    "prompt_cache_retention",
+    "reasoning",
+    "safety_identifier",
+    "service_tier",
+    "store",
+    "top_k",
+    "top_logprobs",
+    "user",
+    "verbosity",
+    "web_search_options",
+];
+const OPENAI_MESSAGE_FIELDS: &[&str] = &["audio", "name", "refusal"];
+const OPENAI_STREAM_OPTIONS: &[&str] = &["include_obfuscation"];
+/// Qwen3's other switch, in vLLM and SGLang.
+const TEMPLATE_KWARGS: &[&str] = &["thinking_budget"];
+/// This server's own field, read before the validator where a batch takes it.
+const X0NE_FIELDS: &[&str] = &[crate::batch_secret::FIELD];
+
+/// Refuses the field `name` of `object` (empty for the request itself): it
+/// is named when `known` lists it, else only its object is.
+fn not_taken(object: &str, name: &str, known: &[&str], why: &str) -> (StatusCode, String) {
+    match (known.iter().find(|k| **k == name), object) {
+        (Some(known), "") => refusal(known, why),
+        (Some(known), _) => refusal(&format!("{object}.{known}"), why),
+        (None, "") => refusal("the request", &format!("a field of it is {why}")),
+        (None, _) => refusal(object, &format!("a field of it is {why}")),
+    }
+}
+
 /// Fields accepted only at the value this engine has anyway: one choice.
 pub const PINNED_FIELDS: &[(&str, &str)] = &[("n", "1")];
 
@@ -177,25 +246,34 @@ fn flag(
 
 /// `chat_template_kwargs`: absent, `null`, or an object of `enable_thinking`
 /// alone, a boolean or `null` (vLLM's and SGLang's field for Qwen3's
-/// thinking mode). Whether it is on ([`crate::reasoning`]).
-fn thinking(value: Option<&serde_json::Value>) -> Result<bool, (StatusCode, String)> {
+/// thinking mode). Its value as given, `None` when absent or `null`: on is
+/// `Some(true)` ([`crate::reasoning`]); gpt-oss reads `Some(false)` apart
+/// ([`crate::harmony::asked_effort`]).
+fn enable_thinking(
+    value: Option<&serde_json::Value>,
+) -> Result<Option<bool>, (StatusCode, String)> {
     use serde_json::Value;
     let kwargs = match value {
-        None | Some(Value::Null) => return Ok(false),
+        None | Some(Value::Null) => return Ok(None),
         Some(Value::Object(kwargs)) => kwargs,
         Some(_) => return Err(refusal("chat_template_kwargs", "must be an object or null")),
     };
     if let Some(name) = kwargs.keys().find(|k| *k != "enable_thinking") {
-        return Err(refusal(
-            &format!("chat_template_kwargs.{}", quoted(name)),
+        return Err(not_taken(
+            "chat_template_kwargs",
+            name,
+            TEMPLATE_KWARGS,
             "not supported (chat_template_kwargs takes enable_thinking)",
         ));
     }
-    flag(
-        kwargs,
-        "enable_thinking",
-        "chat_template_kwargs.enable_thinking",
-    )
+    match kwargs.get("enable_thinking") {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Bool(b)) => Ok(Some(*b)),
+        Some(_) => Err(refusal(
+            "chat_template_kwargs.enable_thinking",
+            "must be true, false or null",
+        )),
+    }
 }
 
 /// Why `top_p` below 1, or `seed`, is refused with an absent or 0 `temperature`.
@@ -268,7 +346,7 @@ const WRONG_SHAPE: &str = "a field of the request has the wrong type";
 /// quotes: `invalid type: string "…", expected a sequence` becomes
 /// `invalid type: string, expected a sequence`. Its words come from fixed
 /// lists, so its length follows no byte of the request; else [`WRONG_SHAPE`].
-fn unquoted(e: &serde_json::Error) -> String {
+pub(super) fn unquoted(said: &str) -> String {
     const FOUND: &[&str] = &[
         "string",
         "integer",
@@ -283,9 +361,8 @@ fn unquoted(e: &serde_json::Error) -> String {
         "missing field `role`",
         "missing field `content`",
     ];
-    let said = e.to_string();
-    if MISSING.contains(&said.as_str()) {
-        return said;
+    if MISSING.contains(&said) {
+        return said.into();
     }
     // The last one is serde's: what it expects follows what it found.
     let Some((found, expected)) = said.rsplit_once(", expected ") else {
@@ -316,10 +393,45 @@ fn unquoted(e: &serde_json::Error) -> String {
     WRONG_SHAPE.into()
 }
 
-/// A chat request, judged against [`HONOURED_FIELDS`], [`PINNED_FIELDS`] and
-/// [`TOOL_FIELDS`] before it is read: 400 naming the first unhonoured field or
-/// out-of-range value, 422 for a field of the wrong shape.
+/// The fields a served model reads beyond those every model reads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Reads {
+    /// Every model but one that speaks harmony: [`HARMONY_FIELDS`] refused.
+    Text,
+    /// A model that speaks harmony ([`crate::backend::LoadedModel::speaks_harmony`]):
+    /// [`HARMONY_FIELDS`] read.
+    Harmony,
+}
+
+impl Reads {
+    /// What `model` reads: the one way a consumer says it
+    /// (`openai::request::tests::every_consumer_parses_under_what_its_model_reads`).
+    pub fn of(model: &dyn crate::backend::LoadedModel) -> Self {
+        if model.speaks_harmony() {
+            Self::Harmony
+        } else {
+            Self::Text
+        }
+    }
+}
+
+/// A chat request for a model that does not speak harmony
+/// ([`parse_chat_request_for`] under [`Reads::Text`]): `reasoning_effort`
+/// refused by name, whatever its value, `null` included. The parse a
+/// consumer gets without saying what its model reads.
 pub fn parse_chat_request(body: serde_json::Value) -> Result<ChatRequest, (StatusCode, String)> {
+    parse_chat_request_for(body, Reads::Text)
+}
+
+/// A chat request, judged against [`HONOURED_FIELDS`], [`PINNED_FIELDS`],
+/// [`TOOL_FIELDS`] and, under `reads`, [`HARMONY_FIELDS`] before it is read:
+/// 400 for the first unhonoured field, named when it is OpenAI's or this
+/// server's and never by a word of the caller's own (`not_taken`), or
+/// out-of-range value, 422 for a field of the wrong shape.
+pub fn parse_chat_request_for(
+    body: serde_json::Value,
+    reads: Reads,
+) -> Result<ChatRequest, (StatusCode, String)> {
     use serde_json::Value;
     let refuse = |field: String, why: &str| Err(refusal(&field, why));
     let Some(fields) = body.as_object() else {
@@ -332,16 +444,25 @@ pub fn parse_chat_request(body: serde_json::Value) -> Result<ChatRequest, (Statu
         if HONOURED_FIELDS.contains(&name.as_str()) {
             continue;
         }
+        if HARMONY_FIELDS.contains(&name.as_str()) {
+            if reads == Reads::Harmony {
+                continue;
+            }
+            // gpt-oss's field, whatever its value: never taken and not applied.
+            return Err((
+                StatusCode::BAD_REQUEST,
+                crate::harmony::NO_REASONING_EFFORT.into(),
+            ));
+        }
         if TOOL_FIELDS.contains(&name.as_str()) {
             return refuse(name.clone(), TOOLS_NOT_YET);
         }
         let Some((_, only)) = PINNED_FIELDS.iter().find(|(n, _)| n == name) else {
-            return refuse(
-                quoted(name).to_string(),
-                "not supported by this server (supported: model, messages, \
-                 max_completion_tokens or max_tokens, temperature, top_p, seed, stop, \
-                 response_format, stream, stream_options, chat_template_kwargs, and n 1)",
-            );
+            let why = match reads {
+                Reads::Text => SUPPORTED,
+                Reads::Harmony => SUPPORTED_HARMONY,
+            };
+            return Err(not_taken("", name, OPENAI_FIELDS, why));
         };
         let honoured = match value {
             Value::Number(n) => n.as_f64().map(|v| v.to_string()).as_deref() == Some(*only),
@@ -371,10 +492,12 @@ pub fn parse_chat_request(body: serde_json::Value) -> Result<ChatRequest, (Statu
                 return refuse(format!("messages[].role {role}"), TOOLS_NOT_YET);
             }
             if let Some(name) = message.keys().find(|k| *k != "role" && *k != "content") {
-                return refuse(
-                    format!("messages[].{}", quoted(name)),
+                return Err(not_taken(
+                    "messages[]",
+                    name,
+                    OPENAI_MESSAGE_FIELDS,
                     "not supported (a message is role and content)",
-                );
+                ));
             }
         }
     }
@@ -382,10 +505,12 @@ pub fn parse_chat_request(body: serde_json::Value) -> Result<ChatRequest, (Statu
         if let Some(name) = options.keys().find(|k| {
             !["adapter", "conversation", "end_conversation", "reference"].contains(&k.as_str())
         }) {
-            return refuse(
-                format!("x0ne.{}", quoted(name)),
+            return Err(not_taken(
+                "x0ne",
+                name,
+                X0NE_FIELDS,
                 "not supported (x0ne takes adapter, conversation, end_conversation and reference)",
-            );
+            ));
         }
         match options.get("reference") {
             None => {}
@@ -423,6 +548,15 @@ pub fn parse_chat_request(body: serde_json::Value) -> Result<ChatRequest, (Statu
         }
     }
     let stop = stop_sequences(fields.get("stop"))?;
+    // gpt-oss takes no schema: refused unread, so that no name in it is judged.
+    let schema_asked = fields
+        .get("response_format")
+        .and_then(|f| f.get("type"))
+        .and_then(Value::as_str)
+        == Some("json_schema");
+    if reads == Reads::Harmony && schema_asked {
+        return Err((StatusCode::BAD_REQUEST, crate::harmony::NO_SCHEMA.into()));
+    }
     // Compiled here, before any lock or device: a schema past a bound costs
     // its parse and nothing else (crate::json_schema).
     let json_schema = crate::decoding::response_format(fields.get("response_format"))
@@ -433,13 +567,24 @@ pub fn parse_chat_request(body: serde_json::Value) -> Result<ChatRequest, (Statu
             "not with response_format json_schema (a stop sequence would cut the document)",
         );
     }
-    let thinking = thinking(fields.get("chat_template_kwargs"))?;
+    let enable_thinking = enable_thinking(fields.get("chat_template_kwargs"))?;
+    let thinking = enable_thinking == Some(true);
     if thinking && json_schema.is_some() {
         return refuse(
             "chat_template_kwargs.enable_thinking".into(),
             "not with response_format json_schema (the schema would mask the reasoning too)",
         );
     }
+    // OpenAI's three names, gpt-oss's effort; every other model refuses it
+    // by name before it runs (`server::admit_chat`). The value is never quoted.
+    let reasoning_effort = match fields.get("reasoning_effort") {
+        None | Some(Value::Null) => None,
+        Some(v) => Some(
+            v.as_str()
+                .and_then(crate::harmony::Effort::parse)
+                .ok_or_else(|| refusal("reasoning_effort", "must be low, medium or high"))?,
+        ),
+    };
     let stream = flag(fields, "stream", "stream")?;
     let include_usage = match fields.get("stream_options") {
         None | Some(Value::Null) => false,
@@ -448,18 +593,20 @@ pub fn parse_chat_request(body: serde_json::Value) -> Result<ChatRequest, (Statu
                 return refuse("stream_options".into(), "only with stream: true");
             }
             if let Some(name) = options.keys().find(|k| *k != "include_usage") {
-                return refuse(
-                    format!("stream_options.{}", quoted(name)),
+                return Err(not_taken(
+                    "stream_options",
+                    name,
+                    OPENAI_STREAM_OPTIONS,
                     "not supported (stream_options takes include_usage; \
                      the padding of a stream cannot be turned off)",
-                );
+                ));
             }
             flag(options, "include_usage", "stream_options.include_usage")?
         }
         Some(_) => return refuse("stream_options".into(), "must be an object or null"),
     };
     let mut wire: WireRequest = serde_json::from_value(body)
-        .map_err(|e| (StatusCode::UNPROCESSABLE_ENTITY, unquoted(&e)))?;
+        .map_err(|e| (StatusCode::UNPROCESSABLE_ENTITY, unquoted(&e.to_string())))?;
     wire.x0ne.conversation = conversation;
     let max_tokens = match (wire.max_completion_tokens, wire.max_tokens) {
         (Some(a), Some(b)) if a != b => {
@@ -492,6 +639,8 @@ pub fn parse_chat_request(body: serde_json::Value) -> Result<ChatRequest, (Statu
         stream,
         include_usage,
         thinking,
+        enable_thinking,
+        reasoning_effort,
         x0ne: wire.x0ne,
     })
 }
@@ -514,7 +663,365 @@ impl Drop for ChatMessage {
 #[cfg(test)]
 mod tests {
     use super::{unquoted, WRONG_SHAPE};
-    use serde::de::Error as _;
+    use serde_json::json;
+
+    fn body(extra: serde_json::Value) -> serde_json::Value {
+        let mut body = json!({"messages": [{"role": "user", "content": "hi"}]});
+        for (k, v) in extra.as_object().unwrap() {
+            body[k] = v.clone();
+        }
+        body
+    }
+
+    /// `extra` beside one message, parsed for a model that speaks harmony.
+    fn parse(
+        extra: serde_json::Value,
+    ) -> Result<super::ChatRequest, (axum::http::StatusCode, String)> {
+        super::parse_chat_request_for(body(extra), super::Reads::Harmony)
+    }
+
+    /// Every model but one that speaks harmony refuses `reasoning_effort`
+    /// by name, whatever its value, `null` included, as before gpt-oss was
+    /// served: through [`super::parse_chat_request`], the one parse a
+    /// consumer gets without saying what its model reads. A failure: an
+    /// effort taken and not applied, by the relay, local mode or a TD.
+    #[test]
+    fn a_model_that_does_not_speak_harmony_refuses_reasoning_effort_whatever_its_value() {
+        for value in [
+            json!("low"),
+            json!("medium"),
+            json!("high"),
+            json!(null),
+            json!("minimal"),
+            json!(1),
+            json!({}),
+        ] {
+            let extra = json!({ "reasoning_effort": value });
+            for refused in [
+                super::parse_chat_request(body(extra.clone())),
+                super::parse_chat_request_for(body(extra.clone()), super::Reads::Text),
+            ] {
+                let (status, said) = refused.expect_err("an effort taken");
+                assert_eq!(status, axum::http::StatusCode::BAD_REQUEST, "{value}");
+                assert_eq!(said, crate::harmony::NO_REASONING_EFFORT, "{value}");
+            }
+        }
+    }
+
+    /// A field no model reads is refused with the sentence it had before
+    /// gpt-oss was served, byte for byte; a model that speaks harmony names
+    /// `reasoning_effort` among the fields it reads, and neither a stream nor
+    /// `stop`, which it refuses.
+    #[test]
+    fn an_unknown_field_is_refused_with_the_sentence_its_model_reads() {
+        let before = "logprobs: not supported by this server (supported: model, messages, \
+                      max_completion_tokens or max_tokens, temperature, top_p, seed, stop, \
+                      response_format, stream, stream_options, chat_template_kwargs, and n 1); \
+                      refused rather than ignored";
+        let extra = json!({"logprobs": true});
+        let (_, text) = super::parse_chat_request(body(extra.clone())).unwrap_err();
+        assert_eq!(text, before);
+        let (_, harmony) = parse(extra).unwrap_err();
+        assert_eq!(
+            harmony,
+            "logprobs: not supported by this server (supported: model, messages, \
+             max_completion_tokens or max_tokens, temperature, top_p, seed, response_format, \
+             chat_template_kwargs, reasoning_effort, and n 1); refused rather than ignored"
+        );
+    }
+
+    /// SECURITY: a refusal repeats no name the caller made up, on any model:
+    /// it names the object the field was in and what that object takes. A
+    /// field of OpenAI's own list is still named, by this server's word for
+    /// it. A failure: an identifier put in a field's name comes back in an
+    /// error, which a carrier or a log may keep.
+    #[test]
+    fn a_name_the_caller_made_up_is_never_repeated() {
+        const OWN: &str = "client-2741";
+        let schema = |s: serde_json::Value| {
+            json!({"response_format": {"type": "json_schema",
+                "json_schema": {"name": "x", "schema": s}}})
+        };
+        for (extra, object) in [
+            (json!({OWN: 1}), "the request: "),
+            (json!({"x0ne": {OWN: 1}}), "x0ne: "),
+            (
+                json!({"chat_template_kwargs": {OWN: 1}}),
+                "chat_template_kwargs: ",
+            ),
+            (
+                json!({"stream": true, "stream_options": {OWN: 1}}),
+                "stream_options: ",
+            ),
+            (
+                json!({"messages": [{"role": "user", "content": "hi", OWN: 1}]}),
+                "messages[]: ",
+            ),
+            (
+                json!({"response_format": {"type": OWN}}),
+                "response_format: ",
+            ),
+            (
+                json!({"response_format": {"type": "text", OWN: 1}}),
+                "response_format: ",
+            ),
+            (
+                json!({"response_format": {"type": "json_schema", "json_schema": {OWN: 1}}}),
+                "response_format: json_schema: ",
+            ),
+            (
+                schema(json!({"type": "string", OWN: 1})),
+                "response_format: json_schema.schema: ",
+            ),
+            (
+                schema(json!({"type": OWN})),
+                "response_format: json_schema.schema: ",
+            ),
+            (
+                schema(json!({"type": "object", "properties": {}, "required": [OWN]})),
+                "response_format: json_schema.schema: ",
+            ),
+        ] {
+            for (reads, parsed) in [
+                ("text", super::parse_chat_request(body(extra.clone()))),
+                ("harmony", parse(extra.clone())),
+            ] {
+                let (status, said) = parsed.expect_err("taken");
+                assert_eq!(status, axum::http::StatusCode::BAD_REQUEST, "{said}");
+                assert!(!said.contains(OWN), "{reads}: {said}");
+                if reads == "text" {
+                    assert!(said.starts_with(object), "{object}: {said}");
+                }
+            }
+        }
+        for (extra, named) in [
+            (json!({"logit_bias": 1}), "logit_bias: "),
+            (
+                json!({"prompt_cache_retention": "24h"}),
+                "prompt_cache_retention: ",
+            ),
+            // A word of `response_format`, where its type does not take it.
+            (
+                json!({"response_format": {"type": "text", "json_schema": {}}}),
+                "response_format: `json_schema` is not supported",
+            ),
+            (
+                json!({"response_format": {"type": "json_schema", "strict": true,
+                    "json_schema": {"name": "x", "schema": {"type": "string"}}}}),
+                "response_format: `strict` is not supported",
+            ),
+            (
+                json!({"response_format": {"type": "json_schema",
+                    "json_schema": {"type": "x", "schema": {"type": "string"}}}}),
+                "response_format: json_schema.type is not supported",
+            ),
+            (
+                json!({"stream": true, "stream_options": {"include_obfuscation": false}}),
+                "stream_options.include_obfuscation: ",
+            ),
+            (
+                json!({"messages": [{"role": "user", "content": "hi", "name": "b"}]}),
+                "messages[].name: ",
+            ),
+            (
+                schema(json!({"type": "string", "pattern": "^a"})),
+                "response_format: json_schema.schema: `pattern` ",
+            ),
+        ] {
+            let (_, said) = super::parse_chat_request(body(extra)).unwrap_err();
+            assert!(said.starts_with(named), "{named}: {said}");
+        }
+    }
+
+    /// Every field of OpenAI's own client is served or refused by its name:
+    /// the parameters of `chat.completions.create` in openai-python 3.74.1
+    /// (types/chat/completion_create_params.py). A failure: a caller of that
+    /// client told that "a field" is not supported, and not which.
+    #[test]
+    fn every_field_of_openais_client_is_served_or_named() {
+        for field in [
+            "audio",
+            "frequency_penalty",
+            "function_call",
+            "functions",
+            "logit_bias",
+            "logprobs",
+            "max_completion_tokens",
+            "max_tokens",
+            "messages",
+            "metadata",
+            "modalities",
+            "model",
+            "moderation",
+            "n",
+            "parallel_tool_calls",
+            "prediction",
+            "presence_penalty",
+            "prompt_cache_key",
+            "prompt_cache_options",
+            "prompt_cache_retention",
+            "reasoning_effort",
+            "response_format",
+            "safety_identifier",
+            "seed",
+            "service_tier",
+            "stop",
+            "store",
+            "stream",
+            "stream_options",
+            "temperature",
+            "tool_choice",
+            "tools",
+            "top_logprobs",
+            "top_p",
+            "user",
+            "verbosity",
+            "web_search_options",
+        ] {
+            if super::HONOURED_FIELDS.contains(&field) {
+                continue;
+            }
+            let mut extra = json!({});
+            extra[field] = json!({"client-2741": 2});
+            let (_, said) = super::parse_chat_request(body(extra)).expect_err(field);
+            assert!(said.contains(field), "{field}: {said}");
+            assert!(!said.contains("2741"), "{field}: {said}");
+        }
+    }
+
+    /// A schema asked of gpt-oss is refused before it is read: its refusal
+    /// is one sentence, whatever the schema holds. A failure: the names of a
+    /// schema's properties in an error of gpt-oss.
+    #[test]
+    fn a_schema_asked_of_harmony_is_refused_unread() {
+        for schema in [
+            json!({"type": "string"}),
+            json!({"client-2741": 1}),
+            json!(3),
+        ] {
+            let (status, said) = parse(json!({"response_format": {"type": "json_schema",
+                "json_schema": {"name": "x", "schema": schema}}}))
+            .expect_err("a schema taken");
+            assert_eq!(status, axum::http::StatusCode::BAD_REQUEST);
+            assert_eq!(said, crate::harmony::NO_SCHEMA);
+        }
+    }
+
+    /// SECURITY: every consumer of a chat request outside this file parses
+    /// it with [`super::parse_chat_request`], which refuses
+    /// `reasoning_effort`, or with [`super::parse_chat_request_for`] under
+    /// what its model reads ([`super::Reads::of`]): never a `Reads` written
+    /// by hand. The TD's two routes are the consumers that read harmony. A
+    /// failure: a consumer that takes an effort its model does not apply.
+    #[test]
+    fn every_consumer_parses_under_what_its_model_reads() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let mut files = Vec::new();
+        {
+            let mut todo = vec![root.join("src")];
+            while let Some(d) = todo.pop() {
+                for e in std::fs::read_dir(&d).unwrap() {
+                    let p = e.unwrap().path();
+                    if p.is_dir() {
+                        todo.push(p);
+                    } else if p.extension().is_some_and(|x| x == "rs") {
+                        files.push(p);
+                    }
+                }
+            }
+        }
+        assert!(files.len() > 50, "{}", files.len());
+        let mut harmony_calls = Vec::new();
+        for f in &files {
+            if f.ends_with("openai/request.rs") {
+                continue;
+            }
+            let src = std::fs::read_to_string(f).unwrap();
+            for (at, _) in src.match_indices("parse_chat_request_for(") {
+                let line = src[..at].lines().last().unwrap_or("");
+                if line.trim_start().starts_with("//") {
+                    continue;
+                }
+                let call: String = src[at..].chars().take(160).collect();
+                let reads = call.contains("Reads::of(");
+                assert!(
+                    reads || call.contains("Reads::Text"),
+                    "{}: a Reads written by hand: {call}",
+                    f.display()
+                );
+                if reads {
+                    harmony_calls.push(f.file_name().unwrap().to_string_lossy().to_string());
+                }
+            }
+        }
+        assert_eq!(
+            harmony_calls,
+            ["server.rs", "server.rs"],
+            "{harmony_calls:?}"
+        );
+    }
+
+    /// OpenAI's `reasoning_effort` is read as one of its three names, `null`
+    /// as absent; any other value is a 400 that names the field and quotes
+    /// nothing of the value. A failure: an effort the request did not ask,
+    /// or a value echoed back.
+    #[test]
+    fn reasoning_effort_is_one_of_openais_three_names() {
+        use crate::harmony::Effort;
+        for (value, want) in [
+            (json!("low"), Some(Effort::Low)),
+            (json!("medium"), Some(Effort::Medium)),
+            (json!("high"), Some(Effort::High)),
+            (json!(null), None),
+        ] {
+            let req = parse(json!({ "reasoning_effort": value })).unwrap();
+            assert_eq!(req.reasoning_effort, want, "{value}");
+        }
+        assert_eq!(parse(json!({})).unwrap().reasoning_effort, None);
+        for value in [
+            json!("minimal"),
+            json!("Low"),
+            json!(""),
+            json!("xhigh"),
+            json!("nOne"),
+            json!(1),
+            json!(true),
+            json!(["low"]),
+            json!({"effort": "low"}),
+        ] {
+            let (status, said) = parse(json!({ "reasoning_effort": value })).unwrap_err();
+            assert_eq!(status, axum::http::StatusCode::BAD_REQUEST, "{value}");
+            assert!(said.starts_with("reasoning_effort: "), "{said}");
+            for quoted in ["minimal", "Low", "xhigh", "nOne"] {
+                assert!(!said.contains(quoted), "{value}: {said}");
+            }
+        }
+    }
+
+    /// `enable_thinking` is kept as it was given beside `thinking`: `false`
+    /// apart from absent and `null`, which gpt-oss reads as two efforts.
+    /// Qwen3's `thinking` is what it was.
+    #[test]
+    fn enable_thinking_is_kept_as_given() {
+        for (kwargs, thinking, given) in [
+            (None, false, None),
+            (Some(json!(null)), false, None),
+            (Some(json!({})), false, None),
+            (Some(json!({"enable_thinking": null})), false, None),
+            (Some(json!({"enable_thinking": false})), false, Some(false)),
+            (Some(json!({"enable_thinking": true})), true, Some(true)),
+        ] {
+            let extra = kwargs
+                .clone()
+                .map_or_else(|| json!({}), |k| json!({ "chat_template_kwargs": k }));
+            let req = parse(extra).unwrap();
+            assert_eq!(
+                (req.thinking, req.enable_thinking),
+                (thinking, given),
+                "{kwargs:?}"
+            );
+        }
+    }
 
     /// A sentence [`unquoted`] does not know, or whose expectation carries
     /// a quote, is the fixed one: a failure is a value that reaches a 422.
@@ -528,16 +1035,9 @@ mod tests {
             "invalid sorts: string \"s3cr3t\", expected a string",
             "missing field `s3cr3t`",
         ] {
-            assert_eq!(
-                unquoted(&serde_json::Error::custom(said)),
-                WRONG_SHAPE,
-                "{said}"
-            );
+            assert_eq!(unquoted(said), WRONG_SHAPE, "{said}");
         }
         let said = "invalid type: text \"s3cr3t\", expected a string";
-        assert_eq!(
-            unquoted(&serde_json::Error::custom(said)),
-            "invalid type, expected a string"
-        );
+        assert_eq!(unquoted(said), "invalid type, expected a string");
     }
 }

@@ -1,8 +1,10 @@
 # Models
 
 The engine serves Qwen3, dense, in BF16, on x0ne Core
-(`x0ne-infer/src/core_backend.rs`, `x0ne-core/`), and since 2026-12-12 the
-text model of Ministral 3 14B, in BF16 ([below](#ministral-3-14b)). OLMo 2,
+(`x0ne-infer/src/core_backend.rs`, `x0ne-core/`), since 2026-12-12 the
+text model of Ministral 3 14B, in BF16 ([below](#ministral-3-14b)), and
+gpt-oss 20b and 120b, their experts in MXFP4, one answer at a time
+([below](#gpt-oss)). OLMo 2,
 OLMo 3 and Ministral 3, which the engine before x0ne Core served, left the
 catalog on 2026-11-04; Ministral 3 14B is back in it, the other two are not
 ([CHANGELOG](../CHANGELOG.md)).
@@ -14,8 +16,13 @@ wrong arithmetic answers fluent nonsense, not an error. Refused
 (`core_backend.rs`, `core_config`; `x0ne-core/runtime/src/config.rs` and
 `weights.rs`):
 
-- a family other than Qwen3 dense, Qwen3-MoE and Ministral 3 (the catalog
-  lists Qwen3 dense and Ministral 3 alone, `registry::catalog::ARCHITECTURES`);
+- a family other than Qwen3 dense, Qwen3-MoE, Ministral 3 and gpt-oss.
+  The catalog lists Qwen3 dense, Ministral 3, and gpt-oss 20b and 120b
+  (`registry::catalog::ARCHITECTURES`). gpt-oss is read by x0ne Core's
+  reader of its own (`x0ne-core/runtime/src/gpt_oss.rs`), which takes its
+  config as published and refuses what its engine does not implement: its
+  attention biases, YaRN, sliding layers and MXFP4 experts are not refused,
+  as the items below refuse them for the other families;
 - a `dtype` other than `bfloat16` in `config.json`, or a tensor stored in
   another type; for Ministral 3, a `quantization_config` (its FP8 release);
 - `attention_bias`, `use_sliding_window` or `rope_scaling` set, or a RoPE
@@ -32,8 +39,10 @@ wrong arithmetic answers fluent nonsense, not an error. Refused
 Testable with `make core-gpu` (`scripts/core-gpu.sh`) on an NVIDIA GPU: a
 conformance suite on Qwen3-0.6B and Qwen3-8B, the server's answers equal to
 x0ne Core's own greedy decoding on five prompts, compute-sanitizer over
-the Qwen3-0.6B suite, every kernel and the engine against a CPU reference
-(`x0ne-core/oracle`) and a performance ratchet held to
+the Qwen3-0.6B suite, the kernels of the engine of one answer at a time and
+that engine against a CPU reference (`x0ne-core/oracle`, which holds none of
+the two batches' kernels nor of gpt-oss's: `x0ne-core/PROVENANCE.md`) and a
+performance ratchet held to
 `ci/core-perf-baseline.json`, a regression ratchet for later runs on the same
 card, not a published benchmark: it holds one run, Qwen3-0.6B on an RTX 5090
 (2026-11-10). A run without a GPU marks those steps skipped
@@ -66,10 +75,10 @@ The level is looked up by the served digest (v2: config, tokenizer and every
 weight file, shards with their index) in a table in
 `x0ne-infer/src/openness.rs` — never by name, which any config can claim. A
 digest not in the table is `unknown`, which means unchecked, not closed. Of
-the catalog's six models the table holds two, `qwen3:0.6b` and, since
-2026-12-15, `ministral3:14b`; the other four Qwen3 read `unknown` there. A
-model in shards has no file of its own in the table: no shard and no index
-gives a level, only the served digest does.
+the catalog's eight models the table holds two, `qwen3:0.6b` and, since
+2026-12-15, `ministral3:14b`; the other four Qwen3 and the two gpt-oss read
+`unknown` there. A model in shards has no file of its own in the table: no
+shard and no index gives a level, only the served digest does.
 
 The chat template of a Qwen3 model is Qwen3's, with an empty `<think>` block;
 Ministral 3's is its release's ([below](#ministral-3-14b)). Each marker a
@@ -87,6 +96,87 @@ message to Ministral 3 (`x0ne-infer/src/prompt.rs`, since 2026-10-26; before,
 the whole rendered prompt was tokenized and a message could write a system
 turn). A prompt whose messages hold no special token's string has the same
 token ids as before.
+
+## gpt-oss
+
+`gpt-oss:20b` and `gpt-oss:120b` are OpenAI's gpt-oss-20b and gpt-oss-120b,
+Apache-2.0, mixtures of experts (32 and 128 experts, 4 chosen per token),
+their experts in MXFP4 and every other tensor in BF16, as published. The
+catalog pins both releases file by file; their tokenizer.json is one file,
+byte for byte, the only one they are served with
+(`core_backend::GPT_OSS_TOKENIZER_SHA256`). What is served, and what is not:
+
+- **One answer at a time.** Engine's decode loop drives x0ne Core's gpt-oss
+  session (`core_backend::gpt_oss`); the blind batch and the session batch
+  refuse the family.
+- **The context served is 2048 tokens**, the prompt and the completion
+  together, of the 131,072 the configs state (`core_backend::GPT_OSS_CONTEXT`):
+  x0ne Core's gpt-oss engine feeds a prompt in passes of 128 positions, or of
+  the n the server is started with (`--gpt-oss-prefill-chunk <n>`, 1 to
+  2048), each position with the bits one position per step gives, the same
+  pass length for every request. A prompt of 2048 tokens or more gets a
+  413, as past any model's context, and a completion stops where the two
+  fill 2048: a prompt of 2047 tokens gets one token.
+- **harmony, not a chat template.** The TD's server writes the prompt and
+  splits the answer by channel, whole answers only
+  ([api.md](api.md#gpt-oss-harmony-its-channels-and-its-reasoning-effort)).
+- **What was run.** gpt-oss-20b on a local RTX 5090 on 2026-12-20, then
+  within 8192 tokens of context (`x0ne-infer/src/gpt_oss_core_tests.rs`):
+  Engine's greedy ids equal to x0ne Core's own greedy on the same engine,
+  the first 16 of each of five prompts equal to the ids transformers
+  generated in f32, every client region of the arena read back zero after
+  each answer, the conformance rules every backend passes, and an answer
+  through the TD's server. gpt-oss-120b, whose 65 GB of weights do not fit
+  that card, ran on one H100 on 2026-12-20, in a VM that is not x0ne's image
+  ([below](#gpt-oss-120b-on-an-h100)).
+
+Each gpt-oss entry of the catalog also lists its release's `USAGE_POLICY`,
+OpenAI's usage policy for the model, beside its `LICENSE` (Apache-2.0):
+both are downloaded with the model, neither is part of the served digest,
+and the engine reads neither.
+
+### gpt-oss-120b on an H100
+
+On 2026-12-20 gpt-oss-120b ran on one H100 80GB in confidential computing
+mode, in a GCP `a3-highgpu-1g` VM (an Intel TDX guest) that is not x0ne's
+image, its files fetched and checked by a test kit rather than by
+`x0ne-engine pull`. Two things ran there:
+
+- **Engine's served path**, in x0ne-infer's GPU tests
+  (`gpt_oss_core_tests`) built from the gpt-oss work this release merges:
+  the model loaded as a server loads it, behind the
+  TD's server over HTTP on 127.0.0.1, within the 2048 tokens served. A
+  request of 1,000 prompt tokens answered with one token took 7.69 s with
+  the prompt fed one position per step and 1.81 s with
+  `--gpt-oss-prefill-chunk 128`, the default since 2026-12-22, the median of
+  three each; the decode ran at 123.6 tokens per second either way. The time
+  of these passes varies with the prompt's content: measured in x0ne Core
+  alone, not through the server, the 20b on two GPUs and the 120b on this one
+  ([limitations.md](limitations.md#the-prompts-content-changes-the-gpus-speed)).
+- **x0ne Core's quality gate of the model** (`go5` in x0ne Core's
+  `refs/thresholds.json`), in x0ne Core's own tests: its engine decoding
+  step by step, compared with x0ne Core's f32 reference of the model on
+  five prompts, under values written before the model's first run. The
+  gate is **red** on two values, each on one prompt: on `dev-multiturn`
+  the largest KL divergence over the prompt's last four positions is
+  0.391, gate 0.2; on `en-capital` the engine's top token is the
+  reference's at 89.9 % of the 79 positions, gate 90 %. Every other value
+  holds on the five prompts: each layer's output within its gate, the last
+  positions' logits at most 0.169 from the reference in relative L2 (gate
+  0.375), and on the other prompts a KL of at most 0.029 and a top-1
+  agreement of at least 91.1 %. The 16 greedy tokens, measured and not
+  gated, are the reference's on four prompts and part from them at the
+  eleventh on `dev-multiturn`. Run again on 2026-12-22 with the copy of x0ne
+  Core this release builds and the cuBLAS its CVM image ships (13.4.0.1),
+  the gate gives the same values. vLLM 0.35.0 on a VM of the same type, on
+  2026-12-21, against the same reference: on `dev-multiturn` a KL of at
+  least 0.251 (a lower bound its 20 most likely tokens prove), over the
+  gate too; on `en-capital` a top-1 agreement of 92.4 %, where x0ne Core is
+  71 positions of 79, one under the gate.
+
+gpt-oss-120b is served with that gate red and its values unchanged
+([limitations.md](limitations.md#gpt-oss-120b-does-not-pass-its-quality-gate-on-the-h100)).
+The cause is not established.
 
 ## Ministral 3 14B
 
@@ -121,8 +211,9 @@ FP8 weights, a format x0ne Core does not load. What is served, and what is not:
   (`tests/arch/ministral3_template_table.json`, every conversation of one to
   three messages over six roles, each empty or not, and of four over
   system, user and assistant).
-- **What that template refuses is refused**, a 400 with the template's own
-  reason, before the model runs (`core_backend::core_try_chat_prompt`): a
+- **What that template refuses is refused**, a 400 with the template's
+  reason in a fixed sentence, which names the roles the template takes and
+  never the role it was given, before the model runs (`core_backend::core_try_chat_prompt`): a
   single message that is not a user's or a system's, an assistant turn with
   no text (an empty assistant message between two user ones, for one), a
   conversation that opens on a tool message or a role the template does not

@@ -1,10 +1,17 @@
-//! Qwen3 dense, Qwen3-MoE and Ministral 3 `config.json`, read strictly: anything this engine
-//! does not implement is refused. `read_model` reads the three families for `Engine`;
+//! Qwen3 dense, Qwen3-MoE and Ministral 3 `config.json`, and Mistral Large 3's native
+//! `params.json` with its tensor set, read strictly: an unknown key or a value off what is
+//! implemented is refused. One exception: Mistral Large 3's two published quantization schemes
+//! also quantize activations, which nothing here implements; they are required as published and
+//! the activations are left unquantized (see `Ml3Quant`). `read_model` reads the three families
+//! for `Engine`;
 //! `read_any` reads the two Qwen3 families only, for what does not take Ministral 3 (the blind
 //! batch, the roofline tool).
 
 use crate::error::{format_err, Result};
+use crate::st::TensorSource;
+use safetensors::Dtype;
 use serde_json::Value;
+use std::collections::HashSet;
 use std::path::Path;
 
 #[derive(Debug, Clone, PartialEq)]
@@ -26,12 +33,12 @@ pub struct Qwen3Config {
 /// hand can, and panics here instead of wrapping (2^57 heads gave q_dim 0 in release, 2026-11-04).
 const SIZES_FIT: &str = "a config's derived sizes overflow; from_json refuses such a config";
 
-fn get<'a>(v: &'a Value, key: &str) -> Result<&'a Value> {
+pub(crate) fn get<'a>(v: &'a Value, key: &str) -> Result<&'a Value> {
     v.get(key)
         .ok_or_else(|| crate::Error::Format(format!("config.json: missing {key}")))
 }
 
-fn usize_of(v: &Value, key: &str) -> Result<usize> {
+pub(crate) fn usize_of(v: &Value, key: &str) -> Result<usize> {
     let n = get(v, key)?.as_u64().filter(|&n| n > 0);
     match n.and_then(|n| usize::try_from(n).ok()) {
         Some(n) => Ok(n),
@@ -39,7 +46,7 @@ fn usize_of(v: &Value, key: &str) -> Result<usize> {
     }
 }
 
-fn f64_of(v: &Value, key: &str) -> Result<f64> {
+pub(crate) fn f64_of(v: &Value, key: &str) -> Result<f64> {
     match get(v, key)?.as_f64() {
         Some(x) if x.is_finite() && x > 0.0 => Ok(x),
         _ => format_err(format!("config.json: {key} is not a positive number")),
@@ -54,7 +61,7 @@ fn off(v: &Value, key: &str) -> bool {
     )
 }
 
-fn parse(text: &str) -> Result<Value> {
+pub(crate) fn parse(text: &str) -> Result<Value> {
     serde_json::from_str(text).map_err(|e| crate::Error::Format(format!("config.json: {e}")))
 }
 
@@ -677,5 +684,794 @@ impl Ministral3Config {
 
     pub fn from_file(path: &Path) -> Result<Self> {
         Self::from_json(&std::fs::read_to_string(path)?)
+    }
+}
+
+/// First components of the vision tower's tensor names in Mistral Large 3's native checkpoints;
+/// allowed beside the text tensors when params.json has a `vision_encoder`, and not read.
+pub const ML3_VISION_PREFIXES: [&str; 4] = [
+    "vision_encoder.",
+    "patch_merger.",
+    "pre_mm_projector_norm.",
+    "vision_language_adapter.",
+];
+
+/// The two published quantizations of Mistral Large 3 (compressed-tensors 0.12, format
+/// `nvfp4-pack-quantized` or `float-quantized` with 128 x 128 blocks).
+///
+/// Both schemes quantize the activations of the quantized linears too (`input_activations`:
+/// NVFP4 groups of 16 scaled by `input_global_scale`, block FP8 dynamic groups of 128). The reader
+/// requires that part as published, but the activation quantization is not applied: weights are
+/// dequantized and activations kept wider (W4A16 or W8A16, the precision aimed at), where vLLM
+/// quantizes them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Ml3Quant {
+    /// Every feed-forward linear (dense layers, routed and shared experts) in NVFP4: E2M1 pairs
+    /// packed in U8, an E4M3 scale per 16 values, an F32 global scale; the rest in BF16. Each
+    /// also holds its input's global scale, F32 on a routed expert and BF16 on the dense
+    /// feed-forward and on the shared expert, as the published shards store them.
+    Nvfp4,
+    /// wq_b, wkv_b, wo and every feed-forward linear in E4M3 with a BF16 scale per 128 x 128
+    /// block; the rest in BF16.
+    Fp8Block,
+}
+
+/// Mistral AI's Mistral Large 3 in its native format (`params.json`, `consolidated-*.safetensors`):
+/// MLA with a q LoRA, `first_k_dense_replace` dense layers, then MoE layers with a softmax router
+/// and one shared expert. Read strictly, as vLLM reads it: an unknown key, a value off what is
+/// implemented, or a quantization other than the two published ones is refused (their activation
+/// quantization is required and not applied, see `Ml3Quant`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct MistralLarge3Config {
+    pub dim: usize,
+    pub n_layers: usize,
+    /// Layers in the checkpoint: `n_layers` unless `truncated`.
+    pub checkpoint_layers: usize,
+    pub hidden_dim: usize,
+    pub n_heads: usize,
+    pub q_lora_rank: usize,
+    pub kv_lora_rank: usize,
+    pub qk_nope_head_dim: usize,
+    pub qk_rope_head_dim: usize,
+    pub v_head_dim: usize,
+    pub vocab_size: usize,
+    pub max_position_embeddings: usize,
+    pub norm_eps: f64,
+    pub rope_theta: f64,
+    pub num_experts: usize,
+    pub num_experts_per_tok: usize,
+    pub expert_hidden_dim: usize,
+    pub first_k_dense_replace: usize,
+    /// `yarn.beta` is beta_fast, `yarn.alpha` beta_slow; `apply_scale` false is an attention
+    /// factor of 1 on cos and sin, and no mscale on the softmax.
+    pub yarn: Yarn,
+    pub llama_4_scaling_beta: f64,
+    pub llama_4_original_max_position_embeddings: usize,
+    /// params.json has a `vision_encoder`: the vision tower's tensors are allowed, not read.
+    pub vision: bool,
+    pub quant: Ml3Quant,
+}
+
+const ML3_KEYS: [&str; 21] = [
+    "dim",
+    "head_dim",
+    "hidden_dim",
+    "kv_lora_rank",
+    "llama_4_scaling",
+    "max_position_embeddings",
+    "moe",
+    "n_heads",
+    "n_kv_heads",
+    "n_layers",
+    "norm_eps",
+    "q_lora_rank",
+    "qk_nope_head_dim",
+    "qk_rope_head_dim",
+    "quantization_config",
+    "rope_theta",
+    "tied_embeddings",
+    "v_head_dim",
+    "vision_encoder",
+    "vocab_size",
+    "yarn",
+];
+const ML3_MOE_KEYS: [&str; 11] = [
+    "expert_hidden_dim",
+    "expert_model_parallel",
+    "expert_parallel",
+    "first_k_dense_replace",
+    "num_expert_groups",
+    "num_expert_groups_per_tok",
+    "num_experts",
+    "num_experts_per_tok",
+    "num_shared_experts",
+    "route_every_n",
+    "routed_scale",
+];
+const ML3_YARN_KEYS: [&str; 5] = [
+    "alpha",
+    "apply_scale",
+    "beta",
+    "factor",
+    "original_max_position_embeddings",
+];
+const ML3_LLAMA4_KEYS: [&str; 2] = ["beta", "original_max_position_embeddings"];
+
+/// The first key that occurs twice in one object of `text` (valid JSON), or that is written
+/// with an escape: serde_json keeps the last of two equal keys silently.
+fn ml3_odd_key(text: &str) -> Option<String> {
+    let b = text.as_bytes();
+    // One frame per open object (its keys, and whether a key comes next) or array (None).
+    let mut stack: Vec<Option<(HashSet<String>, bool)>> = Vec::new();
+    let mut i = 0;
+    while i < b.len() {
+        match b[i] {
+            b'{' => stack.push(Some((HashSet::new(), true))),
+            b'[' => stack.push(None),
+            b'}' | b']' => {
+                stack.pop();
+            }
+            b',' => {
+                if let Some(Some((_, next))) = stack.last_mut() {
+                    *next = true;
+                }
+            }
+            b'"' => {
+                let start = i + 1;
+                let mut escaped = false;
+                i += 1;
+                while i < b.len() && b[i] != b'"' {
+                    if b[i] == b'\\' {
+                        escaped = true;
+                        i += 1;
+                    }
+                    i += 1;
+                }
+                let s = text.get(start..i.min(b.len())).unwrap_or_default();
+                if let Some(Some((keys, next))) = stack.last_mut() {
+                    if *next {
+                        if escaped || !keys.insert(s.to_owned()) {
+                            return Some(s.to_owned());
+                        }
+                        *next = false;
+                    }
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+fn ml3_object<'a>(
+    v: &'a Value,
+    key: &str,
+    allowed: &[&str],
+) -> Result<&'a serde_json::Map<String, Value>> {
+    let Some(obj) = v.get(key).and_then(Value::as_object) else {
+        return format_err(format!("params.json: {key} is not an object"));
+    };
+    if let Some(k) = obj.keys().find(|k| !allowed.contains(&k.as_str())) {
+        return format_err(format!("params.json: {key}.{k} is not implemented"));
+    }
+    if let Some(k) = allowed.iter().find(|k| !obj.contains_key(**k)) {
+        return format_err(format!("params.json: {key}.{k} is missing"));
+    }
+    Ok(obj)
+}
+
+/// A whole number from `min` to 2^32 - 1, written as an integer.
+fn ml3_int(obj: &serde_json::Map<String, Value>, key: &str, min: u64) -> Result<usize> {
+    match obj.get(key).and_then(Value::as_u64) {
+        Some(n) if n >= min && n <= u32::MAX as u64 => Ok(n as usize),
+        _ => format_err(format!(
+            "params.json: {key} is not an integer from {min} to {}",
+            u32::MAX
+        )),
+    }
+}
+
+fn ml3_num(obj: &serde_json::Map<String, Value>, key: &str) -> Result<f64> {
+    match obj.get(key).and_then(Value::as_f64) {
+        Some(x) if x.is_finite() => Ok(x),
+        _ => format_err(format!("params.json: {key} is not a number")),
+    }
+}
+
+fn ml3_exact(obj: &serde_json::Map<String, Value>, key: &str, want: u64) -> Result<()> {
+    if obj.get(key).and_then(Value::as_u64) != Some(want) {
+        return format_err(format!("params.json: {key} is not {want}, not implemented"));
+    }
+    Ok(())
+}
+
+/// The quantization_config of each published repository, `version` apart (it is checked to be
+/// a string): compressed-tensors 0.12.3.dev29 wrote it so for both, 2025-11-19.
+fn ml3_quant(v: &Value) -> Result<Ml3Quant> {
+    let Some(q) = v.get("quantization_config").and_then(Value::as_object) else {
+        return format_err("params.json: quantization_config is not an object");
+    };
+    if !q.get("version").is_some_and(Value::is_string) {
+        return format_err("params.json: quantization_config.version is not a string");
+    }
+    let mut q = q.clone();
+    q.remove("version");
+    let q = Value::Object(q);
+    let common = |format: &str, group: &str, scheme: Value, ignore: Value| {
+        serde_json::json!({
+            "config_groups": { group: scheme },
+            "format": format,
+            "global_compression_ratio": null,
+            "ignore": ignore,
+            "kv_cache_scheme": null,
+            "quant_method": "compressed-tensors",
+            "quantization_status": "compressed",
+            "sparsity_config": {},
+            "transform_config": {},
+        })
+    };
+    let nvfp4 = common(
+        "nvfp4-pack-quantized",
+        "NVFP4",
+        serde_json::json!({
+            "format": "nvfp4-pack-quantized",
+            "input_activations": {
+                "actorder": null, "block_structure": null, "dynamic": "local", "group_size": 16,
+                "num_bits": 4, "observer": "static_minmax", "observer_kwargs": {},
+                "strategy": "tensor_group", "symmetric": true, "type": "float"
+            },
+            "output_activations": null,
+            "targets": ["Linear"],
+            "weights": {
+                "actorder": null, "block_structure": null, "dynamic": false, "group_size": 16,
+                "num_bits": 4, "observer": "static_minmax", "observer_kwargs": {},
+                "strategy": "tensor_group", "symmetric": true, "type": "float"
+            }
+        }),
+        serde_json::json!([
+            "model.embed_tokens",
+            "re:patch_merger.*",
+            "re:vision_encoder.*",
+            "re:vision_language_adapter.*",
+            "re:.*attn.*",
+            "re:.*gate$",
+            "lm_head"
+        ]),
+    );
+    let fp8 = common(
+        "float-quantized",
+        "FP8_BLOCK",
+        serde_json::json!({
+            "format": "float-quantized",
+            "input_activations": {
+                "actorder": null, "block_structure": null, "dynamic": true, "group_size": 128,
+                "num_bits": 8, "observer": null, "observer_kwargs": {}, "strategy": "group",
+                "symmetric": true, "type": "float"
+            },
+            "output_activations": null,
+            "targets": ["Linear"],
+            "weights": {
+                "actorder": null, "block_structure": [128, 128], "dynamic": false,
+                "group_size": null, "num_bits": 8, "observer": "static_minmax",
+                "observer_kwargs": {}, "strategy": "block", "symmetric": true, "type": "float"
+            }
+        }),
+        serde_json::json!([
+            "model.embed_tokens",
+            "re:patch_merger.*",
+            "re:vision_encoder.*",
+            "re:vision_language_adapter.*",
+            "re:.*kv_a_proj_with_mqa$",
+            "re:.*q_a_proj$",
+            "re:.*gate$",
+            "lm_head"
+        ]),
+    );
+    if q == nvfp4 {
+        Ok(Ml3Quant::Nvfp4)
+    } else if q == fp8 {
+        Ok(Ml3Quant::Fp8Block)
+    } else {
+        format_err("params.json: quantization_config is neither the published NVFP4 nor the block FP8 scheme")
+    }
+}
+
+/// NVFP4 groups of 16 values per scale along the input dimension.
+const ML3_NVFP4_GROUP: usize = 16;
+/// Ceilings on what a params.json may ask of the tensor list, which grows with their product:
+/// the published model has 61 layers, 128 experts and 90430 text tensors (NVFP4).
+const ML3_MAX_LAYERS: usize = 1024;
+const ML3_MAX_EXPERTS: usize = 4096;
+const ML3_MAX_TENSORS: u64 = 1 << 20;
+/// Block FP8 scales cover 128 x 128 weights; compressed-tensors requires whole blocks.
+const ML3_FP8_BLOCK: usize = 128;
+
+impl MistralLarge3Config {
+    pub fn from_json(text: &str) -> Result<Self> {
+        let v: Value = serde_json::from_str(text)
+            .map_err(|e| crate::Error::Format(format!("params.json: {e}")))?;
+        if let Some(k) = ml3_odd_key(text) {
+            return format_err(format!(
+                "params.json: key {k:?} repeated or escaped in one object"
+            ));
+        }
+        let Some(top) = v.as_object() else {
+            return format_err("params.json: not an object");
+        };
+        if let Some(k) = top.keys().find(|k| !ML3_KEYS.contains(&k.as_str())) {
+            return format_err(format!("params.json: {k} is not implemented"));
+        }
+        if let Some(k) = ML3_KEYS
+            .iter()
+            .find(|k| **k != "vision_encoder" && !top.contains_key(**k))
+        {
+            return format_err(format!("params.json: {k} is missing"));
+        }
+        let vision = match top.get("vision_encoder") {
+            None => false,
+            Some(Value::Object(_)) => true,
+            Some(_) => return format_err("params.json: vision_encoder is not an object"),
+        };
+        if top.get("tied_embeddings") != Some(&Value::Bool(false)) {
+            return format_err("params.json: tied_embeddings is not false, not implemented");
+        }
+        let moe = ml3_object(&v, "moe", &ML3_MOE_KEYS)?;
+        let yarn = ml3_object(&v, "yarn", &ML3_YARN_KEYS)?;
+        let l4 = ml3_object(&v, "llama_4_scaling", &ML3_LLAMA4_KEYS)?;
+        for key in [
+            "num_shared_experts",
+            "num_expert_groups",
+            "num_expert_groups_per_tok",
+            "route_every_n",
+            "expert_parallel",
+            "expert_model_parallel",
+        ] {
+            ml3_exact(moe, key, 1)?;
+        }
+        if moe.get("routed_scale").and_then(Value::as_f64) != Some(1.0) {
+            return format_err("params.json: moe.routed_scale is not 1, not implemented");
+        }
+        if yarn.get("apply_scale") != Some(&Value::Bool(false)) {
+            return format_err("params.json: yarn.apply_scale is not false, not implemented");
+        }
+        let (factor, beta_fast, beta_slow) = (
+            ml3_num(yarn, "factor")?,
+            ml3_num(yarn, "beta")?,
+            ml3_num(yarn, "alpha")?,
+        );
+        if !(factor >= 1.0 && beta_slow > 0.0 && beta_fast > beta_slow) {
+            return format_err("params.json: yarn needs factor >= 1 and beta > alpha > 0");
+        }
+        let l4_beta = ml3_num(l4, "beta")?;
+        if l4_beta < 0.0 {
+            return format_err("params.json: llama_4_scaling.beta is negative");
+        }
+        let orig = ml3_int(yarn, "original_max_position_embeddings", 1)?;
+        let l4_orig = ml3_int(l4, "original_max_position_embeddings", 1)?;
+        if orig != l4_orig {
+            return format_err(
+                "params.json: yarn and llama_4_scaling differ in original_max_position_embeddings",
+            );
+        }
+        let pos = |key: &str| ml3_int(top, key, 1);
+        let num = |key: &str| match top.get(key).and_then(Value::as_f64) {
+            Some(x) if x.is_finite() && x > 0.0 => Ok(x),
+            _ => format_err(format!("params.json: {key} is not a positive number")),
+        };
+        let c = MistralLarge3Config {
+            dim: pos("dim")?,
+            n_layers: pos("n_layers")?,
+            checkpoint_layers: pos("n_layers")?,
+            hidden_dim: pos("hidden_dim")?,
+            n_heads: pos("n_heads")?,
+            q_lora_rank: pos("q_lora_rank")?,
+            kv_lora_rank: pos("kv_lora_rank")?,
+            qk_nope_head_dim: pos("qk_nope_head_dim")?,
+            qk_rope_head_dim: pos("qk_rope_head_dim")?,
+            v_head_dim: pos("v_head_dim")?,
+            vocab_size: pos("vocab_size")?,
+            max_position_embeddings: pos("max_position_embeddings")?,
+            norm_eps: num("norm_eps")?,
+            rope_theta: match num("rope_theta") {
+                Ok(theta) if theta > 1.0 => theta,
+                // ln(theta) divides YaRN's correction range.
+                _ => return format_err("params.json: rope_theta is not above 1"),
+            },
+            num_experts: ml3_int(moe, "num_experts", 1)?,
+            num_experts_per_tok: ml3_int(moe, "num_experts_per_tok", 1)?,
+            expert_hidden_dim: ml3_int(moe, "expert_hidden_dim", 1)?,
+            first_k_dense_replace: ml3_int(moe, "first_k_dense_replace", 0)?,
+            yarn: Yarn {
+                factor,
+                original_max_position_embeddings: orig,
+                beta_fast,
+                beta_slow,
+                attention_factor: 1.0,
+            },
+            llama_4_scaling_beta: l4_beta,
+            llama_4_original_max_position_embeddings: l4_orig,
+            vision,
+            quant: ml3_quant(&v)?,
+        };
+        if c.n_layers > ML3_MAX_LAYERS {
+            return format_err(format!(
+                "params.json: n_layers {} is over {ML3_MAX_LAYERS}",
+                c.n_layers
+            ));
+        }
+        if c.num_experts > ML3_MAX_EXPERTS {
+            return format_err(format!(
+                "params.json: moe.num_experts {} is over {ML3_MAX_EXPERTS}",
+                c.num_experts
+            ));
+        }
+        if pos("n_kv_heads")? != c.n_heads {
+            return format_err(
+                "params.json: n_kv_heads differs from n_heads, MLA has one per head",
+            );
+        }
+        if pos("head_dim")? != c.qk_nope_head_dim + c.qk_rope_head_dim {
+            return format_err("params.json: head_dim is not qk_nope_head_dim + qk_rope_head_dim");
+        }
+        if !c.qk_rope_head_dim.is_multiple_of(2) {
+            return format_err("params.json: qk_rope_head_dim is odd, RoPE needs pairs");
+        }
+        if c.num_experts_per_tok > c.num_experts {
+            return format_err("params.json: moe.num_experts_per_tok exceeds moe.num_experts");
+        }
+        if c.first_k_dense_replace >= c.n_layers {
+            return format_err("params.json: moe.first_k_dense_replace leaves no MoE layer");
+        }
+        c.check_quant_dims()?;
+        // The count and the bytes of the tensor list, before anything lists it.
+        match c.sizes_checked() {
+            None => return format_err("params.json: a size derived from it overflows"),
+            Some((n, _)) if n > ML3_MAX_TENSORS => {
+                return format_err(format!(
+                    "params.json: {n} tensors, over the {ML3_MAX_TENSORS} this reader lists"
+                ))
+            }
+            Some(_) => {}
+        }
+        Ok(c)
+    }
+
+    pub fn from_file(path: &Path) -> Result<Self> {
+        Self::from_json(&std::fs::read_to_string(path)?)
+    }
+
+    /// The quantized dimensions divide into whole NVFP4 groups or whole FP8 blocks.
+    fn check_quant_dims(&self) -> Result<()> {
+        let c = self;
+        let ffn_in = [c.dim, c.hidden_dim, c.expert_hidden_dim];
+        let (dims, unit): (Vec<usize>, usize) = match c.quant {
+            Ml3Quant::Nvfp4 => (ffn_in.to_vec(), ML3_NVFP4_GROUP),
+            Ml3Quant::Fp8Block => {
+                let mut d = ffn_in.to_vec();
+                d.extend([c.q_lora_rank, c.kv_lora_rank]);
+                for per_head in [
+                    c.qk_nope_head_dim + c.qk_rope_head_dim,
+                    c.qk_nope_head_dim + c.v_head_dim,
+                    c.v_head_dim,
+                ] {
+                    match c.n_heads.checked_mul(per_head) {
+                        Some(n) => d.push(n),
+                        None => return format_err("params.json: heads overflow"),
+                    }
+                }
+                (d, ML3_FP8_BLOCK)
+            }
+        };
+        if let Some(d) = dims.iter().find(|d| !d.is_multiple_of(unit)) {
+            return format_err(format!(
+                "params.json: dimension {d} of a quantized linear is not a multiple of {unit}"
+            ));
+        }
+        Ok(())
+    }
+
+    /// The same model cut to its first `layers` layers (1..=checkpoint_layers): the checkpoint
+    /// may still hold the others, which `check` then allows.
+    pub fn truncated(&self, layers: usize) -> Result<Self> {
+        if layers == 0 || layers > self.checkpoint_layers {
+            return format_err(format!(
+                "a cut to {layers} layers of a {}-layer checkpoint",
+                self.checkpoint_layers
+            ));
+        }
+        Ok(MistralLarge3Config {
+            n_layers: layers,
+            ..self.clone()
+        })
+    }
+
+    pub fn is_moe_layer(&self, layer: usize) -> bool {
+        layer >= self.first_k_dense_replace && layer < self.n_layers
+    }
+
+    /// (qk_nope_head_dim + qk_rope_head_dim)^-0.5, with no YaRN mscale. SUPPOSED: read in vLLM's
+    /// source (apply_scale false skips the mscale^2 of its MLA), not compared with it yet; the
+    /// attention_scale gate of refs/thresholds-ml3.json compares it on the real model.
+    pub fn softmax_scale(&self) -> f64 {
+        ((self.qk_nope_head_dim + self.qk_rope_head_dim) as f64).powf(-0.5)
+    }
+
+    /// Every text tensor of the native checkpoint, with its dtype and shape.
+    pub fn expected(&self) -> Vec<(String, Dtype, Vec<usize>)> {
+        self.expected_checked().expect(SIZES_FIT)
+    }
+
+    /// The number of tensors `expected` lists and the sum of their byte lengths, computed
+    /// without listing them.
+    pub fn expected_sizes(&self) -> (u64, u64) {
+        self.sizes_checked().expect(SIZES_FIT)
+    }
+
+    /// `expected_sizes` in checked arithmetic: `None` when a shape, a tensor's bytes, the count
+    /// or the sum does not fit in u64. Mirrors `expected_checked` tensor for tensor.
+    fn sizes_checked(&self) -> Option<(u64, u64)> {
+        let c = self;
+        let n = |x: usize| u64::try_from(x).ok();
+        let sum = |parts: &[Option<(u64, u64)>]| {
+            parts.iter().try_fold((0u64, 0u64), |a, p| {
+                let p = (*p)?;
+                Some((a.0.checked_add(p.0)?, a.1.checked_add(p.1)?))
+            })
+        };
+        let times = |a: (u64, u64), k: u64| Some((a.0.checked_mul(k)?, a.1.checked_mul(k)?));
+        let bf16 = |len: usize| Some((1u64, n(len)?.checked_mul(2)?));
+        // (tensors, bytes) of a linear [rows, cols]: BF16, or quantized (`Some`, with the bytes
+        // of the input_global_scale NVFP4 gives it).
+        let linear = |rows: usize, cols: usize, quantized: Option<u64>| {
+            let (r, k) = (n(rows)?, n(cols)?);
+            let Some(input_scale) = quantized else {
+                return Some((1u64, r.checked_mul(k)?.checked_mul(2)?));
+            };
+            match c.quant {
+                Ml3Quant::Nvfp4 => {
+                    let packed = r.checked_mul(k / 2)?;
+                    let scale = r.checked_mul(k / ML3_NVFP4_GROUP as u64)?;
+                    // The weight's global scale, F32 [1], and the input's, [1].
+                    Some((4, packed.checked_add(scale)?.checked_add(4 + input_scale)?))
+                }
+                Ml3Quant::Fp8Block => {
+                    let b = ML3_FP8_BLOCK as u64;
+                    let scale = (r / b).checked_mul(k / b)?.checked_mul(2)?;
+                    Some((2, r.checked_mul(k)?.checked_add(scale)?))
+                }
+            }
+        };
+        // The attention is quantized in block FP8 only, which has no input_global_scale.
+        let attn_q = (c.quant == Ml3Quant::Fp8Block).then_some(4);
+        let (d, v) = (c.dim, c.vocab_size);
+        let q_rows = c
+            .n_heads
+            .checked_mul(c.qk_nope_head_dim.checked_add(c.qk_rope_head_dim)?)?;
+        let kv_rows = c
+            .n_heads
+            .checked_mul(c.qk_nope_head_dim.checked_add(c.v_head_dim)?)?;
+        let o_cols = c.n_heads.checked_mul(c.v_head_dim)?;
+        let kva_rows = c.kv_lora_rank.checked_add(c.qk_rope_head_dim)?;
+        // input_global_scale: F32 (4 bytes) on a routed expert, BF16 (2) elsewhere.
+        let mlp = |i: usize, s: u64| {
+            sum(&[
+                linear(i, d, Some(s)),
+                linear(d, i, Some(s)),
+                linear(i, d, Some(s)),
+            ])
+        };
+        let top = sum(&[linear(v, d, None), bf16(d), linear(v, d, None)])?;
+        let layer = sum(&[
+            bf16(d),
+            bf16(c.q_lora_rank),
+            bf16(c.kv_lora_rank),
+            bf16(d),
+            linear(c.q_lora_rank, d, None),
+            linear(q_rows, c.q_lora_rank, attn_q),
+            linear(kva_rows, d, None),
+            linear(kv_rows, c.kv_lora_rank, attn_q),
+            linear(d, o_cols, attn_q),
+        ])?;
+        let moe_layers = c.n_layers.saturating_sub(c.first_k_dense_replace);
+        let dense_layers = c.n_layers - moe_layers;
+        let moe = sum(&[
+            linear(c.num_experts, d, None),
+            mlp(c.expert_hidden_dim, 2),
+            times(mlp(c.expert_hidden_dim, 4)?, n(c.num_experts)?),
+        ])?;
+        sum(&[
+            Some(top),
+            times(layer, n(c.n_layers)?),
+            times(mlp(c.hidden_dim, 2)?, n(dense_layers)?),
+            times(moe, n(moe_layers)?),
+        ])
+    }
+
+    fn expected_checked(&self) -> Option<Vec<(String, Dtype, Vec<usize>)>> {
+        let c = self;
+        // Nothing is listed before its count and its bytes are known to fit.
+        if c.sizes_checked()?.0 > ML3_MAX_TENSORS {
+            return None;
+        }
+        let mut out: Vec<(String, Dtype, Vec<usize>)> = Vec::new();
+        let mul = |a: usize, b: usize| a.checked_mul(b);
+        let bf16 = |out: &mut Vec<_>, name: String, shape: Vec<usize>| {
+            out.push((name, Dtype::BF16, shape));
+        };
+        // A linear [rows, cols]: BF16, or quantized as the variant stores it (`Some`, with the
+        // dtype NVFP4 gives its input_global_scale).
+        let linear = |out: &mut Vec<(String, Dtype, Vec<usize>)>,
+                      pre: String,
+                      rows: usize,
+                      cols: usize,
+                      quantized: Option<Dtype>| {
+            let Some(input_scale) = quantized else {
+                out.push((format!("{pre}.weight"), Dtype::BF16, vec![rows, cols]));
+                return;
+            };
+            match c.quant {
+                Ml3Quant::Nvfp4 => {
+                    out.push((
+                        format!("{pre}.weight_packed"),
+                        Dtype::U8,
+                        vec![rows, cols / 2],
+                    ));
+                    out.push((
+                        format!("{pre}.weight_scale"),
+                        Dtype::F8_E4M3,
+                        vec![rows, cols / ML3_NVFP4_GROUP],
+                    ));
+                    out.push((format!("{pre}.weight_global_scale"), Dtype::F32, vec![1]));
+                    out.push((format!("{pre}.input_global_scale"), input_scale, vec![1]));
+                }
+                Ml3Quant::Fp8Block => {
+                    out.push((format!("{pre}.weight"), Dtype::F8_E4M3, vec![rows, cols]));
+                    out.push((
+                        format!("{pre}.weight_scale"),
+                        Dtype::BF16,
+                        vec![rows / ML3_FP8_BLOCK, cols / ML3_FP8_BLOCK],
+                    ));
+                }
+            }
+        };
+        // The attention is quantized in block FP8 only, which has no input_global_scale.
+        let attn_q = (c.quant == Ml3Quant::Fp8Block).then_some(Dtype::F32);
+        let (d, v) = (c.dim, c.vocab_size);
+        bf16(&mut out, "tok_embeddings.weight".into(), vec![v, d]);
+        bf16(&mut out, "norm.weight".into(), vec![d]);
+        bf16(&mut out, "output.weight".into(), vec![v, d]);
+        let q_rows = mul(c.n_heads, c.qk_nope_head_dim + c.qk_rope_head_dim)?;
+        let kv_rows = mul(c.n_heads, c.qk_nope_head_dim + c.v_head_dim)?;
+        let o_cols = mul(c.n_heads, c.v_head_dim)?;
+        let kva_rows = c.kv_lora_rank.checked_add(c.qk_rope_head_dim)?;
+        for l in 0..c.n_layers {
+            let a = format!("layers.{l}.attention");
+            bf16(
+                &mut out,
+                format!("layers.{l}.attention_norm.weight"),
+                vec![d],
+            );
+            bf16(
+                &mut out,
+                format!("{a}.q_a_norm.weight"),
+                vec![c.q_lora_rank],
+            );
+            bf16(
+                &mut out,
+                format!("{a}.kv_a_norm.weight"),
+                vec![c.kv_lora_rank],
+            );
+            bf16(&mut out, format!("layers.{l}.ffn_norm.weight"), vec![d]);
+            linear(&mut out, format!("{a}.wq_a"), c.q_lora_rank, d, None);
+            linear(&mut out, format!("{a}.wq_b"), q_rows, c.q_lora_rank, attn_q);
+            linear(&mut out, format!("{a}.wkv_a_with_mqa"), kva_rows, d, None);
+            linear(
+                &mut out,
+                format!("{a}.wkv_b"),
+                kv_rows,
+                c.kv_lora_rank,
+                attn_q,
+            );
+            linear(&mut out, format!("{a}.wo"), d, o_cols, attn_q);
+            let mlp = |out: &mut Vec<_>, pre: String, i: usize, input_scale: Dtype| {
+                linear(out, format!("{pre}.w1"), i, d, Some(input_scale));
+                linear(out, format!("{pre}.w2"), d, i, Some(input_scale));
+                linear(out, format!("{pre}.w3"), i, d, Some(input_scale));
+            };
+            if c.is_moe_layer(l) {
+                linear(&mut out, format!("layers.{l}.gate"), c.num_experts, d, None);
+                mlp(
+                    &mut out,
+                    format!("layers.{l}.shared_experts"),
+                    c.expert_hidden_dim,
+                    Dtype::BF16,
+                );
+                for e in 0..c.num_experts {
+                    mlp(
+                        &mut out,
+                        format!("layers.{l}.experts.{e}"),
+                        c.expert_hidden_dim,
+                        Dtype::F32,
+                    );
+                }
+            } else {
+                mlp(
+                    &mut out,
+                    format!("layers.{l}.feed_forward"),
+                    c.hidden_dim,
+                    Dtype::BF16,
+                );
+            }
+        }
+        // Every tensor's byte length, and their sum, fit in u64.
+        out.iter().try_fold(0u64, |total, (_, dtype, shape)| {
+            let n = shape
+                .iter()
+                .try_fold(dtype.bitsize() as u64 / 8, |a, &s| a.checked_mul(s as u64))?;
+            total.checked_add(n)
+        })?;
+        Some(out)
+    }
+
+    /// A layer index past `n_layers` that the checkpoint holds (a truncated config).
+    fn dropped_layer(&self, name: &str) -> bool {
+        name.strip_prefix("layers.")
+            .and_then(|r| r.split('.').next())
+            .and_then(|n| n.parse::<usize>().ok())
+            .is_some_and(|l| l >= self.n_layers && l < self.checkpoint_layers)
+    }
+
+    /// The names the whole checkpoint has under the layers a truncated config drops.
+    fn dropped_names(&self) -> Option<HashSet<String>> {
+        if self.checkpoint_layers <= self.n_layers {
+            return Some(HashSet::new());
+        }
+        let whole = MistralLarge3Config {
+            n_layers: self.checkpoint_layers,
+            ..self.clone()
+        };
+        let names = whole.expected_checked()?.into_iter().map(|(n, _, _)| n);
+        Some(names.filter(|n| self.dropped_layer(n)).collect())
+    }
+
+    /// The text tensors of `src` are exactly `expected`, with their dtype, shape and byte length;
+    /// the vision tower's tensors are allowed when params.json has a `vision_encoder`, and so are,
+    /// by name, the tensors of the layers a truncated config drops.
+    pub fn check(&self, src: &impl TensorSource) -> Result<()> {
+        let want = self
+            .expected_checked()
+            .ok_or_else(|| crate::Error::Format("params.json: a derived size overflows".into()))?;
+        let names: HashSet<&str> = want.iter().map(|(n, _, _)| n.as_str()).collect();
+        let dropped = self
+            .dropped_names()
+            .ok_or_else(|| crate::Error::Format("params.json: a derived size overflows".into()))?;
+        for name in src.names() {
+            let vision = self.vision && ML3_VISION_PREFIXES.iter().any(|p| name.starts_with(p));
+            if !names.contains(name.as_str()) && !vision && !dropped.contains(name.as_str()) {
+                return format_err(format!("{name}: unexpected tensor"));
+            }
+        }
+        for (name, dtype, shape) in &want {
+            let t = src
+                .tensor(name)
+                .map_err(|_| crate::Error::Format(format!("{name}: missing")))?;
+            if t.dtype != *dtype {
+                return format_err(format!("{name}: dtype {:?}, expected {dtype:?}", t.dtype));
+            }
+            if t.shape != *shape {
+                return format_err(format!("{name}: shape {:?}, expected {shape:?}", t.shape));
+            }
+            let bytes = shape
+                .iter()
+                .fold(dtype.bitsize() as u64 / 8, |a, &d| a * d as u64);
+            if t.data.len() as u64 != bytes {
+                return format_err(format!(
+                    "{name}: {} bytes, {bytes} for its shape {shape:?}",
+                    t.data.len()
+                ));
+            }
+        }
+        Ok(())
     }
 }

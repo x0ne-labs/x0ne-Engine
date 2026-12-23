@@ -257,6 +257,17 @@ mod tests {
     }
 
     impl LoadedModel for Faulty {
+        fn speaks_harmony(&self) -> bool {
+            self.inner.speaks_harmony()
+        }
+        fn generate_harmony(
+            &self,
+            prompt: &crate::prompt::Prompt,
+            params: &crate::backend::GenerationParams,
+            sink: &mut dyn crate::backend::TokenSink,
+        ) -> anyhow::Result<crate::harmony::Answer> {
+            self.inner.generate_harmony(prompt, params, sink)
+        }
         fn generate(
             &self,
             prompt: &crate::prompt::Prompt,

@@ -100,6 +100,36 @@ Yanked crates are refused (`deny.toml`, `yanked = "deny"`): `yoke-derive`
 2026-10-05, when the lock moved to 0.8.4; `crypto-bigint` 0.7.6, found
 yanked on 2026-11-03, left it that day for 0.7.10.
 
+**DSA-6688-1 and DSA-6716-1 — Linux kernel: missing from the confidential VM
+images up to 0.2.15, applied in the recipe of the next one.** Image 0.2.15 runs
+Debian's linux 6.12.118-1. Debian's two updates of 2026-12-07 and 2026-12-16
+fix 1279 CVEs, the second one in 6.12.122-1. Sorted by the file each one fixes,
+against the image's kernel configuration and its modules, with about ninety
+records read in full, eleven can be reached in that VM: nine by the machine's
+host, two by any client that opens a TCP connection. The most serious is
+CVE-2026-139100: network packets shaped by the host can make the VM's kernel
+write outside a buffer, before anything is decrypted. It stops the VM at least;
+running code that way is neither shown nor ruled out. The two a client can
+reach (CVE-2026-143240, CVE-2026-143347) take CPU time or skew a count. None of
+the eleven is known to hand the VM's memory to the host. All this is read from
+the code and the records: nothing was tried. A node on an image up to 0.2.15
+has these flaws for as long as it runs.
+
+**CVE-2026-65152 — NVIDIA's Linux kernel driver: present in the confidential
+VM images up to 0.2.15, fixed in the recipe of the next one.** NVIDIA's
+security bulletin 5950 of 2026-12-07 (CVSS 3.1: 8.8,
+https://github.com/NVIDIA/product-security/tree/main/2026/5950): a local,
+unprivileged attacker with access to the GPU's device interfaces could modify
+read-only memory shared with the host, up to code execution and escalation
+of privileges. On the R595 branch every driver before 595.112.13 has it. This
+repository holds no driver; the VM image that x0ne serves from does, 595.91.07
+in image 0.2.15. In that VM the program that serves requests and opens the GPU
+is `x0ne-infer`, and no request makes it run a client's code: an attacker would
+first have to take control of `x0ne-infer`, then could use this flaw to
+leave its sandbox for the VM's kernel. That is read from the image's units
+and this code; no exploit was tried. A node on an image up to 0.2.15 has
+the flaw for as long as it runs.
+
 **CVE-2026-85670 — `tokenizers`, process abort while loading a crafted
 `tokenizer.json`: present; no client request supplies the file.** Published on
 2026-09-04 (CNA VulnCheck, CWE-787, CVSS 4.0 availability only;

@@ -88,7 +88,7 @@ schema = 1
 name = "qwen3:0.6b"
 repo = "Qwen/Qwen3-0.6B"
 revision = "c1899de289a04d12100db370d81485cdf75e47ca"   # a commit, never a branch
-architecture = "qwen3"                                   # qwen3 or ministral3 (registry::catalog::ARCHITECTURES)
+architecture = "qwen3"                                   # qwen3, ministral3 or gpt_oss (registry::catalog::ARCHITECTURES)
 license = "Apache-2.0"
 openness = "open-weights"        # optional; tested against src/openness.rs
 measured = "2026-10-10"          # optional; when the digests were taken
@@ -103,7 +103,7 @@ Refused at parse time, with the entry's name and the reason:
 - a revision that is not 40 lowercase hex (a branch or tag can move);
 - a file outside the allow-list: `config.json`, `tokenizer.json`,
   `model.safetensors`, `model-N-of-M.safetensors` with
-  `model.safetensors.index.json`, `LICENSE`, `NOTICE`. Pickle checkpoints
+  `model.safetensors.index.json`, `LICENSE`, `NOTICE`, `USAGE_POLICY`. Pickle checkpoints
   (`.bin`, `.pt`, `.pth`, `.pkl`, `.ckpt`) and Python are named as such in the
   error. Anything with a `/` is refused, so no path leaves the model directory;
 - a sha256 that is not 64 lowercase hex, a size of 0 or above 256 GiB;

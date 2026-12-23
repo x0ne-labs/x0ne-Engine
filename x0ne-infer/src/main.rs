@@ -222,6 +222,10 @@ OPTIONS:
                                  named in docs/attested-channel.md
   --model-store <dir>            cloud mode: where the catalog model is pulled
                                  [default: /run/x0ne/models]
+  --gpt-oss-prefill-chunk <n>    gpt-oss: the prompt positions x0ne Core feeds
+                                 in one prefill pass, 1 to 2048, the same for
+                                 every request; each position gets the bits one
+                                 position per step gives [default: 128]
   --catalog-endpoint <url>       cloud mode: where it is pulled from, AFTER the
                                  attestation (https; plain http on the loopback)
                                  [default: https://huggingface.co]
@@ -877,7 +881,9 @@ async fn run(
     // the one they asked for.
     // The name was validated at parse time (80/81); what remains is the one
     // thing only the hardware can answer — whether it initialises.
-    let backend = match pinned.and_then(|()| open_backend(artifacts, &args.device)) {
+    let backend = match pinned
+        .and_then(|()| open_backend(artifacts, &args.device, args.gpt_oss_prefill_chunk))
+    {
         Ok(b) => b,
         Err((code, msg)) => {
             eprintln!("x0ne-infer: {msg}");
@@ -1210,13 +1216,18 @@ async fn run_cloud(
     };
     timeline.mark(Stage::Hashing);
     let backend = match engine {
-        x0ne_infer::core_backend::CoreEngine::One => open_backend(artifacts, &device)?,
+        x0ne_infer::core_backend::CoreEngine::One => {
+            open_backend(artifacts, &device, args.gpt_oss_prefill_chunk)?
+        }
         batch => open_batch(artifacts, &device, batch)?,
     };
     // Sealed: one envelope, opened under the released key (the plaintext is
     // held in memory beside it while the model loads).
     let loader: cloud_serve::Loader = Box::new(move |key| match &weights {
-        Weights::Public(served) => backend.load_files(&served.weight_files(), key),
+        // Public weights: neither engine reads the key, so the whole diagnostic is said.
+        Weights::Public(served) => backend
+            .load_files(&served.weight_files(), key)
+            .map_err(|e| x0ne_infer::backend::Disclosed(format!("{e:#}")).into()),
         Weights::Sealed(bytes) => backend.load(bytes, key),
     });
     let gpu_ready: cloud_serve::GpuReady = {
@@ -1307,8 +1318,10 @@ async fn run_cloud(
         },
         salt_source: std::sync::Arc::new(urandom32),
         clock: std::sync::Arc::new(now_unix),
-        // They guard the quoting hardware, not the model's queue.
-        quote_limits: cloud_serve::QuoteLimits::default(),
+        // They guard the quoting hardware, not the model's queue: both gates
+        // sized on the engine's lanes, the connections a relay opens at once
+        // and the callers behind them.
+        quote_limits: cloud_serve::GateLimits::for_lanes(engine.lanes()),
         handshake_limits: cloud_serve::HandshakeLimits {
             max_in_flight: args.max_handshakes,
             ..cloud_serve::HandshakeLimits::default()
@@ -1400,14 +1413,28 @@ fn cloud_device(
 }
 
 /// The backend that serves on `device`, by the registry: x0ne Core (`core`)
-/// on the GPU; on the CPU, candle, which only the tests link
+/// on the GPU, gpt-oss's prompts fed in passes of `gpt_oss_prefill_chunk`
+/// positions; on the CPU, candle, which only the tests link
 /// (`candle-reference`). 80: none in this build (rebuild); 79: the device
 /// exists in this build but would not come up, on a CC GPU almost always the
 /// ready state (arm it, do not rebuild).
 fn open_backend(
     artifacts: x0ne_infer::model_spec::ModelArtifacts,
     device: &str,
+    gpt_oss_prefill_chunk: usize,
 ) -> Result<Box<dyn x0ne_infer::backend::InferenceBackend + Send + Sync>, (i32, String)> {
+    #[cfg(feature = "cuda")]
+    if device != "cpu" {
+        return x0ne_infer::core_backend::open_engine_with(
+            artifacts,
+            device,
+            x0ne_infer::core_backend::CoreEngine::One,
+            gpt_oss_prefill_chunk,
+        )
+        .map_err(|e| (79, format!("{e:#}")));
+    }
+    #[cfg(not(feature = "cuda"))]
+    let _ = gpt_oss_prefill_chunk;
     let name = if device == "cpu" {
         x0ne_infer::backends::CANDLE
     } else {
@@ -1639,6 +1666,9 @@ struct Args {
     /// `--catalog-endpoint <url>`: where cloud mode pulls from (https, or
     /// plain http on the loopback: tests, a local mirror).
     catalog_endpoint: String,
+    /// `--gpt-oss-prefill-chunk <n>`: gpt-oss's prompt positions per prefill
+    /// pass of Core, 1 to `GPT_OSS_CONTEXT` (`GPT_OSS_PREFILL_CHUNK` when not typed).
+    gpt_oss_prefill_chunk: usize,
     /// `--attest` was typed: cloud mode refuses a value the config contradicts.
     attest_explicit: bool,
     /// `--device` was typed: in cloud mode the CPU is only ever this choice.
@@ -1683,6 +1713,7 @@ impl Args {
             std::path::PathBuf::from(x0ne_infer::cloud_fetch::DEFAULT_MODEL_STORE);
         let mut sealed_weights: Option<std::path::PathBuf> = None;
         let mut catalog_endpoint = x0ne_infer::registry::DEFAULT_ENDPOINT.to_string();
+        let mut gpt_oss_prefill_chunk = x0ne_infer::core_backend::GPT_OSS_PREFILL_CHUNK;
         let mut attest_explicit = false;
         let mut device_explicit = false;
         let mut it = argv.into_iter();
@@ -1715,6 +1746,7 @@ impl Args {
                 | "--tls-listen"
                 | "--model-store"
                 | "--sealed-weights"
+                | "--gpt-oss-prefill-chunk"
                 | "--catalog-endpoint") => f,
                 other => return Err(format!("unknown argument {}", shown(other))),
             };
@@ -1781,6 +1813,15 @@ impl Args {
                 "--tls-listen" => tls_listen = Some(value),
                 "--model-store" => model_store = value.into(),
                 "--sealed-weights" => sealed_weights = Some(value.into()),
+                // 0 would feed no prompt; past the context, a pass no prompt fills.
+                "--gpt-oss-prefill-chunk" => {
+                    let ctx = x0ne_infer::core_backend::GPT_OSS_CONTEXT;
+                    gpt_oss_prefill_chunk = value
+                        .parse::<usize>()
+                        .ok()
+                        .filter(|n| (1..=ctx).contains(n))
+                        .ok_or_else(|| refused(flag, &format!("an integer from 1 to {ctx}")))?;
+                }
                 _ => catalog_endpoint = value,
             }
         }
@@ -1831,6 +1872,7 @@ impl Args {
             model_store,
             sealed_weights,
             catalog_endpoint,
+            gpt_oss_prefill_chunk,
             attest_explicit,
             device_explicit,
         })
@@ -2624,6 +2666,64 @@ mod tests {
         }
         let e = super::Args::parse(["--listen".to_string(), String::new()]).err();
         assert_eq!(e.as_deref(), Some("--listen needs a value"));
+    }
+
+    /// `--gpt-oss-prefill-chunk <n>`: the prompt positions x0ne Core's gpt-oss engine feeds in one
+    /// prefill pass, 1 to the context gpt-oss is served with (`GPT_OSS_CONTEXT`); out of range,
+    /// or not a number, refused at start-up (exit 2), the flag named and the value not printed.
+    #[test]
+    fn the_gpt_oss_prefill_chunk_is_one_to_the_context() {
+        let parse = |line: &str| super::Args::parse(line.split_whitespace().map(String::from));
+        let ctx = x0ne_infer::core_backend::GPT_OSS_CONTEXT;
+        for n in [1, 7, 128, ctx] {
+            parse(&format!("--gpt-oss-prefill-chunk {n}")).unwrap_or_else(|e| panic!("{n}: {e}"));
+        }
+        for v in [
+            "0".to_string(),
+            (ctx + 1).to_string(),
+            "-1".into(),
+            "128x".into(),
+        ] {
+            let e = parse(&format!("--gpt-oss-prefill-chunk {v}"))
+                .err()
+                .unwrap_or_else(|| panic!("{v} accepted"));
+            assert!(e.starts_with("--gpt-oss-prefill-chunk"), "{v}: {e}");
+            // A one-digit value may appear in the bounds the message names.
+            assert!(
+                v.len() < 2 || !e.contains(&v),
+                "{v}: the value is printed: {e}"
+            );
+        }
+    }
+
+    /// Without `--gpt-oss-prefill-chunk`, a cloud start (the image's unit types no such flag) and
+    /// a plain start both load gpt-oss with passes of 128 prompt positions; the two loads take the
+    /// parsed value, and a typed one stands. One position per pass took 7.69 s to the first token
+    /// of a 1,000-token prompt on the 120B, 128 took 1.81 s (docs/models.md).
+    #[test]
+    fn a_start_without_the_flag_prefills_gpt_oss_by_128() {
+        let chunk = |line: &str| {
+            super::Args::parse(line.split_whitespace().map(String::from))
+                .unwrap_or_else(|e| panic!("{line}: {e}"))
+                .gpt_oss_prefill_chunk
+        };
+        let cloud = "--cloud-config /run/x0ne/config.json --tls-listen 0.0.0.0:443 --device cuda \
+                     --attest cpu+gpu --model-store /run/x0ne/models";
+        let plain = "--model-dir /models/gpt-oss --device cuda --listen 127.0.0.1:8477";
+        for line in [cloud, plain] {
+            assert_eq!(chunk(line), 128, "{line}");
+            assert_eq!(chunk(&format!("{line} --gpt-oss-prefill-chunk 1")), 1);
+        }
+        assert!(super::USAGE.contains("position per step gives [default: 128]"));
+        let src = include_str!("main.rs");
+        let code = &src[..src.find("#[cfg(test)]").expect("the tests")];
+        let loads = code.matches("open_backend(artifacts, &").count();
+        let passed = code.matches("device, args.gpt_oss_prefill_chunk)").count();
+        assert_eq!(
+            (loads, passed),
+            (2, 2),
+            "a load does not take the parsed value"
+        );
     }
 
     /// `--tls-key-exchange`: the hybrid group or X25519 when not typed,

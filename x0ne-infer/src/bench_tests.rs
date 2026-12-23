@@ -144,6 +144,105 @@ fn session_of(v: &str) -> Result<crate::session_batch::SessionShape, String> {
     Ok(shape)
 }
 
+/// The positions of a lane of gate G1's session batch
+/// (`gpu::g1_session_answers_are_their_alone_answers`): 4096, or `X0NE_G1_MAX_CTX` when it
+/// names more, a whole number of pages: the shape a node serves. SECURITY: fewer than 4096 is
+/// refused, the gate never runs on a smaller batch than its own.
+fn g1_max_ctx(get: &dyn Fn(&str) -> Option<String>) -> Result<usize, String> {
+    const OWN: usize = 4096;
+    let Some(v) = get("X0NE_G1_MAX_CTX") else {
+        return Ok(OWN);
+    };
+    let bad = |why: &str| format!("X0NE_G1_MAX_CTX={v:?}: {why}");
+    let n: usize = v.trim().parse().map_err(|_| bad("a whole number"))?;
+    if n < OWN {
+        return Err(bad("fewer positions than the gate's own 4096"));
+    }
+    crate::session_batch::SessionShape {
+        lanes: 32,
+        max_ctx: n,
+        pages: 0,
+        chunk: 512,
+    }
+    .check()
+    .map_err(|e| bad(&format!("{e:#}")))?;
+    Ok(n)
+}
+
+/// What `gpu::served_waves` reads beyond the bench's settings, in `X0NE_SERVED_*` variables.
+#[derive(Debug, Clone, PartialEq)]
+struct Served {
+    /// `X0NE_SERVED_MODEL` (qwen3:8b): the catalog model the relay asks for.
+    model: String,
+    /// `X0NE_SERVED_CALLERS` (16): client sessions, request `i` of a wave by caller `i` mod it.
+    callers: usize,
+    /// `X0NE_SERVED_SECRETS`: batch secrets the callers hold between them. Over a session
+    /// batch (`X0NE_BENCH_SESSION`), 1 to the callers, and it must be given; without one, 0.
+    secrets: usize,
+    /// `X0NE_SERVED_SPREAD` (interleaved): `interleaved` or `blocks`.
+    spread: crate::cloud_e2e_tests::served_load::Spread,
+    /// `X0NE_SERVED_AGAIN`: waves sent once more after the plan, `16x60,48x3600`.
+    again: Vec<(u64, u64)>,
+    /// `X0NE_SERVED_ALONE`: waves each of whose questions is first asked alone, same form.
+    alone: Vec<(u64, u64)>,
+}
+
+/// The served load's settings `get` gives; `batch`: over a session batch.
+fn served(get: &dyn Fn(&str) -> Option<String>, batch: bool) -> Result<Served, String> {
+    use crate::cloud_e2e_tests::served_load::Spread;
+    let number = |k: &str| match get(k) {
+        None => Ok(None),
+        Some(v) => v
+            .trim()
+            .parse::<usize>()
+            .map(Some)
+            .map_err(|_| format!("{k}={v:?}: a whole number")),
+    };
+    let cells = |k: &str| -> Result<Vec<(u64, u64)>, String> {
+        let Some(v) = get(k).filter(|v| !v.trim().is_empty()) else {
+            return Ok(Vec::new());
+        };
+        v.split(',')
+            .map(|cell| {
+                let (c, length) = cell.trim().split_once('x')?;
+                Some((c.parse().ok()?, length.parse().ok()?))
+            })
+            .collect::<Option<_>>()
+            .ok_or_else(|| format!("{k}={v:?}: cells as 16x60,48x3600"))
+    };
+    let callers = number("X0NE_SERVED_CALLERS")?.unwrap_or(16);
+    if !(1..=64).contains(&callers) {
+        return Err(format!("X0NE_SERVED_CALLERS={callers}: 1 to 64"));
+    }
+    let secrets = match (batch, number("X0NE_SERVED_SECRETS")?) {
+        (true, Some(n)) if (1..=callers).contains(&n) => n,
+        (true, got) => {
+            return Err(format!(
+                "X0NE_SERVED_SECRETS={got:?}: over a session batch, 1 to the {callers} callers"
+            ))
+        }
+        (false, None | Some(0)) => 0,
+        (false, Some(n)) => {
+            return Err(format!(
+                "X0NE_SERVED_SECRETS={n}: no batch secret without X0NE_BENCH_SESSION"
+            ))
+        }
+    };
+    let spread = match get("X0NE_SERVED_SPREAD") {
+        None => Spread::Interleaved,
+        Some(v) => Spread::named(v.trim())
+            .ok_or_else(|| format!("X0NE_SERVED_SPREAD={v:?}: interleaved or blocks"))?,
+    };
+    Ok(Served {
+        model: get("X0NE_SERVED_MODEL").unwrap_or_else(|| "qwen3:8b".into()),
+        callers,
+        secrets,
+        spread,
+        again: cells("X0NE_SERVED_AGAIN")?,
+        alone: cells("X0NE_SERVED_ALONE")?,
+    })
+}
+
 /// The settings `get` gives, defaults where it gives none.
 fn settings(get: &dyn Fn(&str) -> Option<String>) -> Result<Settings, String> {
     let number = |k: &str, default: usize, least: usize| match get(k) {
@@ -373,6 +472,17 @@ fn read_ids(dir: &Path, file: &str, vocab: usize) -> Result<Vec<u32>, String> {
 struct Shared(Arc<dyn LoadedModel>);
 
 impl LoadedModel for Shared {
+    fn speaks_harmony(&self) -> bool {
+        self.0.speaks_harmony()
+    }
+    fn generate_harmony(
+        &self,
+        prompt: &crate::prompt::Prompt,
+        params: &crate::backend::GenerationParams,
+        sink: &mut dyn crate::backend::TokenSink,
+    ) -> anyhow::Result<crate::harmony::Answer> {
+        self.0.generate_harmony(prompt, params, sink)
+    }
     fn generate(&self, prompt: &Prompt, max_tokens: usize) -> anyhow::Result<(String, (u32, u32))> {
         self.0.generate(prompt, max_tokens)
     }
@@ -1399,7 +1509,9 @@ mod gpu {
 
     /// SECURITY, gate G1 of the session batch, through the Engine on the model
     /// of `X0NE_BENCH_MODEL` (Qwen3-8B): `SessionBatchModel` over x0ne Core's session engine
-    /// (32 lanes of 4096 positions, chunks of 512, pages as the card holds). 32 requests, the
+    /// (32 lanes of 4096 positions, chunks of 512, pages as the card holds; with
+    /// `X0NE_G1_MAX_CTX`, lanes of that many positions, never fewer than 4096: the shape a
+    /// node serves, before it is switched on). 32 requests, the
     /// 16 prompts of G1 greedy (picked on the device) and the same 16 sampled with their own
     /// seeds (picked on the host from their rows), each alone first; then groups of 2, 8, 16
     /// and 32 sent at once, in two drawn orders each, the first of each group leaving after
@@ -1417,10 +1529,14 @@ mod gpu {
         use crate::backend::{BatchKey, Sampling};
         let shape = crate::session_batch::SessionShape {
             lanes: 32,
-            max_ctx: 4096,
+            max_ctx: g1_max_ctx(&|k| std::env::var(k).ok()).unwrap_or_else(|e| panic!("{e}")),
             pages: 0,
             chunk: 512,
         };
+        println!(
+            "MEASURE g1-session shape: {} lanes of {} positions, chunks of {}",
+            shape.lanes, shape.max_ctx, shape.chunk
+        );
         let model = session_model(shape);
         let client = BatchKey::Client([9u8; 32]);
         let max = 32;
@@ -1534,6 +1650,178 @@ mod gpu {
             }
         }
         println!("MEASURE g1-session answers compared {checked}, all identical");
+    }
+
+    /// SECURITY, stage 4b (invariants 1, 1b, 2 and 5 on x0ne Core's session
+    /// engine): the three boots of `cloud_e2e_tests::session_callers` on the model of
+    /// `X0NE_BENCH_MODEL` (Qwen3-8B) at G1's shape (32 lanes of 4096 positions, chunks of 512,
+    /// pages as the card holds). Each boot loads the engine anew, its step thread recording
+    /// each launch to the file `X0NE_STEP_KEYS` names (`core_backend::load_session_recording`);
+    /// a relay asked for that session batch stands before the first two, and callers who are
+    /// x0ne-sdk seal their batch secrets to the TD it verified. Read from the history files and
+    /// each answer's `x0ne.step_request`: no step holds two keys, and two requests of one
+    /// caller shared one (two secrets); two sessions of one secret shared a step and the caller
+    /// of another never joined them, each answer its answer alone; one secret is one key
+    /// whatever the session, the connection and the carrier's header, and the same sealed bytes
+    /// sent again are refused with no line; one secret is two keys at two boots, of one config
+    /// byte for byte too. It prints the first token and the tokens per second of A, B and C,
+    /// alone and together. The TDs pad at the production tick; the evidence is the lab's
+    /// (no TDX here). A failure is one of `session_callers::served`'s.
+    #[cfg(feature = "cuda")]
+    #[test]
+    #[ignore = "GPU: X0NE_BENCH_MODEL (Qwen3-8B), X0NE_STEP_KEYS"]
+    fn sealed_callers_share_a_session_steps_by_their_secret_behind_a_relay() {
+        use crate::cloud_e2e_tests::session_callers::{served, Load, Run};
+        let d = model_of(&from_env()).0;
+        let history = PathBuf::from(
+            std::env::var_os(crate::step_keys::ENV)
+                .unwrap_or_else(|| panic!("set {}", crate::step_keys::ENV)),
+        );
+        let shape = crate::session_batch::SessionShape {
+            lanes: 32,
+            max_ctx: 4096,
+            pages: 0,
+            chunk: 512,
+        };
+        let load: Load = Arc::new(move || {
+            let weights = crate::shards::map_dir(&d)?;
+            let model = crate::core_backend::load_session_recording(
+                &g1_artifacts(&d),
+                &weights.as_files(),
+                "cuda",
+                shape,
+            )?;
+            Ok(Box::new(model) as Box<dyn LoadedModel>)
+        });
+        served(&Run {
+            on: "the RTX 5090 (Qwen3-8B, 32 lanes of 4096, chunks of 512)",
+            model: "qwen3:8b".into(),
+            shape: crate::cloud_config::SessionBatch {
+                lanes: 32,
+                max_ctx: 4096,
+                chunk: 512,
+                pages: 0,
+            },
+            load,
+            history,
+            prompts: g1_prompts().into_iter().take(12).collect(),
+            max_tokens: 32,
+            timed: (5, 64),
+            load_within: Duration::from_secs(900),
+            production_tick: true,
+        });
+    }
+
+    /// Stage 5, measurement only: the plan of [`b1_waves`] (`X0NE_B1_PLAN`, bench-engine.py's
+    /// load) sent through the served sealed path on the model of `X0NE_BENCH_MODEL`:
+    /// `X0NE_SERVED_CALLERS` (16) sessions of x0ne-sdk, each question sealed as a stream, the
+    /// relay (`relay::run`), the TD's own server over mutual TLS, each receipt checked
+    /// (`cloud_e2e_tests::served_load`). Without `X0NE_BENCH_SESSION`: the relay asks for no
+    /// batch, the TD answers one stream at a time on x0ne Core (before). With it: the relay
+    /// asks for that session batch, and the callers hold `X0NE_SERVED_SECRETS` batch secrets
+    /// between them, spread as `X0NE_SERVED_SPREAD` says (after); with `X0NE_STEP_KEYS` its
+    /// step thread records each launch to that file (`core_backend::load_session_recording`),
+    /// read after every wave for the requests each step held and the batch keys they ran
+    /// under, and without it the session batch is loaded as a server loads it and no step is
+    /// read. The waves of `X0NE_SERVED_AGAIN` are sent once more after the plan; each question
+    /// of the waves of `X0NE_SERVED_ALONE` is first asked alone, and every later answer to it
+    /// must be that one. The ceiling of a completion is the plan's largest `max_tokens`. One
+    /// line per request and per wave (`served-request:`, `served-wave:`); a refusal is a line.
+    /// The TD pads at the production tick; the evidence is the lab's (no TDX here). A failure
+    /// is a TD that does not come to serve, an answer that is not its answer alone, or a launch
+    /// that held requests of two batch keys.
+    #[cfg(feature = "cuda")]
+    #[test]
+    #[ignore = "GPU: X0NE_BENCH_MODEL (Qwen3-8B), X0NE_B1_PLAN, X0NE_SERVED_SECRETS"]
+    fn served_waves() {
+        use crate::cloud_e2e_tests::served_load::{run, Bench, Load};
+        let s = from_env();
+        let set = served(&|k| std::env::var(k).ok(), s.session.is_some())
+            .unwrap_or_else(|e| panic!("{e}"));
+        let d = model_of(&s).0;
+        let plan_path = std::env::var("X0NE_B1_PLAN").expect("X0NE_B1_PLAN: the plan file");
+        let plan: Value = serde_json::from_slice(&std::fs::read(&plan_path).expect("the plan"))
+            .expect("the plan's JSON");
+        let ceiling = plan["waves"]
+            .as_array()
+            .expect("waves")
+            .iter()
+            .filter_map(|w| w["max_tokens"].as_u64())
+            .max()
+            .expect("a wave") as usize;
+        let history = s
+            .session
+            .and_then(|_| std::env::var_os(crate::step_keys::ENV))
+            .map(PathBuf::from);
+        let recording = history.is_some();
+        let (batch, load): (_, Load) = match s.session {
+            None => (
+                None,
+                Arc::new(move || {
+                    let registry = crate::backends::Registry::default();
+                    let entry = registry
+                        .get("core")
+                        .ok_or_else(|| anyhow::anyhow!("no core backend in this build"))?;
+                    let weights = crate::shards::map_dir(&d)?;
+                    let key = crate::keys::test_released_key(vec![7u8; 32]);
+                    entry
+                        .open(g1_artifacts(&d), "cuda")?
+                        .load_files(&weights.as_files(), &key)
+                }),
+            ),
+            Some(shape) => (
+                Some(crate::cloud_config::SessionBatch {
+                    lanes: u32::try_from(shape.lanes).expect("lanes"),
+                    max_ctx: u32::try_from(shape.max_ctx).expect("max_ctx"),
+                    chunk: u32::try_from(shape.chunk).expect("chunk"),
+                    pages: u32::try_from(shape.pages).expect("pages"),
+                }),
+                Arc::new(move || {
+                    let weights = crate::shards::map_dir(&d)?;
+                    let (artifacts, files) = (g1_artifacts(&d), weights.as_files());
+                    let model = if recording {
+                        crate::core_backend::load_session_recording(
+                            &artifacts, &files, "cuda", shape,
+                        )?
+                    } else {
+                        crate::core_backend::load_session(&artifacts, &files, "cuda", shape)?
+                    };
+                    Ok(Box::new(model) as Box<dyn LoadedModel>)
+                }),
+            ),
+        };
+        run(&Bench {
+            on: format!(
+                "x0ne Core ({}), {}",
+                set.model,
+                s.session
+                    .map_or("one answer at a time".to_owned(), |v| format!(
+                        "session batch {},{},{}{}",
+                        v.lanes,
+                        v.max_ctx,
+                        v.chunk,
+                        if recording {
+                            ", its launches recorded"
+                        } else {
+                            ""
+                        }
+                    ))
+            ),
+            model: set.model,
+            batch,
+            load,
+            history,
+            callers: set.callers,
+            secrets: set.secrets,
+            spread: set.spread,
+            plan,
+            again: set.again,
+            alone: set.alone,
+            max_completion_tokens: ceiling,
+            load_within: Duration::from_secs(900),
+            waves_within: Duration::from_secs(3600),
+            production_tick: true,
+        });
     }
 
     /// Callers who leave free their lane and pages, on x0ne Core's session
@@ -2684,6 +2972,85 @@ fn the_session_setting_names_a_session_batch() {
     assert_eq!(settings(&env_of(&[])).unwrap().session, None);
 }
 
+/// SECURITY: gate G1 runs on lanes of 4096 positions unless `X0NE_G1_MAX_CTX` names more,
+/// a shape the session engine takes (the served 16384); a smaller batch than the gate's own,
+/// or a shape the engine refuses, stops the gate before it loads. A failure is G1 run, and
+/// reported green, on a smaller batch than its own.
+#[test]
+fn gate_g1_runs_at_its_own_shape_or_a_larger_one() {
+    assert_eq!(g1_max_ctx(&env_of(&[])), Ok(4096));
+    assert_eq!(
+        g1_max_ctx(&env_of(&[("X0NE_G1_MAX_CTX", "16384")])),
+        Ok(16384)
+    );
+    assert_eq!(
+        g1_max_ctx(&env_of(&[("X0NE_G1_MAX_CTX", "4096")])),
+        Ok(4096)
+    );
+    for bad in ["2048", "0", "4095", "5000", "x", "-1", ""] {
+        assert!(
+            g1_max_ctx(&env_of(&[("X0NE_G1_MAX_CTX", bad)])).is_err(),
+            "{bad:?} taken"
+        );
+    }
+}
+
+/// The served load's settings: sixteen callers by default; over a session batch the secrets
+/// must be given, 1 to the callers; without one, none may be; the spread and the cells by
+/// their names. A failure is a run that would measure another load than the one asked.
+#[test]
+fn the_served_load_s_settings_name_its_callers_and_their_secrets() {
+    use crate::cloud_e2e_tests::served_load::Spread;
+    let off = served(&env_of(&[]), false).unwrap();
+    assert_eq!(
+        (off.model.as_str(), off.callers, off.secrets, off.spread),
+        ("qwen3:8b", 16, 0, Spread::Interleaved)
+    );
+    assert!(off.again.is_empty() && off.alone.is_empty());
+    assert_eq!(
+        served(&env_of(&[("X0NE_SERVED_SECRETS", "0")]), false).unwrap(),
+        off
+    );
+    let on = served(
+        &env_of(&[
+            ("X0NE_SERVED_SECRETS", "2"),
+            ("X0NE_SERVED_SPREAD", "blocks"),
+            ("X0NE_SERVED_AGAIN", "16x60"),
+            ("X0NE_SERVED_ALONE", "16x60, 16x3600"),
+            ("X0NE_SERVED_MODEL", "qwen3:14b"),
+        ]),
+        true,
+    )
+    .unwrap();
+    assert_eq!(
+        (on.model.as_str(), on.secrets, on.spread),
+        ("qwen3:14b", 2, Spread::Blocks)
+    );
+    assert_eq!(on.again, [(16, 60)]);
+    assert_eq!(on.alone, [(16, 60), (16, 3600)]);
+    let sixteen = served(&env_of(&[("X0NE_SERVED_SECRETS", "16")]), true).unwrap();
+    assert_eq!(sixteen.secrets, 16);
+    // A batch without its secrets named, with none, or with more than callers; secrets
+    // without a batch; a spread, a cell or a count that is not one.
+    assert!(served(&env_of(&[]), true).is_err());
+    assert!(served(&env_of(&[("X0NE_SERVED_SECRETS", "0")]), true).is_err());
+    assert!(served(&env_of(&[("X0NE_SERVED_SECRETS", "17")]), true).is_err());
+    assert!(served(&env_of(&[("X0NE_SERVED_SECRETS", "1")]), false).is_err());
+    for (k, v) in [
+        ("X0NE_SERVED_SPREAD", "round"),
+        ("X0NE_SERVED_AGAIN", "16-60"),
+        ("X0NE_SERVED_ALONE", "16x"),
+        ("X0NE_SERVED_CALLERS", "0"),
+        ("X0NE_SERVED_CALLERS", "65"),
+        ("X0NE_SERVED_CALLERS", "x"),
+    ] {
+        assert!(
+            served(&env_of(&[("X0NE_SERVED_SECRETS", "1"), (k, v)]), true).is_err(),
+            "{k}={v} taken"
+        );
+    }
+}
+
 #[test]
 fn the_settings_scripts_bench_sh_passes() {
     let d = settings(&env_of(&[])).unwrap();
@@ -2873,56 +3240,64 @@ async fn an_engine_case_measures_a_stream_and_a_whole_answer() {
     assert_eq!(long["skipped"], "3 + 6 tokens exceed the context of 8");
 }
 
-/// One place and no waiting room: the callers beyond it are refused with a Retry-After of 1 s,
-/// counted, never errors, and wait it out within the level.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_full_queue_is_counted_as_refusals_with_their_retry_after() {
-    let mut admission = Admission::new(0);
-    admission.retry_after_seconds = 1;
-    let addr = spawn(paced(5), Tick::SHORT, admission, None).await;
-    let b = body(&json!([{"role": "user", "content": "hi"}]), 4, true);
-    let (seen, seconds) = run_clients(
-        &url(addr),
-        &b,
-        4,
-        Instant::now(),
-        Duration::from_millis(300),
-    )
-    .await;
-    let v = level_summary(&seen, 4, seconds);
-    assert_eq!(v["errors"], 0, "{v}");
-    assert!(v["ok"].as_u64().is_some_and(|n| n >= 1), "{v}");
-    assert!(v["rejected"].as_u64().is_some_and(|n| n >= 1), "{v}");
-    assert_eq!(v["rejected_without_retry_after"], 0, "{v}");
-    assert_eq!(v["retry_after_s"], json!({"min": 1.0, "max": 1.0}), "{v}");
-    assert_eq!(
-        v["requests"].as_u64(),
-        Some(v["ok"].as_u64().unwrap() + v["rejected"].as_u64().unwrap())
-    );
-}
+/// The tests of this module held on the host's clock: `make ci` runs them
+/// alone, one at a time, in steps of their own (`test-timing*`,
+/// ci/inside.sh); the steps that run tests at once skip them: a host whose
+/// CPUs are all taken can fail them with nothing wrong in the code.
+mod host_clock {
+    use super::*;
 
-/// A soak of three windows: four samples of memory, one before and one at each window's end.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_soak_samples_memory_at_each_window() {
-    let addr = spawn(paced(2), Tick::SHORT, Admission::new(8), None).await;
-    let b = body(&json!([{"role": "user", "content": "hi"}]), 4, true);
-    let vram: Arc<dyn Fn() -> Option<u64> + Send + Sync> = Arc::new(|| Some(42));
-    let (seen, samples, _) = soak(
-        &url(addr),
-        &b,
-        2,
-        Duration::from_millis(300),
-        Duration::from_millis(100),
-        vram,
-    )
-    .await;
-    assert_eq!(samples.len(), 4, "{samples:?}");
-    assert!(samples
-        .iter()
-        .all(|x| x.rss_kib.is_some() && x.vram_used_mib == Some(42)));
-    assert!(samples.windows(2).all(|w| w[0].at_s <= w[1].at_s));
-    let (windows, summary) = soak_summary(&seen, &samples, 0.3, 0.1);
-    assert_eq!(windows.as_array().map(Vec::len), Some(3));
-    assert_eq!(summary["errors"], 0, "{summary}");
-    assert!(summary["ok"].as_u64().is_some_and(|n| n >= 2), "{summary}");
+    /// One place and no waiting room: the callers beyond it are refused with a Retry-After of 1 s,
+    /// counted, never errors, and wait it out within the level.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_full_queue_is_counted_as_refusals_with_their_retry_after() {
+        let mut admission = Admission::new(0);
+        admission.retry_after_seconds = 1;
+        let addr = spawn(paced(5), Tick::SHORT, admission, None).await;
+        let b = body(&json!([{"role": "user", "content": "hi"}]), 4, true);
+        let (seen, seconds) = run_clients(
+            &url(addr),
+            &b,
+            4,
+            Instant::now(),
+            Duration::from_millis(300),
+        )
+        .await;
+        let v = level_summary(&seen, 4, seconds);
+        assert_eq!(v["errors"], 0, "{v}");
+        assert!(v["ok"].as_u64().is_some_and(|n| n >= 1), "{v}");
+        assert!(v["rejected"].as_u64().is_some_and(|n| n >= 1), "{v}");
+        assert_eq!(v["rejected_without_retry_after"], 0, "{v}");
+        assert_eq!(v["retry_after_s"], json!({"min": 1.0, "max": 1.0}), "{v}");
+        assert_eq!(
+            v["requests"].as_u64(),
+            Some(v["ok"].as_u64().unwrap() + v["rejected"].as_u64().unwrap())
+        );
+    }
+
+    /// A soak of three windows: four samples of memory, one before and one at each window's end.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_soak_samples_memory_at_each_window() {
+        let addr = spawn(paced(2), Tick::SHORT, Admission::new(8), None).await;
+        let b = body(&json!([{"role": "user", "content": "hi"}]), 4, true);
+        let vram: Arc<dyn Fn() -> Option<u64> + Send + Sync> = Arc::new(|| Some(42));
+        let (seen, samples, _) = soak(
+            &url(addr),
+            &b,
+            2,
+            Duration::from_millis(300),
+            Duration::from_millis(100),
+            vram,
+        )
+        .await;
+        assert_eq!(samples.len(), 4, "{samples:?}");
+        assert!(samples
+            .iter()
+            .all(|x| x.rss_kib.is_some() && x.vram_used_mib == Some(42)));
+        assert!(samples.windows(2).all(|w| w[0].at_s <= w[1].at_s));
+        let (windows, summary) = soak_summary(&seen, &samples, 0.3, 0.1);
+        assert_eq!(windows.as_array().map(Vec::len), Some(3));
+        assert_eq!(summary["errors"], 0, "{summary}");
+        assert!(summary["ok"].as_u64().is_some_and(|n| n >= 2), "{summary}");
+    }
 }

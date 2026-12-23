@@ -518,7 +518,8 @@ async fn td(spec: &Value) -> i32 {
         },
         salt_source: Arc::new(urandom32),
         clock: Arc::new(now),
-        quote_limits: cloud_serve::QuoteLimits::default(),
+        // As `main.rs`: of the engine's lanes, none here.
+        quote_limits: cloud_serve::GateLimits::for_lanes(None),
         handshake_limits: cloud_serve::HandshakeLimits::default(),
         standing,
         recipient: None,
@@ -1151,6 +1152,12 @@ const WORD_PANICKING: &str = "kumquatpanics3d17";
 /// [`ID_MIDWAY`], in the sentence of the failure midway, stands for one.
 const WORD_ANSWER: &str = "kumquatanswer6e0a";
 
+/// The sentence [`Faulty`] fails with midway: it quotes the prompt, `asked`,
+/// and [`ID_MIDWAY`].
+fn failure_midway(asked: &str) -> String {
+    format!("step 2 of {asked:?}: token {ID_MIDWAY} outside the vocabulary")
+}
+
 /// The small Qwen3 of `candle_backend`'s tests on the CPU, 40 embeddings,
 /// behind a tokenizer that knows one word more, far past them.
 fn small_model_with_a_word_past_its_vocabulary() -> Box<dyn LoadedModel> {
@@ -1225,13 +1232,24 @@ impl Faulty {
                 let _ = sink.started();
                 let _ = sink.delta(&answer_first());
             }
-            anyhow::bail!("step 2 of {asked:?}: token {ID_MIDWAY} outside the vocabulary");
+            anyhow::bail!(failure_midway(asked));
         }
         Ok(())
     }
 }
 
 impl LoadedModel for Faulty {
+    fn speaks_harmony(&self) -> bool {
+        self.inner.speaks_harmony()
+    }
+    fn generate_harmony(
+        &self,
+        prompt: &crate::prompt::Prompt,
+        params: &crate::backend::GenerationParams,
+        sink: &mut dyn crate::backend::TokenSink,
+    ) -> anyhow::Result<crate::harmony::Answer> {
+        self.inner.generate_harmony(prompt, params, sink)
+    }
     fn generate(
         &self,
         prompt: &crate::prompt::Prompt,
@@ -1478,8 +1496,9 @@ fn id_forms(id: u32) -> Vec<String> {
 /// files, on the caller's machine. The TD still serves afterwards and ends
 /// with 0.
 ///
-/// Control: the same scan finds the planted words, the answer word and the
-/// ids in what the caller reads back, opened; the TD's journal holds the
+/// Control: the same scan finds the planted words and the answer word in what
+/// the caller reads back, opened, and an id in the sentence the model failed
+/// with, which nobody reads, the caller included; the TD's journal holds the
 /// panic's line; bytes crossed both ways; 6 whole and 6 streamed requests
 /// were sealed and carried; the usage records check under the session key,
 /// counts for the answer, the zero record for each failure.
@@ -1629,17 +1648,24 @@ async fn failing_requests() {
         format!("in the relay's journal or files: {found:?}")
     });
 
-    // Control: the scan finds each kind where the caller reads its own answer.
+    // Control: the scan finds each kind of word where the caller reads its own
+    // answer, and the ids in the sentence the model failed with. No id is in
+    // what the caller read: the TD withholds that sentence from it too.
     let found = leaks(&read, &planted);
-    for kind in [
-        "a planted word in ",
-        "a planted answer word in ",
-        "a planted token id in ",
-    ] {
+    for kind in ["a planted word in ", "a planted answer word in "] {
         notes.check(found.iter().any(|f| f.starts_with(kind)), || {
             format!("the scan finds {kind}nothing the caller read: {found:?}")
         });
     }
+    let id = "a planted token id in ";
+    notes.check(!found.iter().any(|f| f.starts_with(id)), || {
+        format!("the caller read what the model failed with: {found:?}")
+    });
+    let sentence = [("the model's sentence".to_string(), failure_midway(PLANTED))];
+    let found = leaks(&sentence, &planted);
+    notes.check(found.iter().any(|f| f.starts_with(id)), || {
+        format!("the scan finds no id in the sentence that holds one: {found:?}")
+    });
     // The places were read: the TD reported its panics, bytes crossed both
     // ways, every request was sealed and carried.
     let journal = &sys.td.journal()[1].1;

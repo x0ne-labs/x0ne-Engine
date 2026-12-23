@@ -143,12 +143,37 @@ jobs:
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
       # `--all-targets` skips doctests: first step. On 2026-11-05 one red test
       # binary hid the rest for a run; --no-fail-fast shows every red at once.
+      # Each step that runs tests runs under ci/host-clock-ran.py, its shell, which reads
+      # its output against ci/host-clock-tests.txt: `absent` where the tests on the host's
+      # clock are skipped (none of them ran), `ran` where they run alone (each ran once and
+      # passed, nothing else ran). A failing cargo test still fails its step.
       - name: test (doctests and default features)
-        run: cargo test --locked --workspace --no-fail-fast
+        shell: python3 -I ci/host-clock-ran.py absent ci/host-clock-tests.txt bash -eo pipefail {0}
+        run: |
+          cargo test --locked --workspace --no-fail-fast -- --skip ::host_clock::
       - name: test (all targets)
-        run: cargo test --locked --workspace --all-targets --no-fail-fast
+        shell: python3 -I ci/host-clock-ran.py absent ci/host-clock-tests.txt bash -eo pipefail {0}
+        run: |
+          cargo test --locked --workspace --all-targets --no-fail-fast -- --skip ::host_clock::
       - name: test (nvml)
-        run: cargo test --locked --workspace --all-targets --features x0ne-infer/nvml --no-fail-fast
+        shell: python3 -I ci/host-clock-ran.py absent ci/host-clock-tests.txt bash -eo pipefail {0}
+        run: |
+          cargo test --locked --workspace --all-targets --features x0ne-infer/nvml --no-fail-fast -- --skip ::host_clock::
+      # The tests held on the host's clock, which each step above skips: that step's own command,
+      # for them alone, one at a time (ci/inside.sh, ALONE). x0ne-infer's timing_partition fails
+      # a step that skips them with no such step of its features, packages and targets.
+      - name: test (doctests and default features, on the host's clock, alone)
+        shell: python3 -I ci/host-clock-ran.py ran ci/host-clock-tests.txt bash -eo pipefail {0}
+        run: |
+          cargo test --locked --workspace --no-fail-fast -- ::host_clock:: --test-threads=1
+      - name: test (all targets, on the host's clock, alone)
+        shell: python3 -I ci/host-clock-ran.py ran ci/host-clock-tests.txt bash -eo pipefail {0}
+        run: |
+          cargo test --locked --workspace --all-targets --no-fail-fast -- ::host_clock:: --test-threads=1
+      - name: test (nvml, on the host's clock, alone)
+        shell: python3 -I ci/host-clock-ran.py ran ci/host-clock-tests.txt bash -eo pipefail {0}
+        run: |
+          cargo test --locked --workspace --all-targets --features x0ne-infer/nvml --no-fail-fast -- ::host_clock:: --test-threads=1
       # The client build of docs/cloud.md (ci/inside.sh, step build-cloud).
       - name: build (cloud client, release)
         run: |

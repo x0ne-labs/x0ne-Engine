@@ -6,6 +6,9 @@
 
 use std::path::{Path, PathBuf};
 
+#[path = "support/shipped_code.rs"]
+mod shipped_code;
+
 fn workspace() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
@@ -212,10 +215,10 @@ fn sources(dir: &Path, out: &mut Vec<PathBuf>) {
 }
 
 /// No code that a build of x0ne-infer ships names rustls' ring provider: the
-/// sources and the examples, each read up to its first test item (the two
-/// ends of before, which the tests build on ring, are under `#[cfg(test)]`
-/// in tls.rs). reqwest still builds on ring for its own HTTPS, which is not
-/// the attested channel.
+/// sources and the examples, each without its test items, wherever they sit
+/// (the two ends of before, which the tests build on ring, are under
+/// `#[cfg(test)]` in tls.rs). reqwest still builds on ring for its own
+/// HTTPS, which is not the attested channel.
 #[test]
 fn no_shipped_code_names_the_ring_provider() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
@@ -230,16 +233,37 @@ fn no_shipped_code_names_the_ring_provider() {
             continue;
         }
         let text = std::fs::read_to_string(&p).unwrap();
-        let shipped = &text[..text.find("#[cfg(test)]").unwrap_or(text.len())];
-        for needle in ["crypto::ring", "ring::default_provider", "use ring"] {
-            assert!(
-                !shipped.contains(needle),
-                "{} names {needle} outside its tests",
-                p.display()
-            );
-        }
+        let named = ring_outside_tests(&text);
+        assert!(
+            named.is_empty(),
+            "{} names {named:?} outside its tests",
+            p.display()
+        );
     }
     // The file that builds the channel does name the provider it is on.
     let tls = std::fs::read_to_string(root.join("src/tls.rs")).unwrap();
     assert!(tls.contains("use rustls::crypto::aws_lc_rs as backend;"));
+}
+
+/// The names of rustls' ring provider that `source` gives outside its
+/// tests: read without its test items, wherever they sit.
+fn ring_outside_tests(source: &str) -> Vec<&'static str> {
+    let shipped = shipped_code::without_test_items(source);
+    ["crypto::ring", "ring::default_provider", "use ring"]
+        .into_iter()
+        .filter(|needle| shipped.contains(needle))
+        .collect()
+}
+
+/// SECURITY: the sweep reads every shipped line of a file, wherever its
+/// test items sit: a ring name after a test item in the middle of a file is
+/// seen, and one inside a test item is not. A failure is a sweep that stops
+/// at the first `#[cfg(test)]`: a test helper put near the top of
+/// `cloud_serve.rs` (2026-12-19) took most of its shipped lines out of it.
+#[test]
+fn a_ring_name_after_a_test_item_in_the_middle_of_a_file_is_seen() {
+    let after = "pub fn a() {}\n#[cfg(test)]\nfn helper() {}\nuse ring::rand;\npub fn b() {}\n";
+    assert_eq!(ring_outside_tests(after), ["use ring"]);
+    let inside = "pub fn a() {}\n#[cfg(test)]\nuse ring::rand;\npub fn b() {}\n";
+    assert_eq!(ring_outside_tests(inside), Vec::<&str>::new());
 }

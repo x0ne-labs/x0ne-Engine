@@ -3497,6 +3497,12 @@ pub struct TdClient {
     /// build that serves has no such field.
     #[cfg(test)]
     dialed: std::sync::Mutex<Option<std::collections::VecDeque<Conn>>>,
+    /// In tests, the next refused connection is refused without the
+    /// session's stop ([`Self::attested_conn`]): a client that tells its
+    /// caller of a refusal and goes on serving, for the tests that must
+    /// find one. A build that serves has no such field.
+    #[cfg(test)]
+    skips_a_stop: std::sync::atomic::AtomicBool,
     /// In tests, what happens, once, at the instant a request handed the
     /// turn to open a connection is about to take it ([`Self::checked`]):
     /// where a connection that another thread gives back falls. A build
@@ -3567,6 +3573,8 @@ impl TdClient {
             stop,
             #[cfg(test)]
             dialed: std::sync::Mutex::new(None),
+            #[cfg(test)]
+            skips_a_stop: std::sync::atomic::AtomicBool::new(false),
             #[cfg(test)]
             at_the_leave: std::sync::Mutex::new(None),
             #[cfg(test)]
@@ -4104,8 +4112,25 @@ impl TdClient {
     /// the refusal.
     #[cfg(test)]
     pub async fn connect_verified(&self) -> Result<(), String> {
-        self.verified_conn_new().await?;
+        self.verified_conn_new(None).await?;
         Ok(())
+    }
+
+    /// In tests, [`Self::connect_verified`] on `conn`: the turn to open
+    /// taken first, then `conn` opened by it, its session quote read and
+    /// checked; no request can open `conn` meanwhile, nor any other.
+    #[cfg(test)]
+    async fn connect_verified_on(&self, conn: Conn) -> Result<(), String> {
+        self.verified_conn_new(Some(conn)).await?;
+        Ok(())
+    }
+
+    /// In tests, the next refused connection is refused without the
+    /// session's stop ([`Self::attested_conn`]).
+    #[cfg(test)]
+    fn skips_the_next_stop(&self) {
+        self.skips_a_stop
+            .store(true, std::sync::atomic::Ordering::SeqCst);
     }
 
     /// In tests, a new connection, opened and attested now, out of the
@@ -4113,8 +4138,13 @@ impl TdClient {
     /// as every connection opened is ([`Opening::opened`]); none once the
     /// session stopped.
     #[cfg(test)]
-    async fn verified_conn_new(&self) -> Result<(), TdError> {
+    async fn verified_conn_new(&self, first: Option<Conn>) -> Result<(), TdError> {
         let opening = self.idle.open_now().await?;
+        // The turn is this opening's: `first` is the connection it opens.
+        if let Some(conn) = first {
+            let mut dialed = self.dialed.lock().unwrap();
+            dialed.as_mut().expect("a scripted client").push_front(conn);
+        }
         match self.attested_conn().await {
             Ok(conn) => opening.opened(conn),
             Err(TdError::Busy { why, retry_after }) => {
@@ -4139,6 +4169,13 @@ impl TdClient {
         let mut conn = self.open().await?;
         let session = self.session_doc(&mut conn).await?;
         if let Err(r) = check.verify(&session, &conn.exporter) {
+            #[cfg(test)]
+            if self
+                .skips_a_stop
+                .swap(false, std::sync::atomic::Ordering::SeqCst)
+            {
+                return Err(TdError::Failed(format!("new connection refused: {r}")));
+            }
             self.stop_on(&r);
             return Err(TdError::Failed(format!("new connection refused: {r}")));
         }
@@ -5170,113 +5207,6 @@ pub(crate) mod tests {
         assert!(matches!(e.code, 65 | 88), "{e}");
     }
 
-    /// Nothing is handed to a connection once the request's `not_after` has
-    /// passed. Over an in-memory pipe whose HTTP driver is held back, so that
-    /// the connection is not ready: a chat request with `not_after` 200 ms
-    /// on gets [`TdError::Late`] at 200 ms ([`TdClient::checked_by`]).
-    /// Driven, so that it is ready at once: with a `not_after` already
-    /// reached, each send of the relay (whole and streamed chat, whole,
-    /// referenced and chunked sealed chat) gets [`TdError::Late`] from its
-    /// last look at the clock ([`Conn::send_by`]). Each time the connection
-    /// stays in the pool, and the TD's end of the pipe reads no byte.
-    #[tokio::test]
-    async fn nothing_is_handed_to_a_connection_once_the_deadline_has_passed() {
-        use std::time::Duration;
-        use tokio::io::AsyncReadExt as _;
-        use tokio::time::{timeout, Instant};
-        let identity = TlsIdentity::generate("relay").unwrap();
-        let client = TdClient::new(&identity, "td.invalid:443", [7; 32]).unwrap();
-        let (ours, mut theirs) = tokio::io::duplex(64 * 1024);
-        let (send, driver) =
-            hyper::client::conn::http1::handshake(hyper_util::rt::TokioIo::new(ours))
-                .await
-                .unwrap();
-        let (go, held) = tokio::sync::oneshot::channel::<()>();
-        client
-            .idle
-            .put(Conn::driven(send, [0; 32], &client.stop, async move {
-                let _ = held.await;
-                let _ = driver.await;
-            }));
-        let kept = || client.idle.len();
-        let body = serde_json::json!({ "messages": [{ "role": "user", "content": "hi" }] });
-        let in_time = Duration::from_secs(5);
-        let late = Some(&TdError::Late);
-
-        let asked = Instant::now();
-        let not_after = asked + Duration::from_millis(200);
-        let got = timeout(
-            in_time,
-            client.chat(&body, Some(HandOver::before(not_after))),
-        )
-        .await
-        .expect("not ready: Late at its deadline");
-        assert_eq!(got.as_ref().err(), late);
-        let took = asked.elapsed();
-        assert!(took >= Duration::from_millis(200), "{took:?}");
-        assert!(took < Duration::from_secs(1), "{took:?}");
-        assert_eq!(kept(), 1, "the connection is kept");
-
-        go.send(()).unwrap();
-        tokio::time::sleep(Duration::from_millis(50)).await;
-        let got = timeout(
-            in_time,
-            client.chat(&body, Some(HandOver::before(Instant::now()))),
-        )
-        .await
-        .expect("whole chat, past its deadline: Late");
-        assert_eq!(got.as_ref().err(), late);
-        assert_eq!(kept(), 1, "the connection is kept");
-        let far = Duration::from_secs(60);
-        let got = timeout(
-            in_time,
-            client.chat_stream(&body, far, Some(HandOver::before(Instant::now()))),
-        )
-        .await
-        .expect("streamed chat, past its deadline: Late");
-        assert_eq!(got.as_ref().err(), late);
-        assert_eq!(kept(), 1, "the connection is kept");
-        let sealed = hyper::body::Bytes::from(vec![0x5a; 64]);
-        let got = timeout(
-            in_time,
-            client.e2e_chat(sealed.clone(), Some(HandOver::before(Instant::now()))),
-        )
-        .await
-        .expect("whole sealed chat, past its deadline: Late");
-        assert_eq!(got.as_ref().err(), late);
-        assert_eq!(kept(), 1, "the connection is kept");
-        let reference = "ab".repeat(32);
-        let got = timeout(
-            in_time,
-            client.e2e_chat_referenced(
-                sealed.clone(),
-                &reference,
-                Some(HandOver::before(Instant::now())),
-            ),
-        )
-        .await
-        .expect("referenced sealed chat, past its deadline: Late");
-        assert_eq!(got.as_ref().err(), late);
-        assert_eq!(kept(), 1, "the connection is kept");
-        let got = timeout(
-            in_time,
-            client.e2e_chat_stream(sealed, far, Some(HandOver::before(Instant::now()))),
-        )
-        .await
-        .expect("chunked sealed chat, past its deadline: Late");
-        assert_eq!(got.as_ref().err(), late);
-        assert_eq!(kept(), 1, "the connection is kept");
-
-        // Dropped, the pool's connection aborts its driver: the pipe closes.
-        drop(client);
-        let mut seen = Vec::new();
-        timeout(in_time, theirs.read_to_end(&mut seen))
-            .await
-            .expect("the pipe closes")
-            .unwrap();
-        assert!(seen.is_empty(), "{} bytes reached the TD", seen.len());
-    }
-
     /// A client with one connection in its pool, over an in-memory pipe of
     /// `pipe` bytes: the TD's end of the pipe, and what lets the
     /// connection's HTTP driver run, held back until then so that the
@@ -5303,93 +5233,6 @@ pub(crate) mod tests {
                 let _ = driver.await;
             }));
         (client, theirs, go)
-    }
-
-    /// Nothing is handed to a connection for a caller who has left, its
-    /// deadline 60 s away. Over an in-memory pipe whose HTTP driver is held
-    /// back, so that the connection is not ready, as one still in its
-    /// handshake: a chat request whose caller leaves 250 ms on gets
-    /// [`TdError::Left`] within 150 ms of that ([`TdClient::checked_by`]
-    /// looks every 100 ms). Driven, so that it is ready at once: for a
-    /// caller already gone, each send of the relay (whole and streamed chat,
-    /// whole, referenced and chunked sealed chat) gets [`TdError::Left`]
-    /// from its last look ([`Conn::send_by`]). Each time the connection
-    /// stays in the pool, and the TD's end of the pipe reads no byte.
-    #[tokio::test]
-    async fn nothing_is_handed_to_a_connection_once_the_caller_has_left() {
-        use std::time::Duration;
-        use tokio::io::AsyncReadExt as _;
-        use tokio::time::{timeout, Instant};
-        let (client, mut theirs, go) = piped(64 * 1024).await;
-        let kept = || client.idle.len();
-        let body = serde_json::json!({ "messages": [{ "role": "user", "content": "hi" }] });
-        let in_time = Duration::from_secs(5);
-        let left = Some(&TdError::Left);
-        let far = Instant::now() + Duration::from_secs(60);
-        // A stream's own time, from its connection on.
-        let in_all = Duration::from_secs(60);
-
-        let caller = crate::server::Caller::default();
-        let by = || Some(HandOver::before(far).asked_by(Some(&caller)));
-        let asked = Instant::now();
-        let leaving = {
-            let caller = caller.clone();
-            tokio::spawn(async move {
-                tokio::time::sleep(Duration::from_millis(250)).await;
-                caller.leaves();
-            })
-        };
-        let got = timeout(in_time, client.chat(&body, by()))
-            .await
-            .expect("not ready, its caller gone: Left");
-        assert_eq!(got.as_ref().err(), left);
-        let took = asked.elapsed();
-        assert!(took >= Duration::from_millis(250), "{took:?}");
-        assert!(took < Duration::from_millis(400), "{took:?}");
-        assert_eq!(kept(), 1, "the connection is kept");
-        leaving.await.unwrap();
-
-        go.send(()).unwrap();
-        tokio::time::sleep(Duration::from_millis(50)).await;
-        let got = timeout(in_time, client.chat(&body, by()))
-            .await
-            .expect("whole chat, its caller gone: Left");
-        assert_eq!(got.as_ref().err(), left);
-        assert_eq!(kept(), 1, "the connection is kept");
-        let got = timeout(in_time, client.chat_stream(&body, in_all, by()))
-            .await
-            .expect("streamed chat, its caller gone: Left");
-        assert_eq!(got.as_ref().err(), left);
-        assert_eq!(kept(), 1, "the connection is kept");
-        let sealed = hyper::body::Bytes::from(vec![0x5a; 64]);
-        let got = timeout(in_time, client.e2e_chat(sealed.clone(), by()))
-            .await
-            .expect("whole sealed chat, its caller gone: Left");
-        assert_eq!(got.as_ref().err(), left);
-        assert_eq!(kept(), 1, "the connection is kept");
-        let reference = "ab".repeat(32);
-        let got = timeout(
-            in_time,
-            client.e2e_chat_referenced(sealed.clone(), &reference, by()),
-        )
-        .await
-        .expect("referenced sealed chat, its caller gone: Left");
-        assert_eq!(got.as_ref().err(), left);
-        assert_eq!(kept(), 1, "the connection is kept");
-        let got = timeout(in_time, client.e2e_chat_stream(sealed, in_all, by()))
-            .await
-            .expect("chunked sealed chat, its caller gone: Left");
-        assert_eq!(got.as_ref().err(), left);
-        assert_eq!(kept(), 1, "the connection is kept");
-
-        // Dropped, the pool's connection aborts its driver: the pipe closes.
-        drop(client);
-        let mut seen = Vec::new();
-        timeout(in_time, theirs.read_to_end(&mut seen))
-            .await
-            .expect("the pipe closes")
-            .unwrap();
-        assert!(seen.is_empty(), "{} bytes reached the TD", seen.len());
     }
 
     /// A request handed to its connection goes out whole when its caller
@@ -5516,6 +5359,21 @@ pub(crate) mod tests {
         /// The next chat answers, whatever their connection: a status and
         /// a body; `200 {"ok":true}` once none is left ([`Far::says`]).
         said: std::sync::Mutex<std::collections::VecDeque<(u16, String)>>,
+        /// How long after it is let go each session quote is answered
+        /// ([`Far::answers_quotes_after`]).
+        quotes_after: std::sync::Mutex<std::time::Duration>,
+        /// Every session quote answered from now on is a replayed one,
+        /// whatever its connection was to answer ([`Far::replays_quotes`]).
+        replays: std::sync::atomic::AtomicBool,
+        /// The next quote replayed is answered with the honest document,
+        /// logged as replayed ([`Far::slips_one_replay`]).
+        slips: std::sync::atomic::AtomicBool,
+        /// Every session quote document answered, in order: its connection,
+        /// and whether it was a replayed one ([`Far::served`]).
+        served: std::sync::Mutex<Vec<(usize, bool)>>,
+        /// Once a replayed quote is answered, no other is until this says
+        /// the session stopped ([`Far::holds_quotes_after_a_replay`]).
+        until_the_stop: std::sync::Mutex<Option<Arc<dyn Fn() -> bool + Send + Sync>>>,
     }
 
     /// The session documents a scripted TD answers: the one bound to
@@ -5565,6 +5423,11 @@ pub(crate) mod tests {
                 closed: std::sync::Mutex::default(),
                 lines: std::sync::Mutex::default(),
                 said: std::sync::Mutex::default(),
+                quotes_after: std::sync::Mutex::default(),
+                replays: std::sync::atomic::AtomicBool::new(false),
+                slips: std::sync::atomic::AtomicBool::new(false),
+                served: std::sync::Mutex::default(),
+                until_the_stop: std::sync::Mutex::new(None),
             }))
         }
 
@@ -5708,6 +5571,48 @@ pub(crate) mod tests {
             self.line(id).answers.add_permits(1);
         }
 
+        /// From now on each session quote is answered `late` after it is
+        /// let go: a host on which an exchange with the TD takes longer
+        /// than a caller's short wait.
+        fn answers_quotes_after(&self, late: std::time::Duration) {
+            *self.0.quotes_after.lock().unwrap() = late;
+        }
+
+        /// From now on every session quote this TD answers is one replayed
+        /// from another connection ([`Quote::Replayed`]), on every
+        /// connection, opened already or to come: the first quote the
+        /// client reads is refused, whoever asked it.
+        fn replays_quotes(&self) {
+            self.0
+                .replays
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+
+        /// From now on the first quote this TD replays is answered with the
+        /// honest document all the same, and logged as replayed
+        /// ([`Self::served`]): what a client that took a replayed quote does
+        /// next, the client does, and the log tells which connection it was.
+        fn slips_one_replay(&self) {
+            self.0
+                .slips
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+
+        /// From now on, once this TD has answered a replayed quote, it
+        /// answers no other quote, so lets no other opening end, until
+        /// `stopped` says the session stopped: a client that goes on after
+        /// the first replayed quote it read, the session not stopped, hangs
+        /// there and is found.
+        fn holds_quotes_after_a_replay(&self, stopped: impl Fn() -> bool + Send + Sync + 'static) {
+            *self.0.until_the_stop.lock().unwrap() = Some(Arc::new(stopped));
+        }
+
+        /// Every session quote document this TD answered, in order: the
+        /// connection, and whether the document was a replayed one.
+        pub(crate) fn served(&self) -> Vec<(usize, bool)> {
+            self.0.served.lock().unwrap().clone()
+        }
+
         /// The TD closes its end of connection `id`.
         fn hangs_up(&self, id: usize) {
             self.line(id).gone.notify_one();
@@ -5765,10 +5670,38 @@ pub(crate) mod tests {
             if quote {
                 note("quote".into());
                 line.quotes.acquire().await.unwrap().forget();
+                let late = *self.0.quotes_after.lock().unwrap();
+                if !late.is_zero() {
+                    tokio::time::sleep(late).await;
+                }
+                let replayed_before = self.0.served.lock().unwrap().iter().any(|(_, r)| *r);
+                let held = self.0.until_the_stop.lock().unwrap().clone();
+                if let (true, Some(stopped)) = (replayed_before, held) {
+                    while !stopped() {
+                        tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+                    }
+                }
                 let (honest, replayed) = session_docs();
+                let served = |replayed: bool| self.0.served.lock().unwrap().push((id, replayed));
+                // Read as it answers: a quote asked before the TD replayed
+                // them and answered after is a replayed one.
+                if self.0.replays.load(std::sync::atomic::Ordering::SeqCst) {
+                    served(true);
+                    let slipped = self
+                        .0
+                        .slips
+                        .swap(false, std::sync::atomic::Ordering::SeqCst);
+                    return json(200, if slipped { honest } else { replayed });
+                }
                 return match line.quote {
-                    Quote::Honest => json(200, honest),
-                    Quote::Replayed => json(200, replayed),
+                    Quote::Honest => {
+                        served(false);
+                        json(200, honest)
+                    }
+                    Quote::Replayed => {
+                        served(true);
+                        json(200, replayed)
+                    }
                     Quote::Limited(secs) => {
                         let mut refused = json(429, r#"{"error":"too many quotes"}"#);
                         refused
@@ -5821,6 +5754,41 @@ pub(crate) mod tests {
             [] as [Mark; 0],
             "{when}: handed out after the refusal was recorded (before it: {:?})",
             &trace[..at]
+        );
+    }
+
+    /// Panics, naming `when`, if a request of `client` went out on a
+    /// connection whose session quote the TD replayed: a replayed quote
+    /// taken, whether a later replayed quote stopped the session or not (the
+    /// fourth pass of the second audit of the tests made to hold on a loaded
+    /// host, finding 2: the session's stop on a later replayed quote stood
+    /// for the refusal of the first). A connection is opened for a request,
+    /// which goes out on it once its quote is taken: a quote taken is a
+    /// request the TD read on that connection, and a quote refused, or
+    /// left unread by an opener whose wait ended, leaves its connection with
+    /// none. No request read on a replayed connection: every replayed quote
+    /// the client read was refused, the first refusal recorded is that of
+    /// the first replayed quote read, and no answer came on a connection
+    /// whose quote was replayed. A replayed quote served also ends in the
+    /// session's refusal.
+    fn no_replayed_quote_taken(far: &Far, client: &TdClient, when: &str) {
+        let replayed: Vec<usize> = far
+            .served()
+            .into_iter()
+            .filter_map(|(id, replayed)| replayed.then_some(id))
+            .collect();
+        if !replayed.is_empty() {
+            assert_eq!(client.refusal().map(|r| r.code), Some(88), "{when}");
+        }
+        let taken: Vec<(usize, String)> = far
+            .seen()
+            .into_iter()
+            .filter(|(id, what)| what != "quote" && replayed.contains(id))
+            .collect();
+        assert!(
+            taken.is_empty(),
+            "{when}: requests went out on connections whose quote was replayed: {taken:?} \
+             (replayed: {replayed:?})"
         );
     }
 
@@ -9095,6 +9063,203 @@ pub(crate) mod tests {
         );
     }
 
+    /// Stops the session of `client` on a replayed quote while its callers
+    /// ask, as the test below does, as its form on the base did: one
+    /// connection whose quote is replayed, the ones after it honest, and the
+    /// opening made here refused on it (`unwrap_err`), which stops the
+    /// session. That opening takes the turn to open first and opens the
+    /// connection itself ([`TdClient::connect_verified_on`]): no caller can
+    /// open it. Until 2026-12-18 the connection was put first in the line of
+    /// connections to open, and a caller of a short wait could take it and
+    /// close it unread, its wait over: no refusal, and the opening made here,
+    /// on the next connection, honest, passed (one run in eighty, every CPU
+    /// of the host taken). From then to 2026-12-20 the TD replayed every
+    /// quote instead, and a replayed quote taken, or a refusal that did not
+    /// stop the session, could stand behind a later one that did (the fourth
+    /// and fifth passes of the second audit of the tests made to hold on a
+    /// loaded host).
+    async fn stops_on_a_replayed_quote(far: &Far, client: &TdClient) -> String {
+        let (conn, replayed) = far.pipe(client, Quote::Replayed).await;
+        far.quote(replayed);
+        client.connect_verified_on(conn).await.unwrap_err()
+    }
+
+    /// What the callers of a test were told, each request by the instant it
+    /// began, on a count the test shares with them ([`Self::now`]).
+    #[derive(Default)]
+    struct Told {
+        next: std::sync::atomic::AtomicUsize,
+        answers: std::sync::Mutex<Vec<(usize, bool)>>,
+    }
+
+    impl Told {
+        /// One request of `client` as [`asks_as`] makes it, noted: when it
+        /// began, and whether it was answered.
+        async fn asks(
+            &self,
+            client: &TdClient,
+            how: Asks,
+            what: String,
+            until: tokio::time::Instant,
+        ) -> Result<(), TdError> {
+            let began = self.now();
+            let out = asks_as(client, how, what, until).await;
+            self.answers.lock().unwrap().push((began, out.is_ok()));
+            out
+        }
+
+        /// The instant, on the count of the requests' beginnings.
+        fn now(&self) -> usize {
+            self.next.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+        }
+
+        /// Panics, naming `when`, if a request begun after `refused` was
+        /// answered: `refused` taken once the first refusal was returned, by
+        /// which the session stops, before the opening that was refused
+        /// returns ([`TdClient::stop_on`]). A request under way then may
+        /// still end as it does; one begun after cannot be answered.
+        fn none_answered_after(&self, refused: usize, when: &str) {
+            let answers = self.answers.lock().unwrap();
+            let late: Vec<usize> = answers
+                .iter()
+                .filter(|(began, answered)| *answered && *began > refused)
+                .map(|(began, _)| *began)
+                .collect();
+            assert!(
+                late.is_empty(),
+                "{when}: requests begun after the first refusal were answered: at {late:?}, \
+                 the refusal at {refused}"
+            );
+        }
+    }
+
+    /// The stop by a replayed quote of the test below
+    /// ([`stops_on_a_replayed_quote`]), on the schedule a loaded host drew: a
+    /// caller of a short wait holds the turn to open a connection when the
+    /// script stops the session (an exchange with the TD takes 50 ms here,
+    /// the caller waits 10 ms). The caller opens the honest connection, its
+    /// wait ends before its quote is read, and it closes it; the opening made
+    /// here, which waited for the turn, then opens the connection whose quote
+    /// is replayed, itself, and is refused (88): the caller ended with its
+    /// own wait, and nothing was handed out after the refusal. A failure is a
+    /// caller that takes the replayed connection and closes it unread, no
+    /// refusal recorded, and the opening made here passing on an honest one
+    /// (one run in eighty did, every CPU of the host taken, until
+    /// 2026-12-18).
+    #[tokio::test(start_paused = true)]
+    async fn the_stop_by_a_replayed_quote_comes_though_a_caller_gave_up_opening() {
+        let ms = std::time::Duration::from_millis;
+        let identity = TlsIdentity::generate("relay").unwrap();
+        let far = Far::new();
+        let client = Arc::new(far.client(&identity));
+        far.answers_quotes_after(ms(50));
+        // One more connection can be opened, honest.
+        let honest = far.dial(&client, Quote::Honest).await;
+        far.quote(honest);
+        // A caller of a short wait finds no connection, is handed the turn
+        // to open one, and is held as it opens.
+        let gate = holds_openings(&client);
+        let short = {
+            let client = client.clone();
+            let until = tokio::time::Instant::now() + ms(10);
+            tokio::spawn(async move { asks_as(&client, Asks::Chat, "short".into(), until).await })
+        };
+        settle().await;
+        assert!(client.idle.shape().opening, "the caller does not open");
+        // The stop's script: it waits for the turn to open, the caller's,
+        // then opens the connection of the replayed quote itself.
+        let stops = {
+            let (far, client) = (far.clone(), client.clone());
+            tokio::spawn(async move { stops_on_a_replayed_quote(&far, &client).await })
+        };
+        settle().await;
+        gate.add_permits(2);
+        let refused = stops.await.expect("the stop's script");
+        assert!(refused.contains("new connection refused"), "{refused}");
+        assert_eq!(client.refusal().map(|r| r.code), Some(88));
+        assert_eq!(short.await.unwrap(), Err(TdError::Late));
+        // The caller asked the quote of the honest connection and left; the
+        // opening made here asked the replayed one's.
+        let quotes: Vec<usize> = far.seen().into_iter().map(|(on, _)| on).collect();
+        assert_eq!(quotes.len(), 2, "{:?}", far.seen());
+        assert_eq!(
+            quotes[0], honest,
+            "the caller did not open the honest connection"
+        );
+        assert_ne!(quotes[1], honest);
+        nothing_out_after_the_stop(&client, "a stop after a caller gave up opening");
+        no_replayed_quote_taken(&far, &client, "a stop after a caller gave up opening");
+    }
+
+    /// A replayed quote the client took is found, though a later replayed
+    /// quote stops the session (the fourth pass of the second audit of the
+    /// tests made to hold on a loaded host, finding 2). Once the TD replays
+    /// every quote ([`Far::replays_quotes`]), the first is answered
+    /// with the honest document, logged replayed ([`Far::slips_one_replay`]):
+    /// the client takes it, as one that took a replayed quote would, and a
+    /// caller asks on that connection; the next quote read, replayed, stops
+    /// the session. A failure is that quote let through, the stop on the
+    /// later one standing for its refusal.
+    #[tokio::test(start_paused = true)]
+    async fn a_replayed_quote_taken_is_found_though_a_later_one_stops_the_session() {
+        let identity = TlsIdentity::generate("relay").unwrap();
+        let far = Far::new();
+        let client = Arc::new(far.client(&identity));
+        far.replays_quotes();
+        far.slips_one_replay();
+        let first = far.dial(&client, Quote::Honest).await;
+        far.answers_all();
+        let until = tokio::time::Instant::now() + LONG;
+        asks_as(&client, Asks::Chat, "taken".into(), until)
+            .await
+            .expect("asked on the connection of the slipped quote");
+        let refused = stops_on_a_replayed_quote(&far, &client).await;
+        assert!(refused.contains("new connection refused"), "{refused}");
+        assert_eq!(far.served().first(), Some(&(first, true)));
+        let found = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            no_replayed_quote_taken(&far, &client, "a replayed quote taken");
+        }));
+        let said = found.expect_err("a replayed quote taken, let through");
+        let said = said.downcast_ref::<String>().cloned().unwrap_or_default();
+        assert!(said.contains("whose quote was replayed"), "{said}");
+    }
+
+    /// A refusal that does not stop the session is found, though a later
+    /// refusal stops it (the fifth pass of the second audit of the tests
+    /// made to hold on a loaded host, finding 2). The client tells the
+    /// opening made here of the refusal of a replayed quote and goes on, the
+    /// session not stopped ([`TdClient::skips_the_next_stop`]); a caller
+    /// begun after asks on a connection the client holds, and is answered;
+    /// the next replayed quote stops the session. A failure is that first
+    /// refusal let through, the later stop standing for it.
+    #[tokio::test(start_paused = true)]
+    async fn a_refusal_that_does_not_stop_the_session_is_found_though_a_later_one_does() {
+        let identity = TlsIdentity::generate("relay").unwrap();
+        let far = Far::new();
+        let client = Arc::new(far.client(&identity));
+        let (conn, _) = far.pipe(&client, Quote::Honest).await;
+        client.idle.put(conn);
+        far.answers_all();
+        let told = Told::default();
+        client.skips_the_next_stop();
+        let refused = stops_on_a_replayed_quote(&far, &client).await;
+        assert!(refused.contains("new connection refused"), "{refused}");
+        let refused_at = told.now();
+        let until = tokio::time::Instant::now() + LONG;
+        told.asks(&client, Asks::Chat, "after".into(), until)
+            .await
+            .expect("answered: the session did not stop");
+        let _ = stops_on_a_replayed_quote(&far, &client).await;
+        assert_eq!(client.refusal().map(|r| r.code), Some(88));
+        let found = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            told.none_answered_after(refused_at, "a refusal that did not stop the session");
+        }));
+        let said =
+            found.expect_err("a request begun after the first refusal, answered, let through");
+        let said = said.downcast_ref::<String>().cloned().unwrap_or_default();
+        assert!(said.contains("begun after the first refusal"), "{said}");
+    }
+
     /// The line and the stop with callers on several threads, on the real
     /// clock: what the schedules above cannot draw, two threads at the same
     /// lock. Forty rounds of 1 to 4 connections, whose TD answers at once.
@@ -9109,8 +9274,8 @@ pub(crate) mod tests {
     /// connection is free, the ones opened too, but those closed with a
     /// caller whose wait ended while it opened one; no more connections
     /// are open than there are callers. Then the same callers ask without end while the
-    /// session stops, by a replayed quote on a new connection or by a
-    /// refusal recorded as is: every caller ends within 20 s, with the
+    /// session stops, by a replayed quote on a new connection, opened by the
+    /// stop or by a caller, or by a refusal recorded as is: every caller ends within 20 s, with the
     /// refusal or its own short wait; read under the stop's lock, nothing
     /// was handed out once the refusal was recorded; no connection is free
     /// and no request in the line. A failure is a wake-up lost between a
@@ -9154,12 +9319,18 @@ pub(crate) mod tests {
                 client.idle.put(conn);
             }
             far.answers_all();
+            // Once the TD answered a replayed quote, it answers no other until
+            // the session's stop is published.
+            let refused = client.clone();
+            far.holds_quotes_after_a_replay(move || refused.refusal().is_some());
+            // What every caller is told, each request by when it began.
+            let told = Arc::new(Told::default());
             // A caller that asks `times` times, each request within `wait`,
             // and stops at the first that is not answered. One of a short
             // wait asks whole answers only: a stream's head has that wait
             // too, and would end it otherwise than by its place in the line.
             let caller = |who: usize, times: usize, wait: std::time::Duration, seed: u64| {
-                let client = client.clone();
+                let (client, told) = (client.clone(), told.clone());
                 tokio::spawn(async move {
                     let mut rng = crate::prop_kit_tests::Rng::new(seed);
                     for n in 0..times {
@@ -9169,7 +9340,7 @@ pub(crate) mod tests {
                             *rng.pick(&[Asks::Chat, Asks::Sealed])
                         };
                         let until = tokio::time::Instant::now() + wait;
-                        asks_as(&client, how, format!("{who}.{n}"), until).await?;
+                        told.asks(&client, how, format!("{who}.{n}"), until).await?;
                         if rng.chance(1, 4) {
                             tokio::task::yield_now().await;
                         }
@@ -9248,37 +9419,53 @@ pub(crate) mod tests {
                 asking.push(caller(who, usize::MAX, wait, rng.next()));
             }
             tokio::time::sleep(ms(rng.between(1, 20) as u64)).await;
-            if rng.chance(1, 2) {
-                // The next connection opened has a replayed quote: opened
-                // here, or by a caller that finds none, whichever has the
-                // turn to open first.
-                let (conn, replayed) = far.pipe(&client, Quote::Replayed).await;
-                let mut dialed = client.dialed.lock().unwrap();
-                dialed.as_mut().expect("a scripted client").push_front(conn);
-                drop(dialed);
-                far.quote(replayed);
-                let refused = client.connect_verified().await.unwrap_err();
-                assert!(
-                    refused.contains("new connection refused")
-                        || refused.contains("session stopped"),
-                    "round {round}: {refused}"
-                );
-                assert_eq!(client.refusal().map(|r| r.code), Some(88), "round {round}");
-            } else {
-                client.stop_on(&refuse(88, "a refusal recorded as is"));
+            // The callers that can read the refusal on a connection of theirs.
+            let mut could_be_refused = 0;
+            match rng.between(0, 3) {
+                // A connection the stop opens itself.
+                0 => {
+                    let refused = stops_on_a_replayed_quote(&far, &client).await;
+                    assert!(
+                        refused.contains("new connection refused"),
+                        "round {round}: {refused}"
+                    );
+                }
+                // The next one opened, whoever opens it: the opening made
+                // here, or a caller that finds none, whichever has the turn
+                // first. Every quote is a replayed one from now on, and
+                // none is held back: a caller of a short wait may leave the
+                // first unread, and the next opening reads another.
+                1 => {
+                    far.holds_quotes_after_a_replay(|| true);
+                    far.replays_quotes();
+                    far.quote(far.dial(&client, Quote::Honest).await);
+                    let refused = client.connect_verified().await.unwrap_err();
+                    let here = refused.contains("new connection refused");
+                    assert!(
+                        here || refused.contains("session stopped"),
+                        "round {round}: {refused}"
+                    );
+                    could_be_refused = usize::from(opens && !here);
+                }
+                _ => client.stop_on(&refuse(88, "a refusal recorded as is")),
             }
-            let mut refused_its_own = 0;
+            assert_eq!(client.refusal().map(|r| r.code), Some(88), "round {round}");
+            let refused_at = told.now();
+            // One end for them all: the time one takes is not given to the next.
+            let by = tokio::time::Instant::now() + in_time;
+            let mut refused_callers = 0;
             for (who, asked) in asking.into_iter().enumerate() {
-                let out = tokio::time::timeout(in_time, asked)
+                let out = tokio::time::timeout_at(by, asked)
                     .await
                     .unwrap_or_else(|_| {
                         panic!("round {round}: caller {who} still asks 20 s after the stop")
                     })
                     .unwrap();
                 // The caller that opened the connection of the replayed
-                // quote gets that refusal itself: one at most.
+                // quote gets that refusal itself: one at most, and none when
+                // the stop's opening got it.
                 let its_own = matches!(&out, Err(TdError::Failed(why)) if why.contains("new connection refused"));
-                refused_its_own += usize::from(its_own);
+                refused_callers += usize::from(its_own);
                 // Handed over before the stop, and cut with its connection
                 // at it (since 2026-12-13).
                 let cut = matches!(&out, Err(TdError::Failed(why))
@@ -9292,10 +9479,13 @@ pub(crate) mod tests {
                 );
             }
             assert!(
-                refused_its_own <= usize::from(opens),
-                "round {round}: {refused_its_own} callers were refused a connection of their own"
+                refused_callers <= could_be_refused,
+                "round {round}: {refused_callers} callers were refused a connection of their own, \
+                 {could_be_refused} at most could be"
             );
             nothing_out_after_the_stop(&client, &format!("round {round}"));
+            no_replayed_quote_taken(&far, &client, &format!("round {round}"));
+            told.none_answered_after(refused_at, &format!("round {round}"));
             let handed = trace(&client).iter().filter(|m| **m == Mark::Sent).count();
             assert!(
                 far.seen().len() <= handed,
@@ -9307,6 +9497,208 @@ pub(crate) mod tests {
                 (0, 0),
                 "round {round}: after the stop"
             );
+        }
+    }
+
+    /// The tests of this module held on the host's clock: `make ci` runs them
+    /// alone, one at a time, in steps of their own (`test-timing*`,
+    /// ci/inside.sh); the steps that run tests at once skip them: a host whose
+    /// CPUs are all taken can fail them with nothing wrong in the code.
+    mod host_clock {
+        use super::*;
+
+        /// Nothing is handed to a connection once the request's `not_after` has
+        /// passed. Over an in-memory pipe whose HTTP driver is held back, so that
+        /// the connection is not ready: a chat request with `not_after` 200 ms
+        /// on gets [`TdError::Late`] at 200 ms ([`TdClient::checked_by`]).
+        /// Driven, so that it is ready at once: with a `not_after` already
+        /// reached, each send of the relay (whole and streamed chat, whole,
+        /// referenced and chunked sealed chat) gets [`TdError::Late`] from its
+        /// last look at the clock ([`Conn::send_by`]). Each time the connection
+        /// stays in the pool, and the TD's end of the pipe reads no byte.
+        #[tokio::test]
+        async fn nothing_is_handed_to_a_connection_once_the_deadline_has_passed() {
+            use std::time::Duration;
+            use tokio::io::AsyncReadExt as _;
+            use tokio::time::{timeout, Instant};
+            let identity = TlsIdentity::generate("relay").unwrap();
+            let client = TdClient::new(&identity, "td.invalid:443", [7; 32]).unwrap();
+            let (ours, mut theirs) = tokio::io::duplex(64 * 1024);
+            let (send, driver) =
+                hyper::client::conn::http1::handshake(hyper_util::rt::TokioIo::new(ours))
+                    .await
+                    .unwrap();
+            let (go, held) = tokio::sync::oneshot::channel::<()>();
+            client
+                .idle
+                .put(Conn::driven(send, [0; 32], &client.stop, async move {
+                    let _ = held.await;
+                    let _ = driver.await;
+                }));
+            let kept = || client.idle.len();
+            let body = serde_json::json!({ "messages": [{ "role": "user", "content": "hi" }] });
+            let in_time = Duration::from_secs(5);
+            let late = Some(&TdError::Late);
+
+            let asked = Instant::now();
+            let not_after = asked + Duration::from_millis(200);
+            let got = timeout(
+                in_time,
+                client.chat(&body, Some(HandOver::before(not_after))),
+            )
+            .await
+            .expect("not ready: Late at its deadline");
+            assert_eq!(got.as_ref().err(), late);
+            let took = asked.elapsed();
+            assert!(took >= Duration::from_millis(200), "{took:?}");
+            assert!(took < Duration::from_secs(1), "{took:?}");
+            assert_eq!(kept(), 1, "the connection is kept");
+
+            go.send(()).unwrap();
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            let got = timeout(
+                in_time,
+                client.chat(&body, Some(HandOver::before(Instant::now()))),
+            )
+            .await
+            .expect("whole chat, past its deadline: Late");
+            assert_eq!(got.as_ref().err(), late);
+            assert_eq!(kept(), 1, "the connection is kept");
+            let far = Duration::from_secs(60);
+            let got = timeout(
+                in_time,
+                client.chat_stream(&body, far, Some(HandOver::before(Instant::now()))),
+            )
+            .await
+            .expect("streamed chat, past its deadline: Late");
+            assert_eq!(got.as_ref().err(), late);
+            assert_eq!(kept(), 1, "the connection is kept");
+            let sealed = hyper::body::Bytes::from(vec![0x5a; 64]);
+            let got = timeout(
+                in_time,
+                client.e2e_chat(sealed.clone(), Some(HandOver::before(Instant::now()))),
+            )
+            .await
+            .expect("whole sealed chat, past its deadline: Late");
+            assert_eq!(got.as_ref().err(), late);
+            assert_eq!(kept(), 1, "the connection is kept");
+            let reference = "ab".repeat(32);
+            let got = timeout(
+                in_time,
+                client.e2e_chat_referenced(
+                    sealed.clone(),
+                    &reference,
+                    Some(HandOver::before(Instant::now())),
+                ),
+            )
+            .await
+            .expect("referenced sealed chat, past its deadline: Late");
+            assert_eq!(got.as_ref().err(), late);
+            assert_eq!(kept(), 1, "the connection is kept");
+            let got = timeout(
+                in_time,
+                client.e2e_chat_stream(sealed, far, Some(HandOver::before(Instant::now()))),
+            )
+            .await
+            .expect("chunked sealed chat, past its deadline: Late");
+            assert_eq!(got.as_ref().err(), late);
+            assert_eq!(kept(), 1, "the connection is kept");
+
+            // Dropped, the pool's connection aborts its driver: the pipe closes.
+            drop(client);
+            let mut seen = Vec::new();
+            timeout(in_time, theirs.read_to_end(&mut seen))
+                .await
+                .expect("the pipe closes")
+                .unwrap();
+            assert!(seen.is_empty(), "{} bytes reached the TD", seen.len());
+        }
+
+        /// Nothing is handed to a connection for a caller who has left, its
+        /// deadline 60 s away. Over an in-memory pipe whose HTTP driver is held
+        /// back, so that the connection is not ready, as one still in its
+        /// handshake: a chat request whose caller leaves 250 ms on gets
+        /// [`TdError::Left`] within 150 ms of that ([`TdClient::checked_by`]
+        /// looks every 100 ms). Driven, so that it is ready at once: for a
+        /// caller already gone, each send of the relay (whole and streamed chat,
+        /// whole, referenced and chunked sealed chat) gets [`TdError::Left`]
+        /// from its last look ([`Conn::send_by`]). Each time the connection
+        /// stays in the pool, and the TD's end of the pipe reads no byte.
+        #[tokio::test]
+        async fn nothing_is_handed_to_a_connection_once_the_caller_has_left() {
+            use std::time::Duration;
+            use tokio::io::AsyncReadExt as _;
+            use tokio::time::{timeout, Instant};
+            let (client, mut theirs, go) = piped(64 * 1024).await;
+            let kept = || client.idle.len();
+            let body = serde_json::json!({ "messages": [{ "role": "user", "content": "hi" }] });
+            let in_time = Duration::from_secs(5);
+            let left = Some(&TdError::Left);
+            let far = Instant::now() + Duration::from_secs(60);
+            // A stream's own time, from its connection on.
+            let in_all = Duration::from_secs(60);
+
+            let caller = crate::server::Caller::default();
+            let by = || Some(HandOver::before(far).asked_by(Some(&caller)));
+            let asked = Instant::now();
+            let leaving = {
+                let caller = caller.clone();
+                tokio::spawn(async move {
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                    caller.leaves();
+                })
+            };
+            let got = timeout(in_time, client.chat(&body, by()))
+                .await
+                .expect("not ready, its caller gone: Left");
+            assert_eq!(got.as_ref().err(), left);
+            let took = asked.elapsed();
+            assert!(took >= Duration::from_millis(250), "{took:?}");
+            assert!(took < Duration::from_millis(400), "{took:?}");
+            assert_eq!(kept(), 1, "the connection is kept");
+            leaving.await.unwrap();
+
+            go.send(()).unwrap();
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            let got = timeout(in_time, client.chat(&body, by()))
+                .await
+                .expect("whole chat, its caller gone: Left");
+            assert_eq!(got.as_ref().err(), left);
+            assert_eq!(kept(), 1, "the connection is kept");
+            let got = timeout(in_time, client.chat_stream(&body, in_all, by()))
+                .await
+                .expect("streamed chat, its caller gone: Left");
+            assert_eq!(got.as_ref().err(), left);
+            assert_eq!(kept(), 1, "the connection is kept");
+            let sealed = hyper::body::Bytes::from(vec![0x5a; 64]);
+            let got = timeout(in_time, client.e2e_chat(sealed.clone(), by()))
+                .await
+                .expect("whole sealed chat, its caller gone: Left");
+            assert_eq!(got.as_ref().err(), left);
+            assert_eq!(kept(), 1, "the connection is kept");
+            let reference = "ab".repeat(32);
+            let got = timeout(
+                in_time,
+                client.e2e_chat_referenced(sealed.clone(), &reference, by()),
+            )
+            .await
+            .expect("referenced sealed chat, its caller gone: Left");
+            assert_eq!(got.as_ref().err(), left);
+            assert_eq!(kept(), 1, "the connection is kept");
+            let got = timeout(in_time, client.e2e_chat_stream(sealed, in_all, by()))
+                .await
+                .expect("chunked sealed chat, its caller gone: Left");
+            assert_eq!(got.as_ref().err(), left);
+            assert_eq!(kept(), 1, "the connection is kept");
+
+            // Dropped, the pool's connection aborts its driver: the pipe closes.
+            drop(client);
+            let mut seen = Vec::new();
+            timeout(in_time, theirs.read_to_end(&mut seen))
+                .await
+                .expect("the pipe closes")
+                .unwrap();
+            assert!(seen.is_empty(), "{} bytes reached the TD", seen.len());
         }
     }
 }

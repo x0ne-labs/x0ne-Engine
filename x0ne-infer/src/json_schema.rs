@@ -53,6 +53,60 @@ const KEYWORDS: &[&str] = &[
     "maxItems",
 ];
 
+/// JSON Schema's words this engine does not hold a decoding to, every one of
+/// draft-07, 2019-09 and 2020-12, and OpenAPI's `nullable`: a refusal names
+/// one by this list's word, and no other keyword a schema holds.
+const NOT_KEYWORDS: &[&str] = &[
+    "$anchor",
+    "$defs",
+    "$dynamicAnchor",
+    "$dynamicRef",
+    "$id",
+    "$recursiveAnchor",
+    "$recursiveRef",
+    "$ref",
+    "$vocabulary",
+    "additionalItems",
+    "allOf",
+    "anyOf",
+    "contains",
+    "contentEncoding",
+    "contentMediaType",
+    "contentSchema",
+    "definitions",
+    "dependencies",
+    "dependentRequired",
+    "dependentSchemas",
+    "deprecated",
+    "else",
+    "exclusiveMaximum",
+    "exclusiveMinimum",
+    "format",
+    "if",
+    "maxContains",
+    "maxLength",
+    "maxProperties",
+    "maximum",
+    "minContains",
+    "minLength",
+    "minProperties",
+    "minimum",
+    "multipleOf",
+    "not",
+    "nullable",
+    "oneOf",
+    "pattern",
+    "patternProperties",
+    "prefixItems",
+    "propertyNames",
+    "readOnly",
+    "then",
+    "unevaluatedItems",
+    "unevaluatedProperties",
+    "uniqueItems",
+    "writeOnly",
+];
+
 type NodeId = u16;
 
 #[derive(Debug, Clone, PartialEq)]
@@ -173,19 +227,10 @@ pub fn schema_sha256_hex(schema: &Value) -> String {
         .collect()
 }
 
-/// `s` cut to 64 bytes on a character boundary, for an error message.
-pub fn quoted(s: &str) -> String {
-    if s.len() <= 64 {
-        return s.to_string();
-    }
-    let mut end = 64;
-    while !s.is_char_boundary(end) {
-        end -= 1;
-    }
-    format!("{}…", &s[..end])
-}
-
-/// The end of a schema path, for an error message.
+/// The end of a schema path, for an error message. A path is `schema`, then
+/// `.properties[n]` (the property of rank `n`, from 0, among its object's
+/// properties sorted by the bytes of their names as JSON strings) and
+/// `.items`: JSON Schema's words and positions, no name of the caller's.
 fn short(path: &str) -> String {
     if path.len() <= 96 {
         return path.to_string();
@@ -239,11 +284,8 @@ fn types(t: Option<&Value>) -> Result<Option<Vec<Ty>>, String> {
             Some("number") => Ty::Number,
             Some("object") => Ty::Object,
             Some("array") => Ty::Array,
-            Some(other) => {
-                return Err(format!(
-                    "type: `{}` is not a JSON Schema type",
-                    quoted(other)
-                ))
+            Some(_) => {
+                return Err("type: null, boolean, string, integer, number, object or array".into())
             }
             None => return Err("type: a type name is a string".into()),
         };
@@ -279,7 +321,13 @@ impl Compiler {
             .keys()
             .find(|k| !KEYWORDS.contains(&k.as_str()) && !ANNOTATIONS.contains(&k.as_str()))
         {
-            return Err(at(format!("`{}` is not supported", quoted(k))));
+            return Err(at(match NOT_KEYWORDS.iter().find(|w| *w == k) {
+                Some(word) => format!("`{word}` is not supported"),
+                None => format!(
+                    "a keyword of it is not supported (it takes {})",
+                    KEYWORDS.join(", ")
+                ),
+            }));
         }
         let types = types(m.get("type")).map_err(at)?;
         let literals = match (m.get("enum"), m.get("const")) {
@@ -407,8 +455,10 @@ impl Compiler {
             .collect();
         entries.sort_by(|a, b| a.0.cmp(&b.0));
         let mut values = Vec::with_capacity(entries.len());
-        for (_, name, sub) in &entries {
-            values.push(self.node(sub, &format!("{path}.{name}"), depth + 1)?);
+        // SECURITY: a property is named by its rank among the sorted names: its name is the
+        // caller's, and goes in no error.
+        for (rank, (_, _, sub)) in entries.iter().enumerate() {
+            values.push(self.node(sub, &format!("{path}.properties[{rank}]"), depth + 1)?);
         }
         let mut required = 0u64;
         match m.get("required") {
@@ -419,10 +469,7 @@ impl Compiler {
                         return Err(at("required: property names, as strings".into()));
                     };
                     let Some(i) = entries.iter().position(|e| e.1 == name) else {
-                        return Err(at(format!(
-                            "required: `{}` is not in properties",
-                            quoted(name)
-                        )));
+                        return Err(at("required: a name of it is not in properties".into()));
                     };
                     required |= 1u64 << i;
                 }
@@ -449,7 +496,7 @@ impl Compiler {
                 "items: an array needs `items`; arrays of any value are not supported".into(),
             ));
         };
-        let items = self.node(items, &format!("{path}[]"), depth + 1)?;
+        let items = self.node(items, &format!("{path}.items"), depth + 1)?;
         let count = |k: &str| -> Result<Option<u32>, String> {
             match m.get(k) {
                 None => Ok(None),
@@ -1027,6 +1074,54 @@ mod tests {
         JsonSchema::compile(&v).unwrap()
     }
 
+    /// Why `v` is not compiled.
+    fn refused(v: Value) -> String {
+        JsonSchema::compile(&v).expect_err("a schema refused")
+    }
+
+    /// SECURITY: the path of a refusal is made of JSON Schema's own words and of positions: a
+    /// property is its rank among its object's properties, sorted by name, never its name. A
+    /// failure: a 400 gives back a name the caller chose, where nothing says it may.
+    #[test]
+    fn the_path_of_a_refusal_holds_no_property_name() {
+        let leaf = || json!({"pattern": "a"});
+        let string = || json!({"type": "string"});
+        let nested = json!({"type": "array", "items": {"type": "object",
+            "properties": {"client-2741": leaf(), "zz": string()}}});
+        for (schema, path) in [
+            (
+                json!({"type": "object", "properties": {"Perrache": leaf()}}),
+                "schema.properties[0]",
+            ),
+            // The rank is in the sorted names, not in the order written.
+            (
+                json!({"type": "object", "properties": {"zz": leaf(), "a": string(), "b": string()}}),
+                "schema.properties[2]",
+            ),
+            (
+                json!({"type": "object", "properties": {"b": string(), "a": nested}}),
+                "schema.properties[0].items.properties[0]",
+            ),
+            (json!({"type": "array", "items": leaf()}), "schema.items"),
+        ] {
+            let why = refused(schema);
+            assert_eq!(why, format!("{path}: `pattern` is not supported"));
+        }
+        // Ten levels of the longest names a schema may hold: the path is cut, and still names none.
+        let name = "client-2741-".repeat(40);
+        let mut deep = leaf();
+        for _ in 0..MAX_DEPTH {
+            deep = json!({"type": "object", "properties": {name.as_str(): deep}});
+        }
+        let why = refused(deep);
+        assert!(!why.contains("client"), "{why}");
+        assert!(
+            why.ends_with(".properties[0]: `pattern` is not supported"),
+            "{why}"
+        );
+        assert!(why.len() < 160, "{why}");
+    }
+
     fn prefix_ok(s: &JsonSchema, text: &[u8]) -> bool {
         s.matcher().feed_bytes(text)
     }
@@ -1201,7 +1296,7 @@ mod tests {
                 "required",
             ),
             (json!({"type": "string", "enum": [1]}), "declared type"),
-            (json!({"type": "date"}), "date"),
+            (json!({"type": "date"}), "type: null, boolean,"),
             (json!({}), "type"),
             (json!(true), "object"),
             (
@@ -1212,6 +1307,109 @@ mod tests {
             let e = JsonSchema::compile(&s).unwrap_err();
             assert!(e.contains(word), "{s} -> {e}");
         }
+    }
+
+    /// The words of JSON Schema, draft-07, 2019-09 and 2020-12 (their core, applicator,
+    /// unevaluated, validation, format, content and meta-data vocabularies), and OpenAPI 3.0's
+    /// `nullable`.
+    const JSON_SCHEMA_WORDS: &[&str] = &[
+        // draft-07
+        "$schema",
+        "$id",
+        "$ref",
+        "$comment",
+        "title",
+        "description",
+        "default",
+        "readOnly",
+        "writeOnly",
+        "examples",
+        "multipleOf",
+        "maximum",
+        "exclusiveMaximum",
+        "minimum",
+        "exclusiveMinimum",
+        "maxLength",
+        "minLength",
+        "pattern",
+        "additionalItems",
+        "items",
+        "maxItems",
+        "minItems",
+        "uniqueItems",
+        "contains",
+        "maxProperties",
+        "minProperties",
+        "required",
+        "additionalProperties",
+        "definitions",
+        "properties",
+        "patternProperties",
+        "dependencies",
+        "propertyNames",
+        "const",
+        "enum",
+        "type",
+        "format",
+        "contentMediaType",
+        "contentEncoding",
+        "if",
+        "then",
+        "else",
+        "allOf",
+        "anyOf",
+        "oneOf",
+        "not",
+        // 2019-09
+        "$anchor",
+        "$recursiveRef",
+        "$recursiveAnchor",
+        "$vocabulary",
+        "$defs",
+        "dependentSchemas",
+        "dependentRequired",
+        "unevaluatedItems",
+        "unevaluatedProperties",
+        "maxContains",
+        "minContains",
+        "contentSchema",
+        "deprecated",
+        // 2020-12
+        "$dynamicRef",
+        "$dynamicAnchor",
+        "prefixItems",
+        // OpenAPI 3.0
+        "nullable",
+    ];
+
+    /// Every word of JSON Schema that this engine holds no decoding to is refused by its name,
+    /// and every word is in one list and one only: enforced, accepted without effect, or
+    /// refused. A failure: a standard keyword refused without being named, as `contentEncoding`
+    /// was, or a word both taken and refused.
+    #[test]
+    fn every_word_of_json_schema_is_held_or_refused_by_its_name() {
+        let not_held = |w: &&&str| !KEYWORDS.contains(*w) && !ANNOTATIONS.contains(*w);
+        for word in JSON_SCHEMA_WORDS.iter().filter(not_held) {
+            let mut s = json!({"type": "string"});
+            s[*word] = json!(true);
+            assert_eq!(refused(s), format!("schema: `{word}` is not supported"));
+        }
+        let lists = [KEYWORDS, ANNOTATIONS, NOT_KEYWORDS];
+        for word in JSON_SCHEMA_WORDS {
+            let n = lists.iter().filter(|l| l.contains(word)).count();
+            assert_eq!(n, 1, "{word} is in {n} lists");
+        }
+        // No list holds a word twice, or a word that is not JSON Schema's.
+        for list in lists {
+            for (i, word) in list.iter().enumerate() {
+                assert!(!list[..i].contains(word), "{word} twice");
+                assert!(JSON_SCHEMA_WORDS.contains(word), "{word}");
+            }
+        }
+        // A word that is not JSON Schema's is refused as well, and not repeated.
+        let why = refused(json!({"type": "string", "x-client-2741": 1}));
+        assert!(why.contains("a keyword of it is not supported"), "{why}");
+        assert!(!why.contains("2741"), "{why}");
     }
 
     /// Every bound is judged at compile time, before a token is generated,
@@ -1253,10 +1451,10 @@ mod tests {
             assert!(e.contains(bound), "{bound}: {e}");
             assert!(e.len() < 256, "a refusal quotes no schema: {e}");
         }
-        // A keyword name is quoted to 64 bytes at most.
+        // A keyword JSON Schema does not have is not repeated.
         let long = "k".repeat(10_000);
         let e = JsonSchema::compile(&json!({"type": "null", long.clone(): 1})).unwrap_err();
-        assert!(e.len() < 256, "{e}");
+        assert!(e.len() < 256 && !e.contains("kk"), "{e}");
     }
 
     /// The subset's meaning, written apart from the automaton.

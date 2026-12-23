@@ -211,7 +211,7 @@ request in the last 60 s before the session's `expires_at_unix`) and
   (10 s to connect, 10 s for TLS, 60 s per exchange): a key one of them got
   taken is followed as any release, none ends the session as above, and
   posts that keep coming after the close do not keep it
-  (`cloud_e2e_tests::in_that_mode_a_session_that_expires_before_the_release_ends`,
+  (`cloud_e2e_tests::host_clock::in_that_mode_a_session_that_expires_before_the_release_ends`,
   `in_that_mode_a_post_on_its_way_at_expiry_is_followed_to_its_answer`,
   `in_that_mode_a_flood_of_posts_at_expiry_does_not_keep_the_relay`).
 - The TD judges the release on the evidence of its last attestation, and

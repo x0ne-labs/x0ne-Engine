@@ -3,10 +3,13 @@
 //!
 //! Read here: `qwen3`, `qwen3_moe` (Qwen3 with a mixture of experts in place
 //! of each feed-forward block), `olmo2` and `olmo3` (fully open models from
-//! Ai2), `ministral3` (Mistral AI's Ministral 3, text only). x0ne Core
-//! ([`crate::core_backend`]) takes `qwen3` and `qwen3_moe`; candle, the CPU
-//! reference of the tests (feature `candle-reference`), runs the others and
-//! `qwen3`, not `qwen3_moe`.
+//! Ai2), `ministral3` (Mistral AI's Ministral 3, text only), `gpt_oss`
+//! (OpenAI's gpt-oss, its experts in MXFP4). x0ne Core
+//! ([`crate::core_backend`]) takes `qwen3`, `qwen3_moe` and `ministral3`,
+//! and `gpt_oss` one answer at a time, Engine's decode loop driving its
+//! gpt-oss engine's session; candle, the CPU reference of the tests
+//! (feature `candle-reference`), runs `qwen3` and the OLMo families, not
+//! `qwen3_moe` nor `gpt_oss`.
 //! Anything else is REFUSED at load with a sentence naming what was found:
 //! a model built with the wrong arithmetic produces fluent nonsense, not an error.
 
@@ -26,9 +29,17 @@ pub enum Architecture {
     Olmo2,
     Olmo3,
     Ministral3,
+    #[serde(rename = "gpt_oss")]
+    GptOss,
 }
 
-pub const SUPPORTED: &str = "qwen3, qwen3_moe, olmo2, olmo3, ministral3";
+pub const SUPPORTED: &str = "qwen3, qwen3_moe, olmo2, olmo3, ministral3, gpt_oss";
+
+/// Why a chat with gpt-oss is refused: its prompt is harmony's
+/// ([`crate::harmony::prompt`]), which writes the day and the reasoning
+/// effort the answer is signed with.
+pub const GPT_OSS_NOT_PROMPTED: &str = "gpt-oss is prompted in harmony, with the day and the \
+     reasoning effort its answer is signed with, which this server does not write yet";
 
 /// Hugging Face's vision-language envelope of Mistral 3: the text model is
 /// `text_config`, its tensors under `language_model.`.
@@ -55,6 +66,7 @@ impl Architecture {
             Self::Olmo2 => "olmo2",
             Self::Olmo3 => "olmo3",
             Self::Ministral3 => "ministral3",
+            Self::GptOss => "gpt_oss",
         }
     }
 
@@ -73,6 +85,7 @@ impl Architecture {
             "olmo2" => Some(Self::Olmo2),
             "olmo3" => Some(Self::Olmo3),
             "ministral3" => Some(Self::Ministral3),
+            "gpt_oss" => Some(Self::GptOss),
             _ => None,
         }
     }
@@ -84,6 +97,7 @@ impl Architecture {
             "Olmo2ForCausalLM" => Some(Self::Olmo2),
             "Olmo3ForCausalLM" => Some(Self::Olmo3),
             "Ministral3ForCausalLM" => Some(Self::Ministral3),
+            "GptOssForCausalLM" => Some(Self::GptOss),
             _ => None,
         }
     }
@@ -157,9 +171,10 @@ impl Architecture {
     }
 
     /// Every marker this family's template writes as a control token, and
-    /// Ministral 3's end of answer. Each must be a special added token of the
-    /// tokenizer, or the load is refused: as a plain word, a message could
-    /// type it and forge a turn (refused since 2026-10-28).
+    /// Ministral 3's end of answer; gpt-oss's are harmony's
+    /// ([`crate::harmony::CONTROL_MARKERS`]). Each must be a special added
+    /// token of the tokenizer, or the load is refused: as a plain word, a
+    /// message could type it and forge a turn (refused since 2026-10-28).
     pub fn control_markers(self) -> &'static [&'static str] {
         match self {
             Self::Qwen3 | Self::Qwen3Moe => &["<|im_start|>", "<|im_end|>"],
@@ -173,6 +188,7 @@ impl Architecture {
                 "[SYSTEM_PROMPT]",
                 "[/SYSTEM_PROMPT]",
             ],
+            Self::GptOss => &crate::harmony::CONTROL_MARKERS,
         }
     }
 
@@ -198,6 +214,13 @@ impl Architecture {
             Self::Olmo2 => olmo2_chat(messages),
             Self::Olmo3 => olmo3_chat(messages),
             Self::Ministral3 => ministral3_chat(messages, default_system),
+            // No prompt: harmony's needs the day and the reasoning effort the
+            // answer is signed with, which the servers write themselves for a
+            // model that speaks harmony (`harmony::prompt`), never through
+            // here. `try_chat_prompt_with` refuses every chat of gpt-oss, and
+            // candle builds no gpt-oss: an empty prompt is refused downstream
+            // rather than answered.
+            Self::GptOss => Prompt::new(),
         }
     }
 
@@ -214,7 +237,8 @@ impl Architecture {
     /// [`Self::chat_prompt_with`], or why the family's own template refuses
     /// `messages`, in its own words. Ministral 3's template refuses some
     /// orders of roles and empty assistant turns
-    /// ([`ministral3_refusal`]); the other families' prompts here refuse
+    /// ([`ministral3_refusal`]); gpt-oss's is refused whole
+    /// ([`GPT_OSS_NOT_PROMPTED`]); the other families' prompts here refuse
     /// nothing.
     pub fn try_chat_prompt_with(
         self,
@@ -225,6 +249,9 @@ impl Architecture {
             if let Some(why) = ministral3_refusal(messages) {
                 return Err(why);
             }
+        }
+        if let Self::GptOss = self {
+            return Err(GPT_OSS_NOT_PROMPTED.into());
         }
         Ok(self.chat_prompt_with(messages, default_system))
     }
@@ -404,7 +431,10 @@ fn ministral3_chat(messages: &[ChatMessage], default_system: Option<&str>) -> Pr
 /// user; assistant: assistant, user, tool; tool: assistant, tool, user); an
 /// assistant turn without text; a role it does not know. Held to
 /// transformers 5.27.0 on 1 965 conversations
-/// (`tests/arch/ministral3_template_table.json`).
+/// (`tests/arch/ministral3_template_table.json`): the same conversations
+/// refused, for the same reason. The text is this function's own where the
+/// template's quotes the role it was given: a refusal here names the roles
+/// the template takes, and repeats none of the caller's.
 pub fn ministral3_refusal(messages: &[ChatMessage]) -> Option<String> {
     if messages.is_empty() {
         return Some("Conversation must have at least one message".into());
@@ -433,23 +463,35 @@ pub fn ministral3_refusal(messages: &[ChatMessage]) -> Option<String> {
             _ => turns.push((r, m.content.clone())),
         }
     }
+    // SECURITY: a role is the caller's string: a refusal names the roles the template takes,
+    // in a fixed text, and never the role it was given.
     let first = turns[0].0;
     if !matches!(first, "user" | "system" | "assistant") {
-        return Some(format!(
-            "Conversation must start with a user, system or assistant message, got {first}."
-        ));
+        return Some("Conversation must start with a user, system or assistant message.".into());
     }
     for pair in turns.windows(2) {
         let (before, now) = (pair[0].0, pair[1].0);
-        let allowed: &[&str] = match before {
-            "system" => &["user", "assistant", "system"],
-            "user" => &["assistant", "system", "user"],
-            "assistant" => &["assistant", "user", "tool"],
-            "tool" => &["assistant", "tool", "user"],
+        let (allowed, why): (&[&str], &str) = match before {
+            "system" => (
+                &["user", "assistant", "system"],
+                "Unexpected role after role 'system': the template takes user, assistant or system there.",
+            ),
+            "user" => (
+                &["assistant", "system", "user"],
+                "Unexpected role after role 'user': the template takes assistant, system or user there.",
+            ),
+            "assistant" => (
+                &["assistant", "user", "tool"],
+                "Unexpected role after role 'assistant': the template takes assistant, user or tool there.",
+            ),
+            "tool" => (
+                &["assistant", "tool", "user"],
+                "Unexpected role after role 'tool': the template takes assistant, tool or user there.",
+            ),
             _ => continue,
         };
         if !allowed.contains(&now) {
-            return Some(format!("Unexpected role '{now}' after role '{before}'"));
+            return Some(why.into());
         }
     }
     for (role, text) in &turns {
@@ -462,11 +504,7 @@ pub fn ministral3_refusal(messages: &[ChatMessage]) -> Option<String> {
                 )
             }
             "user" | "system" | "tool" | "assistant" => {}
-            other => {
-                return Some(format!(
-                    "Only user, assistant, system and tool roles are supported, got {other}."
-                ))
-            }
+            _ => return Some("Only user, assistant, system and tool roles are supported.".into()),
         }
     }
     None
@@ -487,6 +525,9 @@ pub struct Yarn {
     pub attention_factor: f64,
     pub beta_fast: f64,
     pub beta_slow: f64,
+    /// The correction range rounded out to whole dimensions (transformers'
+    /// default); gpt-oss writes `truncate: false`.
+    pub truncate: bool,
 }
 
 impl Rope {
@@ -506,10 +547,14 @@ impl Rope {
                     .ln())
                 / (2.0 * base.ln())
         };
-        // truncate = true: transformers reads it from the top-level
-        // rope_parameters, where an OLMo 3 config never has it.
-        let low = correction_dim(y.beta_fast).floor().max(0.0);
-        let mut high = correction_dim(y.beta_slow).ceil().min(dim as f64 - 1.0);
+        // truncate is true but for gpt-oss: transformers reads it from the
+        // top-level rope_parameters, where an OLMo 3 config never has it.
+        let (mut low, mut high) = (correction_dim(y.beta_fast), correction_dim(y.beta_slow));
+        if y.truncate {
+            (low, high) = (low.floor(), high.ceil());
+        }
+        let low = low.max(0.0);
+        let mut high = high.min(dim as f64 - 1.0);
         if low == high {
             high += 0.001;
         }
@@ -517,7 +562,11 @@ impl Rope {
             .iter()
             .enumerate()
             .map(|(i, p)| {
-                let ramp = ((i as f32 - low as f32) / (high as f32 - low as f32)).clamp(0.0, 1.0);
+                // As transformers: the width of the range in f64 (Python
+                // floats), the rest in f32. With truncate two distinct bounds
+                // are whole and an f32 width is the same; without, it moved
+                // gpt-oss-20b's frequencies by up to 7.9e-7 (relative).
+                let ramp = ((i as f32 - low as f32) / (high - low) as f32).clamp(0.0, 1.0);
                 let extrapolation = 1.0 - ramp;
                 let inter = (1.0 / (y.factor * p)) as f32;
                 let extra = (1.0 / p) as f32;
@@ -756,6 +805,31 @@ pub struct DecoderConfig {
     pub query_scale: Option<QueryScale>,
 }
 
+/// What [`DecoderConfig::parse_gpt_oss`] reads of a gpt-oss config.
+#[derive(Deserialize)]
+struct GptOssJson {
+    vocab_size: usize,
+    hidden_size: usize,
+    intermediate_size: usize,
+    num_hidden_layers: usize,
+    num_attention_heads: usize,
+    num_key_value_heads: usize,
+    head_dim: usize,
+    rms_norm_eps: f64,
+    hidden_act: String,
+    max_position_embeddings: usize,
+    rope_theta: f64,
+    rope_scaling: Value,
+    sliding_window: usize,
+    layer_types: Vec<String>,
+    #[serde(default)]
+    attention_bias: bool,
+    #[serde(default)]
+    tie_word_embeddings: bool,
+    eos_token_id: Option<Value>,
+    quantization_config: Option<Value>,
+}
+
 #[derive(Deserialize)]
 struct OlmoJson {
     vocab_size: usize,
@@ -857,6 +931,7 @@ fn parse_rope(theta: f64, v: Option<&Value>, mscale: Mscale) -> anyhow::Result<R
                     attention_factor,
                     beta_fast: num("beta_fast").filter(|b| *b != 0.0).unwrap_or(32.0),
                     beta_slow: num("beta_slow").filter(|b| *b != 0.0).unwrap_or(1.0),
+                    truncate: true,
                 }),
             })
         }
@@ -881,8 +956,109 @@ impl DecoderConfig {
                 })
             }
             Architecture::Ministral3 => Self::parse_ministral3(config_json),
+            Architecture::GptOss => Self::parse_gpt_oss(config_json),
             arch => Self::parse_olmo(arch, config_json),
         }
+    }
+
+    /// transformers 4.55 `GptOssConfig`, as openai/gpt-oss-20b and -120b
+    /// publish it: what this view reads is read here, or refused. The experts
+    /// must be MXFP4 (`quantization_config.quant_method`), the one form x0ne
+    /// Core reads them in: a checkpoint quantized otherwise, or not at all,
+    /// would be read as what it is not. YaRN without the rounding of its
+    /// correction range (`truncate` false), one layer type per layer, the
+    /// sliding ones over the last `sliding_window` positions. Which gpt-oss
+    /// configs are served is x0ne Core's strict reader's to say, at load
+    /// (`runtime/src/gpt_oss.rs`).
+    fn parse_gpt_oss(config_json: &[u8]) -> anyhow::Result<Self> {
+        let c: GptOssJson = serde_json::from_slice(config_json)
+            .map_err(|e| anyhow::anyhow!("config.json: gpt_oss: {e}"))?;
+        let method = c
+            .quantization_config
+            .as_ref()
+            .and_then(|q| q.get("quant_method"))
+            .and_then(Value::as_str);
+        if method != Some("mxfp4") {
+            anyhow::bail!(
+                "config.json: gpt_oss: quantization_config.quant_method is {method:?}, not \
+                 \"mxfp4\": x0ne Core reads gpt-oss's experts in MXFP4 alone"
+            );
+        }
+        check_sizes(&Sizes {
+            layers: c.num_hidden_layers,
+            hidden: c.hidden_size,
+            intermediate: c.intermediate_size,
+            heads: c.num_attention_heads,
+            kv_heads: c.num_key_value_heads,
+            head_dim: c.head_dim,
+            vocab: c.vocab_size,
+            positions: c.max_position_embeddings,
+        })?;
+        check_positive("rms_norm_eps", c.rms_norm_eps)?;
+        if c.hidden_act != "silu" {
+            anyhow::bail!("hidden_act {:?} is not implemented (silu is)", c.hidden_act);
+        }
+        if !c.num_attention_heads.is_multiple_of(c.num_key_value_heads) {
+            anyhow::bail!("num_attention_heads is not a multiple of num_key_value_heads");
+        }
+        if c.rope_scaling.get("truncate") != Some(&Value::Bool(false)) {
+            anyhow::bail!("gpt_oss: rope_scaling.truncate other than false is not implemented");
+        }
+        let mut rope = parse_rope(c.rope_theta, Some(&c.rope_scaling), Mscale::Refused)?;
+        match rope.yarn.as_mut() {
+            Some(y) => y.truncate = false,
+            None => anyhow::bail!("gpt_oss: rope_scaling other than yarn is not implemented"),
+        }
+        if c.sliding_window == 0 || c.sliding_window > c.max_position_embeddings {
+            anyhow::bail!(
+                "config.json: sliding_window {} is outside 1..={}",
+                c.sliding_window,
+                c.max_position_embeddings
+            );
+        }
+        if c.layer_types.len() != c.num_hidden_layers {
+            anyhow::bail!(
+                "layer_types has {} entries for {} layers",
+                c.layer_types.len(),
+                c.num_hidden_layers
+            );
+        }
+        let layers = c
+            .layer_types
+            .iter()
+            .map(|t| match t.as_str() {
+                "full_attention" => Ok(LayerSpec {
+                    window: None,
+                    rope: 0,
+                }),
+                "sliding_attention" => Ok(LayerSpec {
+                    window: Some(c.sliding_window),
+                    rope: 0,
+                }),
+                other => Err(anyhow::anyhow!("layer type {other:?} is not implemented")),
+            })
+            .collect::<anyhow::Result<Vec<_>>>()?;
+        Ok(Self {
+            arch: Architecture::GptOss,
+            vocab_size: c.vocab_size,
+            hidden_size: c.hidden_size,
+            intermediate_size: c.intermediate_size,
+            num_layers: c.num_hidden_layers,
+            num_heads: c.num_attention_heads,
+            num_kv_heads: c.num_key_value_heads,
+            head_dim: c.head_dim,
+            rms_norm_eps: c.rms_norm_eps,
+            tie_word_embeddings: c.tie_word_embeddings,
+            attention_bias: c.attention_bias,
+            max_position_embeddings: c.max_position_embeddings,
+            qk_norm: QkNorm::None,
+            norm: NormPlacement::Pre,
+            layers,
+            ropes: vec![rope],
+            eos_token_ids: eos_ids(c.eos_token_id.as_ref()),
+            weights_prefix: "",
+            query_scale: None,
+        })
     }
 
     /// transformers 5.19 `Ministral3Config`, `Ministral3Model`: what it reads
@@ -1136,8 +1312,11 @@ impl DecoderConfig {
                     .collect::<anyhow::Result<Vec<_>>>()?;
                 (layers, vec![full, sliding])
             }
-            Architecture::Qwen3 | Architecture::Qwen3Moe | Architecture::Ministral3 => {
-                unreachable!("qwen3, qwen3_moe and ministral3 have their own parsers")
+            Architecture::Qwen3
+            | Architecture::Qwen3Moe
+            | Architecture::Ministral3
+            | Architecture::GptOss => {
+                unreachable!("qwen3, qwen3_moe, ministral3 and gpt_oss have their own parsers")
             }
         };
         Ok(Self {
@@ -1339,6 +1518,27 @@ mod tests {
     /// the model's template would not write, or a refusal it would not make.
     #[test]
     fn ministral3_refuses_what_its_template_refuses() {
+        /// The fixed text served for the template's `why`: the same reason, without the role
+        /// the template quotes from the conversation, and with the roles it takes in its place.
+        fn without_the_role_given(why: &str) -> String {
+            const START: &str = "Conversation must start with a user, system or assistant message";
+            if why.starts_with(START) {
+                return format!("{START}.");
+            }
+            let Some((_, before)) = why.split_once("' after role '") else {
+                return why.to_string();
+            };
+            let before = before.trim_end_matches('\'');
+            let takes = match before {
+                "system" => "user, assistant or system",
+                "user" => "assistant, system or user",
+                "assistant" => "assistant, user or tool",
+                "tool" => "assistant, tool or user",
+                other => panic!("the template refuses after {other}"),
+            };
+            format!("Unexpected role after role '{before}': the template takes {takes} there.")
+        }
+
         let fixture: Value =
             serde_json::from_str(include_str!("../tests/arch/ministral3_template_table.json"))
                 .unwrap();
@@ -1363,7 +1563,11 @@ mod tests {
                 serde_json::from_value(case["messages"].clone()).unwrap();
             let got = Architecture::Ministral3.try_chat_prompt_with(&messages, None);
             if let Some(why) = case["raises"].as_str() {
-                assert_eq!(got.err().as_deref(), Some(why), "{messages:?}");
+                assert_eq!(
+                    got.err().as_deref(),
+                    Some(without_the_role_given(why).as_str()),
+                    "{messages:?}"
+                );
                 refused += 1;
                 continue;
             }
@@ -1393,6 +1597,48 @@ mod tests {
                 arch.chat_prompt(&opening)
             );
         }
+    }
+
+    /// SECURITY: a role is a string the caller chose, and Ministral 3's template refuses some:
+    /// its refusal is a fixed text that names the roles it takes, never the role it was given,
+    /// whatever the length of that one. A failure: a 400 gives back an identifier a client put
+    /// in `messages[].role`, at any size.
+    #[test]
+    fn ministral3_names_no_role_it_was_given_in_a_refusal() {
+        let long = format!("k{}", "é".repeat(10_000));
+        for given in ["client-2741", long.as_str()] {
+            for (messages, takes) in [
+                (
+                    vec![msg("user", "hi"), msg(given, "more")],
+                    "assistant, system or user",
+                ),
+                (
+                    vec![msg("system", "s"), msg(given, "more")],
+                    "user, assistant or system",
+                ),
+                (
+                    vec![msg("user", "hi"), msg("assistant", "a"), msg(given, "more")],
+                    "assistant, user or tool",
+                ),
+                (
+                    vec![msg(given, "more"), msg("user", "hi")],
+                    "user, system or assistant",
+                ),
+                (vec![msg(given, "more")], "user message or system message"),
+            ] {
+                let why = ministral3_refusal(&messages).expect("refused");
+                assert!(!why.contains(given) && !why.contains('é'), "{why:.200}");
+                assert!(!why.contains("2741"), "{why:.200}");
+                assert!(why.contains(takes), "{why:.200}");
+                assert!(why.len() < 120, "{} bytes", why.len());
+            }
+        }
+        // A role the template knows is refused where it may not come, by the same fixed texts.
+        let why = ministral3_refusal(&[msg("user", "hi"), msg("tool", "t")]).unwrap();
+        assert_eq!(
+            why,
+            "Unexpected role after role 'user': the template takes assistant, system or user there."
+        );
     }
 
     /// Decision of 2026-10-28: `{today}` and `{yesterday}` stay as the
@@ -1746,6 +1992,7 @@ mod tests {
                 attention_factor: 1.1,
                 beta_fast: 32.0,
                 beta_slow: 1.0,
+                truncate: true,
             }),
         };
         let (inv, scale) = rope.inv_freq(8);
@@ -1817,6 +2064,7 @@ mod tests {
                         attention_factor: 1.0,
                         beta_fast: 32.0,
                         beta_slow: 1.0,
+                        truncate: true,
                     }),
                 }]
             );
@@ -2213,5 +2461,199 @@ mod tests {
         ] {
             assert!(Architecture::detect(json.as_bytes()).is_err(), "{json}");
         }
+    }
+
+    /// openai/gpt-oss-20b's config.json at the catalog's revision (6cee5e81).
+    const GPT_OSS_20B: &[u8] = include_bytes!("../tests/arch/real/gpt-oss-20b.json");
+
+    /// The inverse frequencies transformers 4.57.1 computes for gpt-oss-20b's
+    /// rope_scaling (`ROPE_INIT_FUNCTIONS["yarn"]`, YaRN with `truncate`
+    /// false, 2026-12-18), as f32 bits, and its attention factor: the values
+    /// x0ne Core's oracle holds of the same config.
+    const GPT_OSS_20B_INV_FREQ_BITS: [u32; 32] = [
+        1065353216, 1060136245, 1056118434, 1051164586, 1046926330, 1042222333, 1037774751,
+        1033308004, 1028661652, 1023532501, 1017013359, 1010691220, 1004447808, 998047252,
+        990459907, 982120312, 971985980, 956799417, 941665734, 937258492, 932746024, 928137978,
+        923853100, 919054379, 914985612, 910005831, 906142277, 900990568, 897062696, 892006912,
+        887854059, 883053267,
+    ];
+    const GPT_OSS_20B_ATTENTION_FACTOR: f64 = 1.3465735902799727;
+
+    /// gpt-oss is read by its `model_type` and its class, as the other
+    /// families, and its decoder view is its config's: head_dim 64, biases
+    /// on q, k, v and o, an untied LM head, every other layer attending to the
+    /// last `sliding_window` positions as `layer_types` says, YaRN without
+    /// the rounding of its correction range (`truncate` false), its EOS id.
+    /// Its prompt is harmony's ([`crate::harmony`]): its four markers are its
+    /// control markers. A failure means gpt-oss is read with another
+    /// family's arithmetic.
+    #[test]
+    fn gpt_oss_is_read_as_its_config_says() {
+        let arch = Architecture::from_name("gpt_oss").expect("gpt_oss is read");
+        assert_eq!(arch.name(), "gpt_oss");
+        assert!(SUPPORTED.split(", ").any(|f| f == "gpt_oss"), "{SUPPORTED}");
+        assert_eq!(Architecture::detect(GPT_OSS_20B).unwrap(), arch);
+        for (json, ok) in [
+            (r#"{"model_type":"gpt_oss"}"#, true),
+            (r#"{"architectures":["GptOssForCausalLM"]}"#, true),
+            (
+                r#"{"model_type":"gpt_oss","architectures":["Qwen3ForCausalLM"]}"#,
+                false,
+            ),
+            (
+                r#"{"model_type":"qwen3","architectures":["GptOssForCausalLM"]}"#,
+                false,
+            ),
+        ] {
+            match Architecture::detect(json.as_bytes()) {
+                Ok(a) => assert!(ok && a == arch, "{json}: {a:?}"),
+                Err(e) => assert!(!ok && e.to_string().contains("says"), "{json}: {e}"),
+            }
+        }
+        assert_eq!(arch.control_markers(), crate::harmony::CONTROL_MARKERS);
+
+        let c = DecoderConfig::parse(GPT_OSS_20B).unwrap();
+        assert_eq!(c.arch, arch);
+        assert_eq!(
+            (
+                c.vocab_size,
+                c.hidden_size,
+                c.intermediate_size,
+                c.num_layers,
+                c.num_heads,
+                c.num_kv_heads,
+                c.head_dim,
+                c.max_position_embeddings
+            ),
+            (201_088, 2880, 2880, 24, 64, 8, 64, 131_072)
+        );
+        assert_eq!(c.rms_norm_eps, 1e-5);
+        assert!(c.attention_bias, "q, k, v and o carry biases");
+        assert!(!c.tie_word_embeddings, "lm_head is its own tensor");
+        assert_eq!((c.qk_norm, c.norm), (QkNorm::None, NormPlacement::Pre));
+        assert_eq!(c.eos_token_ids, vec![200_002]);
+        assert_eq!((c.weights_prefix, c.query_scale), ("", None));
+        let windows: Vec<Option<usize>> = c.layers.iter().map(|l| l.window).collect();
+        let want: Vec<Option<usize>> = (0..24).map(|i| (i % 2 == 0).then_some(128)).collect();
+        assert_eq!(windows, want);
+        assert!(
+            c.layers.iter().all(|l| l.rope == 0),
+            "one rope for every layer"
+        );
+        assert_eq!(c.ropes.len(), 1);
+        let rope = &c.ropes[0];
+        assert_eq!(rope.theta, 150_000.0);
+        let yarn = rope.yarn.as_ref().expect("YaRN");
+        assert_eq!(
+            (
+                yarn.factor,
+                yarn.original_max_position_embeddings,
+                yarn.beta_fast,
+                yarn.beta_slow
+            ),
+            (32.0, 4096, 32.0, 1.0)
+        );
+        let (inv, scale) = rope.inv_freq(c.head_dim);
+        assert_eq!(scale, GPT_OSS_20B_ATTENTION_FACTOR as f32);
+        assert_eq!(inv.len(), 32);
+        let worst = inv
+            .iter()
+            .zip(GPT_OSS_20B_INV_FREQ_BITS.map(f32::from_bits))
+            .map(|(g, w)| ((g - w).abs() / w) as f64)
+            .fold(0f64, f64::max);
+        eprintln!("gpt-oss-20b: worst relative error of inv_freq {worst:e}");
+        assert!(worst < 2.5e-7, "{worst}");
+    }
+
+    /// What Engine reads of a gpt-oss config, it reads or refuses: the experts
+    /// in MXFP4 alone (a checkpoint quantized otherwise, or not at all, would
+    /// be read as what it is not), YaRN with `truncate` false, one layer type
+    /// per layer among the two it knows, a window for the sliding ones. Which
+    /// configs are served is x0ne Core's reader's to say, at load
+    /// (`runtime/src/gpt_oss.rs`). A failure means a gpt-oss config this
+    /// engine would misread is taken.
+    #[test]
+    fn what_gpt_oss_does_not_implement_is_refused() {
+        use serde_json::json;
+        type Change = fn(&mut Value);
+        let cases: [(Change, &str); 10] = [
+            (
+                |v| {
+                    v.as_object_mut().unwrap().remove("quantization_config");
+                },
+                "mxfp4",
+            ),
+            (
+                |v| v["quantization_config"]["quant_method"] = json!("fp8"),
+                "mxfp4",
+            ),
+            (|v| v["quantization_config"] = Value::Null, "mxfp4"),
+            (|v| v["rope_scaling"]["truncate"] = json!(true), "truncate"),
+            (
+                |v| {
+                    v["rope_scaling"]
+                        .as_object_mut()
+                        .unwrap()
+                        .remove("truncate");
+                },
+                "truncate",
+            ),
+            (
+                |v| v["rope_scaling"]["rope_type"] = json!("llama3"),
+                "\"llama3\" is not implemented",
+            ),
+            (
+                |v| v["layer_types"] = json!(["full_attention"]),
+                "1 entries for 24 layers",
+            ),
+            (
+                |v| v["layer_types"][3] = json!("chunked_attention"),
+                "\"chunked_attention\" is not implemented",
+            ),
+            (
+                |v| {
+                    v.as_object_mut().unwrap().remove("sliding_window");
+                },
+                "sliding_window",
+            ),
+            (|v| v["hidden_act"] = json!("gelu"), "hidden_act"),
+        ];
+        let base: Value = serde_json::from_slice(GPT_OSS_20B).unwrap();
+        for (i, (change, needle)) in cases.iter().enumerate() {
+            let mut v = base.clone();
+            change(&mut v);
+            let json = serde_json::to_vec(&v).unwrap();
+            assert_eq!(
+                Architecture::detect(&json).map(Architecture::name).ok(),
+                Some("gpt_oss"),
+                "case {i}"
+            );
+            let err = DecoderConfig::parse(&json).unwrap_err().to_string();
+            assert!(err.contains(needle), "case {i}: {err}");
+            let err = crate::model_spec::ModelSpec::parse(&json)
+                .err()
+                .expect("refused by the spec too")
+                .to_string();
+            assert!(err.contains(needle), "case {i}: {err}");
+        }
+    }
+
+    /// gpt-oss's prompt is harmony's ([`crate::harmony::prompt`]), which
+    /// writes the day and the reasoning effort the answer is signed with: the
+    /// family's template here refuses every chat until the server writes
+    /// them, rather than prompt the model without them. A failure means a
+    /// chat reached gpt-oss with a prompt that is not its own.
+    #[test]
+    fn gpt_oss_chats_are_refused_until_harmony_is_served() {
+        let arch = Architecture::from_name("gpt_oss").expect("gpt_oss is read");
+        let hi = [msg("user", "hi")];
+        let why = arch.try_chat_prompt_with(&hi, None).unwrap_err();
+        assert_eq!(
+            why,
+            "gpt-oss is prompted in harmony, with the day and the reasoning effort its \
+             answer is signed with, which this server does not write yet"
+        );
+        assert!(arch.try_thinking_prompt(&hi).is_err());
+        assert_eq!(arch.default_system("00"), None);
     }
 }

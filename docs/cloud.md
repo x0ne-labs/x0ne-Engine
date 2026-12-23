@@ -541,8 +541,8 @@ One value names a generative model, whatever its layout: the sha256 of a
 `sha256sum` manifest of the files it is served from, sorted by name, after a
 first line `x0ne-model-digest/2`. The files are `config.json`,
 `tokenizer.json` and the weights: `model.safetensors`, or
-`model.safetensors.index.json` and every shard. `LICENSE` and `NOTICE` are
-left out; the engine never reads them. In a directory holding exactly those
+`model.safetensors.index.json` and every shard. `LICENSE`, `NOTICE` and
+`USAGE_POLICY` are left out; the engine never reads them. In a directory holding exactly those
 files, with coreutils:
 
 ```sh

@@ -518,6 +518,7 @@ pub async fn answer(
     asked: tokio::time::Instant,
     reference: Option<[u8; 32]>,
 ) -> Response {
+    crate::server::withhold_at_entry();
     // SECURITY (invariant 9): a model out of service is said
     // at once, in clear, before anything is opened or counted against
     // replay: the relay reads it to hold its TD lost, and the caller may
@@ -700,6 +701,7 @@ pub async fn answer_stream(
     asked: tokio::time::Instant,
     terms: StreamTerms,
 ) -> Response {
+    crate::server::withhold_at_entry();
     use crate::e2e_stream::{SealedStream, Start, TurnEnd};
     use crate::openai::error::ApiError;
     // The seconds of this request's busy answers, the admission's.

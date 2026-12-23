@@ -1,6 +1,6 @@
 [package]
 name = "x0ne-core-oracle"
-description = "CPU reference of every kernel and of the Qwen3 dense forward (plain loops, f64 inside), written in x0ne Engine, and the tests of its copy of x0ne Core."
+description = "CPU reference of the kernels of x0ne Core's engine of one answer at a time and of the Qwen3 dense forward (plain loops, f64 inside), written in x0ne Engine, and the tests of its copy of x0ne Core."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

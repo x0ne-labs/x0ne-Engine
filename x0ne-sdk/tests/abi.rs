@@ -886,7 +886,7 @@ fn the_nras_request_is_nvidias_v4_body_over_the_documents_gpu_nonce() {
         .collect();
     assert_eq!(
         out["request"],
-        json!({ "nonce": nonce, "evidence_list": list, "arch": "HOPPER", "claims_version": "3.0" })
+        json!({ "nonce": nonce, "evidence_list": list, "arch": "HOPPER", "claims_version": "4.0" })
     );
 }
 

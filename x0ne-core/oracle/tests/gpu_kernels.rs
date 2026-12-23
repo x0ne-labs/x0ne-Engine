@@ -1,5 +1,7 @@
-//! Every kernel against the CPU reference, on random shapes and seeds and on the shapes at the
-//! edges: one value, one key, the tile and chunk boundaries, values that are not numbers.
+//! The kernels of the engine of one answer at a time against the CPU reference, on random shapes
+//! and seeds and on the shapes at the edges: one value, one key, the tile and chunk boundaries,
+//! values that are not numbers. Not the kernels of the two batches nor those of gpt-oss, which
+//! have no reference here (`PROVENANCE.md`).
 //!
 //! These tests need the GPU and are ignored without it: `scripts/core-gpu.sh` runs them
 //! (`--include-ignored`, one thread). The tolerances are x0ne Core's (`refs/thresholds.json`

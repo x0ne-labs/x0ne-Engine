@@ -1,14 +1,15 @@
 //! The NRAS client: build the v4 attest request, split the answer.
 //!
 //! The wire format is nvtrust's, copied exactly (attest_gpu_remote.py,
-//! build_payload): POST JSON to `/v4/attest/gpu` —
+//! build_payload), at the claims version of [`crate::nras::CLAIMS_VERSION`]:
+//! POST JSON to `/v4/attest/gpu` —
 //!
 //! ```json
 //! { "nonce": "<64-hex>",
 //!   "evidence_list": [ { "evidence": "<b64 attestation report>",
 //!                        "certificate": "<b64 GPU cert chain>" } ],
 //!   "arch": "HOPPER",
-//!   "claims_version": "3.0" }
+//!   "claims_version": "4.0" }
 //! ```
 //!
 //! — and the answer carries the EAT: the overall JWT plus one JWT per GPU
@@ -65,7 +66,7 @@ pub fn build_attest_request(
         nonce: nonce_hex.to_lowercase(),
         evidence_list: evidence,
         arch: arch.to_string(),
-        claims_version: "3.0".into(),
+        claims_version: crate::nras::CLAIMS_VERSION.into(),
     })
 }
 
@@ -125,7 +126,9 @@ mod tests {
         .expect("builds");
         let json = serde_json::to_value(&req).unwrap();
         assert_eq!(json["arch"], "HOPPER");
-        assert_eq!(json["claims_version"], "3.0");
+        // NVIDIA's claims guide, read 2026-12-23: evidence with versioned opaque
+        // data (driver 595.112.13) needs 4.0; asked in 3.0, NRAS says error 4024.
+        assert_eq!(json["claims_version"], "4.0");
         assert_eq!(json["evidence_list"][0]["evidence"], "ZXY=");
         assert!(
             build_attest_request("deadbeef", vec![], "HOPPER").is_err(),

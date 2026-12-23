@@ -18,6 +18,8 @@ pub mod config;
 pub mod cuda;
 pub mod engine;
 pub mod error;
+pub mod gpt_oss;
+pub mod gpt_oss_engine;
 pub mod gpu;
 pub mod metrics;
 pub mod ops;
@@ -30,6 +32,10 @@ pub mod weights;
 pub mod wipe;
 
 pub use error::{Error, Result};
+
+// Device sizes and addresses are u64 and are cast to usize for the driver: a narrower host would
+// truncate them.
+const _: () = assert!(usize::BITS >= 64, "x0ne Core needs a 64-bit host");
 
 /// Whether this build has the fault hooks (`gpu::Faults`, `Engine::fail_zeroings`,
 /// `Engine::panic_after_reads`: calls that make the driver's next zeroings, stream

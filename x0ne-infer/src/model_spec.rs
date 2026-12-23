@@ -123,16 +123,23 @@ pub struct ModelSpec {
 impl ModelSpec {
     pub fn parse(config_json: &[u8]) -> anyhow::Result<Self> {
         let arch = Architecture::detect(config_json)?;
-        let qwen3 = match arch {
-            Architecture::Qwen3 => Some(parse_qwen3_config(config_json)?),
-            _ => None,
-        };
-        let moe = match arch {
-            Architecture::Qwen3Moe => Some(
-                serde_json::from_slice(config_json)
-                    .map_err(|e| anyhow::anyhow!("config.json: qwen3_moe: {e}"))?,
+        let (qwen3, moe) = match arch {
+            Architecture::Qwen3 => (Some(parse_qwen3_config(config_json)?), None),
+            Architecture::Qwen3Moe => (
+                None,
+                Some(
+                    serde_json::from_slice(config_json)
+                        .map_err(|e| anyhow::anyhow!("config.json: qwen3_moe: {e}"))?,
+                ),
             ),
-            _ => None,
+            // gpt-oss: its decoder view alone, which takes the experts in MXFP4
+            // alone (`DecoderConfig::parse`). Its expert block and everything
+            // else are x0ne Core's strict reader's to judge, at load
+            // (`runtime/src/gpt_oss.rs`), not restated here.
+            Architecture::GptOss
+            | Architecture::Olmo2
+            | Architecture::Olmo3
+            | Architecture::Ministral3 => (None, None),
         };
         let decoder = DecoderConfig::parse(config_json)?;
         Ok(Self {

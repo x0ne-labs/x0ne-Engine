@@ -12,12 +12,18 @@ use serde::Deserialize;
 /// The catalog shipped inside the binary.
 pub const EMBEDDED: &str = include_str!("../../catalog/models.toml");
 
-/// Families the engine serves, those x0ne Core runs: Qwen3 (2026-11-04) and
-/// Ministral 3's text model (2026-12-12). A catalog entry for anything else
-/// would download bytes the server then refuses. `arch.rs` still reads OLMo.
-pub const ARCHITECTURES: &[&str] = &["qwen3", "ministral3"];
+/// Families of the catalog, those x0ne Core runs: Qwen3 (2026-11-04),
+/// Ministral 3's text model (2026-12-12) and gpt-oss (pinned 2026-12-19,
+/// served one answer at a time since Engine's decode loop drives x0ne Core's
+/// gpt-oss session, `core_backend::gpt_oss`). A catalog entry for anything
+/// else would download bytes the server then refuses. `arch.rs` still reads
+/// OLMo.
+pub const ARCHITECTURES: &[&str] = &["qwen3", "ministral3", "gpt_oss"];
 
 const MAX_FILE_BYTES: u64 = 256 << 30;
+
+/// The longest [`Entry::reservation`]: a statement, not a document; every receipt carries it.
+pub const MAX_RESERVATION_BYTES: usize = 512;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Catalog {
@@ -41,6 +47,10 @@ pub struct Entry {
     /// refuse any other. Must equal [`Entry::catalog_digest`]. Absent: not served in cloud mode.
     #[serde(default)]
     pub digest_sha256: Option<String>,
+    /// What every receipt of this model signs as `model_reservation`: a quality gate it is
+    /// served with red, say. Known to the server by the served digest ([`reservation_of`]).
+    #[serde(default)]
+    pub reservation: Option<String>,
     pub files: Vec<FileSpec>,
 }
 
@@ -81,12 +91,13 @@ impl Entry {
         self.files.iter().any(|f| f.path == INDEX)
     }
 
-    /// What a served model is made of: every file but LICENSE and NOTICE,
-    /// which the engine never reads.
+    /// What a served model is made of: every file but LICENSE, NOTICE and
+    /// USAGE_POLICY (a release's usage policy, OpenAI's for gpt-oss), which
+    /// the engine never reads.
     pub fn served_files(&self) -> impl Iterator<Item = &FileSpec> {
         self.files
             .iter()
-            .filter(|f| !matches!(f.path.as_str(), "LICENSE" | "NOTICE"))
+            .filter(|f| !matches!(f.path.as_str(), "LICENSE" | "NOTICE" | "USAGE_POLICY"))
     }
 
     /// The weight files: `model.safetensors`, or every shard.
@@ -110,15 +121,26 @@ impl Entry {
     }
 
     /// Why cloud mode does not serve this entry, if it does not: no pinned
-    /// served digest, single file or sharded. One test for the TD (exit 96)
-    /// and the relay, which asks it before any VM exists.
+    /// served digest, single file or sharded; or a family x0ne Core's engine
+    /// of one answer at a time does not take (`CoreEngine::admits`, the TD's
+    /// own judgement at load), its digest pinned or not. One test for the TD
+    /// (exit 96), the relay, which asks it before any VM exists, and the
+    /// cloud CLI's list (`x0ne-engine-cloud/src/catalog.rs`).
     pub fn cloud_refusal(&self) -> Option<String> {
-        self.digest_sha256.is_none().then(|| {
-            format!(
+        if self.digest_sha256.is_none() {
+            return Some(format!(
                 "{}: no served digest pinned yet, not served in cloud mode",
                 self.name
-            )
-        })
+            ));
+        }
+        let engine = match crate::arch::Architecture::from_name(&self.architecture) {
+            Some(arch) => crate::core_backend::CoreEngine::One.admits(arch),
+            None => Err(format!(
+                "architecture {:?} is not one this engine reads",
+                self.architecture
+            )),
+        };
+        engine.err().map(|why| format!("{}: {why}", self.name))
     }
 
     /// The TD's last check before it serves: the digest of what `pull`
@@ -170,6 +192,14 @@ fn is_repo(s: &str) -> bool {
     ok(owner) && ok(name) && !s.contains("..")
 }
 
+/// One line of printable ASCII, 1 to [`MAX_RESERVATION_BYTES`], no space at its ends: it is signed
+/// into receipts and shown to a person as it is.
+fn is_reservation(r: &str) -> bool {
+    (1..=MAX_RESERVATION_BYTES).contains(&r.len())
+        && r.trim() == r
+        && r.bytes().all(|b| (b' '..=b'~').contains(&b))
+}
+
 fn is_shard(p: &str) -> bool {
     // model-00001-of-00002.safetensors
     let Some(mid) = p
@@ -194,6 +224,7 @@ fn check_path(p: &str) -> Result<(), String> {
         INDEX,
         "LICENSE",
         "NOTICE",
+        "USAGE_POLICY",
     ];
     if NAMED.contains(&p) || is_shard(p) {
         return Ok(());
@@ -209,7 +240,7 @@ fn check_path(p: &str) -> Result<(), String> {
         "repository Python is remote code; this engine never runs it"
     } else {
         "not a file the engine reads (config.json, tokenizer.json, model.safetensors, \
-         model-N-of-M.safetensors + model.safetensors.index.json, LICENSE, NOTICE)"
+         model-N-of-M.safetensors + model.safetensors.index.json, LICENSE, NOTICE, USAGE_POLICY)"
     };
     Err(format!("file {p:?} refused: {why}"))
 }
@@ -240,6 +271,12 @@ fn check_entry(e: &Entry) -> Result<(), String> {
         if !is_hex(d, 64) {
             return Err("digest_sha256 must be 64 lowercase hex".into());
         }
+    }
+    if e.reservation.as_deref().is_some_and(|r| !is_reservation(r)) {
+        return Err(format!(
+            "reservation must be one line of printable ASCII, 1 to {MAX_RESERVATION_BYTES} bytes, \
+             no space at its ends"
+        ));
     }
     if e.files.is_empty() {
         return Err("files is empty".into());
@@ -288,6 +325,48 @@ fn check_files(e: &Entry) -> Result<(), String> {
                 .into(),
         ),
     }
+}
+
+/// The entry of the embedded catalog pinned under this served digest, whatever name or `--catalog`
+/// it is served under; `None` for a model the catalog lacks.
+fn pinned_under(digest_hex: &str) -> Option<&'static Entry> {
+    static EMBEDDED_CATALOG: std::sync::OnceLock<Catalog> = std::sync::OnceLock::new();
+    let catalog = EMBEDDED_CATALOG.get_or_init(Catalog::embedded);
+    let is_it = |d: &str| d.eq_ignore_ascii_case(digest_hex);
+    catalog
+        .models
+        .iter()
+        .find(|e| e.digest_sha256.as_deref().is_some_and(is_it))
+}
+
+/// The reservation the embedded catalog holds for the model of this served digest; `None` for a
+/// model without one, or that the catalog lacks.
+pub fn reservation_of(digest_hex: &str) -> Option<&'static str> {
+    pinned_under(digest_hex)?.reservation.as_deref()
+}
+
+/// Whether the embedded catalog pins this served digest for a gpt-oss.
+pub fn is_gpt_oss_digest(digest_hex: &str) -> bool {
+    pinned_under(digest_hex).is_some_and(|e| crate::harmony::is_gpt_oss(&e.name))
+}
+
+/// Whether `name` is what the embedded catalog calls the model of this served digest, or the
+/// digest itself.
+pub fn is_named(digest_hex: &str, name: &str) -> bool {
+    pinned_under(digest_hex)
+        .is_some_and(|e| name == e.name || name.eq_ignore_ascii_case(digest_hex))
+}
+
+/// Why a session of `model` is not given weights its owner sealed, if it is not: gpt-oss is served
+/// from the catalog's files alone, by whose digest its receipt states its reservation. One rule for
+/// the relay, before any VM exists, and the TD, before it reads or fetches them (exit 96).
+pub fn sealed_refusal(model: &str) -> Option<String> {
+    crate::harmony::is_gpt_oss(model).then(|| {
+        format!(
+            "{model}: served from the catalog's published files only, not from weights sealed by \
+             their owner"
+        )
+    })
 }
 
 impl Catalog {
@@ -386,8 +465,14 @@ mod tests {
         let q = c.get("qwen3:0.6b").unwrap();
         assert_eq!(q.architecture, "qwen3");
         // An entry's family is its name's: nothing else is in the catalog.
+        // gpt-oss's name writes its family with a hyphen, as OpenAI and
+        // Ollama do; its architecture is its config's model_type, gpt_oss.
         for e in &c.models {
-            assert_eq!(e.architecture, e.family_tag().0, "{}", e.name);
+            let family = match e.family_tag().0 {
+                "gpt-oss" => "gpt_oss",
+                other => other,
+            };
+            assert_eq!(e.architecture, family, "{}", e.name);
             assert!(
                 ARCHITECTURES.contains(&e.architecture.as_str()),
                 "{}",
@@ -397,7 +482,7 @@ mod tests {
         let families: BTreeSet<&str> = c.models.iter().map(|e| e.family_tag().0).collect();
         assert_eq!(
             families.into_iter().collect::<Vec<_>>(),
-            ["ministral3", "qwen3"]
+            ["gpt-oss", "ministral3", "qwen3"]
         );
     }
 
@@ -418,7 +503,11 @@ mod tests {
 
     /// Cloud mode serves an entry, sharded or not, only when the catalog pins
     /// its served digest (the TD checks it before serving, the relay refuses a
-    /// TD whose digest differs): every entry it serves pins one.
+    /// TD whose digest differs): every entry it serves pins one. A pinned
+    /// entry is refused for its family alone, when x0ne Core's engine of one
+    /// answer at a time does not take it (`CoreEngine::admits`, the TD's own
+    /// judgement at load): it takes every family of the catalog, gpt-oss
+    /// since Engine drives its session.
     #[test]
     fn every_cloud_servable_entry_pins_its_served_digest() {
         let mut served = Vec::new();
@@ -432,9 +521,14 @@ mod tests {
                     );
                     served.push(e.name.clone());
                 }
-                Some(why) => {
-                    assert!(e.digest_sha256.is_none(), "{}: pinned yet refused", e.name);
+                Some(why) if e.digest_sha256.is_none() => {
                     assert!(why.contains("no served digest pinned yet"), "{why}");
+                }
+                Some(why) => {
+                    let arch = crate::arch::Architecture::from_name(&e.architecture).unwrap();
+                    let engine = crate::core_backend::CoreEngine::One.admits(arch);
+                    let no = engine.expect_err(&format!("{}: pinned yet refused", e.name));
+                    assert_eq!(why, format!("{}: {no}", e.name));
                 }
             }
         }
@@ -446,7 +540,9 @@ mod tests {
                 "qwen3:8b",
                 "qwen3:14b",
                 "qwen3:32b",
-                "ministral3:14b"
+                "ministral3:14b",
+                "gpt-oss:20b",
+                "gpt-oss:120b"
             ]
         );
     }
@@ -482,6 +578,14 @@ mod tests {
                 "ministral3:14b",
                 "ba565c1c9abcd7ef89a0c9e9ffbf66fc7cfee4a0a7e7d39caba4857d6b2d169b",
             ),
+            (
+                "gpt-oss:20b",
+                "3d675142eb550fc787556e9c129489bfe0372c4c5786e228b747cc2c817dc2f1",
+            ),
+            (
+                "gpt-oss:120b",
+                "b5f2242d4341d80bc5ad2c490287c21161f92c44809ede1ccebad681e41ec296",
+            ),
         ] {
             let e = c.get(name).unwrap();
             assert_eq!(e.digest_sha256.as_deref(), Some(pin), "{name}");
@@ -508,6 +612,31 @@ mod tests {
             r.contains("is not the served-model digest") && r.contains(&d),
             "{r}"
         );
+    }
+
+    /// OpenAI's releases carry their usage policy beside their licence, in a
+    /// file named USAGE_POLICY: an entry lists it as it lists LICENSE, it is
+    /// downloaded and checked as every file listed is, and like LICENSE it is
+    /// no served file and no part of the digest. Any other name stays out.
+    #[test]
+    fn a_usage_policy_is_listed_beside_the_licence_outside_the_digest() {
+        let weights = base() + &f("model.safetensors");
+        let with = entry(&(weights.clone() + &f("LICENSE") + &f("USAGE_POLICY")));
+        let c = Catalog::parse(&with).unwrap();
+        let e = &c.models[0];
+        assert_eq!(e.files.len(), 5);
+        let served: Vec<&str> = e.served_files().map(|f| f.path.as_str()).collect();
+        assert_eq!(
+            served,
+            ["config.json", "tokenizer.json", "model.safetensors"]
+        );
+        let alone = Catalog::parse(&entry(&weights)).unwrap();
+        assert_eq!(
+            e.catalog_digest().unwrap(),
+            alone.models[0].catalog_digest().unwrap()
+        );
+        let r = reason(&entry(&(weights + &f("USAGE"))));
+        assert!(r.contains("LICENSE, NOTICE, USAGE_POLICY)"), "{r}");
     }
 
     /// Frozen 2026-10-16 from the Hub API tree at each commit. A failure means
@@ -785,14 +914,432 @@ mod tests {
         assert_eq!(context * kv_bytes_per_token, 2_684_354_560);
     }
 
-    /// What the relay and the TD refuse: an entry, single file or sharded,
-    /// whose served digest the catalog does not pin; a pinned one passes.
+    /// `gpt-oss:20b`, frozen 2026-12-19: openai/gpt-oss-20b at the commit of
+    /// its chat template read for harmony (`crate::harmony`), the six files
+    /// the engine reads, its LICENSE (Apache-2.0) and its USAGE_POLICY
+    /// (OpenAI's usage policy, measured 2026-12-21 on the file of that
+    /// revision), 13 789 234 796 bytes; the engine reads neither of the two.
+    /// The shards are numbered from 00000, as published. Its config.json as
+    /// published (tests/arch/real) is the catalog's file and parses as
+    /// gpt-oss: 24 layers, every other one attending to the last 128
+    /// positions, the experts in MXFP4. KV bytes per token as for the other
+    /// entries, the 12 full layers alone, the 12 sliding ones holding 128
+    /// positions each. Engine's decode loop drives x0ne Core's gpt-oss
+    /// session: `--backend core` takes the config as published
+    /// (`core_backend::core_config`) and serves it one answer at a time, and
+    /// cloud mode serves the entry, its digest pinned (`cloud_refusal`). A
+    /// failure means the catalog changed what `gpt-oss:20b` downloads, or
+    /// what is said of serving it.
     #[test]
-    fn cloud_mode_refuses_exactly_the_entries_without_a_served_digest() {
+    fn gpt_oss_20b_is_pinned_and_served_one_answer_at_a_time() {
+        use sha2::{Digest, Sha256};
+        let c = Catalog::embedded();
+        let e = c.get("gpt-oss:20b").unwrap();
+        assert_eq!(
+            (
+                e.repo.as_str(),
+                e.revision.as_str(),
+                e.architecture.as_str(),
+                e.license.as_str()
+            ),
+            (
+                "openai/gpt-oss-20b",
+                "6cee5e81ee83917806bbde320786a8fb61efebee",
+                "gpt_oss",
+                "Apache-2.0"
+            )
+        );
+        assert_eq!(e.files.len(), 8);
+        assert_eq!(e.total_bytes(), 13_789_234_796);
+        assert_eq!(
+            e.served_files().count(),
+            6,
+            "every file but LICENSE and USAGE_POLICY is served"
+        );
+        // Each file's own size and SHA-256, as measured on the files of that
+        // revision (2026-12-19, sha256sum and stat; USAGE_POLICY 2026-12-21).
+        // Written (sha256, size, path).
+        let measured: [(&str, u64, &str); 8] = [
+            (
+                "3a2a26ded679375b7928ddeca59764df7cea83220c1961035f6d6e232659e9ce",
+                1_806,
+                "config.json",
+            ),
+            (
+                "0614fe83cadab421296e664e1f48f4261fa8fef6e03e63bb75c20f38e37d07d3",
+                27_868_174,
+                "tokenizer.json",
+            ),
+            (
+                "0e085b977c4c9942f85938828e8c989ed7d5cdabf852e4da6a67c116cd502cd1",
+                36_355,
+                "model.safetensors.index.json",
+            ),
+            (
+                "16d0f997dcfc4462089d536bffe51b4bcea2f872f5c430be09ef8ed392312427",
+                4_792_272_488,
+                "model-00000-of-00002.safetensors",
+            ),
+            (
+                "4fbe328ab445455d6f58dc73852b85873bd626986310abd91cd4d2ce3245eaea",
+                4_798_702_184,
+                "model-00001-of-00002.safetensors",
+            ),
+            (
+                "a18106b209e9ab35c3406db4f6f12a927364a058b21e9d1373d682e20674b303",
+                4_170_342_232,
+                "model-00002-of-00002.safetensors",
+            ),
+            (
+                "58d1e17ffe5109a7ae296caafcadfdbe6a7d176f0bc4ab01e12a689b0499d8bd",
+                11_357,
+                "LICENSE",
+            ),
+            (
+                "d6387ef7985019c45db8d9801e6ac5fd9f98f02b9f1c56f8c5af80c3e8f385d0",
+                200,
+                "USAGE_POLICY",
+            ),
+        ];
+        let listed: Vec<(&str, u64, &str)> = e
+            .files
+            .iter()
+            .map(|f| (f.sha256.as_str(), f.size, f.path.as_str()))
+            .collect();
+        assert_eq!(listed, measured, "each file's size and SHA-256");
+        let mut shards: Vec<&str> = e.weight_files().map(|f| f.path.as_str()).collect();
+        shards.sort_unstable();
+        let want: Vec<String> = (0..=2)
+            .map(|i| format!("model-{i:05}-of-00002.safetensors"))
+            .collect();
+        assert_eq!(shards, want, "every shard, once");
+        assert!(e.is_sharded());
+        assert_eq!(
+            e.weight_files().map(|f| f.size).sum::<u64>(),
+            13_761_316_904
+        );
+        assert_eq!(
+            e.digest_sha256.as_deref(),
+            Some("3d675142eb550fc787556e9c129489bfe0372c4c5786e228b747cc2c817dc2f1")
+        );
+        assert_eq!(e.cloud_refusal(), None, "served in cloud mode");
+
+        let json: &[u8] = include_bytes!("../../tests/arch/real/gpt-oss-20b.json");
+        let pinned = e.files.iter().find(|f| f.path == "config.json").unwrap();
+        let got: String = Sha256::digest(json)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        assert_eq!(
+            (got, json.len() as u64),
+            (pinned.sha256.clone(), pinned.size)
+        );
+        let spec = crate::model_spec::ModelSpec::parse(json).unwrap();
+        let d = &spec.decoder;
+        assert_eq!(d.arch.name(), "gpt_oss");
+        assert_eq!(
+            (
+                d.num_layers,
+                d.num_heads,
+                d.num_kv_heads,
+                d.head_dim,
+                d.max_position_embeddings
+            ),
+            (24, 64, 8, 64, 131_072)
+        );
+        assert_eq!(d.weights_prefix, "");
+        assert!(!d.tie_word_embeddings, "lm_head is its own tensor");
+        assert!(d.attention_bias);
+        let windows: Vec<Option<usize>> = d.layers.iter().map(|l| l.window).collect();
+        let want: Vec<Option<usize>> = (0..24).map(|i| (i % 2 == 0).then_some(128)).collect();
+        assert_eq!(windows, want, "sliding, then full, in turn");
+        let per_layer = 2 * d.num_kv_heads * d.head_dim * 2;
+        let full = windows.iter().filter(|w| w.is_none()).count();
+        assert_eq!(full * per_layer, 24_576, "KV bytes per token, full layers");
+        assert_eq!(
+            (24 - full) * 128 * per_layer,
+            3_145_728,
+            "the sliding layers' rings"
+        );
+        assert_eq!(
+            crate::core_backend::core_config(json).unwrap().as_bytes(),
+            json,
+            "the config goes to x0ne Core as published"
+        );
+        assert_eq!(
+            crate::core_backend::CoreEngine::One.admits(spec.arch),
+            Ok(())
+        );
+    }
+
+    /// `gpt-oss:120b`, frozen 2026-12-20: openai/gpt-oss-120b at b5c939de,
+    /// pinned as `gpt-oss:20b` is: the 18 files the engine reads (its
+    /// config, the tokenizer, the index and the 15 shards), its LICENSE
+    /// (Apache-2.0) and its USAGE_POLICY (OpenAI's usage policy), 20 files of
+    /// 65 276 829 516 bytes; the release's chat template, generation config,
+    /// tokenizer config and special tokens map are not taken, as for the 20B.
+    /// Each size and SHA-256 was measured on the files of that revision
+    /// (sha256sum and stat), the 16 LFS files also equal to the Hub's LFS
+    /// sha256, the 8 others to the Hub's git blob ids. Its tokenizer.json is byte for byte the 20B's: the
+    /// one pin x0ne Core serves gpt-oss with covers both. Its config.json as
+    /// published (tests/arch/real) is the catalog's file and parses as
+    /// gpt-oss: 36 layers, every other one attending to the last 128
+    /// positions, 128 experts of which 4 per token, in MXFP4; KV bytes per
+    /// token as for the 20B, the 18 full layers alone. It goes to x0ne Core as
+    /// published, one answer at a time takes it, and its context is the bound
+    /// gpt-oss is served with. Its digest pinned, cloud mode takes the entry as
+    /// it takes the 20B's (`cloud_refusal`); no test of this tree loads it on
+    /// the RTX 5090, whose 32 GB its weights do not fit (it ran on an H100:
+    /// docs/models.md). A failure means the catalog changed what
+    /// `gpt-oss:120b` downloads, or what is said of serving it.
+    #[test]
+    fn gpt_oss_120b_is_pinned_as_the_20b_is_with_the_same_tokenizer() {
+        use sha2::{Digest, Sha256};
+        let c = Catalog::embedded();
+        let e = c.get("gpt-oss:120b").expect("gpt-oss:120b in the catalog");
+        assert_eq!(
+            (
+                e.repo.as_str(),
+                e.revision.as_str(),
+                e.architecture.as_str(),
+                e.license.as_str()
+            ),
+            (
+                "openai/gpt-oss-120b",
+                "b5c939de8f754692c1647ca79fbf85e8c1e70f8a",
+                "gpt_oss",
+                "Apache-2.0"
+            )
+        );
+        assert_eq!(e.files.len(), 20);
+        assert_eq!(e.total_bytes(), 65_276_829_516);
+        assert_eq!(
+            e.served_files().count(),
+            18,
+            "every file but LICENSE and USAGE_POLICY is served"
+        );
+        // Each file's own size and SHA-256, as measured on the files of that
+        // revision (2026-12-20, sha256sum and stat). Written (sha256, size, path).
+        let measured: [(&str, u64, &str); 20] = [
+            (
+                "933aeb666a3fd851133ddd7686414f369bc564c4185fb5704416550879f10566",
+                2_089,
+                "config.json",
+            ),
+            (
+                "0614fe83cadab421296e664e1f48f4261fa8fef6e03e63bb75c20f38e37d07d3",
+                27_868_174,
+                "tokenizer.json",
+            ),
+            (
+                "ede2655fdc05008561983b6e0829c600727c28d591e071077377059f03a6c00e",
+                54_511,
+                "model.safetensors.index.json",
+            ),
+            (
+                "695218884684c611fe08a74751ee443f971e9bd9bc062edba822da3fe45969b7",
+                4_625_017_896,
+                "model-00000-of-00014.safetensors",
+            ),
+            (
+                "a881aa5f561b26a22b14a8262aa61849ace349ffd73d74769e030ac90a1fcf8a",
+                4_115_586_736,
+                "model-00001-of-00014.safetensors",
+            ),
+            (
+                "022478dd04398c5bdb545a5be0a6437ecc2eb53d1dbd29edafcfff4b3ddf0a41",
+                4_625_017_888,
+                "model-00002-of-00014.safetensors",
+            ),
+            (
+                "47aee9e7b9d5bedb215042c01ccededd9bd9c30b0dddea862dc2506b9d6c74de",
+                4_115_586_752,
+                "model-00003-of-00014.safetensors",
+            ),
+            (
+                "f6c2752acda607b1d5ca52df9e75c1b9b2761e6875ff10c9bd6ddac473c0262e",
+                4_625_017_896,
+                "model-00004-of-00014.safetensors",
+            ),
+            (
+                "0c8dd401544c31cb93b8459eee7da20ea2a07626a59455d7d92b85257df9b46c",
+                4_115_586_696,
+                "model-00005-of-00014.safetensors",
+            ),
+            (
+                "28d839f2e027985a8b14e45f2323798862eddb7770ee9800ea6b7c803abee489",
+                4_625_017_856,
+                "model-00006-of-00014.safetensors",
+            ),
+            (
+                "c8958c5f183c04f6ea959cfd90562b5128124154b2bbf979b8a22b9405b30ed8",
+                4_060_267_176,
+                "model-00007-of-00014.safetensors",
+            ),
+            (
+                "bf1f2a88868ffc37d520dcf77d26f0e823710b5e682d473ff10f6974fa3b7517",
+                4_625_017_896,
+                "model-00008-of-00014.safetensors",
+            ),
+            (
+                "f72d34a4004241b45c332b61f8ffa124e9a913bc1ab442b66e717d3e94e741ce",
+                4_170_906_304,
+                "model-00009-of-00014.safetensors",
+            ),
+            (
+                "f48c867c2cb0a44bfc2f8768cb98e4aec9a350946fceacfebdcad5d32ad4a471",
+                4_625_017_896,
+                "model-00010-of-00014.safetensors",
+            ),
+            (
+                "a06851b2cfd35f48722f823bc1ab8f7bcb4a878a5b8e975f4d3544f230454eeb",
+                4_115_586_752,
+                "model-00011-of-00014.safetensors",
+            ),
+            (
+                "3af33667c307e20ae2a7648ea52653de46dd0171601ec5c696e47a2f5d5bf1e4",
+                4_064_660_808,
+                "model-00012-of-00014.safetensors",
+            ),
+            (
+                "bcbcb74b043e071d1e05471d500d74dcf661175e00878ed302ccdf1801a75aef",
+                4_625_017_896,
+                "model-00013-of-00014.safetensors",
+            ),
+            (
+                "54b1be1609696c307cc5ca117b1fa54feaddebffa04e9c2db117652a01964230",
+                4_115_586_736,
+                "model-00014-of-00014.safetensors",
+            ),
+            (
+                "58d1e17ffe5109a7ae296caafcadfdbe6a7d176f0bc4ab01e12a689b0499d8bd",
+                11_357,
+                "LICENSE",
+            ),
+            (
+                "fc48d386a7a7ff8b066f743cfe62df683ab16892450f5bb7357bb4de261cd037",
+                201,
+                "USAGE_POLICY",
+            ),
+        ];
+        let listed: Vec<(&str, u64, &str)> = e
+            .files
+            .iter()
+            .map(|f| (f.sha256.as_str(), f.size, f.path.as_str()))
+            .collect();
+        assert_eq!(listed, measured, "each file's size and SHA-256");
+        let mut shards: Vec<&str> = e.weight_files().map(|f| f.path.as_str()).collect();
+        shards.sort_unstable();
+        let want: Vec<String> = (0..=14)
+            .map(|i| format!("model-{i:05}-of-00014.safetensors"))
+            .collect();
+        assert_eq!(shards, want, "every shard, once");
+        assert!(e.is_sharded());
+        assert_eq!(
+            e.weight_files().map(|f| f.size).sum::<u64>(),
+            65_248_893_184
+        );
+        assert_eq!(
+            e.digest_sha256.as_deref(),
+            Some("b5f2242d4341d80bc5ad2c490287c21161f92c44809ede1ccebad681e41ec296")
+        );
+        assert_eq!(e.cloud_refusal(), None, "taken in cloud mode, as the 20B");
+
+        // One tokenizer for both, the one x0ne Core serves gpt-oss with; one
+        // LICENSE text too.
+        let small = c.get("gpt-oss:20b").unwrap();
+        let file = |e: &Entry, p: &str| {
+            e.files
+                .iter()
+                .find(|f| f.path == p)
+                .map(|f| (f.sha256.clone(), f.size))
+                .unwrap()
+        };
+        assert_eq!(
+            file(e, "tokenizer.json"),
+            file(small, "tokenizer.json"),
+            "the 20B's tokenizer.json, byte for byte"
+        );
+        assert_eq!(
+            file(e, "tokenizer.json").0,
+            crate::core_backend::GPT_OSS_TOKENIZER_SHA256
+        );
+        assert_eq!(file(e, "LICENSE"), file(small, "LICENSE"));
+
+        let json: &[u8] = include_bytes!("../../tests/arch/real/gpt-oss-120b.json");
+        let pinned = e.files.iter().find(|f| f.path == "config.json").unwrap();
+        let got: String = Sha256::digest(json)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        assert_eq!(
+            (got, json.len() as u64),
+            (pinned.sha256.clone(), pinned.size)
+        );
+        let raw: serde_json::Value = serde_json::from_slice(json).unwrap();
+        assert_eq!(
+            (
+                raw["num_local_experts"].as_u64(),
+                raw["num_experts_per_tok"].as_u64(),
+                raw["quantization_config"]["quant_method"].as_str()
+            ),
+            (Some(128), Some(4), Some("mxfp4"))
+        );
+        let spec = crate::model_spec::ModelSpec::parse(json).unwrap();
+        let d = &spec.decoder;
+        assert_eq!(d.arch.name(), "gpt_oss");
+        assert_eq!(
+            (
+                d.num_layers,
+                d.num_heads,
+                d.num_kv_heads,
+                d.head_dim,
+                d.max_position_embeddings
+            ),
+            (36, 64, 8, 64, 131_072)
+        );
+        assert_eq!(d.weights_prefix, "");
+        assert!(!d.tie_word_embeddings, "lm_head is its own tensor");
+        assert!(d.attention_bias);
+        let windows: Vec<Option<usize>> = d.layers.iter().map(|l| l.window).collect();
+        let want: Vec<Option<usize>> = (0..36).map(|i| (i % 2 == 0).then_some(128)).collect();
+        assert_eq!(windows, want, "sliding, then full, in turn");
+        let per_layer = 2 * d.num_kv_heads * d.head_dim * 2;
+        let full = windows.iter().filter(|w| w.is_none()).count();
+        assert_eq!(full * per_layer, 36_864, "KV bytes per token, full layers");
+        assert_eq!(
+            (36 - full) * 128 * per_layer,
+            4_718_592,
+            "the sliding layers' rings"
+        );
+        assert_eq!(
+            crate::core_backend::core_config(json).unwrap().as_bytes(),
+            json,
+            "the config goes to x0ne Core as published"
+        );
+        assert_eq!(
+            crate::core_backend::CoreEngine::One.admits(spec.arch),
+            Ok(())
+        );
+        assert_eq!(
+            crate::core_backend::core_context(&spec),
+            2048,
+            "the bound gpt-oss is served with"
+        );
+    }
+
+    /// What the relay and the TD refuse: an entry, single file or sharded,
+    /// whose served digest the catalog does not pin, and a pinned one whose
+    /// family x0ne Core's engine of one answer at a time does not take; any
+    /// other pinned one passes.
+    #[test]
+    fn cloud_mode_refuses_exactly_the_entries_without_a_served_digest_or_an_engine() {
         for e in Catalog::embedded().models {
+            let arch = crate::arch::Architecture::from_name(&e.architecture).unwrap();
+            let engine = crate::core_backend::CoreEngine::One.admits(arch);
             assert_eq!(
                 e.cloud_refusal().is_some(),
-                e.digest_sha256.is_none(),
+                e.digest_sha256.is_none() || engine.is_err(),
                 "{}",
                 e.name
             );
@@ -807,6 +1354,18 @@ mod tests {
         let c = Catalog::parse(&pinned(&entry(&shards)).0).unwrap();
         assert!(c.models[0].is_sharded());
         assert_eq!(c.models[0].cloud_refusal(), None);
+        // A pinned entry whose family one answer at a time does not take is
+        // refused for that family, by the engine's own words. No entry of the
+        // catalog is one: it holds the families of ARCHITECTURES alone.
+        let mut other = c.models[0].clone();
+        other.architecture = "olmo3".into();
+        let no = crate::core_backend::CoreEngine::One
+            .admits(crate::arch::Architecture::Olmo3)
+            .unwrap_err();
+        assert_eq!(other.cloud_refusal(), Some(format!("m:1: {no}")));
+        other.architecture = "llama".into();
+        let why = other.cloud_refusal().unwrap();
+        assert!(why.contains("is not one this engine reads"), "{why}");
     }
 
     /// The TD's last check before it serves (main.rs, `registry::pull_served`).
@@ -828,6 +1387,62 @@ mod tests {
         let text = entry(&(base() + &f("model.safetensors")))
             .replace("license = ", "digest_sha256 = \"ABC\"\nlicense = ");
         assert!(reason(&text).contains("digest_sha256"));
+    }
+
+    /// gpt-oss:120b, and no other entry, is served with a reservation, the text its receipts sign:
+    /// the gate that is red, the prompts, the measured values against thresholds left unchanged,
+    /// and where the documentation says it whole (the heading is there). A failure: the model
+    /// loses its reservation, or another gains one, without this test.
+    #[test]
+    fn gpt_oss_120b_alone_is_served_with_a_reservation() {
+        let raw: toml::Value = toml::from_str(EMBEDDED).unwrap();
+        let named: Vec<(&str, &str)> = raw["model"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|e| Some((e["name"].as_str()?, e.get("reservation")?.as_str()?)))
+            .collect();
+        let [(name, text)] = named[..] else {
+            panic!("one reservation expected: {named:?}");
+        };
+        assert_eq!(name, "gpt-oss:120b");
+        for said in [
+            "go5 is red",
+            "dev-multiturn 0.391, threshold 0.2",
+            "en-capital 89.9 %, threshold 90 %",
+            "Thresholds unchanged",
+            "docs/limitations.md#gpt-oss-120b-does-not-pass-its-quality-gate-on-the-h100",
+        ] {
+            assert!(text.contains(said), "{said}: {text}");
+        }
+        assert!(include_str!("../../../docs/limitations.md")
+            .contains("\n### gpt-oss-120b does not pass its quality gate on the H100\n"));
+    }
+
+    /// A reservation is signed into receipts and shown to a person: one line of printable ASCII,
+    /// 1 to 512 bytes, no space at its ends. Anything else is refused as the catalog is parsed.
+    #[test]
+    fn a_reservation_that_is_empty_oversized_or_not_one_line_is_refused() {
+        let files = base() + &f("model.safetensors");
+        let with = |r: &str| {
+            entry(&files).replace("license = ", &format!("reservation = \"{r}\"\nlicense = "))
+        };
+        for ok in ["x".to_string(), "x".repeat(512), "Gate g is red.".into()] {
+            assert!(Catalog::parse(&with(&ok)).is_ok(), "{ok}");
+        }
+        for bad in [
+            String::new(),
+            " ".into(),
+            " x".into(),
+            "x ".into(),
+            "x".repeat(513),
+            "a\\nb".into(),
+            "a\\u001bb".into(),
+            "\u{e9}".into(),
+        ] {
+            let why = reason(&with(&bad));
+            assert!(why.contains("reservation must be"), "{bad:?}: {why}");
+        }
     }
 
     #[test]
@@ -908,6 +1523,32 @@ mod tests {
         let one = entry(&(base() + &f("model.safetensors")));
         let model = one.split_once("[[model]]").unwrap().1;
         assert!(reason(&format!("{one}[[model]]{model}")).contains("name listed twice"));
+    }
+
+    /// The cloud CLI reads the catalog without this crate
+    /// (`x0ne-engine-cloud/src/catalog.rs`): the families it lists as served,
+    /// its `CLOUD_FAMILIES`, are those of the catalog that x0ne Core's engine
+    /// of one answer at a time takes, which the relay asks before any config.
+    /// A failure means the CLI lists a model the relay refuses, or hides one
+    /// it serves.
+    #[test]
+    fn the_cloud_cli_lists_the_families_core_takes() {
+        let cli = include_str!("../../../x0ne-engine-cloud/src/catalog.rs");
+        let line = cli
+            .lines()
+            .find(|l| l.trim_start().starts_with("pub const CLOUD_FAMILIES"))
+            .expect("the cloud CLI names CLOUD_FAMILIES");
+        let listed: Vec<&str> = line.split('"').skip(1).step_by(2).collect();
+        let taken: Vec<&str> = ARCHITECTURES
+            .iter()
+            .copied()
+            .filter(|f| {
+                let arch = crate::arch::Architecture::from_name(f).unwrap();
+                crate::core_backend::CoreEngine::One.admits(arch).is_ok()
+            })
+            .collect();
+        assert_eq!(listed, taken, "{line}");
+        assert!(listed.contains(&"gpt_oss"), "{line}");
     }
 
     #[test]

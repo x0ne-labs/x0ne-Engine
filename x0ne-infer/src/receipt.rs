@@ -21,6 +21,7 @@ use x0ne_confidential::model::ExecutionReceipt;
 use crate::binding::SessionIdentity;
 use crate::cloud_config::hex_array;
 use crate::gate::Attested;
+use crate::registry::catalog::{is_gpt_oss_digest, reservation_of};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct InferenceReceipt {
@@ -72,16 +73,23 @@ pub struct InferenceReceipt {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reference_hex: Option<String>,
     /// SHA-256(reasoning label ‖ salt ‖ reasoning), on an answer that asked for
-    /// Qwen3's thinking mode only (since 2026-12-18, [`crate::reasoning`]):
+    /// Qwen3's thinking mode (since 2026-12-18, [`crate::reasoning`]) and on
+    /// every gpt-oss answer (since 2026-12-19, [`crate::harmony`]):
     /// `output_commitment_hex` then commits to `content`, this to
     /// `reasoning_content`. Absent: no thinking asked; signed bytes unchanged.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning_commitment_hex: Option<String>,
-    /// gpt-oss only (since 2026-12-18, [`crate::harmony::thinking_effort`]):
-    /// the reasoning effort its system message named, `low`, `medium` or
-    /// `high`. Absent on every other model; signed bytes unchanged.
+    /// gpt-oss only, on its every answer (since 2026-12-18,
+    /// [`crate::harmony::asked_effort`]): the reasoning effort its system
+    /// message named, `low`, `medium` or `high`. Absent on every other model;
+    /// signed bytes unchanged.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning_effort: Option<crate::harmony::Effort>,
+    /// What the model is served with a reservation about, as the catalog of the build that signed
+    /// states it ([`crate::registry::catalog::Entry::reservation`], since 2026-12-22). Absent on a
+    /// model without one; signed bytes unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_reservation: Option<String>,
     /// Hex of the session public key the hardware attested (report_data
     /// binding, `binding` module) — what the signature verifies under.
     pub session_public_key_hex: String,
@@ -180,6 +188,9 @@ pub struct DecodingClaims {
     /// gpt-oss: the reasoning effort its system message named, signed as
     /// `reasoning_effort` only beside `thinking` (refused otherwise).
     pub reasoning_effort: Option<crate::harmony::Effort>,
+    /// The catalog's reservation on the model served, signed as `model_reservation`: refused
+    /// unless it is the one of the receipt's digest ([`reservation_of`]).
+    pub model_reservation: Option<String>,
 }
 
 impl DecodingClaims {
@@ -200,6 +211,7 @@ impl DecodingClaims {
             reference_hex: None,
             thinking: false,
             reasoning_effort: None,
+            model_reservation: None,
         }
     }
 }
@@ -319,6 +331,60 @@ pub enum NotSigned<E> {
     Refused(E),
 }
 
+/// What a receipt commits to as the answer.
+///
+/// gpt-oss's channels are not two strings a caller holds: what a split had
+/// written when its answer stopped before `<|return|>`, or was refused, is
+/// not an answer to sign.
+///
+/// ```compile_fail
+/// use x0ne_infer::receipt::Output;
+/// // What `Split::feed` wrote of an answer that then stopped on `<|endoftext|>`.
+/// let _ = Output::Channels { reasoning: "", content: "Paris" };
+/// ```
+///
+/// They are an answer [`crate::harmony::generate`] gave, counts included, and
+/// nothing else is taken: channels split from pieces a caller holds are none.
+///
+/// ```
+/// use x0ne_infer::harmony::{split, Marker, Piece};
+/// let said = [
+///     Piece::Marker(Marker::Channel),
+///     Piece::Text("final"),
+///     Piece::Marker(Marker::Message),
+///     Piece::Text("Paris"),
+/// ];
+/// // Stopped before `<|return|>` with budget left: no channels at all.
+/// assert!(split(&said, false).is_err());
+/// let whole = [&said[..], &[Piece::Marker(Marker::Return)]].concat();
+/// let channels = split(&whole, false).unwrap();
+/// assert_eq!((channels.reasoning(), channels.content()), ("", "Paris"));
+/// ```
+///
+/// ```compile_fail
+/// use x0ne_infer::harmony::{split, Marker, Piece};
+/// use x0ne_infer::receipt::Output;
+/// let whole = [
+///     Piece::Marker(Marker::Channel),
+///     Piece::Text("final"),
+///     Piece::Marker(Marker::Message),
+///     Piece::Text("Paris"),
+///     Piece::Marker(Marker::Return),
+/// ];
+/// let channels = split(&whole, false).unwrap();
+/// let _ = Output::Channels(&channels);
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Output<'a> {
+    /// The model's text: committed whole, or split by Qwen3's block
+    /// ([`crate::reasoning::split`]) when the claims say thinking.
+    Text(&'a str),
+    /// gpt-oss's answer split by channel: the final message as `content`,
+    /// the analysis as `reasoning_content`. Only a split that reached its
+    /// end makes one ([`crate::harmony::Channels`]).
+    Channels(&'a crate::harmony::Answer),
+}
+
 /// [`build_signed_decoding`], judged by `live` immediately before the
 /// signature and again immediately after it: a receipt is handed out only
 /// when both judgments passed. The arguments are evaluated, the commitments
@@ -342,22 +408,124 @@ pub fn build_signed_decoding_judged<E>(
     claims: DecodingClaims,
     live: impl Fn() -> Result<(), E>,
 ) -> Result<Signed, NotSigned<E>> {
+    build_signed_output_judged(
+        proof,
+        identity,
+        salt,
+        model_digest_hex,
+        prompt,
+        Output::Text(output),
+        tokens,
+        compute_device,
+        isolation,
+        started_at_unix,
+        finished_at_unix,
+        tcb,
+        claims,
+        live,
+    )
+}
+
+/// [`build_signed_decoding_judged`] over an [`Output`]: a text, or
+/// gpt-oss's channels, each committed apart, always, beside the effort the
+/// claims sign; a harmony answer without its effort is not built.
+#[allow(clippy::too_many_arguments)]
+pub fn build_signed_output_judged<E>(
+    proof: &Attested,
+    identity: &SessionIdentity,
+    salt: [u8; 32],
+    model_digest_hex: &str,
+    prompt: &str,
+    output: Output<'_>,
+    tokens: (u32, u32),
+    compute_device: &str,
+    isolation: crate::backend::Isolation,
+    started_at_unix: u64,
+    finished_at_unix: u64,
+    tcb: Option<crate::tcb_disclosure::TcbDisclosure>,
+    claims: DecodingClaims,
+    live: impl Fn() -> Result<(), E>,
+) -> Result<Signed, NotSigned<E>> {
     // An effort qualifies a reasoning: signed only beside its commitment.
     if claims.reasoning_effort.is_some() && !claims.thinking {
         return Err(NotSigned::Serialize(serde::ser::Error::custom(
             "a reasoning effort is signed only beside a reasoning commitment",
         )));
     }
-    // Thinking asked: `output` is the model's text, block included; each part
-    // is committed as the answer shows it (`crate::reasoning::split`).
-    let (reasoning_commitment_hex, output_commitment_hex) = if claims.thinking {
-        let (reasoning, content) = crate::reasoning::split(output);
-        (
-            Some(commit(CommitmentKind::Reasoning, &salt, &reasoning)),
-            commit(CommitmentKind::Output, &salt, &content),
-        )
-    } else {
-        (None, commit(CommitmentKind::Output, &salt, output))
+    // SECURITY: the receipt states the catalog's reservation on its model, exactly: a receipt silent
+    // on it, or that says another, is not built.
+    if claims.model_reservation.as_deref() != reservation_of(model_digest_hex) {
+        return Err(NotSigned::Serialize(serde::ser::Error::custom(
+            "a receipt is signed only with the catalog's reservation on its model",
+        )));
+    }
+    let (reasoning_commitment_hex, output_commitment_hex) = match output {
+        // SECURITY: gpt-oss's answer is its channels, whoever builds the receipt: a text under one
+        // of its digests would commit to no reasoning, or to one split another way.
+        Output::Text(_) if is_gpt_oss_digest(model_digest_hex) => {
+            return Err(NotSigned::Serialize(serde::ser::Error::custom(
+                "a gpt-oss answer is signed by channel, never as one text",
+            )));
+        }
+        // SECURITY: an effort is gpt-oss's, whose answer is never a text: under any other digest,
+        // known or not, a text signed with one would state what its model has no meaning for.
+        Output::Text(_) if claims.reasoning_effort.is_some() => {
+            return Err(NotSigned::Serialize(serde::ser::Error::custom(
+                "a reasoning effort is signed only beside a harmony answer's channels",
+            )));
+        }
+        // Thinking asked: `output` is the model's text, block included; each
+        // part is committed as the answer shows it (`crate::reasoning::split`).
+        Output::Text(output) if claims.thinking => {
+            let (reasoning, content) = crate::reasoning::split(output);
+            (
+                Some(commit(CommitmentKind::Reasoning, &salt, &reasoning)),
+                commit(CommitmentKind::Output, &salt, &content),
+            )
+        }
+        Output::Text(output) => (None, commit(CommitmentKind::Output, &salt, output)),
+        // gpt-oss: both channels, always, an empty reasoning included, beside
+        // the effort its prompt named.
+        Output::Channels(answer) => {
+            // SECURITY: under any other digest, known or not, a receipt would state an effort its
+            // model has no meaning for.
+            if !is_gpt_oss_digest(model_digest_hex) {
+                return Err(NotSigned::Serialize(serde::ser::Error::custom(
+                    "a harmony answer is signed only under a digest the catalog pins for gpt-oss",
+                )));
+            }
+            // SECURITY: no figure is signed past the context gpt-oss is served in.
+            if u64::from(tokens.0) + u64::from(tokens.1)
+                > crate::core_backend::GPT_OSS_CONTEXT as u64
+            {
+                return Err(NotSigned::Serialize(serde::ser::Error::custom(
+                    "a harmony answer is signed only within the context gpt-oss is served in",
+                )));
+            }
+            // SECURITY: the counts signed are those of the loop that wrote these channels.
+            if tokens != answer.tokens() {
+                return Err(NotSigned::Serialize(serde::ser::Error::custom(
+                    "a harmony answer is signed only with the counts of the loop that wrote it",
+                )));
+            }
+            // SECURITY: the effort signed is read back from the prompt committed beside it.
+            if claims.reasoning_effort.is_none()
+                || claims.reasoning_effort != crate::harmony::effort_of(prompt)
+            {
+                return Err(NotSigned::Serialize(serde::ser::Error::custom(
+                    "a harmony answer is signed only with the reasoning effort its prompt names",
+                )));
+            }
+            let channels = answer.channels();
+            (
+                Some(commit(
+                    CommitmentKind::Reasoning,
+                    &salt,
+                    channels.reasoning(),
+                )),
+                commit(CommitmentKind::Output, &salt, channels.content()),
+            )
+        }
     };
     let mut receipt = InferenceReceipt {
         execution: ExecutionReceipt {
@@ -382,6 +550,7 @@ pub fn build_signed_decoding_judged<E>(
         reference_hex: claims.reference_hex,
         reasoning_commitment_hex,
         reasoning_effort: claims.reasoning_effort,
+        model_reservation: claims.model_reservation,
         session_public_key_hex: identity
             .public_key()
             .as_bytes()
@@ -552,33 +721,23 @@ mod tests {
     }
 
     /// gpt-oss's reasoning effort, the one its system message named, is
-    /// signed with the rest: a failure means the effort an answer shows is
-    /// not attributable to the TD. Without one, the signed bytes are the old
-    /// ones.
+    /// signed with the rest, beside the channels it qualifies: a failure
+    /// means the effort an answer shows is not attributable to the TD.
+    /// Without one, a text's signed bytes are the old ones.
     #[test]
     fn a_reasoning_effort_is_signed_and_its_absence_changes_no_byte() {
-        let id = SessionIdentity::generate([11u8; 32], [13u8; 32]);
-        let build = |reasoning_effort| {
-            build_signed_decoding(
-                &proof(),
-                &id,
-                [5u8; 32],
-                "abcd",
-                "a prompt",
-                "an output",
-                (2, 2),
-                "cpu",
-                crate::backend::Isolation::NONE_OF_IT,
-                1_000,
-                1_001,
-                None,
-                DecodingClaims {
-                    thinking: true,
-                    reasoning_effort,
-                    ..DecodingClaims::default()
-                },
-            )
-            .unwrap()
+        let said = crate::harmony::said("why", "an output", (2, 2));
+        let build = |reasoning_effort: Option<crate::harmony::Effort>| {
+            let output = match reasoning_effort {
+                Some(_) => Output::Channels(&said),
+                None => Output::Text("an output"),
+            };
+            let claims = DecodingClaims {
+                thinking: true,
+                reasoning_effort,
+                ..DecodingClaims::default()
+            };
+            signed_output(output, claims).unwrap()
         };
         let plain = build(None);
         assert!(!String::from_utf8_lossy(&plain.payload).contains("reasoning_effort"));
@@ -631,6 +790,524 @@ mod tests {
             },
         );
         assert!(built.is_err());
+    }
+
+    /// [`build_signed_output_judged`] with `output` and `claims`, never refused by its judgment:
+    /// channels under gpt-oss:20b's digest, a text under one no catalog pins.
+    fn signed_output(output: Output<'_>, claims: DecodingClaims) -> Result<Signed, String> {
+        match output {
+            Output::Channels(_) => signed_model(&pinned_digest("gpt-oss:20b"), output, claims),
+            Output::Text(_) => signed_model("abcd", output, claims),
+        }
+    }
+
+    /// [`signed_output`], for the model of the served digest `digest`.
+    /// A harmony answer's prompt, on a fixed day, that names `effort`.
+    fn harmony_prompt(effort: crate::harmony::Effort) -> String {
+        let hi = [crate::server::ChatMessage {
+            role: "user".into(),
+            content: "hi".into(),
+        }];
+        let day = crate::harmony::Day::parse("2026-12-22").unwrap();
+        let prompt = crate::harmony::prompt(&hi, effort, &day).unwrap();
+        prompt.as_str().to_string()
+    }
+
+    /// [`signed_prompt`] of the prompt `output`'s model reads: gpt-oss's names the effort claimed.
+    fn signed_model(
+        digest: &str,
+        output: Output<'_>,
+        claims: DecodingClaims,
+    ) -> Result<Signed, String> {
+        let prompt = match output {
+            Output::Channels(_) => harmony_prompt(
+                claims
+                    .reasoning_effort
+                    .unwrap_or(crate::harmony::Effort::DEFAULT),
+            ),
+            Output::Text(_) => "a prompt".into(),
+        };
+        signed_prompt(digest, &prompt, output, claims)
+    }
+
+    fn signed_prompt(
+        digest: &str,
+        prompt: &str,
+        output: Output<'_>,
+        claims: DecodingClaims,
+    ) -> Result<Signed, String> {
+        signed_counted(digest, prompt, output, (2, 2), claims)
+    }
+
+    fn signed_counted(
+        digest: &str,
+        prompt: &str,
+        output: Output<'_>,
+        tokens: (u32, u32),
+        claims: DecodingClaims,
+    ) -> Result<Signed, String> {
+        let id = SessionIdentity::generate([11u8; 32], [13u8; 32]);
+        build_signed_output_judged(
+            &proof(),
+            &id,
+            [5u8; 32],
+            digest,
+            prompt,
+            output,
+            tokens,
+            "cpu",
+            crate::backend::Isolation::NONE_OF_IT,
+            1_000,
+            1_001,
+            None,
+            claims,
+            || Ok::<(), std::convert::Infallible>(()),
+        )
+        .map_err(|e| match e {
+            NotSigned::Serialize(e) => e.to_string(),
+            NotSigned::Refused(never) => match never {},
+        })
+    }
+
+    /// SECURITY: gpt-oss's two channels are committed apart, each on the
+    /// text shown: the output commitment opens on `content` alone, the
+    /// reasoning commitment on `reasoning_content` alone, an empty reasoning
+    /// included, and neither on the other nor on the two joined; the effort
+    /// is signed beside them. A failure: a receipt that commits to a text the
+    /// client was not shown, or omits one it was.
+    #[test]
+    fn a_harmony_answer_commits_each_channel_apart_and_signs_its_effort() {
+        let claims = DecodingClaims {
+            thinking: true,
+            reasoning_effort: Some(crate::harmony::Effort::High),
+            ..DecodingClaims::default()
+        };
+        for (reasoning, content) in [
+            ("The user asks.", "Paris"),
+            ("", "Paris"),
+            ("The user asks.", ""),
+            ("<think>a</think>b", "c"),
+        ] {
+            let said = crate::harmony::said(reasoning, content, (2, 2));
+            let s = signed_output(Output::Channels(&said), claims.clone()).unwrap();
+            let r = &s.receipt;
+            assert!(verify_signed_payload(&s.payload, r));
+            let committed = r.reasoning_commitment_hex.as_deref().expect("committed");
+            let opens = |kind, commitment: &str, text: &str| {
+                verify_commitment(kind, commitment, &s.opening, text)
+            };
+            use CommitmentKind::{Output as Out, Reasoning};
+            assert!(opens(Out, &r.output_commitment_hex, content), "{content:?}");
+            assert!(opens(Reasoning, committed, reasoning), "{reasoning:?}");
+            if reasoning != content {
+                assert!(!opens(Out, &r.output_commitment_hex, reasoning));
+                assert!(!opens(Reasoning, committed, content));
+            }
+            let joined = format!("{reasoning}{content}");
+            if !reasoning.is_empty() && !content.is_empty() {
+                assert!(!opens(Out, &r.output_commitment_hex, &joined));
+            }
+            let signed: serde_json::Value = serde_json::from_slice(&s.payload).unwrap();
+            assert_eq!(signed["reasoning_effort"], "high");
+        }
+    }
+
+    /// SECURITY: a harmony answer is signed only with its effort and its
+    /// reasoning commitment: one without either is not built. A failure: a
+    /// gpt-oss receipt that says nothing of how hard the model reasoned, or
+    /// of what it reasoned.
+    #[test]
+    fn a_harmony_answer_without_its_effort_or_its_reasoning_is_not_signed() {
+        let said = crate::harmony::said("r", "c", (2, 2));
+        let channels = Output::Channels(&said);
+        for claims in [
+            DecodingClaims::default(),
+            DecodingClaims {
+                thinking: true,
+                ..DecodingClaims::default()
+            },
+            DecodingClaims {
+                reasoning_effort: Some(crate::harmony::Effort::Low),
+                ..DecodingClaims::default()
+            },
+        ] {
+            assert!(
+                signed_output(channels, claims.clone()).is_err(),
+                "{claims:?}"
+            );
+        }
+    }
+
+    /// SECURITY: an effort is signed beside a harmony answer's channels and nowhere else: a text
+    /// is never signed with one, whatever its model's digest and whether or not it reasons. A
+    /// failure: a receipt of Qwen3 or Ministral 3 carries a `reasoning_effort`, a field its model
+    /// has no meaning for and that docs/api.md says is absent there.
+    #[test]
+    fn a_text_is_never_signed_with_a_reasoning_effort() {
+        let mut digests = vec!["abcd".to_string(), "ab".repeat(32)];
+        digests.extend(["qwen3:0.6b", "qwen3:32b", "ministral3:14b"].map(pinned_digest));
+        for digest in digests {
+            for effort in [
+                crate::harmony::Effort::Low,
+                crate::harmony::Effort::Medium,
+                crate::harmony::Effort::High,
+            ] {
+                for text in ["<think>why</think>an output", "an output"] {
+                    let claims = DecodingClaims {
+                        thinking: true,
+                        reasoning_effort: Some(effort),
+                        ..DecodingClaims::default()
+                    };
+                    let why = signed_model(&digest, Output::Text(text), claims)
+                        .map(|s| String::from_utf8(s.payload).unwrap())
+                        .expect_err("a text signed with an effort");
+                    assert!(why.contains("effort"), "{digest} {effort:?}: {why}");
+                }
+            }
+            // The same text without an effort is signed as it always was.
+            let plain = DecodingClaims {
+                thinking: true,
+                ..DecodingClaims::default()
+            };
+            let signed = signed_model(&digest, Output::Text("an output"), plain).unwrap();
+            assert!(!String::from_utf8_lossy(&signed.payload).contains("reasoning_effort"));
+        }
+    }
+
+    /// SECURITY: harmony's channels, and the effort beside them, are signed under gpt-oss's
+    /// digests alone: under Qwen3's, Ministral 3's or one no catalog pins, nothing is built. A
+    /// failure: a receipt of another family carries a `reasoning_effort`, a field its model has
+    /// no meaning for and that docs/api.md says is absent there.
+    #[test]
+    fn channels_are_signed_under_gpt_oss_digests_alone() {
+        let said = crate::harmony::said("why", "an output", (2, 2));
+        let mut digests = vec!["abcd".to_string(), "ab".repeat(32), String::new()];
+        for entry in crate::registry::Catalog::embedded().models {
+            if !crate::harmony::is_gpt_oss(&entry.name) {
+                digests.extend(entry.digest_sha256);
+            }
+        }
+        assert!(digests.len() > 5, "the catalog's other families");
+        for digest in digests {
+            let why = signed_model(&digest, Output::Channels(&said), harmony_claims())
+                .map(|s| String::from_utf8(s.payload).unwrap())
+                .expect_err("channels signed under another model's digest");
+            assert!(why.contains("gpt-oss"), "{digest}: {why}");
+        }
+        let small = pinned_digest("gpt-oss:20b");
+        for digest in [small.to_uppercase(), small] {
+            assert!(signed_model(&digest, Output::Channels(&said), harmony_claims()).is_ok());
+        }
+    }
+
+    /// SECURITY: no receipt of a gpt-oss answer counts more tokens than its served context: the
+    /// signer refuses, whatever produced the answer. A failure: a signed figure of an answer
+    /// computed where the engine was never checked.
+    #[test]
+    fn channels_past_the_served_context_are_not_signed() {
+        let context = u32::try_from(crate::core_backend::GPT_OSS_CONTEXT).unwrap();
+        let digest = pinned_digest("gpt-oss:20b");
+        let prompt = harmony_prompt(harmony_claims().reasoning_effort.unwrap());
+        let signed = |tokens| {
+            signed_counted(
+                &digest,
+                &prompt,
+                Output::Channels(&crate::harmony::said("why", "an output", tokens)),
+                tokens,
+                harmony_claims(),
+            )
+        };
+        for tokens in [(1, 1), (context - 1, 1), (1000, context - 1000)] {
+            assert!(signed(tokens).is_ok(), "{tokens:?}");
+        }
+        for tokens in [
+            (context, 1),
+            (context - 1, 2),
+            (context + 1, 0),
+            (0, context + 1),
+            (u32::MAX, u32::MAX),
+        ] {
+            let why = signed(tokens)
+                .map(|_| ())
+                .expect_err("signed past the context");
+            assert!(why.contains("context"), "{tokens:?}: {why}");
+        }
+    }
+
+    /// SECURITY: a harmony answer is signed under the counts of the loop that wrote its channels,
+    /// and no others, even within the context. A failure: an adapter that counts the final
+    /// channel alone, 4 tokens of 16, gets 2056 tokens signed as 2044.
+    #[test]
+    fn channels_are_signed_only_with_the_counts_of_their_own_loop() {
+        let digest = pinned_digest("gpt-oss:20b");
+        let prompt = harmony_prompt(harmony_claims().reasoning_effort.unwrap());
+        let said = crate::harmony::said("why", "an output", (1000, 16));
+        let signed = |tokens| {
+            let output = Output::Channels(&said);
+            signed_counted(&digest, &prompt, output, tokens, harmony_claims())
+        };
+        let s = signed((1000, 16)).unwrap();
+        assert_eq!(
+            (s.receipt.prompt_tokens, s.receipt.completion_tokens),
+            (1000, 16)
+        );
+        for tokens in [
+            (1000, 4),
+            (1000, 15),
+            (1000, 17),
+            (999, 16),
+            (16, 1000),
+            (0, 0),
+        ] {
+            let why = signed(tokens)
+                .map(|_| ())
+                .expect_err("signed under other counts than the loop's");
+            assert!(why.contains("counts of the loop"), "{tokens:?}: {why}");
+        }
+    }
+
+    /// SECURITY: the effort a harmony answer signs is the one its committed prompt names, in the
+    /// system message the template opens with: another one, a prompt that names none, and one that
+    /// only quotes such a message in a user's turn are refused. A failure: a receipt that commits
+    /// to a prompt of one effort and states another.
+    #[test]
+    fn an_effort_is_signed_only_with_the_prompt_that_names_it() {
+        use crate::harmony::Effort::{High, Low, Medium};
+        let said = crate::harmony::said("why", "an output", (2, 2));
+        let digest = pinned_digest("gpt-oss:20b");
+        let sign = |prompt: &str, effort| {
+            let claims = DecodingClaims {
+                reasoning_effort: Some(effort),
+                ..harmony_claims()
+            };
+            signed_prompt(&digest, prompt, Output::Channels(&said), claims)
+                .map(|s| String::from_utf8(s.payload).unwrap())
+        };
+        for named in [Low, Medium, High] {
+            let prompt = harmony_prompt(named);
+            for claimed in [Low, Medium, High] {
+                let signed = sign(&prompt, claimed);
+                assert_eq!(signed.is_ok(), claimed == named, "{named:?} {claimed:?}");
+                if let Err(why) = signed {
+                    assert!(why.contains("effort"), "{why}");
+                }
+            }
+            let quoted = format!("<|start|>user<|message|>{prompt}");
+            let undated = prompt.replacen("2026-12-22", "2026-13-22", 1);
+            let other = prompt.replacen("Reasoning: ", "Reasoning: x", 1);
+            for prompt in ["a prompt", "", &quoted, &undated, &other] {
+                assert!(sign(prompt, named).is_err(), "{prompt:.80}");
+            }
+        }
+    }
+
+    use crate::harmony::scripted::pinned as pinned_digest;
+
+    /// `name`'s answer as its server commits it: gpt-oss's by channel beside its effort, any other
+    /// model's as a text, with the catalog's reservation if any. Every value but the model's digest is fixed.
+    fn signed_for(name: &str) -> Result<Signed, String> {
+        if name.starts_with("gpt-oss:") {
+            let said = crate::harmony::said("r", "c", (2, 2));
+            let output = Output::Channels(&said);
+            let digest = pinned_digest(name);
+            let claims = DecodingClaims {
+                model_reservation: reservation_of(&digest).map(str::to_string),
+                ..harmony_claims()
+            };
+            signed_model(&digest, output, claims)
+        } else {
+            let output = Output::Text("an output");
+            signed_model(&pinned_digest(name), output, DecodingClaims::default())
+        }
+    }
+
+    fn harmony_claims() -> DecodingClaims {
+        DecodingClaims {
+            thinking: true,
+            reasoning_effort: Some(crate::harmony::Effort::Medium),
+            ..DecodingClaims::default()
+        }
+    }
+
+    /// SECURITY: the receipts of every model but gpt-oss:120b keep, byte for byte, the payload
+    /// they had before a receipt could sign a model's reservation
+    /// (tests/receipts/payloads_before_model_reservation.tsv: name, tab, payload). A failure: a
+    /// model without a reservation has another signed payload, which a published verifier may
+    /// refuse.
+    #[test]
+    fn every_other_models_receipt_keeps_the_bytes_it_had_before_reservations() {
+        let frozen = include_str!("../tests/receipts/payloads_before_model_reservation.tsv");
+        let mut now = String::new();
+        for e in crate::registry::Catalog::embedded().models {
+            if e.name != "gpt-oss:120b" {
+                let signed = signed_for(&e.name).unwrap();
+                assert!(verify_signed_payload(&signed.payload, &signed.receipt));
+                let payload = String::from_utf8(signed.payload).unwrap();
+                now += &format!("{}\t{payload}\n", e.name);
+            }
+        }
+        assert!(now == frozen, "the payloads now:\n{now}");
+    }
+
+    /// SECURITY: gpt-oss:120b's reservation is under the signature: its receipt verifies, and one
+    /// that shows another text, an empty one or none does not, nor does a payload without it. The
+    /// console page compares every key of the two sides: they agree on the receipt as signed, and
+    /// part on each of those. A failure: a carrier can soften or drop the reservation unseen.
+    #[test]
+    fn a_reservation_altered_or_removed_is_refused() {
+        let s = signed_for("gpt-oss:120b").unwrap();
+        let said = s.receipt.model_reservation.clone().expect("a reservation");
+        assert_eq!(
+            Some(said.as_str()),
+            reservation_of(&pinned_digest("gpt-oss:120b"))
+        );
+        assert!(verify_signed(&s.receipt) && verify_signed_payload(&s.payload, &s.receipt));
+        let page = include_str!("console.html");
+        assert!(page.contains("new Set([...Object.keys(signed), ...Object.keys(receipt)])"));
+        let shown_as_signed = |r: &InferenceReceipt| {
+            let mut shown = serde_json::to_value(r).unwrap();
+            shown["signature_hex"] = "".into();
+            shown == serde_json::from_slice::<serde_json::Value>(&s.payload).unwrap()
+        };
+        assert!(shown_as_signed(&s.receipt));
+        for other in [
+            None,
+            Some(String::new()),
+            Some(said.replace("0.391", "0.191")),
+        ] {
+            let mut r = s.receipt.clone();
+            r.model_reservation = other;
+            assert!(!verify_signed(&r), "{:?}", r.model_reservation);
+            assert!(!verify_signed_payload(&s.payload, &r));
+            assert!(!shown_as_signed(&r));
+            let payload = signable_bytes(&r).unwrap();
+            assert!(!verify_signed_payload(&payload, &r), "payload rewritten");
+        }
+    }
+
+    /// A reservation the catalog does not hold for the model is not signed: another text on
+    /// gpt-oss:120b, or any text on a model without one.
+    #[test]
+    fn a_reservation_that_is_not_the_catalogs_is_not_signed() {
+        for name in ["gpt-oss:120b", "gpt-oss:20b"] {
+            let said = crate::harmony::said("r", "c", (2, 2));
+            let output = Output::Channels(&said);
+            let claims = DecodingClaims {
+                model_reservation: Some("Every gate is green.".into()),
+                ..harmony_claims()
+            };
+            let built = signed_model(&pinned_digest(name), output, claims);
+            assert!(built.is_err(), "{name}");
+        }
+    }
+
+    /// SECURITY: gpt-oss:120b is served with a quality gate red, and its receipt says so or is not
+    /// signed. A failure: an answer of it leaves with a receipt that is silent on the gate.
+    #[test]
+    fn a_gpt_oss_120b_receipt_without_its_reservation_is_not_signed() {
+        let digest = pinned_digest("gpt-oss:120b");
+        let said = crate::harmony::said("r", "c", (2, 2));
+        let channels = Output::Channels(&said);
+        for (digest, output, claims) in [
+            (digest.clone(), channels, harmony_claims()),
+            (digest.to_uppercase(), channels, harmony_claims()),
+            (digest, Output::Text("t"), DecodingClaims::default()),
+        ] {
+            let why = signed_model(&digest, output, claims)
+                .map(|s| String::from_utf8(s.payload).unwrap())
+                .expect_err("signed without its reservation");
+            assert!(why.contains("reservation"), "{why}");
+        }
+    }
+
+    /// SECURITY: an answer of gpt-oss is signed by channel or not at all,
+    /// whoever asks: a text under either of its served digests, in either
+    /// case, thinking claimed or not, its reservation right, is refused by
+    /// name. A failure: a gpt-oss receipt that commits to no reasoning.
+    #[test]
+    fn a_text_under_gpt_oss_digests_is_not_signed() {
+        for name in ["gpt-oss:20b", "gpt-oss:120b"] {
+            let pin = pinned_digest(name);
+            for digest in [pin.clone(), pin.to_uppercase()] {
+                for claims in [DecodingClaims::default(), harmony_claims()] {
+                    let claims = DecodingClaims {
+                        model_reservation: reservation_of(&pin).map(str::to_string),
+                        ..claims
+                    };
+                    let why = signed_model(&digest, Output::Text("t"), claims)
+                        .map(|s| String::from_utf8(s.payload).unwrap())
+                        .expect_err("a text signed for gpt-oss");
+                    assert!(why.contains("channel"), "{name}: {why}");
+                }
+            }
+        }
+    }
+
+    /// SECURITY: a text's receipt, Qwen3's and Ministral 3's, keeps the
+    /// bytes it had before gpt-oss was served: the SHA-256 of its signed
+    /// payload and of its signature, with and without thinking, as the tree
+    /// before gpt-oss was served built them from this fixture (key, salt,
+    /// proof, texts, times fixed; Ed25519 is deterministic). Through both entries,
+    /// [`build_signed_decoding`] and [`build_signed_output_judged`] over
+    /// [`Output::Text`]. A failure: one byte of a text's receipt moved.
+    #[test]
+    fn a_texts_receipt_keeps_the_bytes_it_had_before_harmony() {
+        let id = SessionIdentity::generate([11u8; 32], [13u8; 32]);
+        let sha = |b: &[u8]| -> String {
+            Sha256::digest(b)
+                .iter()
+                .map(|x| format!("{x:02x}"))
+                .collect()
+        };
+        // (thinking, payload SHA-256, signature_hex SHA-256, payload length)
+        let pinned = [
+            (
+                false,
+                "cc587663c7c24fa9beafa29cb0b4542680cc3166ed394bfd0de1f4f018f722d2",
+                "8014c0b9dbaf65bb844b971b97a61ca128aa071e66d598f2ef83cbb4dd0ef50a",
+                933,
+            ),
+            (
+                true,
+                "7075905854e5e2dfccb586b9f49541cff5e5aedf4834a1b7867f6641ac92a685",
+                "ecfabb5ab441e732490e3e8f4040dc4d57363a0e637fb1e0240174746b369799",
+                1027,
+            ),
+        ];
+        let text = "<think>\nr\n</think>\n\nc";
+        for (thinking, payload, signature, len) in pinned {
+            let claims = DecodingClaims {
+                thinking,
+                ..DecodingClaims::default()
+            };
+            let decoding = build_signed_decoding(
+                &proof(),
+                &id,
+                [5u8; 32],
+                "abcd",
+                "a prompt",
+                text,
+                (2, 2),
+                "cpu",
+                crate::backend::Isolation::NONE_OF_IT,
+                1_000,
+                1_001,
+                None,
+                claims.clone(),
+            )
+            .unwrap();
+            let output = signed_output(Output::Text(text), claims).unwrap();
+            for s in [decoding, output] {
+                assert_eq!(s.payload.len(), len, "{thinking}");
+                assert_eq!(sha(&s.payload), payload, "{thinking}");
+                assert_eq!(
+                    sha(s.receipt.signature_hex.as_bytes()),
+                    signature,
+                    "{thinking}"
+                );
+                assert!(verify_signed_payload(&s.payload, &s.receipt));
+            }
+        }
     }
 
     /// SECURITY: a judged receipt is handed out only when its judgment passed

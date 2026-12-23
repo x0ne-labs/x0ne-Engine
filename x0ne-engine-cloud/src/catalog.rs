@@ -14,9 +14,19 @@ struct Raw {
     model: Vec<Entry>,
 }
 
+/// The families of the catalog that x0ne Core's engine of one answer at a
+/// time takes, the one a session without a batch runs: the relay refuses
+/// any other with 96 before its config (`CoreEngine::admits` in x0ne-infer,
+/// which `registry::catalog`'s tests hold this list to): every family of the
+/// catalog, gpt-oss since Engine's decode loop drives its session.
+pub const CLOUD_FAMILIES: &[&str] = &["qwen3", "ministral3", "gpt_oss"];
+
 #[derive(Deserialize)]
 struct Entry {
     name: String,
+    /// The family (`qwen3`); the relay serves those of `CLOUD_FAMILIES`.
+    #[serde(default)]
+    architecture: Option<String>,
     /// The served-model digest; the relay refuses a TD without it (77).
     #[serde(default)]
     digest_sha256: Option<String>,
@@ -31,9 +41,16 @@ struct File {
 
 impl Entry {
     /// Single file or sharded: the TD maps the files the catalog lists, then
-    /// serves only on the pinned digest (96 without one, 77 on another).
+    /// serves only on the pinned digest (96 without one, 77 on another), and
+    /// only a family of `CLOUD_FAMILIES` (the relay's 96 before its config).
     fn served(&self) -> bool {
-        self.digest_sha256.is_some()
+        self.digest_sha256.is_some() && self.family_served()
+    }
+
+    fn family_served(&self) -> bool {
+        self.architecture
+            .as_deref()
+            .is_some_and(|a| CLOUD_FAMILIES.contains(&a))
     }
 }
 
@@ -58,9 +75,14 @@ fn check_in(text: &str, model: &str) -> Result<(), Failure> {
             "{model} is not in this build's catalog (x0ne-engine catalog); \
              cloud sessions serve: {list}"
         ))),
-        Some(e) if !e.served() => Err(Failure::Usage(format!(
+        Some(e) if e.digest_sha256.is_none() => Err(Failure::Usage(format!(
             "{model}: no served digest pinned yet, so neither the TD nor the relay can \
              check what would be served; cloud sessions serve: {list}"
+        ))),
+        Some(e) if !e.family_served() => Err(Failure::Usage(format!(
+            "{model}: x0ne Core does not serve the {} family in cloud mode yet, and the \
+             relay stops such a session before its config; cloud sessions serve: {list}",
+            e.architecture.as_deref().unwrap_or("unnamed")
         ))),
         Some(_) => Ok(()),
     }
@@ -91,18 +113,27 @@ mod tests {
 schema = 1
 [[model]]
 name = "a:1b"
+architecture = "qwen3"
 digest_sha256 = "00"
 files = []
 [[model]]
 name = "b:2b"
+architecture = "qwen3"
 files = []
 [[model]]
 name = "c:32b"
+architecture = "qwen3"
 digest_sha256 = "00"
 files = [{ path = "model.safetensors.index.json", size = 1, sha256 = "00" }]
 [[model]]
 name = "d:14b"
+architecture = "qwen3"
 files = [{ path = "model.safetensors.index.json", size = 1, sha256 = "00" }]
+[[model]]
+name = "e:20b"
+architecture = "olmo3"
+digest_sha256 = "00"
+files = []
 "#;
 
     #[test]
@@ -148,6 +179,36 @@ files=[{path="a",size=40000000000,sha256="00"},{path="b",size=25000000000,sha256
         assert_eq!(bytes_in(SAMPLE, "c:32b"), Some(1));
         assert_eq!(bytes_in(SAMPLE, "d:3b"), None);
         assert_eq!(model_bytes("qwen3:1.7b"), Some(4_074_975_920));
+    }
+
+    /// A pinned entry of a family x0ne Core's engine of one answer at a time
+    /// does not take is refused before any cost, by its family's name, and is
+    /// not listed among the models cloud sessions serve: the relay would
+    /// refuse it with 96 before its config. No family of the embedded catalog
+    /// is one: gpt-oss:20b is served one answer at a time since Engine drives
+    /// x0ne Core's gpt-oss session, so it passes and is listed. A failure
+    /// means `up` would go to a relay that refuses the model, or the CLI
+    /// hides one the relay serves.
+    #[test]
+    fn a_pinned_model_of_a_family_core_does_not_take_is_not_listed() {
+        let e = check_in(SAMPLE, "e:20b").unwrap_err();
+        assert_eq!(e.code(), 2);
+        assert!(
+            e.message()
+                .contains("e:20b: x0ne Core does not serve the olmo3 family in cloud mode yet"),
+            "{e}"
+        );
+        assert!(
+            e.message().ends_with("cloud sessions serve: a:1b, c:32b"),
+            "{e}"
+        );
+        assert!(check("gpt-oss:20b").is_ok());
+        let all = entries(CATALOG).unwrap();
+        let listed = servable(&all);
+        assert!(listed.contains(&"gpt-oss:20b"), "{listed:?}");
+        assert!(listed.contains(&"ministral3:14b"), "{listed:?}");
+        assert!(listed.contains(&"qwen3:0.6b"), "{listed:?}");
+        assert!(CLOUD_FAMILIES.contains(&"gpt_oss"), "{CLOUD_FAMILIES:?}");
     }
 
     /// Sharded or not, the pin decides: the TD verifies every shard, maps them,

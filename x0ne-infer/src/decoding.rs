@@ -6,7 +6,7 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::json_schema::{quoted, Accepted, JsonSchema};
+use crate::json_schema::{Accepted, JsonSchema};
 
 /// The sampling a receipt signs. Absent from a receipt: greedy decoding,
 /// which draws nothing.
@@ -46,9 +46,27 @@ pub fn read_seed(v: &Value) -> Option<u64> {
 
 const JSON_SCHEMA_FIELDS: &[&str] = &["name", "schema", "strict", "description"];
 
+/// `response_format`'s own words, in either of its objects.
+const FORMAT_FIELDS: &[&str] = &[
+    "type",
+    "json_schema",
+    "name",
+    "schema",
+    "strict",
+    "description",
+];
+
+/// This server's word for the field `name`, if it is one of [`FORMAT_FIELDS`].
+fn format_field(name: &str) -> Option<&'static str> {
+    FORMAT_FIELDS.iter().find(|k| **k == name).copied()
+}
+
 /// `response_format`: absent, `null` or `text` asks nothing; `json_schema`
 /// (`name`, `schema`, `strict`, `description`) asks for `schema`, compiled.
-/// Anything else is refused; the reason quotes a name at most.
+/// Anything else is refused; the reason names the object, and a field of it
+/// only by a word of `response_format`'s own (`FORMAT_FIELDS`), never a
+/// field, a type or a property the caller made up: a subschema is named by
+/// its path in JSON Schema's words and positions.
 pub fn response_format(v: Option<&Value>) -> Result<Option<JsonSchema>, String> {
     let rf = match v {
         None | Some(Value::Null) => return Ok(None),
@@ -56,9 +74,14 @@ pub fn response_format(v: Option<&Value>) -> Result<Option<JsonSchema>, String> 
         Some(_) => return Err("must be an object with a type".into()),
     };
     let extra = |allowed: &[&str]| {
-        rf.keys()
-            .find(|k| !allowed.contains(&k.as_str()))
-            .map(|k| format!("`{}` is not supported here", quoted(k)))
+        let not_taken = |k: &&String| !allowed.contains(&k.as_str());
+        rf.keys().find(not_taken).map(|k| match format_field(k) {
+            Some(known) => format!("`{known}` is not supported here"),
+            None => format!(
+                "a field of it is not supported (it takes {})",
+                allowed.join(", ")
+            ),
+        })
     };
     match rf.get("type").and_then(Value::as_str) {
         Some("text") => extra(&["type"]).map_or(Ok(None), Err),
@@ -69,11 +92,15 @@ pub fn response_format(v: Option<&Value>) -> Result<Option<JsonSchema>, String> 
             let Some(Value::Object(js)) = rf.get("json_schema") else {
                 return Err("json_schema: an object with a name and a schema".into());
             };
-            if let Some(k) = js
-                .keys()
-                .find(|k| !JSON_SCHEMA_FIELDS.contains(&k.as_str()))
-            {
-                return Err(format!("json_schema.{} is not supported", quoted(k)));
+            let not_taken = |k: &&String| !JSON_SCHEMA_FIELDS.contains(&k.as_str());
+            if let Some(k) = js.keys().find(not_taken) {
+                return Err(match format_field(k) {
+                    Some(known) => format!("json_schema.{known} is not supported"),
+                    None => format!(
+                        "json_schema: a field of it is not supported (it takes {})",
+                        JSON_SCHEMA_FIELDS.join(", ")
+                    ),
+                });
             }
             match js.get("name") {
                 None => {}
@@ -105,10 +132,7 @@ pub fn response_format(v: Option<&Value>) -> Result<Option<JsonSchema>, String> 
         Some("json_object") => Err("type json_object is not supported (send type \
                                     json_schema, with a schema)"
             .into()),
-        Some(other) => Err(format!(
-            "type `{}` is not supported (text or json_schema)",
-            quoted(other)
-        )),
+        Some(_) => Err("type: only text or json_schema is supported".into()),
         None => Err("type: text or json_schema".into()),
     }
 }
@@ -253,8 +277,11 @@ mod tests {
         );
         for (format, word) in [
             (json!({"type": "json_object"}), "json_object"),
-            (json!({"type": "xml"}), "xml"),
-            (json!({"type": "text", "x": 1}), "`x`"),
+            (json!({"type": "xml"}), "type: only text or json_schema"),
+            (
+                json!({"type": "text", "x": 1}),
+                "a field of it is not supported (it takes type)",
+            ),
             (json!("json"), "object"),
             (json!({"type": "json_schema"}), "json_schema"),
             (
@@ -267,7 +294,7 @@ mod tests {
             ),
             (
                 json!({"type": "json_schema", "json_schema": {"schema": {"type": "null"}, "x": 1}}),
-                "json_schema.x",
+                "json_schema: a field of it is not supported (it takes name,",
             ),
             (
                 json!({"type": "json_schema", "json_schema": {"schema": {"type": "string", "format": "date"}}}),

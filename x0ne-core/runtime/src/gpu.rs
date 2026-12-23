@@ -133,8 +133,15 @@ struct Hooks {
     /// Event records still to let through, then records still to refuse.
     record_skips: AtomicU64,
     records: AtomicU64,
-    /// Stream synchronizations.
+    /// Synchronizations of the stream still to let through, then synchronizations still to refuse.
+    sync_skips: AtomicU64,
     syncs: AtomicU64,
+    /// Kernel launches, GEMMs and 32-bit memsets, in the order they are queued: as the records.
+    launch_skips: AtomicU64,
+    launches: AtomicU64,
+    /// Copies through the staging memory, each part of one a copy: as the records.
+    copy_skips: AtomicU64,
+    copies: AtomicU64,
 }
 
 /// The kinds of call a fault hook can refuse (`Core::hooked`).
@@ -143,6 +150,8 @@ enum Hook {
     Zeroing,
     Record,
     Sync,
+    Launch,
+    Copy,
 }
 
 /// The fault hooks of one Gpu (`Gpu::faults`), for the tests of what follows a failure of the
@@ -173,7 +182,39 @@ impl Faults {
     /// The next `n` synchronizations of the stream (`Gpu::sync`, and those of the arena's
     /// copies and zeroings) fail: the stream is not known drained.
     pub fn syncs(&self, n: u64) {
-        self.core.tally.hooks.syncs.store(n, Ordering::Relaxed);
+        self.syncs_after(0, n);
+    }
+
+    /// As `syncs`, after the next `after` synchronizations.
+    pub fn syncs_after(&self, after: u64, n: u64) {
+        let h = &self.core.tally.hooks;
+        h.syncs.store(n, Ordering::Relaxed);
+        h.sync_skips.store(after, Ordering::Relaxed);
+    }
+
+    /// The failures of `syncs` and `syncs_after` still to come.
+    pub fn syncs_left(&self) -> u64 {
+        self.core.tally.hooks.syncs.load(Ordering::Relaxed)
+    }
+
+    /// After the next `after` pieces of work queued on the stream (kernel launches, GEMMs,
+    /// 32-bit memsets), the `n` following ones fail.
+    pub fn launches(&self, after: u64, n: u64) {
+        let h = &self.core.tally.hooks;
+        h.launches.store(n, Ordering::Relaxed);
+        h.launch_skips.store(after, Ordering::Relaxed);
+    }
+
+    /// After the next `after` copies between the host and an arena, the `n` following ones fail.
+    pub fn copies(&self, after: u64, n: u64) {
+        let h = &self.core.tally.hooks;
+        h.copies.store(n, Ordering::Relaxed);
+        h.copy_skips.store(after, Ordering::Relaxed);
+    }
+
+    /// `Gpu::counts` while the Gpu is borrowed.
+    pub fn counts(&self) -> Counts {
+        self.core.counts()
     }
 }
 
@@ -246,13 +287,23 @@ impl Core {
         match kind {
             Hook::Zeroing => take_one(&h.zeroings),
             Hook::Record => !take_one(&h.record_skips) && take_one(&h.records),
-            Hook::Sync => take_one(&h.syncs),
+            Hook::Sync => !take_one(&h.sync_skips) && take_one(&h.syncs),
+            Hook::Launch => !take_one(&h.launch_skips) && take_one(&h.launches),
+            Hook::Copy => !take_one(&h.copy_skips) && take_one(&h.copies),
         }
     }
 
     #[cfg(not(feature = "fault-hooks"))]
     fn hooked(&self, _kind: Hook) -> bool {
         false
+    }
+
+    /// The error of a launch or a copy a fault hook refuses, before the driver sees it.
+    fn unhooked(&self, kind: Hook, call: &str) -> Result<()> {
+        if self.hooked(kind) {
+            return Err(Error::Gpu(format!("{call}: refused by a fault hook")));
+        }
+        Ok(())
     }
 
     /// The staging memory, locked, once no copy may run on it: if the drain after the last copy
@@ -416,6 +467,7 @@ impl Backing for DeviceBacking {
             // and each copy below is drained before the next).
             unsafe { std::ptr::copy_nonoverlapping(data[done..].as_ptr(), s.ptr, n) };
             let queued = c.bind().and_then(|()| {
+                c.unhooked(Hook::Copy, "cuMemcpyHtoDAsync")?;
                 bump(&c.tally.htod);
                 check(
                     // SAFETY: `range_ok` keeps the device range inside this allocation; the
@@ -451,6 +503,7 @@ impl Backing for DeviceBacking {
         while done < out.len() && result.is_ok() {
             let n = STAGE.min(out.len() - done);
             let queued = c.bind().and_then(|()| {
+                c.unhooked(Hook::Copy, "cuMemcpyDtoHAsync")?;
                 bump(&c.tally.dtoh);
                 check(
                     // SAFETY: `range_ok` keeps the device range inside this allocation; the
@@ -629,14 +682,17 @@ fn check_cubin_params(
 }
 
 /// A kernel of `x0ne_core_kernels::KERNEL_NAMES`, resolved in the loaded cubin, with its
-/// declared parameters (checked against the cubin when it was resolved) and the id of the
-/// `Gpu` whose module holds it (`Gpu::launch` refuses it on any other).
+/// declared parameters (checked against the cubin when it was resolved), the id of the `Gpu`
+/// whose module holds it (`Gpu::launch` refuses it on any other), its bytes of dynamic shared
+/// memory (`x0ne_core_kernels::dynamic_smem_of`) and whether the driver took them as its limit.
 #[derive(Clone, Copy)]
 pub struct Kernel {
     f: CUfunction,
     name: &'static str,
     params: &'static [Param],
     gpu: u64,
+    smem: u32,
+    smem_ok: bool,
 }
 
 impl Kernel {
@@ -696,6 +752,51 @@ pub struct Funcs {
     pub session_prefill: Kernel,
     pub session_last_row: Kernel,
     pub session_out: Kernel,
+    /// gpt-oss (cuda/gpt_oss.cu): head_dim 64 attention with sinks and window, MXFP4 expert
+    /// products, the clamped SwiGLU, bias additions.
+    pub go_attention_decode: Kernel,
+    pub go_attention_prefill: Kernel,
+    pub mxfp4_dequant: Kernel,
+    pub moe_gemv_mxfp4_bf16: Kernel,
+    pub moe_gemv_mxfp4_f32: Kernel,
+    pub gemm_mxfp4: Kernel,
+    /// The MXFP4 expert products on tensor cores, every token count in one order.
+    pub moe_mma_mxfp4: Kernel,
+    pub swiglu_clamped: Kernel,
+    pub bias_add_bf16: Kernel,
+    pub bias_add_f32: Kernel,
+    pub go_rope_kv_write: Kernel,
+    pub go_attention_split: Kernel,
+    pub go_attention_merge: Kernel,
+    pub go_ring_kv_write: Kernel,
+    pub go_ring_decode: Kernel,
+    pub go_ring_prefill: Kernel,
+    /// Mistral Large 3 (cuda/mla.cu): the MLA decode attention in its absorbed form.
+    pub mla_absorb_q: Kernel,
+    pub mla_decode_split: Kernel,
+    pub mla_merge_v: Kernel,
+    /// The build path's probe (`out[i] = i`) and the copy kernel of the bandwidth measure: no
+    /// engine launches them.
+    pub probe_iota: Kernel,
+    pub copy_u4: Kernel,
+    /// Mistral Large 3 (cuda/nvfp4.cu): NVFP4 W4A16 dequantization, GEMV and GEMM.
+    pub nvfp4_dequant: Kernel,
+    pub nvfp4_gemv_f32: Kernel,
+    pub nvfp4_gemv_bf16: Kernel,
+    pub nvfp4_gemm_f32: Kernel,
+    pub nvfp4_gemm_bf16: Kernel,
+    /// Mistral Large 3 (cuda/mla_prefill.cu): the MLA prefill attention, the decode's arithmetic
+    /// for groups of rows.
+    pub mla_prefill_absorb_q: Kernel,
+    pub mla_prefill_split: Kernel,
+    pub mla_prefill_merge_v: Kernel,
+    /// Mistral Large 3 (cuda/mla_mma.cu): the MLA decode attention on tensor cores, in the order
+    /// the prefill takes.
+    pub mla_mma_absorb_q: Kernel,
+    pub mla_mma_split: Kernel,
+    pub mla_mma_merge_v: Kernel,
+    /// The split kernel of the MLA prefill on tensor cores, in the decode's order.
+    pub mla_mma_prefill_split: Kernel,
 }
 
 /// A captured launch sequence, instantiated once, replayed with `Gpu::launch_graph`.
@@ -1291,11 +1392,27 @@ impl Gpu {
                 .ok_or_else(|| Error::Gpu(format!("{name}: no declared parameters")))?;
             let f = function(drv, module, name)?;
             check_cubin_params(drv, f, name, params)?;
+            let smem = x0ne_core_kernels::dynamic_smem_of(name);
+            // A device that refuses the bytes refuses this kernel's launches only (`launch`).
+            let smem_ok = smem == 0
+                || c_int::try_from(smem).is_ok_and(|b| {
+                    // SAFETY: `f` is a function of the loaded module; an attribute and a value.
+                    let r = unsafe {
+                        (drv.func_set_attribute)(
+                            f,
+                            cuda::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
+                            b,
+                        )
+                    };
+                    r == 0 // CUDA_SUCCESS
+                });
             Ok(Kernel {
                 f,
                 name,
                 params,
                 gpu: id,
+                smem,
+                smem_ok,
             })
         };
         let f = Funcs {
@@ -1349,6 +1466,39 @@ impl Gpu {
             session_prefill: get("x0ne_session_prefill_bf16")?,
             session_last_row: get("x0ne_session_last_row_bf16")?,
             session_out: get("x0ne_session_out_u32")?,
+            go_attention_decode: get("x0ne_attention_sinks_decode_hd64_bf16")?,
+            go_attention_prefill: get("x0ne_attention_sinks_prefill_hd64_bf16")?,
+            mxfp4_dequant: get("x0ne_mxfp4_dequant_bf16")?,
+            moe_gemv_mxfp4_bf16: get("x0ne_moe_gemv_mxfp4_bf16")?,
+            moe_gemv_mxfp4_f32: get("x0ne_moe_gemv_mxfp4_f32")?,
+            gemm_mxfp4: get("x0ne_gemm_mxfp4_f32")?,
+            moe_mma_mxfp4: get("x0ne_moe_mma_mxfp4_f32")?,
+            swiglu_clamped: get("x0ne_swiglu_clamped_bf16")?,
+            bias_add_bf16: get("x0ne_bias_add_bf16")?,
+            bias_add_f32: get("x0ne_bias_add_f32")?,
+            go_rope_kv_write: get("x0ne_rope_kv_write_hd64_bf16")?,
+            go_attention_split: get("x0ne_attention_sinks_split_hd64_bf16")?,
+            go_attention_merge: get("x0ne_attention_sinks_merge_hd64_bf16")?,
+            go_ring_kv_write: get("x0ne_rope_kv_write_ring_hd64_bf16")?,
+            go_ring_decode: get("x0ne_attention_sinks_ring_decode_hd64_bf16")?,
+            go_ring_prefill: get("x0ne_attention_sinks_ring_prefill_hd64_bf16")?,
+            mla_absorb_q: get("x0ne_mla_absorb_q_f32")?,
+            mla_decode_split: get("x0ne_mla_decode_split_f32")?,
+            mla_merge_v: get("x0ne_mla_merge_v_bf16")?,
+            probe_iota: get("x0ne_probe_iota_u32")?,
+            copy_u4: get("x0ne_copy_u4")?,
+            nvfp4_dequant: get("x0ne_nvfp4_dequant_f32")?,
+            nvfp4_gemv_f32: get("x0ne_nvfp4_gemv_f32")?,
+            nvfp4_gemv_bf16: get("x0ne_nvfp4_gemv_bf16")?,
+            nvfp4_gemm_f32: get("x0ne_nvfp4_gemm_f32")?,
+            nvfp4_gemm_bf16: get("x0ne_nvfp4_gemm_bf16")?,
+            mla_prefill_absorb_q: get("x0ne_mla_prefill_absorb_q_f32")?,
+            mla_prefill_split: get("x0ne_mla_prefill_split_f32")?,
+            mla_prefill_merge_v: get("x0ne_mla_prefill_merge_v_bf16")?,
+            mla_mma_absorb_q: get("x0ne_mla_mma_absorb_q")?,
+            mla_mma_split: get("x0ne_mla_mma_split_f32")?,
+            mla_mma_merge_v: get("x0ne_mla_mma_merge_v_bf16")?,
+            mla_mma_prefill_split: get("x0ne_mla_mma_prefill_split_f32")?,
         };
 
         let b = cuda::blas()?;
@@ -1610,6 +1760,12 @@ impl Gpu {
             )));
         }
         check_args(k.name, k.params, args)?;
+        if !k.smem_ok {
+            return Err(Error::Gpu(format!(
+                "{}: the device refused {} bytes of dynamic shared memory per block",
+                k.name, k.smem
+            )));
+        }
         if args.len() > MAX_ARGS {
             return Err(Error::Gpu(format!(
                 "{}: {} arguments, at most {MAX_ARGS}",
@@ -1629,6 +1785,7 @@ impl Gpu {
         }
         let c = &self.core;
         c.bind()?;
+        c.unhooked(Hook::Launch, "cuLaunchKernel")?;
         bump(&c.tally.kernel_launches);
         check(
             // SAFETY: a function of this Gpu's loaded module (checked above), on this context's
@@ -1643,7 +1800,7 @@ impl Gpu {
                     block,
                     1,
                     1,
-                    0,
+                    k.smem,
                     c.stream,
                     ptrs.as_mut_ptr(),
                     std::ptr::null_mut(),
@@ -1683,6 +1840,7 @@ impl Gpu {
             Out::F32 => cuda::CUDA_R_32F,
         };
         self.core.bind()?;
+        self.core.unhooked(Hook::Launch, "cublasGemm")?;
         bump(&self.core.tally.gemms);
         let b = cuda::blas()?;
         // Column-major view: C (m x n, ldc m) = A^T (A = W as cols x rows, lda cols) * B (cols x n).
@@ -1766,6 +1924,7 @@ impl Gpu {
             Out::F32 => cuda::CUDA_R_32F,
         };
         self.core.bind()?;
+        self.core.unhooked(Hook::Launch, "cublasGemm")?;
         bump(&self.core.tally.gemms);
         let b = cuda::blas()?;
         // Column-major view, per batch: C_b (m x n, ldc y_ld) = A_b^T (A_b = W_b as cols x rows,
@@ -1813,6 +1972,7 @@ impl Gpu {
     pub unsafe fn memset_u32(&self, ptr: u64, value: u32, count: usize) -> Result<()> {
         let c = &self.core;
         c.bind()?;
+        c.unhooked(Hook::Launch, "cuMemsetD32Async")?;
         bump(&c.tally.memsets);
         // SAFETY: the range is the caller's contract; the stream is this context's.
         check(
@@ -2076,6 +2236,9 @@ impl Gpu {
 impl Drop for Gpu {
     fn drop(&mut self) {
         let _ = self.core.sync();
+        // The staging memory may outlive this Gpu with the context (an arena, a host buffer):
+        // zeroed now if its last copy was left undrained and the stream drains again.
+        drop(self.core.settled());
         if let Ok(b) = cuda::blas() {
             // SAFETY: this Gpu's handle, destroyed once, here, after the stream is drained.
             unsafe { (b.destroy)(self.blas) };

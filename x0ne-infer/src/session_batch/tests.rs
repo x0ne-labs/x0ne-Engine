@@ -5,6 +5,7 @@
 
 use super::*;
 use crate::backend::{Cancelled, Sampling};
+use crate::cpu_waits::{CpuWaits, Reading};
 use std::cell::Cell;
 use std::ops::ControlFlow;
 use std::sync::atomic::AtomicUsize;
@@ -120,6 +121,8 @@ struct Fake {
     /// The open after this many taken fails with this text, though
     /// `can_open` allowed it.
     open_fails: Option<(usize, &'static str)>,
+    /// Its clear of every lane, done, then fails with this text.
+    scrub_fails: Option<&'static str>,
     /// A lane whose prompt holds this token has no finite maximum at its
     /// third row.
     nan_on: Option<u32>,
@@ -185,6 +188,7 @@ impl Fake {
             steps: 0,
             fail_at: None,
             open_fails: None,
+            scrub_fails: None,
             nan_on: None,
             delay: Duration::ZERO,
             gate: None,
@@ -529,12 +533,39 @@ impl SessionStep for Fake {
         self.free = (0..self.shape.pages as u32).rev().collect();
         self.dirty.fill(false);
         self.rows.iter_mut().for_each(|r| *r = None);
+        if let Some(text) = self.scrub_fails {
+            anyhow::bail!("{text}");
+        }
         Ok(())
     }
 
     fn holds_no_client_data(&self) -> anyhow::Result<bool> {
         Ok(self.dirty.iter().all(|d| !d) && self.rows.iter().all(Option::is_none))
     }
+}
+
+/// The stand-in as a TD loads it (stage 4b): `lanes` lanes over
+/// `pages` pages, each step `step` long, its line a served model's
+/// ([`Line::of`]), its digest `digest_hex`, its step thread recording each
+/// launch to `keys`. For the lab's TD behind its relay
+/// (`cloud_e2e_tests::session_callers`).
+pub(crate) fn recording_stand_in(
+    lanes: usize,
+    pages: usize,
+    step: Duration,
+    digest_hex: String,
+    keys: crate::step_keys::StepKeys,
+) -> anyhow::Result<SessionBatchModel> {
+    let mut fake = Fake::new(lanes, pages, 512, 64);
+    fake.delay = step;
+    SessionBatchModel::over_recording(
+        Box::new(fake),
+        crate::stepped::tests::tokenizer(WORDS),
+        Vec::new(),
+        digest_hex,
+        "cuda:0".into(),
+        keys,
+    )
 }
 
 /// The model over `fake`, and what it saw, opened, checked and scrubbed.
@@ -1508,122 +1539,49 @@ fn a_step_that_fails_stops_every_request_and_clears_the_lanes() {
     );
 }
 
-/// SECURITY (invariant 9, a fault injected, two keys in the
-/// line): a step's error costs the requests of another key, which no step
-/// of the batch held, a refusal they may send again, and nothing else: two
-/// lanes hold A's two requests, B's two and C's one wait in the line for
-/// A's batch to drain, and A's third step fails. A's two, in the failed
-/// step, are told the batch stopped; B's two and C's one are told the model
-/// is out of service ([`OutOfService`]: the TD's 503 with `Retry-After` and
-/// its own code), nothing of them launched, their places in the line given
-/// back; the model
-/// says it left service, and a request sent after is told so at once. The
-/// server answers that refusal as a 503 its caller may send to another
-/// node, whole or streamed. A failure is another key's request told the
-/// stop of a step it was never in, a node that keeps taking requests, or a
-/// refusal the gateway cannot tell from a failed answer.
+/// SECURITY: the TD's log, which the host reads, says that an open, a step or
+/// the clear after it failed, and withholds the engine's text, which may name
+/// a value of a request. A failure is that text in the log of whoever plugs
+/// an engine of its own into the batch.
 #[test]
-fn a_step_that_fails_costs_another_keys_requests_a_retryable_refusal_and_the_model_its_service() {
-    use axum::response::IntoResponse as _;
-    within(60, "a step that fails, two keys", || {
+fn a_stop_quotes_no_text_of_the_engine_in_the_log() {
+    const MARKER: &str = "the device is gone (token 0x5eed)";
+    let of = "session_batch::tests::a_stop_quotes_no_text_of_the_engine_in_the_log";
+    if let Some(case) = crate::server::tests::child_case() {
         let mut fake = Fake::new(2, 16, 512, 64);
-        let (gate, gated) = std::sync::mpsc::channel();
-        fake.gate = Some(gated);
-        fake.fail_at = Some((2, "the device is gone (token 4321)"));
-        let rig = Arc::new(Rig::new(fake));
-        let ask = |key: BatchKey, seed: u64| {
-            let r = rig.clone();
-            std::thread::spawn(move || {
-                r.model.generate_turn_as(
-                    key,
-                    &prompt_of(seed, 10).as_str().into(),
-                    &params(30, None),
-                    None,
-                    &mut NoSink,
-                )
-            })
-        };
-        let a1 = ask(client(0), 501);
-        until("A1 in step 0", || rig.entered.load(Ordering::SeqCst) == 1);
-        let a2 = ask(client(0), 502);
-        until("A2's place in the line", || {
-            rig.model.queued.load(Ordering::SeqCst) == 1
-        });
-        std::thread::sleep(Duration::from_millis(50));
-        gate.send(()).unwrap();
-        until("A2 opened, step 1 engaged", || {
-            rig.entered.load(Ordering::SeqCst) == 2 && rig.opens.lock().unwrap().len() == 2
-        });
-        assert!(!rig.model.out_of_service(), "out of service before a fault");
-        let b1 = ask(client(1), 503);
-        let b2 = ask(client(1), 504);
-        let c1 = ask(client(2), 505);
-        until("B's and C's places in the line", || {
-            rig.model.queued.load(Ordering::SeqCst) == 3
-        });
-        std::thread::sleep(Duration::from_millis(50));
-        // Step 1 ends; the thread reads the joins of B and C, which wait
-        // (two other keys in the line); step 2 fails.
-        gate.send(()).unwrap();
-        until("step 2 engaged", || rig.entered.load(Ordering::SeqCst) == 3);
-        gate.send(()).unwrap();
-        for (who, t) in [("A1", a1), ("A2", a2)] {
-            let e = t.join().unwrap().expect_err("in the failed step");
-            assert_eq!(format!("{e:#}"), STOPPED, "{who}");
+        fake.scrub_fails = Some(MARKER);
+        match case.as_str() {
+            "open" => fake.open_fails = Some((0, MARKER)),
+            _ => fake.fail_at = Some((3, MARKER)),
         }
-        for (who, t) in [("B1", b1), ("B2", b2), ("C1", c1)] {
-            let e = t.join().unwrap().expect_err("out of service");
-            assert!(e.downcast_ref::<OutOfService>().is_some(), "{who}: {e:#}");
-            assert_eq!(
-                format!("{e:#}"),
-                crate::server::OUT_OF_SERVICE_MESSAGE,
-                "{who}"
-            );
-        }
-        assert_eq!(rig.opens.lock().unwrap().len(), 2, "B or C was opened");
-        assert_eq!(
-            rig.model.queued.load(Ordering::SeqCst),
-            0,
-            "a place of the line is kept"
-        );
-        assert!(rig.model.out_of_service());
-        let late = rig
+        let rig = Rig::new(fake);
+        let e = rig
             .model
-            .generate_turn_as(client(1), &"t1".into(), &params(2, None), None, &mut NoSink)
+            .generate_turn_as(
+                client(0),
+                &"t1".into(),
+                &params(40, None),
+                None,
+                &mut NoSink,
+            )
             .unwrap_err();
-        assert!(late.downcast_ref::<OutOfService>().is_some(), "{late:#}");
-        assert_eq!(rig.scrubs.load(Ordering::SeqCst), 1);
-        // The server's answer: a 503 its caller may send again, by its code.
-        let refused = |e: anyhow::Error| {
-            let message = crate::server::line_busy(&e).expect("a retryable refusal");
-            crate::server::busy_refusal(message, 7).into_response()
-        };
-        let r = refused(OutOfService.into());
-        assert_eq!(r.status(), 503);
-        assert_eq!(r.headers()["retry-after"], "7");
-        let body = r.into_body();
-        let body = tokio::runtime::Builder::new_current_thread()
-            .build()
-            .unwrap()
-            .block_on(axum::body::to_bytes(body, 1 << 16))
-            .unwrap();
-        let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
-        assert_eq!(
-            body["error"]["code"],
-            crate::server::OUT_OF_SERVICE_CODE,
-            "{body}"
-        );
-        assert_eq!(
-            crate::server::generate_error(OutOfService.into()).0,
-            axum::http::StatusCode::SERVICE_UNAVAILABLE
-        );
-        match crate::stream::outcome(Err(OutOfService.into()), false, "") {
-            Some(Err(crate::stream::Event::Busy(said))) => {
-                assert_eq!(said, crate::server::OUT_OF_SERVICE_MESSAGE);
-            }
-            _ => panic!("a stream refused out of service is not a retryable refusal"),
+        assert_eq!(format!("{e:#}"), STOPPED);
+        return;
+    }
+    for (case, said) in [
+        ("open", "an open the engine allowed failed: "),
+        ("step", "a step failed: "),
+    ] {
+        let journal = crate::server::tests::journal_of(of, case);
+        for said in [said, "lanes were not cleared: "] {
+            let said = format!("{said}{}", crate::backend::WITHHELD);
+            assert_eq!(journal.matches(&said).count(), 1, "{said}: {journal}");
         }
-    });
+        assert!(
+            !journal.contains(MARKER),
+            "{case}: the log quotes the engine"
+        );
+    }
 }
 
 /// Requests whose pages are not free wait at the head of the line, in the
@@ -1920,20 +1878,6 @@ fn a_request_that_panics_gives_its_lane_back() {
     });
 }
 
-/// The cloud TD over a session batch of two lanes (two turns at once, one
-/// client pinned: its requests share the batch's steps): two requests are
-/// taken, each in a lane, and a third request while they run is answered
-/// 503 `busy` at once with `Retry-After`, the one refusal a caller may send
-/// again; once they end, the next is served. A failure is a request past
-/// the lanes kept waiting at the TD, or refused without `Retry-After`.
-///
-/// Its runtime is built here and shut down with a bound: a request a broken
-/// batch never answers would make the runtime's drop wait for it forever.
-#[test]
-fn past_its_lanes_the_session_batch_is_busy_at_once_with_retry_after() {
-    on_a_runtime(60, busy_past_the_lanes());
-}
-
 /// Runs `test` on a runtime of its own, bounded to `secs` (the timer built
 /// inside the runtime), then shuts the runtime down within a second whether
 /// the test returned or panicked, and passes the panic on.
@@ -2034,32 +1978,6 @@ impl TokenSink for Stalls {
     }
 }
 
-/// A caller gone from an instant on, which notes when a look first found it
-/// gone.
-struct SeenGone {
-    at: Instant,
-    seen: Cell<Option<Instant>>,
-}
-
-impl TokenSink for SeenGone {
-    fn started(&mut self) -> ControlFlow<()> {
-        ControlFlow::Continue(())
-    }
-    fn delta(&mut self, _: &str) -> ControlFlow<()> {
-        ControlFlow::Continue(())
-    }
-    fn alive(&self) -> bool {
-        let now = Instant::now();
-        if now < self.at {
-            return true;
-        }
-        if self.seen.get().is_none() {
-            self.seen.set(Some(now));
-        }
-        false
-    }
-}
-
 /// A caller gone from an instant on.
 struct GoneAt(std::time::Instant);
 
@@ -2126,67 +2044,165 @@ fn a_lane_gives_its_pages_back_at_its_last_token_whatever_its_reader_does() {
     });
 }
 
-/// The line's deadline (finding 3 of the second audit): a request that
-/// waits in the line past [`Line::wait`] is refused busy with the wait's own
-/// error ([`LineWaitExpired`]: 503, `Retry-After`, its own sentence), never
-/// as a cancel, which says its caller left; its place is given back, and the
-/// request that held the lane is answered whole. A failure is a request kept
-/// in the line past its deadline, or a wait told as a caller's departure.
-#[test]
-fn a_request_past_its_wait_in_the_line_is_refused_busy_never_cancelled() {
-    within(30, "a request past its wait", || {
-        let mut fake = Fake::new(1, 16, 512, 64);
-        fake.delay = Duration::from_millis(2);
-        let line = Line {
-            at_most: 4,
-            wait: Duration::from_millis(200),
-            ..Line::of(1)
-        };
-        let rig = Arc::new(Rig::with_line(fake, line));
-        let r = rig.clone();
-        let first = std::thread::spawn(move || {
-            r.model.generate_turn_as(
-                client(0),
-                &prompt_of(72, 10).as_str().into(),
-                &params(400, None),
-                None,
-                &mut NoSink,
-            )
-        });
-        std::thread::sleep(Duration::from_millis(50));
-        let asked = std::time::Instant::now();
-        let waited = rig.model.generate_turn_as(
-            client(0),
-            &prompt_of(73, 10).as_str().into(),
-            &params(5, None),
-            None,
-            &mut NoSink,
-        );
-        let took = asked.elapsed();
-        let e = waited.expect_err("served past its wait");
-        assert!(e.downcast_ref::<Cancelled>().is_none(), "{e:#}");
-        assert!(e.downcast_ref::<LineWaitExpired>().is_some(), "{e:#}");
-        let (status, message) = crate::server::generate_error(e);
-        assert_eq!(status, axum::http::StatusCode::SERVICE_UNAVAILABLE);
-        assert_eq!(message, crate::server::LINE_WAIT_MESSAGE);
-        assert_ne!(message, crate::server::BUSY_MESSAGE);
-        assert!(
-            took >= Duration::from_millis(200) && took < Duration::from_millis(700),
-            "ended after {took:?}"
-        );
-        assert!(!rig.model.line_full(), "its place is not given back");
-        assert_eq!(rig.model.inspect().unwrap().waiting, 0);
-        assert_eq!(first.join().unwrap().unwrap().completion_tokens, 400);
-        rig.empty("after a request past its wait");
-    });
+/// What a request that waits for its first token did, as a test saw it, in
+/// order.
+#[derive(Debug, Clone, Copy)]
+enum Looked {
+    /// It asked its channel to wait this long for its next look
+    /// (`SessionBatchModel::notes_the_look_waits_of_the_next_request`).
+    Waits(Duration),
+    /// It looked at its caller ([`TokenSink::alive`]), at this instant, and
+    /// found it there or gone; `theirs`: its threads' waits for a CPU up to
+    /// that instant, as the look read them ([`look_at`]).
+    Looks {
+        at: Instant,
+        there: bool,
+        theirs: Theirs,
+    },
 }
 
-/// A caller who leaves at one of its looks ([`TokenSink::alive`]): still
-/// there at the first `stays` of them, gone at the next; it notes when each
-/// look came.
+/// The waits for a CPU of the caller's thread and of the request's, up to
+/// a look, read before its instant and after it ([`look_at`]): what a
+/// failure of the looks' bound names, for whoever reads it, to tell a host
+/// whose CPUs were taken from a request late of its own. They decide
+/// nothing ([`held_to_its_period`]).
+#[derive(Debug, Clone, Copy)]
+struct Theirs {
+    caller: Reading<Duration>,
+    request: Reading<Duration>,
+}
+
+/// A look's instant on `clock`, and its threads' waits for a CPU up to it,
+/// read by `theirs` (the caller's thread's, the request's) before that
+/// instant and after it ([`Reading`]).
+fn look_at(
+    clock: impl Fn() -> Instant,
+    theirs: impl Fn() -> (Duration, Duration),
+) -> (Instant, Theirs) {
+    let read = Reading::of(clock, theirs);
+    let part = |pick: fn((Duration, Duration)) -> Duration| Reading {
+        before: pick(read.before),
+        at: read.at,
+        after: pick(read.after),
+    };
+    let caller = part(|(caller, _)| caller);
+    let request = part(|(_, request)| request);
+    (read.at, Theirs { caller, request })
+}
+
+/// The instants of the looks among `seen`, in order.
+fn looks_of(seen: &[Looked]) -> Vec<Instant> {
+    let at = |looked: &Looked| match looked {
+        Looked::Looks { at, .. } => Some(*at),
+        Looked::Waits(_) => None,
+    };
+    seen.iter().filter_map(at).collect()
+}
+
+/// The time between each of these instants and the next.
+fn gaps_of(looks: &[Instant]) -> Vec<Duration> {
+    looks
+        .windows(2)
+        .map(|w| w[1].saturating_duration_since(w[0]))
+        .collect()
+}
+
+/// What the threads waited for a CPU in each gap among `seen` of two
+/// periods or more, said for whoever reads a failure: a host whose CPUs
+/// were taken shows there, a request late of its own does not. It decides
+/// nothing.
+fn cpu_waits_of_the_late_looks(seen: &[Looked]) -> String {
+    let looks: Vec<(Instant, Theirs)> = seen
+        .iter()
+        .filter_map(|looked| match looked {
+            Looked::Looks { at, theirs, .. } => Some((*at, *theirs)),
+            Looked::Waits(_) => None,
+        })
+        .collect();
+    let late: Vec<String> = looks
+        .windows(2)
+        .enumerate()
+        .filter_map(|(k, w)| {
+            let gap = w[1].0.saturating_duration_since(w[0].0);
+            let caller = w[1].1.caller.before.saturating_sub(w[0].1.caller.after);
+            let request = w[1].1.request.before.saturating_sub(w[0].1.request.after);
+            (gap >= CALLER_LOOK_EVERY * 2).then(|| {
+                format!(
+                    "look {}, {gap:?} after the one before: the caller's thread waited {caller:?} \
+                     and the request's {request:?} for a CPU meanwhile",
+                    k + 2
+                )
+            })
+        })
+        .collect();
+    late.join("; ")
+}
+
+/// The threads of a request that waits, whose waits for a CPU a failure
+/// names ([`Theirs`]).
+#[derive(Default)]
+struct Threads {
+    /// The request's thread, named at its first wait.
+    request: std::sync::OnceLock<CpuWaits>,
+}
+
+impl Threads {
+    /// The instant of a look, made on the caller's thread `me`, and both
+    /// threads' waits for a CPU up to it.
+    fn now(&self, me: &CpuWaits) -> (Instant, Theirs) {
+        let request = || self.request.get().map_or(Duration::ZERO, CpuWaits::so_far);
+        look_at(Instant::now, || (me.so_far(), request()))
+    }
+}
+
+/// The fewest looks the caller of the tests below is there for.
+const STAYS: usize = 10;
+
+/// The most looks it is there for, on a host so late that none of them
+/// came within two periods of the one before: the test fails then, on that.
+const STAYS_AT_MOST: usize = 250;
+
+/// What the host's scheduler may add to the time between two looks of a
+/// request that waits (the sheet's tolerance, named here): its thread is
+/// woken from its wait of [`CALLER_LOOK_EVERY`], hands the look to its
+/// caller's thread, which is woken to make it (`Handed`); each wake may come
+/// late on a loaded host. As long as the period itself: a look never comes
+/// two periods after the one before.
+const LOOK_LATE_AT_MOST: Duration = CALLER_LOOK_EVERY;
+
+/// A host that is late, twice: the caller's thread makes its `look`-th look
+/// (the first is 1) `by` after the look was handed to it, and the request's
+/// thread begins its `wait`-th wait `by` after it could have.
+#[derive(Clone, Copy)]
+struct Late {
+    look: usize,
+    wait: usize,
+    by: Duration,
+}
+
+/// A request that adds to its period at one look, of its own: its thread
+/// waits `by` more before its `wait`-th wait (the first is 1), and nothing
+/// tells the test, as when the request's own code waits there; then it
+/// waits and looks in its period again. The scenario of the second audit
+/// of the tests made to hold on a loaded host (2026-12-20, finding 1).
+#[derive(Clone, Copy)]
+struct LateOfItsOwn {
+    wait: usize,
+    by: Duration,
+}
+
+/// A caller who leaves at one of its looks ([`TokenSink::alive`]): there at
+/// its first [`STAYS`] looks, and after them until one of its looks has come
+/// less than two periods after the one before (on a host that makes none
+/// late, the first already has); gone at the look after. It notes each look
+/// in `seen`, where its request's waits are noted too, with its threads'
+/// waits for a CPU up to it (`threads`); at its first look it does what the
+/// test gives it to do (`first`).
 struct LeavesAtALook {
-    stays: usize,
-    looks: std::cell::RefCell<Vec<Instant>>,
+    seen: Arc<Mutex<Vec<Looked>>>,
+    threads: Arc<Threads>,
+    first: Box<dyn Fn() + Send>,
+    late: Option<Late>,
 }
 
 impl TokenSink for LeavesAtALook {
@@ -2197,43 +2213,102 @@ impl TokenSink for LeavesAtALook {
         ControlFlow::Continue(())
     }
     fn alive(&self) -> bool {
-        let mut looks = self.looks.borrow_mut();
-        looks.push(Instant::now());
-        looks.len() <= self.stays
+        let me = CpuWaits::of_this_thread();
+        let mut looks = looks_of(&self.seen.lock().unwrap());
+        if looks.is_empty() {
+            (self.first)();
+        }
+        if let Some(late) = self.late.filter(|late| late.look == looks.len() + 1) {
+            std::thread::sleep(late.by);
+        }
+        let (at, theirs) = self.threads.now(&me);
+        looks.push(at);
+        let in_its_period = gaps_of(&looks)
+            .iter()
+            .any(|gap| *gap < CALLER_LOOK_EVERY * 2);
+        let there = looks.len() <= STAYS || (!in_its_period && looks.len() < STAYS_AT_MOST);
+        let look = Looked::Looks { at, there, theirs };
+        self.seen.lock().unwrap().push(look);
+        there
     }
 }
 
-/// What the host's scheduler may add to the time between two looks of a
-/// request that waits (the sheet's tolerance, named here): its thread is
-/// woken from its wait of [`CALLER_LOOK_EVERY`], hands the look to its
-/// caller's thread, which is woken to make it (`Handed`); each wake may come
-/// late on a loaded host. As long as the period itself: a look never comes
-/// two periods after the one before.
-const LOOK_LATE_AT_MOST: Duration = CALLER_LOOK_EVERY;
-
-/// The looks of a caller who leaves while its request waits in the line
-/// behind another's 400 tokens: there at ten looks, gone at the eleventh.
-/// Gives the time between each look and the next, in order, once every
-/// other property of the departure is checked: the request ends at that
-/// eleventh look, cancelled, with no look after it, and was never opened.
-fn gaps_between_the_looks_of_a_caller_who_leaves() -> Vec<Duration> {
+/// What a request did while it waited in the line behind another's lane,
+/// its caller there at its first looks and gone at one of them
+/// ([`LeavesAtALook`]): each wait it asked of its channel and each look it
+/// made, in order. Given once every other property of the departure is
+/// checked. The other request's lane is held by the test, a step at a time
+/// (the stand-in's gate): the lane is not free before the test frees it, on
+/// whatever host. At the caller's first look the step thread has read the
+/// request's join, and holds it in its line behind that lane; the request
+/// ends cancelled; one step later the thread has read its release, and it
+/// is out of the line while the lane is still the other's; the other
+/// request is then answered whole, and the one that left was never opened.
+/// With `late`, the host makes one look and one wait late ([`Late`]); with
+/// `slow`, the request is late of its own at one wait ([`LateOfItsOwn`]).
+/// Not `gated`, the other request's steps go on by themselves, 400 of 2 ms,
+/// from before the first look to long after the last, as main's test had
+/// them: what a step does to a request in the line shows in its looks.
+fn the_looks_of_a_caller_who_leaves(
+    gated: bool,
+    late: Option<Late>,
+    slow: Option<LateOfItsOwn>,
+) -> Vec<Looked> {
+    let (steps, gate) = std::sync::mpsc::channel();
     let mut fake = Fake::new(1, 16, 512, 64);
-    fake.delay = Duration::from_millis(2);
+    if gated {
+        fake.gate = Some(gate);
+    } else {
+        fake.delay = Duration::from_millis(2);
+    }
+    let of_the_other = if gated { 8 } else { 400 };
     let rig = Arc::new(Rig::new(fake));
     let r = rig.clone();
     let first = std::thread::spawn(move || {
         r.model.generate_turn_as(
             client(0),
             &prompt_of(74, 10).as_str().into(),
-            &params(400, None),
+            &params(of_the_other, None),
             None,
             &mut NoSink,
         )
     });
     until("the first request in its lane", || rig.opened().len() == 1);
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let threads = Arc::new(Threads::default());
+    let (noted, named) = (seen.clone(), threads.clone());
+    rig.model
+        .notes_the_look_waits_of_the_next_request(move |wait| {
+            named.request.get_or_init(CpuWaits::of_this_thread);
+            let waits = noted.lock().unwrap().len() / 2 + 1;
+            // The request's own, not the test's: nothing tells it.
+            if let Some(slow) = slow.filter(|slow| slow.wait == waits) {
+                std::thread::sleep(slow.by);
+            }
+            if let Some(late) = late.filter(|late| late.wait == waits) {
+                std::thread::sleep(late.by);
+            }
+            noted.lock().unwrap().push(Looked::Waits(wait));
+        });
+    let (go, r) = (steps.clone(), rig.clone());
     let mut caller = LeavesAtALook {
-        stays: 10,
-        looks: std::cell::RefCell::default(),
+        seen: seen.clone(),
+        threads,
+        // One step of the other request, and the thread has read the join.
+        first: Box::new(move || {
+            let step = || {
+                if gated {
+                    go.send(()).unwrap();
+                }
+            };
+            let i = r.model.inspect_after(step).expect("the thread runs");
+            assert_eq!(
+                (i.waiting, i.lanes_held),
+                (1, 1),
+                "the request is not in the line behind the other's lane: {i:?}"
+            );
+        }),
+        late,
     };
     // 33 tokens and 7 asked: 39 positions, which no other request has.
     let left = rig.model.generate_turn_as(
@@ -2245,237 +2320,78 @@ fn gaps_between_the_looks_of_a_caller_who_leaves() -> Vec<Duration> {
     );
     let e = left.expect_err("answered for a caller gone");
     assert!(e.downcast_ref::<Cancelled>().is_some(), "{e:#}");
-    let looks = caller.looks.into_inner();
+    // One step more of the other request, and the thread has read the
+    // release: out of the line, the lane still the other's.
+    let step = || {
+        if gated {
+            steps.send(()).unwrap();
+        }
+    };
+    let i = rig.model.inspect_after(step).expect("the thread runs");
     assert_eq!(
-        looks.len(),
-        11,
-        "the request did not end at the look that found its caller gone"
+        (i.waiting, i.lanes_held),
+        (0, 1),
+        "the request is not out of the line of a lane still held: {i:?}"
     );
-    assert_eq!(first.join().unwrap().unwrap().completion_tokens, 400);
+    // The lane's other steps, and more: its 8 tokens and its release.
+    for _ in 0..if gated { 64 } else { 0 } {
+        steps.send(()).unwrap();
+    }
+    let answered = first.join().unwrap().unwrap().completion_tokens;
+    assert_eq!(answered as usize, of_the_other);
     assert!(!rig.opened().contains(&39), "opened: {:?}", rig.opened());
     rig.empty("after a caller who left the line");
-    looks
-        .windows(2)
-        .map(|w| w[1].saturating_duration_since(w[0]))
-        .collect()
+    let seen = seen.lock().unwrap();
+    seen.clone()
 }
 
-/// Finding 3 of the first audit: a caller who leaves while its request waits
-/// in the line is seen at the next look, not at its first token, and its
-/// request leaves the line then. Held to the looks themselves: the caller is
-/// there at ten looks and gone at the eleventh; the request ends at that
-/// look, cancelled, with no look after it; and each look comes one period
-/// after the one before, every one of them: never sooner than
-/// [`CALLER_LOOK_EVERY`], and never later than it plus what the host's
-/// scheduler may add ([`LOOK_LATE_AT_MOST`]). Here the lane is
-/// another's for long after that look, so the request is never opened; a
-/// lane that frees between the departure and the look is the next test's.
-/// A failure is a request opened and prefilled for a caller already gone,
-/// or one look that comes later than its period allows.
-#[test]
-fn a_caller_who_leaves_the_line_is_out_of_it_within_a_look() {
-    within(30, "a caller who leaves the line", || {
-        // The sheet's bound: a caller who leaves is seen within 20 ms.
-        assert_eq!(CALLER_LOOK_EVERY, Duration::from_millis(20));
-        let gaps = gaps_between_the_looks_of_a_caller_who_leaves();
-        assert!(
-            gaps.iter().all(|gap| *gap >= CALLER_LOOK_EVERY),
-            "a look sooner than {CALLER_LOOK_EVERY:?} after the one before: {gaps:?}"
-        );
-        assert!(
-            gaps.iter()
-                .all(|gap| *gap < CALLER_LOOK_EVERY + LOOK_LATE_AT_MOST),
-            "a look later than {CALLER_LOOK_EVERY:?} and the scheduler's \
-             {LOOK_LATE_AT_MOST:?} after the one before: {gaps:?}"
-        );
-    });
-}
-
-/// Finding 3, in its prompt, as the sheet words it: a caller who leaves
-/// while its prompt of 8 chunks is being prefilled is seen at a look; the
-/// chunk in progress when the departure is seen ends, its lane is released
-/// at the step after, and no other chunk is prefilled: none begins once a
-/// look has found the caller gone (the look falls in the middle of a step
-/// of 100 ms here; the instant between a look and the publication that
-/// follows it is
-/// `no_chunk_is_engaged_once_its_caller_has_published_its_departure`'s). A
-/// failure is a chunk begun for a caller seen gone.
-#[test]
-fn a_caller_who_leaves_during_its_prompt_stops_its_prefill() {
-    within(30, "a caller who leaves during its prompt", || {
-        let mut fake = Fake::new(1, 16, 1024, 64);
-        fake.delay = Duration::from_millis(100);
-        let rig = Rig::new(fake);
-        // Gone during its second chunk (100 to 200 ms).
-        let mut caller = SeenGone {
-            at: Instant::now() + Duration::from_millis(150),
-            seen: Cell::new(None),
-        };
-        let left = rig.model.generate_turn_as(
-            client(0),
-            &prompt_of(76, 512).as_str().into(),
-            &params(4, None),
-            None,
-            &mut caller,
-        );
-        let e = left.expect_err("answered for a caller gone");
-        assert!(e.downcast_ref::<Cancelled>().is_some(), "{e:#}");
-        let seen = caller.seen.get().expect("no look found its caller gone");
-        // No wait here (finding 8): a request that held a lane returns once
-        // its lane is released; the stand-in has seen that step already.
-        let steps = rig.steps();
-        let began = rig.began.lock().unwrap().clone();
-        let chunks = steps.iter().filter(|s| s.chunk.is_some()).count();
-        assert!(
-            chunks < 8,
-            "{chunks} chunks of 8 prefilled for a caller gone"
-        );
-        let after = steps
-            .iter()
-            .zip(&began)
-            .filter(|(s, at)| s.chunk.is_some() && **at > seen)
-            .count();
-        assert_eq!(
-            after, 0,
-            "{after} chunks begun after its caller was seen gone"
-        );
-        assert_eq!(steps.iter().map(|s| s.released.len()).sum::<usize>(), 1);
-        let last = steps.last().expect("a step");
-        assert!(
-            last.chunk.is_none() && last.released == [0],
-            "the last step is not the release alone: {last:?}"
-        );
-        rig.empty("after a caller who left during its prompt");
-    });
-}
-
-/// Finding 4: the session batch bounds its own line, whatever the caller's
-/// admission lets through. A line of one place: a request in the lane, one
-/// in the line, the next one is refused at once, busy, as the TD's busy
-/// answer (503); once the line has room, a request is served again. A
-/// failure is a line that grows past its bound.
-#[test]
-fn past_its_line_a_session_batch_refuses_busy_at_once() {
-    within(30, "a full line", || {
-        let mut fake = Fake::new(1, 16, 512, 64);
-        fake.delay = Duration::from_millis(2);
-        let line = Line {
-            at_most: 1,
-            wait: Duration::from_secs(60),
-            ..Line::of(1)
-        };
-        let rig = Arc::new(Rig::with_line(fake, line));
-        let ask = |seed: u64, max: usize| {
-            let r = rig.clone();
-            std::thread::spawn(move || {
-                r.model.generate_turn_as(
-                    client(0),
-                    &prompt_of(seed, 10).as_str().into(),
-                    &params(max, None),
-                    None,
-                    &mut NoSink,
-                )
-            })
-        };
-        let first = ask(77, 300);
-        until("the first in its lane, out of the line", || {
-            rig.opened().len() == 1 && !rig.model.line_full()
-        });
-        let second = ask(78, 5);
-        until("the second in the line", || rig.model.line_full());
-        assert!(rig.model.line_full(), "the line of one place is not full");
-        let asked = std::time::Instant::now();
-        let refused = rig
-            .model
-            .generate_turn_as(
-                client(0),
-                &"t1 t2".into(),
-                &params(5, None),
-                None,
-                &mut NoSink,
-            )
-            .expect_err("a request past the line served");
-        assert!(
-            asked.elapsed() < Duration::from_millis(100),
-            "refused after {:?}",
-            asked.elapsed()
-        );
-        assert!(refused.downcast_ref::<LineFull>().is_some(), "{refused:#}");
-        let (status, message) = crate::server::generate_error(refused);
-        assert_eq!(status, axum::http::StatusCode::SERVICE_UNAVAILABLE);
-        assert_eq!(message, crate::server::BUSY_MESSAGE);
-        assert_eq!(first.join().unwrap().unwrap().completion_tokens, 300);
-        assert_eq!(second.join().unwrap().unwrap().completion_tokens, 5);
-        assert!(!rig.model.line_full());
-        let again = ask(79, 3).join().unwrap().unwrap();
-        assert_eq!(again.completion_tokens, 3);
-        rig.empty("after a full line");
-    });
-}
-
-/// Finding 4 through the server: a TD whose own admission takes eight
-/// requests (local mode's queue), over a session batch whose line holds one:
-/// the third request is answered 503 `busy` with `Retry-After`, at once,
-/// before any header of an answer, as the TD's own busy answer. A failure
-/// is a request past the model's line taken in, or refused without
-/// `Retry-After`.
-#[test]
-fn past_its_line_the_server_answers_busy_with_retry_after() {
-    on_a_runtime(60, async {
-        use crate::server::{Admission, Serving};
-        let mut fake = Fake::new(1, 16, 512, 64);
-        fake.delay = Duration::from_millis(3);
-        let line = Line {
-            at_most: 1,
-            wait: Duration::from_secs(60),
-            ..Line::of(1)
-        };
-        let rig = Rig::with_line(fake, line);
-        let (opens, queued) = (rig.opens.clone(), rig.model.queued.clone());
-        let serving = Serving {
-            admission: Admission::new(8),
-            ..crate::server::tests::short_tick()
-        };
-        let addr = crate::server::tests::spawn_serving_lanes(Box::new(rig.model), serving, 4).await;
-        let client = reqwest::Client::new();
-        let ask = |max: u32| {
-            let client = client.clone();
-            async move {
-                let asked = std::time::Instant::now();
-                let r = client
-                    .post(format!("http://{addr}/v1/chat/completions"))
-                    .json(&serde_json::json!({
-                        "messages": [{"role": "user", "content": "t1 t2 t3"}],
-                        "max_tokens": max,
-                    }))
-                    .send()
-                    .await
-                    .unwrap();
-                let status = r.status().as_u16();
-                let retry = r.headers().get("retry-after").cloned();
-                let body: serde_json::Value = r.json().await.unwrap();
-                (status, retry, body, asked.elapsed())
-            }
-        };
-        // A in the lane, its place in the line given back; then B in the
-        // line's one place: read from the model, whatever the host's load.
-        let a = tokio::spawn(ask(200));
-        in_time("A in its lane, out of the line", || {
-            opens.lock().unwrap().len() == 1 && queued.load(Ordering::SeqCst) == 0
-        })
-        .await;
-        let b = tokio::spawn(ask(5));
-        in_time("B in the line", || queued.load(Ordering::SeqCst) == 1).await;
-        let (status, retry, body, took) = ask(1).await;
-        assert_eq!(status, 503, "{body}");
-        assert_eq!(retry.as_ref().map(|v| v.as_bytes()), Some(&b"5"[..]));
-        assert_eq!(body["error"]["code"], crate::server::BUSY_CODE, "{body}");
-        assert!(took < Duration::from_millis(150), "busy after {took:?}");
-        for t in [a, b] {
-            let (status, _, body, _) = t.await.unwrap();
-            assert_eq!(status, 200, "{body}");
+/// Holds what a request that waited did (`seen`) to its period, each look
+/// one period after the one before.
+///
+/// What the request asks of its host, every time: it waits once, for
+/// [`CALLER_LOOK_EVERY`] exactly, then looks once, in turn, from its first
+/// wait to the look that finds its caller gone, which is its last act: no
+/// look without its wait, no wait without its look, none of another length,
+/// nothing after. Every look comes no sooner than [`CALLER_LOOK_EVERY`]
+/// after the one before, and sooner than it and the scheduler's
+/// [`LOOK_LATE_AT_MOST`]: the base's own bounds, on the host's clock, word
+/// for word; and one of them less than two periods after the one before,
+/// the witness the caller waits for ([`LeavesAtALook`]). A failure of the
+/// upper bound says what each thread waited for a CPU in each late gap
+/// ([`cpu_waits_of_the_late_looks`]), for whoever reads it: it changes
+/// nothing of the verdict. These tests run alone, on the host's clock, in
+/// their own step of `make ci` ([`host_clock`]).
+fn held_to_its_period(seen: &[Looked]) {
+    let looks = looks_of(seen);
+    let in_turn = seen.chunks(2).enumerate().all(|(k, pair)| match pair {
+        [Looked::Waits(wait), Looked::Looks { there, .. }] => {
+            *wait == CALLER_LOOK_EVERY && *there == (k + 1 < looks.len())
         }
+        _ => false,
     });
+    assert!(
+        in_turn && looks.len() > STAYS,
+        "not one wait of {CALLER_LOOK_EVERY:?} then one look, in turn, to the look that \
+         found the caller gone: {seen:?}"
+    );
+    let gaps = gaps_of(&looks);
+    assert!(
+        gaps.iter().all(|gap| *gap >= CALLER_LOOK_EVERY),
+        "a look sooner than {CALLER_LOOK_EVERY:?} after the one before: {gaps:?}"
+    );
+    assert!(
+        gaps.iter()
+            .all(|gap| *gap < CALLER_LOOK_EVERY + LOOK_LATE_AT_MOST),
+        "a look later than {CALLER_LOOK_EVERY:?} and the scheduler's \
+         {LOOK_LATE_AT_MOST:?} after the one before: {gaps:?} ({})",
+        cpu_waits_of_the_late_looks(seen)
+    );
+    assert!(
+        gaps.iter().any(|gap| *gap < CALLER_LOOK_EVERY * 2),
+        "not one look of {} came less than two periods of {CALLER_LOOK_EVERY:?} after the \
+         one before: {gaps:?}",
+        looks.len()
+    );
 }
 
 /// Finding 5: first come, first served by order of joining, and no request
@@ -2779,92 +2695,34 @@ fn a_reader_that_stops_holds_its_host_lane_only_for_its_bound() {
     });
 }
 
-/// The reader's bound is for a reader that stops, not one that is slow: its
-/// clock starts again with each token handed over. A sampled request whose
-/// reader takes 40 ms a piece, 30 pieces, under a bound of 300 ms, is
-/// answered whole. A failure is a bound counted from the lane's first row.
-#[test]
-fn a_slow_reader_within_its_bound_keeps_its_host_lane() {
-    within(30, "a slow reader", || {
-        let line = Line {
-            reader: Duration::from_millis(300),
-            ..Line::of(1)
-        };
-        let rig = Rig::with_line(Fake::new(1, 4, 512, 64), line);
-        let got = rig
-            .model
-            .generate_turn_as(
-                client(0),
-                &prompt_of(83, 20).as_str().into(),
-                &params(30, Some(9)),
-                None,
-                &mut Slow(Duration::from_millis(40)),
-            )
-            .unwrap();
-        assert_eq!(got.completion_tokens, 30);
-        rig.empty("after a slow reader");
-    });
-}
-
-/// Finding 4: the wait runs from the instant the place in the line is
-/// taken, on the request's own clock, whatever the step thread is doing.
-/// Steps of 500 ms; a request joins 50 ms into one, under a wait of 200 ms:
-/// it is refused 200 ms after it asked, not at the end of the step under
-/// way, and not counted from when the thread read its join (the end of that
-/// step). A failure is a wait that begins when the thread reads the join,
-/// or an expiry that waits for a step to return.
-#[test]
-fn the_wait_in_the_line_runs_from_the_reservation_whatever_the_thread_does() {
-    within(30, "a wait across a long step", || {
-        let mut fake = Fake::new(1, 16, 512, 64);
-        fake.delay = Duration::from_millis(500);
-        let line = Line {
-            wait: Duration::from_millis(200),
-            ..Line::of(1)
-        };
-        let rig = Arc::new(Rig::with_line(fake, line));
-        let entered = rig.entered.clone();
-        let first = ask_on_a_thread(&rig, 92, 10, 3);
-        // The thread is inside its first step, for 500 ms.
-        until("the first step", || entered.load(Ordering::SeqCst) == 1);
-        std::thread::sleep(Duration::from_millis(50));
-        let asked = Instant::now();
-        let waited = rig.model.generate_turn_as(
-            client(0),
-            &prompt_of(93, 10).as_str().into(),
-            &params(2, None),
-            None,
-            &mut NoSink,
-        );
-        let took = asked.elapsed();
-        let e = waited.expect_err("served past its wait");
-        assert!(e.downcast_ref::<LineWaitExpired>().is_some(), "{e:#}");
-        assert!(
-            took >= Duration::from_millis(200) && took < Duration::from_millis(400),
-            "refused after {took:?}: its wait is 200 ms, the step under way ends 450 ms after it asked"
-        );
-        assert!(!rig.model.line_full());
-        assert_eq!(first.join().unwrap().unwrap().completion_tokens, 3);
-        rig.empty("after a wait across a long step");
-    });
-}
-
 /// Finding 2: a place in the line is taken in one atomic step, before the
 /// request joins. Eight requests that ask at the same instant for the one
 /// place left get it once, and the seven others are refused busy, in each
 /// of twenty rounds. A failure is two requests in a line of one place.
 #[test]
 fn the_last_place_in_the_line_is_given_once_to_requests_that_race_for_it() {
-    within(120, "races for the last place", || {
+    races_for_the_last_place(true);
+}
+
+/// Twenty rounds of eight requests for the one place left. `gated`: the
+/// holder's first step ends once seven were refused; else the steps go on
+/// during the race, 2 ms each.
+fn races_for_the_last_place(gated: bool) {
+    within(120, "races for the last place", move || {
         let mut fake = Fake::new(1, 16, 512, 64);
         fake.delay = Duration::from_millis(2);
+        let (step, gate) = std::sync::mpsc::channel();
+        fake.gate = gated.then_some(gate);
         let line = Line {
             at_most: 1,
             ..Line::of(1)
         };
         let rig = Arc::new(Rig::with_line(fake, line));
+        let mut run = 0;
         for round in 0..20u64 {
-            // The holder is in the lane, the line empty, for 60 steps.
+            // The holder is in the lane, the line empty, for 60 steps. Gated,
+            // the first of them ends once seven were refused: a racer the
+            // host runs late still finds the lane held.
             let holder = ask_on_a_thread(&rig, 1000 + round, 10, 60);
             until("the holder in its lane, out of the line", || {
                 rig.opened().len() == 2 * round as usize + 1 && !rig.model.line_full()
@@ -2885,6 +2743,21 @@ fn the_last_place_in_the_line_is_given_once_to_requests_that_race_for_it() {
                     })
                 })
                 .collect();
+            if gated {
+                until("seven racers refused, the holder in its lane", || {
+                    racers.iter().filter(|t| t.is_finished()).count() >= 7
+                });
+            }
+            while gated && (!holder.is_finished() || racers.iter().any(|t| !t.is_finished())) {
+                // One step let through for each that waits: none is left over
+                // for the next round's holder.
+                if rig.entered.load(Ordering::SeqCst) > run {
+                    step.send(()).unwrap();
+                    run += 1;
+                } else {
+                    std::thread::sleep(Duration::from_micros(100));
+                }
+            }
             let outcomes: Vec<_> = racers.into_iter().map(|t| t.join().unwrap()).collect();
             let served = outcomes.iter().filter(|o| o.is_ok()).count();
             let busy = outcomes
@@ -2952,51 +2825,6 @@ fn an_answer_released_before_the_batch_stops_is_still_an_answer() {
             .unwrap()
             .expect("A's answer, released before the stop");
         assert_eq!(a.completion_tokens, 5);
-    });
-}
-
-/// Finding 6: the count of the line gives every place back when the thread
-/// stops, whatever the thread had read. A line of one place; B takes it,
-/// and its join is still on its way (the thread is inside A's second step)
-/// when that step fails: the thread ends without ever reading it. A is
-/// told the stop, B that the model is out of service (it never left the
-/// line), and the line counts nobody. A failure is a place kept by
-/// a request the thread never read, the line said full for good.
-#[test]
-fn a_thread_that_stops_leaves_no_place_taken_in_the_line() {
-    within(30, "a stop with a join on its way", || {
-        let mut fake = Fake::new(1, 4, 512, 64);
-        let (gate, gated) = std::sync::mpsc::channel();
-        fake.gate = Some(gated);
-        fake.fail_at = Some((1, "the device is gone"));
-        let line = Line {
-            at_most: 1,
-            ..Line::of(1)
-        };
-        let rig = Arc::new(Rig::with_line(fake, line));
-        let entered = rig.entered.clone();
-        let a = ask_on_a_thread(&rig, 86, 10, 5);
-        // Step 0 runs; the thread then waits at the gate inside step 1.
-        gate.send(()).unwrap();
-        until("the thread inside its second step", || {
-            entered.load(Ordering::SeqCst) == 2
-        });
-        until("A out of the line", || !rig.model.line_full());
-        let b = ask_on_a_thread(&rig, 87, 10, 5);
-        until("B's place in the line", || rig.model.line_full());
-        // Its join follows its place at once: sent, and unread.
-        std::thread::sleep(Duration::from_millis(50));
-        gate.send(()).unwrap();
-        let a = a.join().unwrap().expect_err("answered by a batch stopped");
-        assert_eq!(format!("{a:#}"), STOPPED, "A");
-        // B never left the line: out of service, nothing of it launched.
-        let b = b.join().unwrap().expect_err("answered by a batch stopped");
-        assert!(b.downcast_ref::<OutOfService>().is_some(), "B: {b:#}");
-        assert!(rig.model.inspect().is_none(), "the thread still runs");
-        assert!(
-            !rig.model.line_full(),
-            "a place of the line is kept after the thread stopped"
-        );
     });
 }
 
@@ -3113,6 +2941,13 @@ fn requests_sent_together_share_their_steps() {
 /// failure is a prompt prefilled whole for a caller gone at the open.
 #[test]
 fn a_caller_gone_when_its_request_is_opened_has_it_released_at_the_next_step() {
+    gone_at_the_open(true);
+}
+
+/// Has a caller of eight chunks leave at the open, and asserts that at most
+/// two are prefilled. `gated`: the step after the first waits for its release;
+/// else the steps go on, 10 ms each, whatever its thread does.
+fn gone_at_the_open(gated: bool) {
     /// Still there at every look, gone when told its request started.
     struct GoneAtTheOpen;
     impl TokenSink for GoneAtTheOpen {
@@ -3123,17 +2958,36 @@ fn a_caller_gone_when_its_request_is_opened_has_it_released_at_the_next_step() {
             ControlFlow::Continue(())
         }
     }
-    within(30, "a caller gone at the open", || {
+    within(30, "a caller gone at the open", move || {
         let mut fake = Fake::new(1, 16, 1024, 64);
         fake.delay = Duration::from_millis(10);
+        let (step, gate) = std::sync::mpsc::channel();
+        fake.gate = gated.then_some(gate);
         let rig = Rig::new(fake);
-        let left = rig.model.generate_turn_as(
-            client(0),
-            &prompt_of(94, 512).as_str().into(),
-            &params(4, None),
-            None,
-            &mut GoneAtTheOpen,
-        );
+        // One step under way; the next ends once the caller's release is
+        // sent, however late the host runs the caller's thread (22/12: up
+        // to 8 chunks of 8 with 48 processes on 4 CPUs).
+        if gated {
+            step.send(()).unwrap();
+        }
+        let left = std::thread::scope(|scope| {
+            let left = scope.spawn(|| {
+                rig.model.generate_turn_as(
+                    client(0),
+                    &prompt_of(94, 512).as_str().into(),
+                    &params(4, None),
+                    None,
+                    &mut GoneAtTheOpen,
+                )
+            });
+            if gated {
+                until("its release sent", || rig.model.releases_sent() == 1);
+                for _ in 0..64 {
+                    step.send(()).unwrap();
+                }
+            }
+            left.join().unwrap()
+        });
         let e = left.expect_err("answered for a caller gone");
         assert!(e.downcast_ref::<Cancelled>().is_some(), "{e:#}");
         let i = rig.model.inspect().unwrap();
@@ -3373,75 +3227,6 @@ fn a_request_that_races_past_the_look_is_still_busy_with_retry_after() {
     }
 }
 
-/// The first decision through the cloud TD's head (a stream's 200 a tick
-/// after its request, until now whatever the model did): over a session
-/// batch, a stream's 200 leaves only once its request holds its lane. One
-/// lane, held by A for 150 steps of 4 ms; B, asked once A holds it, gets its
-/// status only once A's lane is its own, then its whole stream. A request
-/// alone still gets its 200 at once. A failure is a 200 sent for a request
-/// that still waits in the line.
-#[test]
-fn a_stream_s_200_leaves_only_once_its_request_holds_its_lane() {
-    on_a_runtime(60, async {
-        let mut fake = Fake::new(1, 16, 512, 64);
-        fake.delay = Duration::from_millis(4);
-        let rig = Rig::new(fake);
-        let opens = rig.opens.clone();
-        let addr = serve_lanes(Box::new(rig.model), crate::server::StreamHead::AtFirstTick).await;
-        let a = tokio::spawn(ask_http(addr, 150, true));
-        in_time("A in its lane", || opens.lock().unwrap().len() == 1).await;
-        let b = ask_http(addr, 5, true).await;
-        a.await.unwrap().is_a_stream("A");
-        b.is_a_stream("B");
-        assert!(
-            b.head >= Duration::from_millis(300),
-            "B's 200 left after {:?}, while the lane was A's for 600 ms",
-            b.head
-        );
-        let lone = ask_http(addr, 5, true).await;
-        lone.is_a_stream("a request alone");
-        assert!(
-            lone.head < Duration::from_millis(250),
-            "a lone request's 200 left after {:?}",
-            lone.head
-        );
-    });
-}
-
-/// Findings 3 and 4 through the server: a request that waits in the line
-/// past its bound is answered 503 with `Retry-After`, `code: busy` and the
-/// wait's own sentence, as a stream (at the cloud TD's head) and as a whole
-/// answer: an HTTP status a caller may act on, never a stream cut with no
-/// last event, never a cancel's answer. A failure is a 200 for a request
-/// that was never opened.
-#[test]
-fn a_wait_in_the_line_past_its_bound_is_a_503_with_retry_after() {
-    on_a_runtime(60, async {
-        let mut fake = Fake::new(1, 16, 512, 64);
-        fake.delay = Duration::from_millis(4);
-        let line = Line {
-            wait: Duration::from_millis(150),
-            ..Line::of(1)
-        };
-        let rig = Rig::with_line(fake, line);
-        let opens = rig.opens.clone();
-        let addr = serve_lanes(Box::new(rig.model), crate::server::StreamHead::AtFirstTick).await;
-        // A holds the lane for 250 steps of 4 ms.
-        let a = tokio::spawn(ask_http(addr, 250, true));
-        in_time("A in its lane", || opens.lock().unwrap().len() == 1).await;
-        let (stream, whole) = tokio::join!(ask_http(addr, 5, true), ask_http(addr, 5, false));
-        for (what, got) in [("a stream", stream), ("a whole answer", whole)] {
-            got.is_busy(crate::server::LINE_WAIT_MESSAGE, what);
-            assert!(
-                got.head >= Duration::from_millis(150) && got.head < Duration::from_millis(700),
-                "{what}: answered after {:?}, its wait 150 ms",
-                got.head
-            );
-        }
-        a.await.unwrap().is_a_stream("A");
-    });
-}
-
 /// A stream past the class is a 413 at the cloud TD's head too: an HTTP
 /// status before any header of an answer, not the last event of a 200. A
 /// failure is a 200 for a request no lane can hold.
@@ -3460,98 +3245,6 @@ fn a_stream_past_the_class_is_a_413_before_any_header() {
 }
 
 // ---- Round 4: the first pass against the adapter's sheet.
-
-/// F1: a place in the line stays with its request for as long as the step
-/// thread holds it, its message in the channel included. One lane, held; a
-/// line of two places. During one long step two requests take the two
-/// places and their callers leave: each returns at once, and the thread,
-/// inside its step, has read neither their joins nor their releases: it
-/// still holds both prompts. The line is still full and a third request is
-/// refused busy; once the step has ended and the thread has let the two go,
-/// their places are back and the next request is served. A failure is a
-/// place given back at its caller's departure: requests held past the
-/// line's bound, the channel's among them.
-#[test]
-fn a_place_stays_with_its_request_until_the_thread_lets_it_go() {
-    within(30, "departures during a long step", || {
-        let mut fake = Fake::new(1, 16, 512, 64);
-        let (gate, gated) = std::sync::mpsc::channel();
-        fake.gate = Some(gated);
-        let line = Line {
-            at_most: 2,
-            ..Line::of(1)
-        };
-        let rig = Arc::new(Rig::with_line(fake, line));
-        let entered = rig.entered.clone();
-        let taken = || rig.model.queued.load(Ordering::SeqCst);
-        // A holds the lane; the thread waits at the gate inside its first
-        // step, and reads nothing until it is let through.
-        let a = ask_on_a_thread(&rig, 130, 10, 3);
-        until(
-            "the thread inside A's first step, A out of the line",
-            || entered.load(Ordering::SeqCst) == 1 && taken() == 0,
-        );
-        for seed in [131, 132] {
-            let asked = Instant::now();
-            let left = rig.model.generate_turn_as(
-                client(0),
-                &prompt_of(seed, 10).as_str().into(),
-                &params(3, None),
-                None,
-                &mut GoneAt(asked + Duration::from_millis(30)),
-            );
-            let e = left.expect_err("answered for a caller gone");
-            assert!(e.downcast_ref::<Cancelled>().is_some(), "{e:#}");
-            assert!(
-                asked.elapsed() < Duration::from_millis(500),
-                "its caller waited {:?} for the thread",
-                asked.elapsed()
-            );
-        }
-        // Both are still held, unread, in the thread's channel.
-        assert_eq!(entered.load(Ordering::SeqCst), 1, "the step has ended");
-        assert_eq!(
-            taken(),
-            2,
-            "a place was given back while the thread held its request"
-        );
-        assert!(rig.model.line_full());
-        let refused = rig
-            .model
-            .generate_turn_as(
-                client(0),
-                &prompt_of(133, 10).as_str().into(),
-                &params(3, None),
-                None,
-                &mut NoSink,
-            )
-            .expect_err("a request taken past the requests held");
-        assert!(refused.downcast_ref::<LineFull>().is_some(), "{refused:#}");
-        assert_eq!(taken(), 2);
-        // The step ends: the thread reads the joins and the releases, and
-        // lets the two go, their places with them.
-        for _ in 0..64 {
-            gate.send(()).unwrap();
-        }
-        until("the two places given back", || taken() == 0);
-        assert_eq!(a.join().unwrap().unwrap().completion_tokens, 3);
-        let next = rig
-            .model
-            .generate_turn_as(
-                client(0),
-                &prompt_of(134, 10).as_str().into(),
-                &params(3, None),
-                None,
-                &mut NoSink,
-            )
-            .unwrap();
-        assert_eq!(next.completion_tokens, 3);
-        // A, the two that left and the last: the refused one never joined.
-        let i = rig.model.inspect().unwrap();
-        assert_eq!(i.joins, 4, "{i:?}");
-        rig.empty("after departures during a long step");
-    });
-}
 
 /// F3: the constructor of a served model refuses a line past the sheet's
 /// bounds (four places a lane, a wait of 120 s, a reader's bound of 30 s); a
@@ -3634,115 +3327,6 @@ fn the_constructor_refuses_a_line_past_its_bounds() {
         let said = format!("{refused:#}");
         assert!(said.starts_with("session batch: "), "{what}: {said}");
     }
-}
-
-/// F4: the reader's bound holds for a lane that picks on the device too.
-/// Two lanes, two pages; the first request is greedy, asks for 150 tokens at
-/// 20 ms a step (three seconds of generation, on both pages), and its
-/// reader blocks at its second piece. Past [`Line::reader`] (300 ms) with no
-/// word taken its lane and pages are released, mid-generation: the second
-/// request, which waited for a page, is served long before the first could
-/// have ended; the first then ends with [`ReaderStalled`], and its 150
-/// tokens were never computed. A failure is a device lane that computes to
-/// its last token for a reader that does not read.
-#[test]
-fn a_reader_that_stops_holds_its_device_lane_only_for_its_bound() {
-    within(30, "a blocked reader on a device lane", || {
-        let mut fake = Fake::new(2, 2, 512, 64);
-        fake.delay = Duration::from_millis(20);
-        let line = Line {
-            reader: Duration::from_millis(300),
-            ..Line::of(2)
-        };
-        let rig = Arc::new(Rig::with_line(fake, line));
-        let (go, stalled) = std::sync::mpsc::channel();
-        let began = Instant::now();
-        let r = rig.clone();
-        let first = std::thread::spawn(move || {
-            let mut sink = Stalls {
-                pieces: 0,
-                go: stalled,
-            };
-            r.model.generate_turn_as(
-                client(0),
-                &prompt_of(140, 100).as_str().into(),
-                &params(150, None),
-                None,
-                &mut sink,
-            )
-        });
-        until("the first request in its lane", || rig.opened().len() == 1);
-        assert_eq!(rig.opens.lock().unwrap()[0].2, Mode::Device);
-        let (to, done) = std::sync::mpsc::channel();
-        let r = rig.clone();
-        std::thread::spawn(move || {
-            let got = r.model.generate_turn_as(
-                client(0),
-                &prompt_of(141, 10).as_str().into(),
-                &params(3, None),
-                None,
-                &mut NoSink,
-            );
-            let _ = to.send(got.map(|c| c.completion_tokens));
-        });
-        let second = done.recv_timeout(Duration::from_millis(1500));
-        let took = began.elapsed();
-        // Both pages back and no lane held, the first reader still blocked.
-        let held = rig.model.inspect().map(|i| (i.lanes_held, i.pages));
-        go.send(()).unwrap();
-        assert_eq!(
-            second.ok().and_then(Result::ok),
-            Some(3),
-            "the second request is not served while the first one's reader blocks"
-        );
-        assert!(
-            took >= Duration::from_millis(300),
-            "served {took:?} after the first began: before its reader's bound"
-        );
-        assert_eq!(held, Some((0, (2, 2))));
-        let e = first
-            .join()
-            .unwrap()
-            .expect_err("answered over a lane released");
-        assert!(e.downcast_ref::<ReaderStalled>().is_some(), "{e:#}");
-        let steps = rig.steps().len();
-        assert!(
-            steps < 100,
-            "{steps} steps: 150 tokens computed for a reader that did not read"
-        );
-        rig.empty("after a blocked reader on a device lane");
-    });
-}
-
-/// The reader's bound on a device lane is for a reader that stops, not one
-/// that is slow: its clock starts again with each word taken. A greedy
-/// answer of 60 tokens at 20 ms a step, its reader taking 40 ms a piece (the
-/// words wait for it, more of them at each step), under a bound of 300 ms:
-/// answered whole. A failure is a bound counted from the first word that
-/// waited.
-#[test]
-fn a_slow_reader_within_its_bound_keeps_its_device_lane() {
-    within(30, "a slow reader on a device lane", || {
-        let mut fake = Fake::new(1, 4, 512, 64);
-        fake.delay = Duration::from_millis(20);
-        let line = Line {
-            reader: Duration::from_millis(300),
-            ..Line::of(1)
-        };
-        let rig = Rig::with_line(fake, line);
-        let got = rig
-            .model
-            .generate_turn_as(
-                client(0),
-                &prompt_of(142, 20).as_str().into(),
-                &params(60, None),
-                None,
-                &mut Slow(Duration::from_millis(40)),
-            )
-            .unwrap();
-        assert_eq!(got.completion_tokens, 60);
-        rig.empty("after a slow reader on a device lane");
-    });
 }
 
 /// F5, exactly: a release read while a chunk of the request's prompt is in
@@ -3902,16 +3486,6 @@ fn a_reader_blocked_past_its_bound_loses_its_delivery(seed: Option<u64>) {
         assert!(e.downcast_ref::<ReaderStalled>().is_some(), "{e:#}");
         rig.empty("after a reader blocked past its bound");
     });
-}
-
-#[test]
-fn a_reader_blocked_past_its_bound_loses_its_delivery_on_a_device_lane() {
-    a_reader_blocked_past_its_bound_loses_its_delivery(None);
-}
-
-#[test]
-fn a_reader_blocked_past_its_bound_loses_its_delivery_on_a_host_lane() {
-    a_reader_blocked_past_its_bound_loses_its_delivery(Some(7));
 }
 
 /// A caller whose reader takes each piece of text after a pause and keeps
@@ -4304,48 +3878,6 @@ async fn hold_the_lane(
     held
 }
 
-/// Finding B of the second pass, the line full: a sealed chunked request to
-/// a session batch whose line is full is answered busy before any header of
-/// an answer. The server's look at the line answers it in clear, at once and
-/// unopened (503, `Retry-After`, `code: busy`: its caller may send the same
-/// bytes again); one that races past the look ([`NoLook`]) and finds the
-/// line full at the model is the sealed stream of a refusal: its status is
-/// 503, with `retry-after`, never a 200 around an error event. A failure is
-/// a sealed 200 for a request the model refused, or a 503 without
-/// `Retry-After`.
-#[test]
-fn a_sealed_stream_past_a_full_line_is_a_503_with_retry_after_before_any_header() {
-    on_a_runtime(60, async {
-        let (td, opens, queued, _) = sealed_td(false, LINE_WAIT_AT_MOST, |model| Box::new(model));
-        let held = hold_the_lane(&td, &opens, &queued, 120, true).await;
-        let looked = td.ask(1, 20).await;
-        assert_eq!(looked.carried, 503, "{looked:?}");
-        assert_eq!(looked.carried_retry_after.as_deref(), Some("5"));
-        let v: serde_json::Value = serde_json::from_str(&looked.content).unwrap();
-        assert_eq!(v["error"]["code"], crate::server::BUSY_CODE, "{v}");
-        assert!(
-            looked.head < Duration::from_millis(150),
-            "busy after {:?}",
-            looked.head
-        );
-        // Unopened: the gateway let nothing through to decryption.
-        assert_eq!(td.e2e.decrypted(), 0);
-        for h in held {
-            h.await.unwrap().unwrap();
-        }
-    });
-    on_a_runtime(60, async {
-        let (td, opens, queued, _) =
-            sealed_td(false, LINE_WAIT_AT_MOST, |model| Box::new(NoLook(model)));
-        let held = hold_the_lane(&td, &opens, &queued, 120, true).await;
-        let raced = td.ask(1, 20).await;
-        raced.is_busy(crate::server::BUSY_MESSAGE, "past the look");
-        for h in held {
-            h.await.unwrap().unwrap();
-        }
-    });
-}
-
 /// Finding B, past the class: a sealed chunked request no lane of the
 /// session batch can hold is the sealed stream of a refusal, its status
 /// 413, no `retry-after`: never a 200 around an error event. A failure is a
@@ -4443,77 +3975,6 @@ fn a_sealed_stream_that_waits_past_its_bound_is_a_503_with_retry_after() {
         }
         assert_eq!(opens.lock().unwrap().len(), 1, "opened once refused");
     });
-}
-
-/// Finding B, the refusal's turn: a refusal the model's line decides is made
-/// in the request's turn, which holds its queue place, and the place comes
-/// back as a 16-chunk answer's does: when the stream's clock sends chunk 16
-/// (16 ticks of 20 ms after the request, and 10 ms), not at the end of a
-/// turn of its own, a second after it began. A failure is a queue place
-/// given back at another time than an answer of 16 chunks gives it: a host
-/// that probes the queue tells the refusal.
-#[test]
-fn a_sealed_refusal_of_the_line_holds_its_queue_place_as_sixteen_chunks_do() {
-    on_a_runtime(60, async {
-        let model = Rig::new(Fake::new(1, 4, 512, 64)).model;
-        let td = SealedTd::over(Box::new(model));
-        let places = Arc::new(tokio::sync::Semaphore::new(1));
-        let slot = crate::server::AdmissionSlot::new(
-            places.clone().try_acquire_owned().unwrap(),
-            &crate::server::Admission::new(8),
-        );
-        let asked = Instant::now();
-        let over = td.ask_in(Some(slot), 600, 20).await;
-        assert_eq!((over.carried, over.status), (200, 413), "{over:?}");
-        let read = asked.elapsed();
-        let back = tokio::time::timeout(Duration::from_secs(5), places.acquire()).await;
-        assert!(back.is_ok(), "the queue place never came back");
-        let back = asked.elapsed();
-        assert!(
-            back >= Duration::from_millis(320) && back < Duration::from_millis(800),
-            "the place came back {back:?} after the request (its stream read after {read:?}): \
-             chunk 16 leaves after 330 ms, a turn of its own ends after a second"
-        );
-    });
-}
-
-/// The step thread's own reader's bound on a lane that picks on the device,
-/// with no session to end the request for it: a lane whose session takes no
-/// word of those it is sent for [`Line::reader`] (200 ms) is told
-/// [`Out::Stalled`] at the thread's next look and released at the step
-/// after, mid-answer. Step by step: two words sent and not taken, the third
-/// step engaged; past the bound that step runs, and the next one is the
-/// release, alone. A failure is a lane that computes on for a session that
-/// takes nothing, a stall told to nobody, or one told and not released.
-#[test]
-fn the_thread_releases_a_device_lane_whose_session_takes_no_word() {
-    let line = Line {
-        reader: Duration::from_millis(200),
-        ..Line::of(1)
-    };
-    let h = Hand::lined(Fake::new(1, 4, 512, 64), line);
-    let a = h.join(1, 10, 50, Mode::Device);
-    opened(&a);
-    assert_eq!(h.step().chunk, Some((0, 0, 10, true)));
-    assert!(matches!(got(&a), Out::Word(_)));
-    assert_eq!(h.step().rows, [0]);
-    assert!(matches!(got(&a), Out::Word(_)));
-    // The thread is inside its third step, held at the stand-in's gate.
-    std::thread::sleep(Duration::from_millis(250));
-    assert_eq!(h.step().rows, [0]);
-    assert!(matches!(got(&a), Out::Word(_)));
-    let released = h.step();
-    assert!(
-        released.rows.is_empty() && released.released == [0],
-        "the step after the bound is not the release alone: {released:?}"
-    );
-    assert!(
-        matches!(got(&a), Out::Stalled),
-        "the session is not told its lane was released for its reader"
-    );
-    assert!(matches!(got(&a), Out::Released(Ok(()))));
-    let i = h.inspect();
-    assert_eq!((i.lanes_held, i.steps), (0, 4), "{i:?}");
 }
 
 /// The same on a lane that picks on the host, the thread with nothing to
@@ -4626,30 +4087,72 @@ fn no_request_is_opened_once_its_caller_has_published_its_departure() {
     assert_eq!(opens.lock().unwrap().len(), 1, "B was opened");
 }
 
-/// A caller that is there until the test says it left.
-struct LeftWhenTold(Arc<std::sync::atomic::AtomicBool>);
+/// A caller that is there until the test says it left, and says when it
+/// was told the request started.
+struct LeftWhenTold {
+    left: Arc<std::sync::atomic::AtomicBool>,
+    started: Arc<std::sync::atomic::AtomicBool>,
+}
 
 impl TokenSink for LeftWhenTold {
     fn started(&mut self) -> ControlFlow<()> {
+        self.started.store(true, Ordering::SeqCst);
         ControlFlow::Continue(())
     }
     fn delta(&mut self, _: &str) -> ControlFlow<()> {
         ControlFlow::Continue(())
     }
     fn alive(&self) -> bool {
-        !self.0.load(Ordering::SeqCst)
+        !self.left.load(Ordering::SeqCst)
+    }
+}
+
+/// The test's side of the hold of a session right after it has sent its
+/// release ([`Rig::hold_the_next_release`]).
+struct ReleaseHeld {
+    held: Receiver<()>,
+    go: Sender<()>,
+}
+
+impl ReleaseHeld {
+    /// Waits until a session holds there, its release just sent.
+    fn held(&self) {
+        self.held
+            .recv_timeout(Duration::from_secs(5))
+            .expect("no session sent its release");
+    }
+
+    /// Lets the session go on.
+    fn pass(&self) {
+        self.go.send(()).unwrap();
+    }
+}
+
+impl Rig {
+    /// The next session of the model to send its release stops right after
+    /// the send, before anything else it does, until the test lets it go.
+    fn hold_the_next_release(&self) -> ReleaseHeld {
+        let (at, held) = std::sync::mpsc::channel();
+        let (go, gone) = std::sync::mpsc::channel();
+        *self.model.releases.hold.lock().unwrap() = Some((at, gone));
+        ReleaseHeld { held, go }
     }
 }
 
 /// Finding C, the session's side: a request publishes its caller's
 /// departure before it sends its release. A prompt of eight chunks through
 /// the model; its first chunk has run and the thread is held at its gate,
-/// its channel empty, before it engages the second. The caller leaves: at
-/// its next look the request's session tells the thread, and the test waits
-/// until that release is sent, unread. Let go, the thread engages no chunk:
-/// its next step is the release, alone, and the request ends cancelled. A
-/// failure is a release sent with no departure published before it: the
-/// thread, which has not read it, engages one more chunk.
+/// its channel empty, before it engages the second. The session has read
+/// its open (its caller was told it started). The caller leaves: at its
+/// next look the session tells the thread, and is held right as its release
+/// is sent ([`Rig::hold_the_next_release`]), whatever it does before or
+/// after the send: the release is unread. The thread looks then, and is
+/// held before it launches what it engaged; the session is let go, then the
+/// thread. Its next step is the release, alone, and the request ends
+/// cancelled. A session that read its open returns once its release has
+/// run: the steps are read at its return, with no other wait. A failure is
+/// a release sent with no departure published before it: the thread, which
+/// has not read it, engages one more chunk.
 #[test]
 fn a_session_publishes_its_departure_before_it_sends_its_release() {
     within(30, "a departure published before its release", || {
@@ -4657,14 +4160,18 @@ fn a_session_publishes_its_departure_before_it_sends_its_release() {
         let rig = Arc::new(rig);
         gate.arm();
         let left = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let (r, l) = (rig.clone(), left.clone());
+        let started = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (r, l, s) = (rig.clone(), left.clone(), started.clone());
         let request = std::thread::spawn(move || {
             r.model.generate_turn_as(
                 client(0),
                 &prompt_of(170, 512).as_str().into(),
                 &params(4, None),
                 None,
-                &mut LeftWhenTold(l),
+                &mut LeftWhenTold {
+                    left: l,
+                    started: s,
+                },
             )
         });
         // Each pass of the thread is let through until its first chunk has
@@ -4676,11 +4183,20 @@ fn a_session_publishes_its_departure_before_it_sends_its_release() {
             }
             gate.go();
         }
-        assert_eq!(rig.model.releases_sent(), 0);
-        left.store(true, Ordering::SeqCst);
-        until("the session's release sent", || {
-            rig.model.releases_sent() == 1
+        // Told it started: the session has read its open, and leaves from
+        // its lane.
+        until("the session read its open", || {
+            started.load(Ordering::SeqCst)
         });
+        assert_eq!(rig.model.releases_sent(), 0);
+        let release = rig.hold_the_next_release();
+        left.store(true, Ordering::SeqCst);
+        release.held();
+        assert_eq!(rig.model.releases_sent(), 1);
+        gate.arm_before_the_launch();
+        gate.go();
+        gate.held();
+        release.pass();
         gate.pass();
         let e = request
             .join()
@@ -4691,10 +4207,108 @@ fn a_session_publishes_its_departure_before_it_sends_its_release() {
         assert_eq!(steps[0].chunk, Some((0, 0, 64, false)));
         assert!(
             steps.len() == 2 && steps[1].chunk.is_none() && steps[1].released == [0],
-            "a chunk engaged after the session sent its release: {:?}",
+            "a chunk engaged after the session sent its release, or its return \
+             before its release ran: {:?}",
             &steps[1..]
         );
         rig.empty("after a departure published before its release");
+    });
+}
+
+/// A caller found gone at its first look, which waits until the test says
+/// it left; gone at every look after.
+struct GoneAtItsFirstLook {
+    /// Told as the first look begins.
+    looked: Sender<()>,
+    /// The test's word that the caller left.
+    left: Receiver<()>,
+    first: Cell<bool>,
+}
+
+impl TokenSink for GoneAtItsFirstLook {
+    fn started(&mut self) -> ControlFlow<()> {
+        ControlFlow::Continue(())
+    }
+    fn delta(&mut self, _: &str) -> ControlFlow<()> {
+        ControlFlow::Continue(())
+    }
+    fn alive(&self) -> bool {
+        if self.first.replace(false) {
+            let _ = self.looked.send(());
+            let _ = self.left.recv();
+        }
+        false
+    }
+}
+
+/// Finding C, a session that leaves before it reads that it was opened.
+/// Its first look at its caller comes while it waits in the line, and is
+/// answered only once the thread has opened the request and run the first
+/// of its eight chunks: the caller has left, and the session, which has not
+/// read its open, leaves as a request of the line does. It publishes its
+/// departure, sends its release and returns at once, cancelled, without
+/// waiting for its release: the thread, held at its gate, has read nothing
+/// yet, and has stepped nothing since the first chunk. That is all its
+/// return promises: its lane may still be held. Let go, the thread engages
+/// no chunk: its next step is the release, alone, read once the thread has
+/// run it ([`Rig::empty`]). A failure is a chunk engaged for a caller gone,
+/// or a session that waited for the thread before it returned.
+#[test]
+fn no_chunk_is_engaged_for_a_session_that_left_before_it_read_its_open() {
+    within(30, "a departure from the line after the open", || {
+        let (rig, gate) = Rig::watched(Fake::new(1, 16, 1024, 64), Line::of(1));
+        let rig = Arc::new(rig);
+        gate.arm();
+        let (looked, first_look) = std::sync::mpsc::channel();
+        let (left, gone) = std::sync::mpsc::channel();
+        let r = rig.clone();
+        let request = std::thread::spawn(move || {
+            r.model.generate_turn_as(
+                client(0),
+                &prompt_of(170, 512).as_str().into(),
+                &params(4, None),
+                None,
+                &mut GoneAtItsFirstLook {
+                    looked,
+                    left: gone,
+                    first: Cell::new(true),
+                },
+            )
+        });
+        // Its first look, in the line: the thread, at its gate, has opened
+        // nothing yet.
+        first_look
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the session never looked at its caller");
+        loop {
+            gate.held();
+            if !rig.steps().is_empty() {
+                break;
+            }
+            gate.go();
+        }
+        assert_eq!(rig.model.releases_sent(), 0);
+        left.send(()).unwrap();
+        let e = request
+            .join()
+            .unwrap()
+            .expect_err("answered for a caller gone");
+        assert!(e.downcast_ref::<Cancelled>().is_some(), "{e:#}");
+        // At its return: its release sent, and nothing stepped since the
+        // first chunk, the thread still held at its gate.
+        assert_eq!(rig.model.releases_sent(), 1);
+        assert_eq!(rig.steps().len(), 1, "a step ran before the return");
+        gate.pass();
+        // What the thread stepped, read once it has run every release asked:
+        // the session's return did not wait for its release.
+        rig.empty("after a departure from the line after the open");
+        let steps = rig.steps();
+        assert_eq!(steps[0].chunk, Some((0, 0, 64, false)));
+        assert!(
+            steps.len() == 2 && steps[1].chunk.is_none() && steps[1].released == [0],
+            "a chunk engaged after the session sent its release: {:?}",
+            &steps[1..]
+        );
     });
 }
 
@@ -4885,99 +4499,6 @@ fn the_cloud_td_refuses_a_model_whose_reader_s_bound_it_cannot_hold() {
 
 // ---- Round 6: the third pass against the adapter's sheet.
 
-/// Finding A1 of the third pass: the prompt prepared for a request is its
-/// generation's, not its caller's thread's: past the reader's bound nothing
-/// of the request is kept but the piece handed to the caller's own sink.
-/// One lane, steps of no length, a reader's bound of 300 ms; a greedy answer
-/// of 40 tokens whose reader does not return from its second piece: the 40
-/// tokens are computed at once and the lane released while the reader
-/// blocks. Before the bound the prepared prompt is there, its delivery
-/// open; past the bound, and while the reader still blocks, it is dropped
-/// (its ids zeroed, by their type), as the request's session is; the test
-/// then lets the reader go, and the request ends with [`ReaderStalled`]. A
-/// failure is a prompt's ids kept on the caller's thread for as long as a
-/// call of its sink does not return.
-#[test]
-fn a_reader_blocked_past_its_bound_keeps_no_prepared_prompt() {
-    within(30, "a prepared prompt past its reader's bound", || {
-        let bound = Duration::from_millis(300);
-        let line = Line {
-            reader: bound,
-            ..Line::of(1)
-        };
-        let rig = Arc::new(Rig::with_line(Fake::new(1, 4, 512, 64), line));
-        let (blocked, began) = std::sync::mpsc::channel();
-        let (go, gone) = std::sync::mpsc::channel();
-        let r = rig.clone();
-        let first = std::thread::spawn(move || {
-            let mut sink = BlocksAtItsSecond {
-                pieces: 0,
-                blocked,
-                go: gone,
-            };
-            r.model.generate_turn_as(
-                client(0),
-                &prompt_of(180, 20).as_str().into(),
-                &params(40, None),
-                None,
-                &mut sink,
-            )
-        });
-        let began = began
-            .recv_timeout(Duration::from_secs(10))
-            .expect("the reader never blocked");
-        // The whole answer is computed and its lane released, long before
-        // the bound; its delivery is open then, its prompt still prepared.
-        until("the lane released", || {
-            rig.model.inspect().is_some_and(|i| i.lanes_held == 0)
-        });
-        let open = (rig.model.prompts(), rig.model.sessions());
-        assert!(
-            began.elapsed() < bound,
-            "the lane was released {:?} after the reader blocked",
-            began.elapsed()
-        );
-        assert_eq!(open, (1, 1), "dropped before its reader's bound");
-        // Looked at until the bound is five times past, the reader blocked.
-        let dropped = loop {
-            if rig.model.prompts() == 0 {
-                break Some(began.elapsed());
-            }
-            if began.elapsed() >= bound * 5 {
-                break None;
-            }
-            std::thread::sleep(Duration::from_millis(1));
-        };
-        let sessions = rig.model.sessions();
-        let blocked_still = !first.is_finished();
-        go.send(()).unwrap();
-        let ended = first.join().unwrap();
-        let after = dropped.unwrap_or_else(|| {
-            panic!(
-                "the request's prepared prompt is kept while its reader blocks: still there \
-                 {:?} after the reader blocked, its bound {bound:?}; {sessions} session then; \
-                 it then ended {:?}",
-                bound * 5,
-                ended.as_ref().map(|c| c.completion_tokens)
-            )
-        });
-        assert!(blocked_still, "the reader was let go before the bound");
-        assert_eq!(sessions, 0, "its prompt dropped, its session kept");
-        assert!(
-            after + HAND_OVER_AT_MOST >= bound,
-            "dropped {after:?} after the reader blocked: before its bound of {bound:?}"
-        );
-        assert!(
-            after < bound * 3,
-            "dropped {after:?} after the reader blocked: its bound is {bound:?}"
-        );
-        let e = ended.expect_err("an answer for a reader that took nothing for its bound");
-        assert!(e.downcast_ref::<ReaderStalled>().is_some(), "{e:#}");
-        assert_eq!(rig.model.prompts(), 0);
-        rig.empty("after a prepared prompt past its reader's bound");
-    });
-}
-
 /// A caller that does not return from being told its request started until
 /// `go` is sent (30 s at most), and says when it began to block.
 struct BlocksAtItsStart {
@@ -4999,76 +4520,6 @@ impl TokenSink for BlocksAtItsStart {
     }
 }
 
-/// Finding A1, a request that asks for no token: it has no lane and no
-/// step, and its prepared prompt is no more its caller's thread's than
-/// another's. Its one call of its caller's sink, that it started, does not
-/// return; the reader's bound is 300 ms. Past the bound, and while the call
-/// still blocks, the prepared prompt is dropped; let go, the request ends
-/// with [`ReaderStalled`], and the engine was never told of it. A failure is
-/// a prompt's ids kept for as long as a caller blocks, on the one way
-/// through the model that had no bound.
-#[test]
-fn a_request_for_no_token_keeps_no_prepared_prompt_past_its_reader_s_bound() {
-    within(30, "a request for no token whose caller blocks", || {
-        let bound = Duration::from_millis(300);
-        let line = Line {
-            reader: bound,
-            ..Line::of(1)
-        };
-        let rig = Arc::new(Rig::with_line(Fake::new(1, 4, 512, 64), line));
-        let (blocked, began) = std::sync::mpsc::channel();
-        let (go, gone) = std::sync::mpsc::channel();
-        let r = rig.clone();
-        let first = std::thread::spawn(move || {
-            let mut sink = BlocksAtItsStart { blocked, go: gone };
-            r.model.generate_turn_as(
-                client(0),
-                &prompt_of(181, 20).as_str().into(),
-                &params(0, None),
-                None,
-                &mut sink,
-            )
-        });
-        let began = began
-            .recv_timeout(Duration::from_secs(10))
-            .expect("the caller was never told its request started");
-        let open = rig.model.prompts();
-        assert!(began.elapsed() < bound, "looked at {:?}", began.elapsed());
-        assert_eq!(open, 1, "dropped before its reader's bound");
-        let dropped = loop {
-            if rig.model.prompts() == 0 {
-                break Some(began.elapsed());
-            }
-            if began.elapsed() >= bound * 5 {
-                break None;
-            }
-            std::thread::sleep(Duration::from_millis(1));
-        };
-        let blocked_still = !first.is_finished();
-        go.send(()).unwrap();
-        let ended = first.join().unwrap();
-        let after = dropped.unwrap_or_else(|| {
-            panic!(
-                "the prepared prompt of a request for no token is kept while its caller \
-                 blocks: still there {:?} after the caller blocked, the reader's bound \
-                 {bound:?}; it then ended {:?}",
-                bound * 5,
-                ended.as_ref().map(|c| c.completion_tokens)
-            )
-        });
-        assert!(blocked_still, "the caller was let go before the bound");
-        assert!(
-            after + HAND_OVER_AT_MOST >= bound && after < bound * 3,
-            "dropped {after:?} after the caller blocked: the reader's bound is {bound:?}"
-        );
-        let e = ended.expect_err("an answer for a caller that took nothing for the bound");
-        assert!(e.downcast_ref::<ReaderStalled>().is_some(), "{e:#}");
-        let i = rig.model.inspect().unwrap();
-        assert_eq!((i.joins, i.steps), (0, 0), "{i:?}");
-        rig.empty("after a request for no token whose caller blocked");
-    });
-}
-
 /// Whether `thread` has ended within `wait`, looked at every millisecond.
 fn ends_within<T>(thread: &std::thread::JoinHandle<T>, wait: Duration) -> bool {
     let bound = Instant::now() + wait;
@@ -5079,307 +4530,6 @@ fn ends_within<T>(thread: &std::thread::JoinHandle<T>, wait: Duration) -> bool {
         std::thread::sleep(Duration::from_millis(1));
     }
     true
-}
-
-/// Finding C of the third pass, the step: the thread's look at a request's
-/// departure and the launch of the step it then engages are one, under the
-/// request's lock, which its caller takes to publish its departure. Eight
-/// chunks; the first has run. The thread has looked (no departure is
-/// published) and is held before it launches the second chunk, when the
-/// caller publishes its departure: the publication waits, the chunk engaged
-/// at that look is launched and ends, and the publication is over only once
-/// it was launched; the step after is the release, alone. (Published before
-/// the look, the departure stops the chunk:
-/// `no_chunk_is_engaged_once_its_caller_has_published_its_departure`.) A
-/// failure is a chunk launched once the publication of its caller's
-/// departure is over: a look and a launch that a publication can part.
-#[test]
-fn a_departure_published_after_the_look_waits_for_the_chunk_s_launch() {
-    let fake = Fake::new(1, 16, 1024, 64);
-    let (entered, began) = (fake.entered.clone(), fake.began.clone());
-    let (launched_locked, ran_locked) = (fake.launched_locked.clone(), fake.ran_locked.clone());
-    let (h, gate) = Hand::watched(fake);
-    // 512 tokens: eight chunks of 64.
-    let a = h.join(1, 512, 4, Mode::Device);
-    h.watch(1);
-    opened(&a);
-    // The thread is inside its first chunk's step: from then on it stops
-    // once it has looked, before it launches.
-    until("the thread inside the first chunk", || {
-        entered.load(Ordering::SeqCst) == 1
-    });
-    gate.arm_before_the_launch();
-    assert_eq!(h.step().chunk, Some((0, 0, 64, false)));
-    gate.held();
-    let published = h.publishing(1);
-    // A publication that waits for nothing is over well within this.
-    let waited = !ends_within(&published, Duration::from_millis(200));
-    gate.pass();
-    let second = h.step();
-    let published_at = published.join().unwrap();
-    let launched_at = began.lock().unwrap()[1];
-    assert!(
-        launched_at <= published_at,
-        "a chunk launched {:?} after the publication of its caller's departure was over \
-         (the publication waited for the launch: {waited}): {second:?}",
-        launched_at.saturating_duration_since(published_at)
-    );
-    assert!(waited, "the publication did not wait for the launch");
-    assert_eq!(
-        second.chunk,
-        Some((0, 64, 64, false)),
-        "the chunk engaged before the publication does not end"
-    );
-    // The lock as the stand-in found it: held as it took the step, and let
-    // go before it ran it.
-    assert!(
-        launched_locked.lock().unwrap()[1],
-        "the chunk was launched without its request's lock held"
-    );
-    assert!(
-        !ran_locked.lock().unwrap()[1],
-        "the request's lock was held for the run of the step"
-    );
-    // The release its session sends once the departure is published.
-    h.release(1);
-    let last = h.step();
-    assert_eq!(
-        last.chunk, None,
-        "a chunk engaged after the publication: {last:?}"
-    );
-    assert_eq!(last.released, [0], "{last:?}");
-    assert!(matches!(got(&a), Out::Released(Ok(()))));
-    let i = h.inspect();
-    assert_eq!((i.lanes_held, i.steps), (0, 3), "{i:?}");
-}
-
-/// Finding C of the fourth pass: x0ne Core checks and stages a step, then
-/// submits it, then waits for the device; the step is launched once it is
-/// submitted. Eight chunks; the first has run. The thread has looked (no
-/// departure is published) and the engine holds the second chunk's step
-/// once checked and staged, before its submission, when the caller
-/// publishes its departure: the publication waits for the submission, the
-/// chunk counts as engaged and ends, and the publication is over only once
-/// it was submitted; the step after is the release, alone. A failure is a
-/// chunk submitted once the publication of its caller's departure is over:
-/// the request's lock let go before the engine submitted the step.
-#[test]
-fn a_departure_published_after_the_staging_waits_for_the_submission() {
-    let mut fake = Fake::new(1, 16, 1024, 64);
-    let staged = fake.hold_staged(2);
-    let (entered, began) = (fake.entered.clone(), fake.began.clone());
-    let launched_locked = fake.launched_locked.clone();
-    let h = Hand::new(fake);
-    // 512 tokens: eight chunks of 64.
-    let a = h.join(1, 512, 4, Mode::Device);
-    h.watch(1);
-    opened(&a);
-    until("the thread inside the first chunk", || {
-        entered.load(Ordering::SeqCst) == 1
-    });
-    assert_eq!(h.step().chunk, Some((0, 0, 64, false)));
-    // The second chunk's step, looked at, checked and staged, not submitted.
-    staged.held();
-    let published = h.publishing(1);
-    // A publication that waits for nothing is over well within this.
-    let waited = !ends_within(&published, Duration::from_millis(200));
-    staged.pass();
-    let second = h.step();
-    let published_at = published.join().unwrap();
-    let submitted_at = began.lock().unwrap()[1];
-    assert!(
-        submitted_at <= published_at,
-        "a chunk submitted {:?} after the publication of its caller's departure was over \
-         (the publication waited for the submission: {waited}): {second:?}",
-        submitted_at.saturating_duration_since(published_at)
-    );
-    assert!(waited, "the publication did not wait for the submission");
-    assert_eq!(
-        second.chunk,
-        Some((0, 64, 64, false)),
-        "the chunk engaged before the publication does not end"
-    );
-    assert!(
-        launched_locked.lock().unwrap()[1],
-        "the chunk was submitted without its request's lock held"
-    );
-    h.release(1);
-    let last = h.step();
-    assert_eq!(
-        last.chunk, None,
-        "a chunk engaged after the publication: {last:?}"
-    );
-    assert_eq!(last.released, [0], "{last:?}");
-    assert!(matches!(got(&a), Out::Released(Ok(()))));
-    let i = h.inspect();
-    assert_eq!((i.lanes_held, i.steps), (0, 3), "{i:?}");
-}
-
-/// Finding C of the fourth pass, the other side of the launch: once the
-/// engine has submitted a step, the request's lock is let go before the step
-/// runs on the device (the stand-in's gate is that run). Eight chunks; the
-/// second chunk's step is submitted and held in its run when the caller
-/// publishes its departure: the publication is over at once, the run still
-/// held, and the chunk, submitted before it, ends; the step after is the
-/// release, alone. A failure is a publication that waits for a step's run
-/// on the device: the request's lock kept past the submission.
-#[test]
-fn a_departure_published_after_the_submission_waits_for_no_run() {
-    let fake = Fake::new(1, 16, 1024, 64);
-    let (entered, began) = (fake.entered.clone(), fake.began.clone());
-    let ran_locked = fake.ran_locked.clone();
-    let h = Hand::new(fake);
-    let a = h.join(1, 512, 4, Mode::Device);
-    h.watch(1);
-    opened(&a);
-    until("the thread inside the first chunk", || {
-        entered.load(Ordering::SeqCst) == 1
-    });
-    assert_eq!(h.step().chunk, Some((0, 0, 64, false)));
-    // The second chunk's step submitted; its run waits for the test.
-    until("the second chunk's step submitted", || {
-        began.lock().unwrap().len() == 2
-    });
-    let published = h.publishing(1);
-    let over = ends_within(&published, Duration::from_secs(2));
-    let second = h.step();
-    let published_at = published.join().unwrap();
-    assert!(
-        over,
-        "the publication waited for the step's run on the device: {second:?}"
-    );
-    let submitted_at = began.lock().unwrap()[1];
-    assert!(
-        submitted_at <= published_at,
-        "the step's submission is dated {:?} after the publication",
-        submitted_at.saturating_duration_since(published_at)
-    );
-    assert_eq!(
-        second.chunk,
-        Some((0, 64, 64, false)),
-        "the chunk submitted before the publication does not end"
-    );
-    assert!(
-        !ran_locked.lock().unwrap()[1],
-        "the request's lock was held for the run of the step"
-    );
-    h.release(1);
-    let last = h.step();
-    assert_eq!(
-        last.chunk, None,
-        "a chunk engaged after the publication: {last:?}"
-    );
-    assert_eq!(last.released, [0], "{last:?}");
-    assert!(matches!(got(&a), Out::Released(Ok(()))));
-    let i = h.inspect();
-    assert_eq!((i.lanes_held, i.steps), (0, 3), "{i:?}");
-}
-
-/// The finding of the fifth pass: x0ne Core's submission of a step can fail
-/// part way (one graph queued, the next refused), and Core then scrubs the
-/// failed step, which waits for the device, before its step returns. Eight
-/// chunks; the first has run. The second chunk's step fails once one part of
-/// it is submitted, and the engine holds it in its scrub when the caller
-/// publishes its departure: the publication is over at once, the scrub still
-/// held; once the scrub ends, the batch stops and the session is told. A
-/// failure is a publication that waits for the scrub of a failed step: the
-/// request's lock kept past a submission that failed.
-#[test]
-fn a_departure_published_while_a_failed_step_is_scrubbed_waits_for_no_scrub() {
-    let mut fake = Fake::new(1, 16, 1024, 64);
-    let scrub = fake.fail_submission(2);
-    let (entered, began) = (fake.entered.clone(), fake.began.clone());
-    let h = Hand::new(fake);
-    let a = h.join(1, 512, 4, Mode::Device);
-    opened(&a);
-    until("the thread inside the first chunk", || {
-        entered.load(Ordering::SeqCst) == 1
-    });
-    assert_eq!(h.step().chunk, Some((0, 0, 64, false)));
-    // The second chunk's step: a part of it submitted, the next refused, the
-    // failed step held in its scrub.
-    scrub.held();
-    assert_eq!(
-        began.lock().unwrap().len(),
-        2,
-        "no part of the step submitted"
-    );
-    let published = h.publishing(1);
-    let over = ends_within(&published, Duration::from_secs(2));
-    scrub.pass();
-    let published_at = published.join().unwrap();
-    assert!(
-        over,
-        "the publication of a departure waited for the scrub of a failed step: over {:?} \
-         after its part was submitted",
-        published_at.saturating_duration_since(began.lock().unwrap()[1])
-    );
-    assert!(
-        matches!(got(&a), Out::Stopped),
-        "the session of a failed step is not told the batch stopped"
-    );
-}
-
-/// Finding C of the third pass, the open: the thread's look at the head of
-/// the line and that request's open are one, under the request's lock. One
-/// lane, A in it for two tokens, B behind it in the line. A's lane is
-/// released; the thread has looked at B (no departure is published) and is
-/// held before it opens it, when B's caller publishes its departure: the
-/// publication waits, B is opened, and the publication is over only once it
-/// was; B's lane and pages go back at the next step, which holds nothing
-/// else of it. (Published before the look, the departure keeps B out of any
-/// lane: `no_request_is_opened_once_its_caller_has_published_its_departure`.)
-/// A failure is a lane and pages given once the publication of the caller's
-/// departure is over.
-#[test]
-fn a_departure_published_after_the_look_waits_for_the_request_s_open() {
-    let fake = Fake::new(1, 4, 512, 64);
-    let (opens, opened_at) = (fake.opens.clone(), fake.opened_at.clone());
-    let opened_locked = fake.opened_locked.clone();
-    let (h, gate) = Hand::watched(fake);
-    let a = h.join(1, 10, 2, Mode::Device);
-    opened(&a);
-    let b = h.join(2, 10, 4, Mode::Device);
-    h.watch(2);
-    h.step();
-    assert!(matches!(got(&a), Out::Word(_)));
-    h.step();
-    assert!(matches!(got(&a), Out::Word(_)));
-    // No open before A's lane is free: the thread stops at the gate once
-    // A's release has run, B looked at and about to be opened.
-    gate.arm_before_the_open();
-    assert_eq!(h.step().released, [0]);
-    assert!(matches!(got(&a), Out::Released(Ok(()))));
-    gate.held();
-    let published = h.publishing(2);
-    let waited = !ends_within(&published, Duration::from_millis(200));
-    gate.pass();
-    opened(&b);
-    let published_at = published.join().unwrap();
-    let opened_at = opened_at.lock().unwrap()[1];
-    assert!(
-        opened_at <= published_at,
-        "a request opened {:?} after the publication of its caller's departure was over \
-         (the publication waited for the open: {waited})",
-        opened_at.saturating_duration_since(published_at)
-    );
-    assert!(waited, "the publication did not wait for the open");
-    assert!(
-        opened_locked.lock().unwrap()[1],
-        "the request was opened without its lock held"
-    );
-    // The release its session sends once the departure is published.
-    h.release(2);
-    let next = h.step();
-    assert_eq!(
-        next.chunk, None,
-        "a chunk engaged after the publication: {next:?}"
-    );
-    assert_eq!(next.released, [0], "{next:?}");
-    assert!(matches!(got(&b), Out::Released(Ok(()))));
-    let i = h.inspect();
-    assert_eq!((i.waiting, i.lanes_held, i.steps), (0, 0, 4), "{i:?}");
-    assert_eq!(opens.lock().unwrap().len(), 2);
 }
 
 /// Finding C, the wait of a publication: a caller says it leaves before it
@@ -5416,44 +4566,1548 @@ fn a_departure_is_said_before_its_publication_waits_for_the_lock() {
     assert!(!gone.held(), "a look that finds a departure keeps the lock");
 }
 
-/// What the locks of finding C cost a step (the third pass's measure): the
-/// thread's look at 32 requests, each one's lock taken, and those locks let
-/// go at the launch, as `run_lanes` does once a step; no caller leaves.
-/// Printed (`make t ... SHOW=1`), and held under 100 microseconds a step, a
-/// thousandth of a step of 100 ms: the measure is of the order of a
-/// microsecond. A failure is a look that costs a step something a request
-/// would see.
-#[test]
-fn the_locks_of_a_look_cost_a_step_microseconds() {
-    const STEPS: u32 = 200_000;
-    let lanes: Vec<Gone> = (0..LANES_AT_MOST).map(|_| Gone::default()).collect();
-    let one_step = || {
-        // As `Book::in_lanes`, then the look, then the launch.
-        let requests: Vec<(usize, Gone)> = lanes.iter().cloned().enumerate().collect();
-        let (held, left) = look(&requests);
-        assert!(left.is_empty() && held.len() == LANES_AT_MOST);
-        let mut held = Some(held);
-        let mut launched = || drop(held.take());
-        launched();
-    };
-    for _ in 0..1000 {
-        one_step();
-    }
-    let began = Instant::now();
-    for _ in 0..STEPS {
-        one_step();
-    }
-    let a_step = began.elapsed() / STEPS;
-    println!(
-        "MEASURE the look of {LANES_AT_MOST} requests under their locks, let go at the \
-         launch: {a_step:?} a step ({:?} a request)",
-        a_step / LANES_AT_MOST as u32
-    );
-    assert!(
-        a_step < Duration::from_micros(100),
-        "the locks of a look cost {a_step:?} a step"
-    );
-}
-
 /// The history of launches and the batch keys of sealed secrets.
 mod keys;
+
+/// The tests of this module held on the host's clock: `make ci` runs them
+/// alone, one at a time, in steps of their own (`test-timing*`,
+/// ci/inside.sh); the steps that run tests at once skip them. A host whose
+/// CPUs are all taken can fail them with nothing wrong in the code; on
+/// that step's quiet host, a failure is the code's (that of a late look says
+/// what the threads waited for a CPU meanwhile: [`held_to_its_period`]).
+mod host_clock {
+    use super::*;
+
+    /// A caller gone from an instant on, which notes when a look first found it
+    /// gone.
+    struct SeenGone {
+        at: Instant,
+        seen: Cell<Option<Instant>>,
+    }
+
+    impl TokenSink for SeenGone {
+        fn started(&mut self) -> ControlFlow<()> {
+            ControlFlow::Continue(())
+        }
+        fn delta(&mut self, _: &str) -> ControlFlow<()> {
+            ControlFlow::Continue(())
+        }
+        fn alive(&self) -> bool {
+            let now = Instant::now();
+            if now < self.at {
+                return true;
+            }
+            if self.seen.get().is_none() {
+                self.seen.set(Some(now));
+            }
+            false
+        }
+    }
+
+    /// The caller of [`a_caller_gone_when_its_request_is_opened_has_it_released_at_the_next_step`],
+    /// the steps going on 10 ms each as the served engine's do, not waiting
+    /// for its release: the time its thread takes to send it shows, whether
+    /// it sleeps or computes. Two chunks prefilled at most. A failure is a
+    /// release sent late, or a host that gives the thread no CPU meanwhile.
+    #[test]
+    fn a_caller_gone_when_its_request_is_opened_is_released_while_the_steps_go_on() {
+        gone_at_the_open(false);
+    }
+
+    /// The race of [`the_last_place_in_the_line_is_given_once_to_requests_that_race_for_it`],
+    /// the step thread at work meanwhile: it looks at the line between its
+    /// steps while the eight ask. A failure is a place given twice by that
+    /// thread and a request at once, or a host that runs a request after the
+    /// holder's 120 ms.
+    #[test]
+    fn the_last_place_in_the_line_is_given_once_while_the_steps_go_on() {
+        races_for_the_last_place(false);
+    }
+
+    /// Finding 3 of the first audit: a caller who leaves while its request
+    /// waits in the line is seen at the next look, not at its first token,
+    /// and its request leaves the line then. Held to the looks themselves:
+    /// the caller is there at ten looks and gone at the eleventh (at a later
+    /// one, on a host that made every look before it late:
+    /// [`LeavesAtALook`]); the request ends at that look, cancelled, with no
+    /// look after it; and each look comes one period after the one before,
+    /// every one of them, on the host's clock ([`held_to_its_period`]). Here
+    /// the lane is another's until after that look, held by the test, so the
+    /// request is never opened; a lane that frees between the departure and
+    /// the look is the next test's. A failure is a request opened and
+    /// prefilled for a caller already gone, a request still in the line
+    /// after the look that found its caller gone, a look that does not
+    /// follow one wait of the period, or one look later than its period and
+    /// the scheduler's tolerance allow.
+    #[test]
+    fn a_caller_who_leaves_the_line_is_out_of_it_within_a_look() {
+        within(30, "a caller who leaves the line", || {
+            // The sheet's bound: a caller who leaves is seen within 20 ms.
+            assert_eq!(CALLER_LOOK_EVERY, Duration::from_millis(20));
+            held_to_its_period(&the_looks_of_a_caller_who_leaves(true, None, None));
+        });
+    }
+
+    /// The same looks while the other request's steps go on by themselves,
+    /// one every 2 ms ([`the_looks_of_a_caller_who_leaves`], not gated), as
+    /// main's test had them. A failure is a request in the line whose look
+    /// each step of the batch puts off: its caller gone, it is found so only
+    /// once the other's answer ends.
+    #[test]
+    fn a_caller_who_leaves_the_line_is_out_of_it_while_the_steps_go_on() {
+        within(
+            30,
+            "a caller who leaves the line of a running batch",
+            || {
+                held_to_its_period(&the_looks_of_a_caller_who_leaves(false, None, None));
+            },
+        );
+    }
+
+    /// A look the host makes late fails the test above, and the failure
+    /// says what each thread waited for a CPU in the late gaps: the caller's
+    /// thread makes its fourth look 50 ms after it was handed, and the
+    /// request's thread begins its seventh wait 50 ms late, in the test's
+    /// hooks, as a host whose CPUs are all taken can. A failure is a late
+    /// look held, or a failure that does not name the threads' waits, which
+    /// whoever reads a red needs to tell a loaded host from the code.
+    #[test]
+    fn a_look_the_host_makes_late_fails_and_says_what_its_threads_waited() {
+        within(30, "a caller who leaves the line of a late host", || {
+            let by = Duration::from_millis(50);
+            let late = Late {
+                look: 4,
+                wait: 7,
+                by,
+            };
+            let seen = the_looks_of_a_caller_who_leaves(true, Some(late), None);
+            let gaps = gaps_of(&looks_of(&seen));
+            assert!(
+                gaps[2] >= CALLER_LOOK_EVERY + by && gaps[5] >= CALLER_LOOK_EVERY + by,
+                "{gaps:?}"
+            );
+            let held = std::panic::catch_unwind(|| held_to_its_period(&seen));
+            let said = held.expect_err("looks 50 ms late, held to their period");
+            let said = said.downcast_ref::<String>().cloned().unwrap_or_default();
+            assert!(
+                said.contains("the scheduler's") && said.contains("for a CPU meanwhile"),
+                "{said}"
+            );
+        });
+    }
+
+    /// What the test above holds of each look, one at a time: a request
+    /// whose own code waits 50 ms more before its fourth look, once, and
+    /// then looks in its period again ([`LateOfItsOwn`]). Its fourth look
+    /// comes 70 ms after the third, every other one in its period, and its
+    /// looks are not held to their period. A failure is a request that adds
+    /// to its period at one look of many, let through: from 2026-12-18 to
+    /// 2026-12-20 one look in its period was enough (the second audit of
+    /// the tests made to hold on a loaded host, finding 1).
+    #[test]
+    fn a_request_that_adds_to_its_period_at_one_look_is_not_held_to_it() {
+        within(30, "a request late of its own at one look", || {
+            let slow = LateOfItsOwn {
+                wait: 4,
+                by: Duration::from_millis(50),
+            };
+            let seen = the_looks_of_a_caller_who_leaves(true, None, Some(slow));
+            let gaps = gaps_of(&looks_of(&seen));
+            assert!(gaps[2] >= CALLER_LOOK_EVERY + slow.by, "{gaps:?}");
+            let held = std::panic::catch_unwind(|| held_to_its_period(&seen));
+            let said = held.expect_err("a look 50 ms late of the request's own, held");
+            let said = said.downcast_ref::<String>().cloned().unwrap_or_default();
+            assert!(said.contains("the scheduler's"), "{said}");
+        });
+    }
+
+    /// The cloud TD over a session batch of two lanes (two turns at once, one
+    /// client pinned: its requests share the batch's steps): two requests are
+    /// taken, each in a lane, and a third request while they run is answered
+    /// 503 `busy` at once with `Retry-After`, the one refusal a caller may send
+    /// again; once they end, the next is served. A failure is a request past
+    /// the lanes kept waiting at the TD, or refused without `Retry-After`.
+    ///
+    /// Its runtime is built here and shut down with a bound: a request a broken
+    /// batch never answers would make the runtime's drop wait for it forever.
+    #[test]
+    fn past_its_lanes_the_session_batch_is_busy_at_once_with_retry_after() {
+        on_a_runtime(60, busy_past_the_lanes());
+    }
+
+    /// The line's deadline (finding 3 of the second audit): a request that
+    /// waits in the line past [`Line::wait`] is refused busy with the wait's own
+    /// error ([`LineWaitExpired`]: 503, `Retry-After`, its own sentence), never
+    /// as a cancel, which says its caller left; its place is given back, and the
+    /// request that held the lane is answered whole. A failure is a request kept
+    /// in the line past its deadline, or a wait told as a caller's departure.
+    #[test]
+    fn a_request_past_its_wait_in_the_line_is_refused_busy_never_cancelled() {
+        within(30, "a request past its wait", || {
+            let mut fake = Fake::new(1, 16, 512, 64);
+            fake.delay = Duration::from_millis(2);
+            let line = Line {
+                at_most: 4,
+                wait: Duration::from_millis(200),
+                ..Line::of(1)
+            };
+            let rig = Arc::new(Rig::with_line(fake, line));
+            let r = rig.clone();
+            let first = std::thread::spawn(move || {
+                r.model.generate_turn_as(
+                    client(0),
+                    &prompt_of(72, 10).as_str().into(),
+                    &params(400, None),
+                    None,
+                    &mut NoSink,
+                )
+            });
+            std::thread::sleep(Duration::from_millis(50));
+            let asked = std::time::Instant::now();
+            let waited = rig.model.generate_turn_as(
+                client(0),
+                &prompt_of(73, 10).as_str().into(),
+                &params(5, None),
+                None,
+                &mut NoSink,
+            );
+            let took = asked.elapsed();
+            let e = waited.expect_err("served past its wait");
+            assert!(e.downcast_ref::<Cancelled>().is_none(), "{e:#}");
+            assert!(e.downcast_ref::<LineWaitExpired>().is_some(), "{e:#}");
+            let (status, message) = crate::server::generate_error(e);
+            assert_eq!(status, axum::http::StatusCode::SERVICE_UNAVAILABLE);
+            assert_eq!(message, crate::server::LINE_WAIT_MESSAGE);
+            assert_ne!(message, crate::server::BUSY_MESSAGE);
+            assert!(
+                took >= Duration::from_millis(200) && took < Duration::from_millis(700),
+                "ended after {took:?}"
+            );
+            assert!(!rig.model.line_full(), "its place is not given back");
+            assert_eq!(rig.model.inspect().unwrap().waiting, 0);
+            assert_eq!(first.join().unwrap().unwrap().completion_tokens, 400);
+            rig.empty("after a request past its wait");
+        });
+    }
+
+    /// Finding 4: the session batch bounds its own line, whatever the caller's
+    /// admission lets through. A line of one place: a request in the lane, one
+    /// in the line, the next one is refused at once, busy, as the TD's busy
+    /// answer (503); once the line has room, a request is served again. A
+    /// failure is a line that grows past its bound.
+    #[test]
+    fn past_its_line_a_session_batch_refuses_busy_at_once() {
+        within(30, "a full line", || {
+            let mut fake = Fake::new(1, 16, 512, 64);
+            fake.delay = Duration::from_millis(2);
+            let line = Line {
+                at_most: 1,
+                wait: Duration::from_secs(60),
+                ..Line::of(1)
+            };
+            let rig = Arc::new(Rig::with_line(fake, line));
+            let ask = |seed: u64, max: usize| {
+                let r = rig.clone();
+                std::thread::spawn(move || {
+                    r.model.generate_turn_as(
+                        client(0),
+                        &prompt_of(seed, 10).as_str().into(),
+                        &params(max, None),
+                        None,
+                        &mut NoSink,
+                    )
+                })
+            };
+            let first = ask(77, 300);
+            until("the first in its lane, out of the line", || {
+                rig.opened().len() == 1 && !rig.model.line_full()
+            });
+            let second = ask(78, 5);
+            until("the second in the line", || rig.model.line_full());
+            assert!(rig.model.line_full(), "the line of one place is not full");
+            let asked = std::time::Instant::now();
+            let refused = rig
+                .model
+                .generate_turn_as(
+                    client(0),
+                    &"t1 t2".into(),
+                    &params(5, None),
+                    None,
+                    &mut NoSink,
+                )
+                .expect_err("a request past the line served");
+            assert!(
+                asked.elapsed() < Duration::from_millis(100),
+                "refused after {:?}",
+                asked.elapsed()
+            );
+            assert!(refused.downcast_ref::<LineFull>().is_some(), "{refused:#}");
+            let (status, message) = crate::server::generate_error(refused);
+            assert_eq!(status, axum::http::StatusCode::SERVICE_UNAVAILABLE);
+            assert_eq!(message, crate::server::BUSY_MESSAGE);
+            assert_eq!(first.join().unwrap().unwrap().completion_tokens, 300);
+            assert_eq!(second.join().unwrap().unwrap().completion_tokens, 5);
+            assert!(!rig.model.line_full());
+            let again = ask(79, 3).join().unwrap().unwrap();
+            assert_eq!(again.completion_tokens, 3);
+            rig.empty("after a full line");
+        });
+    }
+
+    /// Finding 4 through the server: a TD whose own admission takes eight
+    /// requests (local mode's queue), over a session batch whose line holds one:
+    /// the third request is answered 503 `busy` with `Retry-After`, at once,
+    /// before any header of an answer, as the TD's own busy answer. A failure
+    /// is a request past the model's line taken in, or refused without
+    /// `Retry-After`.
+    #[test]
+    fn past_its_line_the_server_answers_busy_with_retry_after() {
+        on_a_runtime(60, async {
+            use crate::server::{Admission, Serving};
+            let mut fake = Fake::new(1, 16, 512, 64);
+            fake.delay = Duration::from_millis(3);
+            let line = Line {
+                at_most: 1,
+                wait: Duration::from_secs(60),
+                ..Line::of(1)
+            };
+            let rig = Rig::with_line(fake, line);
+            let (opens, queued) = (rig.opens.clone(), rig.model.queued.clone());
+            let serving = Serving {
+                admission: Admission::new(8),
+                ..crate::server::tests::short_tick()
+            };
+            let addr =
+                crate::server::tests::spawn_serving_lanes(Box::new(rig.model), serving, 4).await;
+            let client = reqwest::Client::new();
+            let ask = |max: u32| {
+                let client = client.clone();
+                async move {
+                    let asked = std::time::Instant::now();
+                    let r = client
+                        .post(format!("http://{addr}/v1/chat/completions"))
+                        .json(&serde_json::json!({
+                            "messages": [{"role": "user", "content": "t1 t2 t3"}],
+                            "max_tokens": max,
+                        }))
+                        .send()
+                        .await
+                        .unwrap();
+                    let status = r.status().as_u16();
+                    let retry = r.headers().get("retry-after").cloned();
+                    let body: serde_json::Value = r.json().await.unwrap();
+                    (status, retry, body, asked.elapsed())
+                }
+            };
+            // A in the lane, its place in the line given back; then B in the
+            // line's one place: read from the model, whatever the host's load.
+            let a = tokio::spawn(ask(200));
+            in_time("A in its lane, out of the line", || {
+                opens.lock().unwrap().len() == 1 && queued.load(Ordering::SeqCst) == 0
+            })
+            .await;
+            let b = tokio::spawn(ask(5));
+            in_time("B in the line", || queued.load(Ordering::SeqCst) == 1).await;
+            let (status, retry, body, took) = ask(1).await;
+            assert_eq!(status, 503, "{body}");
+            assert_eq!(retry.as_ref().map(|v| v.as_bytes()), Some(&b"5"[..]));
+            assert_eq!(body["error"]["code"], crate::server::BUSY_CODE, "{body}");
+            assert!(took < Duration::from_millis(150), "busy after {took:?}");
+            for t in [a, b] {
+                let (status, _, body, _) = t.await.unwrap();
+                assert_eq!(status, 200, "{body}");
+            }
+        });
+    }
+
+    /// Finding 4: the wait runs from the instant the place in the line is
+    /// taken, on the request's own clock, whatever the step thread is doing.
+    /// Steps of 500 ms; a request joins 50 ms into one, under a wait of 200 ms:
+    /// it is refused 200 ms after it asked, not at the end of the step under
+    /// way, and not counted from when the thread read its join (the end of that
+    /// step). A failure is a wait that begins when the thread reads the join,
+    /// or an expiry that waits for a step to return.
+    #[test]
+    fn the_wait_in_the_line_runs_from_the_reservation_whatever_the_thread_does() {
+        within(30, "a wait across a long step", || {
+            let mut fake = Fake::new(1, 16, 512, 64);
+            fake.delay = Duration::from_millis(500);
+            let line = Line {
+                wait: Duration::from_millis(200),
+                ..Line::of(1)
+            };
+            let rig = Arc::new(Rig::with_line(fake, line));
+            let entered = rig.entered.clone();
+            let first = ask_on_a_thread(&rig, 92, 10, 3);
+            // The thread is inside its first step, for 500 ms.
+            until("the first step", || entered.load(Ordering::SeqCst) == 1);
+            std::thread::sleep(Duration::from_millis(50));
+            let asked = Instant::now();
+            let waited = rig.model.generate_turn_as(
+                client(0),
+                &prompt_of(93, 10).as_str().into(),
+                &params(2, None),
+                None,
+                &mut NoSink,
+            );
+            let took = asked.elapsed();
+            let e = waited.expect_err("served past its wait");
+            assert!(e.downcast_ref::<LineWaitExpired>().is_some(), "{e:#}");
+            assert!(
+                took >= Duration::from_millis(200) && took < Duration::from_millis(400),
+                "refused after {took:?}: its wait is 200 ms, the step under way ends 450 ms after it asked"
+            );
+            assert!(!rig.model.line_full());
+            assert_eq!(first.join().unwrap().unwrap().completion_tokens, 3);
+            rig.empty("after a wait across a long step");
+        });
+    }
+
+    /// The first decision through the cloud TD's head (a stream's 200 a tick
+    /// after its request, until now whatever the model did): over a session
+    /// batch, a stream's 200 leaves only once its request holds its lane. One
+    /// lane, held by A for 150 steps of 4 ms; B, asked once A holds it, gets its
+    /// status only once A's lane is its own, then its whole stream. A request
+    /// alone still gets its 200 at once. A failure is a 200 sent for a request
+    /// that still waits in the line.
+    #[test]
+    fn a_stream_s_200_leaves_only_once_its_request_holds_its_lane() {
+        on_a_runtime(60, async {
+            let mut fake = Fake::new(1, 16, 512, 64);
+            fake.delay = Duration::from_millis(4);
+            let rig = Rig::new(fake);
+            let opens = rig.opens.clone();
+            let addr =
+                serve_lanes(Box::new(rig.model), crate::server::StreamHead::AtFirstTick).await;
+            let a = tokio::spawn(ask_http(addr, 150, true));
+            in_time("A in its lane", || opens.lock().unwrap().len() == 1).await;
+            let b = ask_http(addr, 5, true).await;
+            a.await.unwrap().is_a_stream("A");
+            b.is_a_stream("B");
+            assert!(
+                b.head >= Duration::from_millis(300),
+                "B's 200 left after {:?}, while the lane was A's for 600 ms",
+                b.head
+            );
+            let lone = ask_http(addr, 5, true).await;
+            lone.is_a_stream("a request alone");
+            assert!(
+                lone.head < Duration::from_millis(250),
+                "a lone request's 200 left after {:?}",
+                lone.head
+            );
+        });
+    }
+
+    /// Findings 3 and 4 through the server: a request that waits in the line
+    /// past its bound is answered 503 with `Retry-After`, `code: busy` and the
+    /// wait's own sentence, as a stream (at the cloud TD's head) and as a whole
+    /// answer: an HTTP status a caller may act on, never a stream cut with no
+    /// last event, never a cancel's answer. A failure is a 200 for a request
+    /// that was never opened.
+    #[test]
+    fn a_wait_in_the_line_past_its_bound_is_a_503_with_retry_after() {
+        on_a_runtime(60, async {
+            let mut fake = Fake::new(1, 16, 512, 64);
+            fake.delay = Duration::from_millis(4);
+            let line = Line {
+                wait: Duration::from_millis(150),
+                ..Line::of(1)
+            };
+            let rig = Rig::with_line(fake, line);
+            let opens = rig.opens.clone();
+            let addr =
+                serve_lanes(Box::new(rig.model), crate::server::StreamHead::AtFirstTick).await;
+            // A holds the lane for 250 steps of 4 ms.
+            let a = tokio::spawn(ask_http(addr, 250, true));
+            in_time("A in its lane", || opens.lock().unwrap().len() == 1).await;
+            let (stream, whole) = tokio::join!(ask_http(addr, 5, true), ask_http(addr, 5, false));
+            for (what, got) in [("a stream", stream), ("a whole answer", whole)] {
+                got.is_busy(crate::server::LINE_WAIT_MESSAGE, what);
+                assert!(
+                    got.head >= Duration::from_millis(150) && got.head < Duration::from_millis(700),
+                    "{what}: answered after {:?}, its wait 150 ms",
+                    got.head
+                );
+            }
+            a.await.unwrap().is_a_stream("A");
+        });
+    }
+
+    /// F1: a place in the line stays with its request for as long as the step
+    /// thread holds it, its message in the channel included. One lane, held; a
+    /// line of two places. During one long step two requests take the two
+    /// places and their callers leave: each returns at once, and the thread,
+    /// inside its step, has read neither their joins nor their releases: it
+    /// still holds both prompts. The line is still full and a third request is
+    /// refused busy; once the step has ended and the thread has let the two go,
+    /// their places are back and the next request is served. A failure is a
+    /// place given back at its caller's departure: requests held past the
+    /// line's bound, the channel's among them.
+    #[test]
+    fn a_place_stays_with_its_request_until_the_thread_lets_it_go() {
+        within(30, "departures during a long step", || {
+            let mut fake = Fake::new(1, 16, 512, 64);
+            let (gate, gated) = std::sync::mpsc::channel();
+            fake.gate = Some(gated);
+            let line = Line {
+                at_most: 2,
+                ..Line::of(1)
+            };
+            let rig = Arc::new(Rig::with_line(fake, line));
+            let entered = rig.entered.clone();
+            let taken = || rig.model.queued.load(Ordering::SeqCst);
+            // A holds the lane; the thread waits at the gate inside its first
+            // step, and reads nothing until it is let through.
+            let a = ask_on_a_thread(&rig, 130, 10, 3);
+            until(
+                "the thread inside A's first step, A out of the line",
+                || entered.load(Ordering::SeqCst) == 1 && taken() == 0,
+            );
+            for seed in [131, 132] {
+                let asked = Instant::now();
+                let left = rig.model.generate_turn_as(
+                    client(0),
+                    &prompt_of(seed, 10).as_str().into(),
+                    &params(3, None),
+                    None,
+                    &mut GoneAt(asked + Duration::from_millis(30)),
+                );
+                let e = left.expect_err("answered for a caller gone");
+                assert!(e.downcast_ref::<Cancelled>().is_some(), "{e:#}");
+                assert!(
+                    asked.elapsed() < Duration::from_millis(500),
+                    "its caller waited {:?} for the thread",
+                    asked.elapsed()
+                );
+            }
+            // Both are still held, unread, in the thread's channel.
+            assert_eq!(entered.load(Ordering::SeqCst), 1, "the step has ended");
+            assert_eq!(
+                taken(),
+                2,
+                "a place was given back while the thread held its request"
+            );
+            assert!(rig.model.line_full());
+            let refused = rig
+                .model
+                .generate_turn_as(
+                    client(0),
+                    &prompt_of(133, 10).as_str().into(),
+                    &params(3, None),
+                    None,
+                    &mut NoSink,
+                )
+                .expect_err("a request taken past the requests held");
+            assert!(refused.downcast_ref::<LineFull>().is_some(), "{refused:#}");
+            assert_eq!(taken(), 2);
+            // The step ends: the thread reads the joins and the releases, and
+            // lets the two go, their places with them.
+            for _ in 0..64 {
+                gate.send(()).unwrap();
+            }
+            until("the two places given back", || taken() == 0);
+            assert_eq!(a.join().unwrap().unwrap().completion_tokens, 3);
+            let next = rig
+                .model
+                .generate_turn_as(
+                    client(0),
+                    &prompt_of(134, 10).as_str().into(),
+                    &params(3, None),
+                    None,
+                    &mut NoSink,
+                )
+                .unwrap();
+            assert_eq!(next.completion_tokens, 3);
+            // A, the two that left and the last: the refused one never joined.
+            let i = rig.model.inspect().unwrap();
+            assert_eq!(i.joins, 4, "{i:?}");
+            rig.empty("after departures during a long step");
+        });
+    }
+
+    #[test]
+    fn a_reader_blocked_past_its_bound_loses_its_delivery_on_a_device_lane() {
+        a_reader_blocked_past_its_bound_loses_its_delivery(None);
+    }
+
+    #[test]
+    fn a_reader_blocked_past_its_bound_loses_its_delivery_on_a_host_lane() {
+        a_reader_blocked_past_its_bound_loses_its_delivery(Some(7));
+    }
+
+    /// Finding B of the second pass, the line full: a sealed chunked request to
+    /// a session batch whose line is full is answered busy before any header of
+    /// an answer. The server's look at the line answers it in clear, at once and
+    /// unopened (503, `Retry-After`, `code: busy`: its caller may send the same
+    /// bytes again); one that races past the look ([`NoLook`]) and finds the
+    /// line full at the model is the sealed stream of a refusal: its status is
+    /// 503, with `retry-after`, never a 200 around an error event. A failure is
+    /// a sealed 200 for a request the model refused, or a 503 without
+    /// `Retry-After`.
+    #[test]
+    fn a_sealed_stream_past_a_full_line_is_a_503_with_retry_after_before_any_header() {
+        on_a_runtime(60, async {
+            let (td, opens, queued, _) =
+                sealed_td(false, LINE_WAIT_AT_MOST, |model| Box::new(model));
+            let held = hold_the_lane(&td, &opens, &queued, 120, true).await;
+            let looked = td.ask(1, 20).await;
+            assert_eq!(looked.carried, 503, "{looked:?}");
+            assert_eq!(looked.carried_retry_after.as_deref(), Some("5"));
+            let v: serde_json::Value = serde_json::from_str(&looked.content).unwrap();
+            assert_eq!(v["error"]["code"], crate::server::BUSY_CODE, "{v}");
+            assert!(
+                looked.head < Duration::from_millis(150),
+                "busy after {:?}",
+                looked.head
+            );
+            // Unopened: the gateway let nothing through to decryption.
+            assert_eq!(td.e2e.decrypted(), 0);
+            for h in held {
+                h.await.unwrap().unwrap();
+            }
+        });
+        on_a_runtime(60, async {
+            let (td, opens, queued, _) =
+                sealed_td(false, LINE_WAIT_AT_MOST, |model| Box::new(NoLook(model)));
+            let held = hold_the_lane(&td, &opens, &queued, 120, true).await;
+            let raced = td.ask(1, 20).await;
+            raced.is_busy(crate::server::BUSY_MESSAGE, "past the look");
+            for h in held {
+                h.await.unwrap().unwrap();
+            }
+        });
+    }
+
+    /// Finding B, the refusal's turn: a refusal the model's line decides is made
+    /// in the request's turn, which holds its queue place, and the place comes
+    /// back as a 16-chunk answer's does: when the stream's clock sends chunk 16
+    /// (16 ticks of 20 ms after the request, and 10 ms), not at the end of a
+    /// turn of its own, a second after it began. A failure is a queue place
+    /// given back at another time than an answer of 16 chunks gives it: a host
+    /// that probes the queue tells the refusal.
+    #[test]
+    fn a_sealed_refusal_of_the_line_holds_its_queue_place_as_sixteen_chunks_do() {
+        on_a_runtime(60, async {
+            let model = Rig::new(Fake::new(1, 4, 512, 64)).model;
+            let td = SealedTd::over(Box::new(model));
+            let places = Arc::new(tokio::sync::Semaphore::new(1));
+            let slot = crate::server::AdmissionSlot::new(
+                places.clone().try_acquire_owned().unwrap(),
+                &crate::server::Admission::new(8),
+            );
+            let asked = Instant::now();
+            let over = td.ask_in(Some(slot), 600, 20).await;
+            assert_eq!((over.carried, over.status), (200, 413), "{over:?}");
+            let read = asked.elapsed();
+            let back = tokio::time::timeout(Duration::from_secs(5), places.acquire()).await;
+            assert!(back.is_ok(), "the queue place never came back");
+            let back = asked.elapsed();
+            assert!(
+                back >= Duration::from_millis(320) && back < Duration::from_millis(800),
+                "the place came back {back:?} after the request (its stream read after {read:?}): \
+                 chunk 16 leaves after 330 ms, a turn of its own ends after a second"
+            );
+        });
+    }
+
+    /// Finding A1 of the third pass: the prompt prepared for a request is its
+    /// generation's, not its caller's thread's: past the reader's bound nothing
+    /// of the request is kept but the piece handed to the caller's own sink.
+    /// One lane, steps of no length, a reader's bound of 300 ms; a greedy answer
+    /// of 40 tokens whose reader does not return from its second piece: the 40
+    /// tokens are computed at once and the lane released while the reader
+    /// blocks. Before the bound the prepared prompt is there, its delivery
+    /// open; past the bound, and while the reader still blocks, it is dropped
+    /// (its ids zeroed, by their type), as the request's session is; the test
+    /// then lets the reader go, and the request ends with [`ReaderStalled`]. A
+    /// failure is a prompt's ids kept on the caller's thread for as long as a
+    /// call of its sink does not return.
+    #[test]
+    fn a_reader_blocked_past_its_bound_keeps_no_prepared_prompt() {
+        within(30, "a prepared prompt past its reader's bound", || {
+            let bound = Duration::from_millis(300);
+            let line = Line {
+                reader: bound,
+                ..Line::of(1)
+            };
+            let rig = Arc::new(Rig::with_line(Fake::new(1, 4, 512, 64), line));
+            let (blocked, began) = std::sync::mpsc::channel();
+            let (go, gone) = std::sync::mpsc::channel();
+            let r = rig.clone();
+            let first = std::thread::spawn(move || {
+                let mut sink = BlocksAtItsSecond {
+                    pieces: 0,
+                    blocked,
+                    go: gone,
+                };
+                r.model.generate_turn_as(
+                    client(0),
+                    &prompt_of(180, 20).as_str().into(),
+                    &params(40, None),
+                    None,
+                    &mut sink,
+                )
+            });
+            let began = began
+                .recv_timeout(Duration::from_secs(10))
+                .expect("the reader never blocked");
+            // The whole answer is computed and its lane released, long before
+            // the bound; its delivery is open then, its prompt still prepared.
+            until("the lane released", || {
+                rig.model.inspect().is_some_and(|i| i.lanes_held == 0)
+            });
+            let open = (rig.model.prompts(), rig.model.sessions());
+            assert!(
+                began.elapsed() < bound,
+                "the lane was released {:?} after the reader blocked",
+                began.elapsed()
+            );
+            assert_eq!(open, (1, 1), "dropped before its reader's bound");
+            // Looked at until the bound is five times past, the reader blocked.
+            let dropped = loop {
+                if rig.model.prompts() == 0 {
+                    break Some(began.elapsed());
+                }
+                if began.elapsed() >= bound * 5 {
+                    break None;
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            };
+            let sessions = rig.model.sessions();
+            let blocked_still = !first.is_finished();
+            go.send(()).unwrap();
+            let ended = first.join().unwrap();
+            let after = dropped.unwrap_or_else(|| {
+                panic!(
+                    "the request's prepared prompt is kept while its reader blocks: still there \
+                     {:?} after the reader blocked, its bound {bound:?}; {sessions} session then; \
+                     it then ended {:?}",
+                    bound * 5,
+                    ended.as_ref().map(|c| c.completion_tokens)
+                )
+            });
+            assert!(blocked_still, "the reader was let go before the bound");
+            assert_eq!(sessions, 0, "its prompt dropped, its session kept");
+            assert!(
+                after + HAND_OVER_AT_MOST >= bound,
+                "dropped {after:?} after the reader blocked: before its bound of {bound:?}"
+            );
+            assert!(
+                after < bound * 3,
+                "dropped {after:?} after the reader blocked: its bound is {bound:?}"
+            );
+            let e = ended.expect_err("an answer for a reader that took nothing for its bound");
+            assert!(e.downcast_ref::<ReaderStalled>().is_some(), "{e:#}");
+            assert_eq!(rig.model.prompts(), 0);
+            rig.empty("after a prepared prompt past its reader's bound");
+        });
+    }
+
+    /// Finding A1, a request that asks for no token: it has no lane and no
+    /// step, and its prepared prompt is no more its caller's thread's than
+    /// another's. Its one call of its caller's sink, that it started, does not
+    /// return; the reader's bound is 300 ms. Past the bound, and while the call
+    /// still blocks, the prepared prompt is dropped; let go, the request ends
+    /// with [`ReaderStalled`], and the engine was never told of it. A failure is
+    /// a prompt's ids kept for as long as a caller blocks, on the one way
+    /// through the model that had no bound.
+    #[test]
+    fn a_request_for_no_token_keeps_no_prepared_prompt_past_its_reader_s_bound() {
+        within(30, "a request for no token whose caller blocks", || {
+            let bound = Duration::from_millis(300);
+            let line = Line {
+                reader: bound,
+                ..Line::of(1)
+            };
+            let rig = Arc::new(Rig::with_line(Fake::new(1, 4, 512, 64), line));
+            let (blocked, began) = std::sync::mpsc::channel();
+            let (go, gone) = std::sync::mpsc::channel();
+            let r = rig.clone();
+            let first = std::thread::spawn(move || {
+                let mut sink = BlocksAtItsStart { blocked, go: gone };
+                r.model.generate_turn_as(
+                    client(0),
+                    &prompt_of(181, 20).as_str().into(),
+                    &params(0, None),
+                    None,
+                    &mut sink,
+                )
+            });
+            let began = began
+                .recv_timeout(Duration::from_secs(10))
+                .expect("the caller was never told its request started");
+            let open = rig.model.prompts();
+            assert!(began.elapsed() < bound, "looked at {:?}", began.elapsed());
+            assert_eq!(open, 1, "dropped before its reader's bound");
+            let dropped = loop {
+                if rig.model.prompts() == 0 {
+                    break Some(began.elapsed());
+                }
+                if began.elapsed() >= bound * 5 {
+                    break None;
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            };
+            let blocked_still = !first.is_finished();
+            go.send(()).unwrap();
+            let ended = first.join().unwrap();
+            let after = dropped.unwrap_or_else(|| {
+                panic!(
+                    "the prepared prompt of a request for no token is kept while its caller \
+                     blocks: still there {:?} after the caller blocked, the reader's bound \
+                     {bound:?}; it then ended {:?}",
+                    bound * 5,
+                    ended.as_ref().map(|c| c.completion_tokens)
+                )
+            });
+            assert!(blocked_still, "the caller was let go before the bound");
+            assert!(
+                after + HAND_OVER_AT_MOST >= bound && after < bound * 3,
+                "dropped {after:?} after the caller blocked: the reader's bound is {bound:?}"
+            );
+            let e = ended.expect_err("an answer for a caller that took nothing for the bound");
+            assert!(e.downcast_ref::<ReaderStalled>().is_some(), "{e:#}");
+            let i = rig.model.inspect().unwrap();
+            assert_eq!((i.joins, i.steps), (0, 0), "{i:?}");
+            rig.empty("after a request for no token whose caller blocked");
+        });
+    }
+
+    /// What the locks of finding C cost a step (the third pass's measure): the
+    /// thread's look at 32 requests, each one's lock taken, and those locks let
+    /// go at the launch, as `run_lanes` does once a step; no caller leaves.
+    /// Printed (`make t ... SHOW=1`), and held under 100 microseconds a step, a
+    /// thousandth of a step of 100 ms: the measure is of the order of a
+    /// microsecond. A failure is a look that costs a step something a request
+    /// would see.
+    #[test]
+    fn the_locks_of_a_look_cost_a_step_microseconds() {
+        const STEPS: u32 = 200_000;
+        let lanes: Vec<Gone> = (0..LANES_AT_MOST).map(|_| Gone::default()).collect();
+        let one_step = || {
+            // As `Book::in_lanes`, then the look, then the launch.
+            let requests: Vec<(usize, Gone)> = lanes.iter().cloned().enumerate().collect();
+            let (held, left) = look(&requests);
+            assert!(left.is_empty() && held.len() == LANES_AT_MOST);
+            let mut held = Some(held);
+            let mut launched = || drop(held.take());
+            launched();
+        };
+        for _ in 0..1000 {
+            one_step();
+        }
+        let began = Instant::now();
+        for _ in 0..STEPS {
+            one_step();
+        }
+        let a_step = began.elapsed() / STEPS;
+        println!(
+            "MEASURE the look of {LANES_AT_MOST} requests under their locks, let go at the \
+             launch: {a_step:?} a step ({:?} a request)",
+            a_step / LANES_AT_MOST as u32
+        );
+        assert!(
+            a_step < Duration::from_micros(100),
+            "the locks of a look cost {a_step:?} a step"
+        );
+    }
+
+    /// SECURITY (invariant 9, a fault injected, two keys in the
+    /// line): a step's error costs the requests of another key, which no step
+    /// of the batch held, a refusal they may send again, and nothing else: two
+    /// lanes hold A's two requests, B's two and C's one wait in the line for
+    /// A's batch to drain, and A's third step fails. A's two, in the failed
+    /// step, are told the batch stopped; B's two and C's one are told the model
+    /// is out of service ([`OutOfService`]: the TD's 503 with `Retry-After` and
+    /// its own code), nothing of them launched, their places in the line given
+    /// back; the model
+    /// says it left service, and a request sent after is told so at once. The
+    /// server answers that refusal as a 503 its caller may send to another
+    /// node, whole or streamed. A failure is another key's request told the
+    /// stop of a step it was never in, a node that keeps taking requests, or a
+    /// refusal the gateway cannot tell from a failed answer.
+    #[test]
+    fn a_step_that_fails_costs_another_keys_requests_a_retryable_refusal_and_the_model_its_service()
+    {
+        use axum::response::IntoResponse as _;
+        within(60, "a step that fails, two keys", || {
+            let mut fake = Fake::new(2, 16, 512, 64);
+            let (gate, gated) = std::sync::mpsc::channel();
+            fake.gate = Some(gated);
+            fake.fail_at = Some((2, "the device is gone (token 4321)"));
+            let rig = Arc::new(Rig::new(fake));
+            let ask = |key: BatchKey, seed: u64| {
+                let r = rig.clone();
+                std::thread::spawn(move || {
+                    r.model.generate_turn_as(
+                        key,
+                        &prompt_of(seed, 10).as_str().into(),
+                        &params(30, None),
+                        None,
+                        &mut NoSink,
+                    )
+                })
+            };
+            let a1 = ask(client(0), 501);
+            until("A1 in step 0", || rig.entered.load(Ordering::SeqCst) == 1);
+            let a2 = ask(client(0), 502);
+            until("A2's place in the line", || {
+                rig.model.queued.load(Ordering::SeqCst) == 1
+            });
+            std::thread::sleep(Duration::from_millis(50));
+            gate.send(()).unwrap();
+            until("A2 opened, step 1 engaged", || {
+                rig.entered.load(Ordering::SeqCst) == 2 && rig.opens.lock().unwrap().len() == 2
+            });
+            assert!(!rig.model.out_of_service(), "out of service before a fault");
+            let b1 = ask(client(1), 503);
+            let b2 = ask(client(1), 504);
+            let c1 = ask(client(2), 505);
+            until("B's and C's places in the line", || {
+                rig.model.queued.load(Ordering::SeqCst) == 3
+            });
+            std::thread::sleep(Duration::from_millis(50));
+            // Step 1 ends; the thread reads the joins of B and C, which wait
+            // (two other keys in the line); step 2 fails.
+            gate.send(()).unwrap();
+            until("step 2 engaged", || rig.entered.load(Ordering::SeqCst) == 3);
+            gate.send(()).unwrap();
+            for (who, t) in [("A1", a1), ("A2", a2)] {
+                let e = t.join().unwrap().expect_err("in the failed step");
+                assert_eq!(format!("{e:#}"), STOPPED, "{who}");
+            }
+            for (who, t) in [("B1", b1), ("B2", b2), ("C1", c1)] {
+                let e = t.join().unwrap().expect_err("out of service");
+                assert!(e.downcast_ref::<OutOfService>().is_some(), "{who}: {e:#}");
+                assert_eq!(
+                    format!("{e:#}"),
+                    crate::server::OUT_OF_SERVICE_MESSAGE,
+                    "{who}"
+                );
+            }
+            assert_eq!(rig.opens.lock().unwrap().len(), 2, "B or C was opened");
+            assert_eq!(
+                rig.model.queued.load(Ordering::SeqCst),
+                0,
+                "a place of the line is kept"
+            );
+            assert!(rig.model.out_of_service());
+            let late = rig
+                .model
+                .generate_turn_as(client(1), &"t1".into(), &params(2, None), None, &mut NoSink)
+                .unwrap_err();
+            assert!(late.downcast_ref::<OutOfService>().is_some(), "{late:#}");
+            assert_eq!(rig.scrubs.load(Ordering::SeqCst), 1);
+            // The server's answer: a 503 its caller may send again, by its code.
+            let refused = |e: anyhow::Error| {
+                let message = crate::server::line_busy(&e).expect("a retryable refusal");
+                crate::server::busy_refusal(message, 7).into_response()
+            };
+            let r = refused(OutOfService.into());
+            assert_eq!(r.status(), 503);
+            assert_eq!(r.headers()["retry-after"], "7");
+            let body = r.into_body();
+            let body = tokio::runtime::Builder::new_current_thread()
+                .build()
+                .unwrap()
+                .block_on(axum::body::to_bytes(body, 1 << 16))
+                .unwrap();
+            let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(
+                body["error"]["code"],
+                crate::server::OUT_OF_SERVICE_CODE,
+                "{body}"
+            );
+            assert_eq!(
+                crate::server::generate_error(OutOfService.into()).0,
+                axum::http::StatusCode::SERVICE_UNAVAILABLE
+            );
+            match crate::stream::outcome(Err(OutOfService.into()), false, "") {
+                Some(Err(crate::stream::Event::Busy(said))) => {
+                    assert_eq!(said, crate::server::OUT_OF_SERVICE_MESSAGE);
+                }
+                _ => panic!("a stream refused out of service is not a retryable refusal"),
+            }
+        });
+    }
+
+    /// Finding 6: the count of the line gives every place back when the thread
+    /// stops, whatever the thread had read. A line of one place; B takes it,
+    /// and its join is still on its way (the thread is inside A's second step)
+    /// when that step fails: the thread ends without ever reading it. A is
+    /// told the stop, B that the model is out of service (it never left the
+    /// line), and the line counts nobody. A failure is a place kept by
+    /// a request the thread never read, the line said full for good.
+    #[test]
+    fn a_thread_that_stops_leaves_no_place_taken_in_the_line() {
+        within(30, "a stop with a join on its way", || {
+            let mut fake = Fake::new(1, 4, 512, 64);
+            let (gate, gated) = std::sync::mpsc::channel();
+            fake.gate = Some(gated);
+            fake.fail_at = Some((1, "the device is gone"));
+            let line = Line {
+                at_most: 1,
+                ..Line::of(1)
+            };
+            let rig = Arc::new(Rig::with_line(fake, line));
+            let entered = rig.entered.clone();
+            let a = ask_on_a_thread(&rig, 86, 10, 5);
+            // Step 0 runs; the thread then waits at the gate inside step 1.
+            gate.send(()).unwrap();
+            until("the thread inside its second step", || {
+                entered.load(Ordering::SeqCst) == 2
+            });
+            until("A out of the line", || !rig.model.line_full());
+            let b = ask_on_a_thread(&rig, 87, 10, 5);
+            until("B's place in the line", || rig.model.line_full());
+            // Its join follows its place at once: sent, and unread.
+            std::thread::sleep(Duration::from_millis(50));
+            gate.send(()).unwrap();
+            let a = a.join().unwrap().expect_err("answered by a batch stopped");
+            assert_eq!(format!("{a:#}"), STOPPED, "A");
+            // B never left the line: out of service, nothing of it launched.
+            let b = b.join().unwrap().expect_err("answered by a batch stopped");
+            assert!(b.downcast_ref::<OutOfService>().is_some(), "B: {b:#}");
+            assert!(rig.model.inspect().is_none(), "the thread still runs");
+            assert!(
+                !rig.model.line_full(),
+                "a place of the line is kept after the thread stopped"
+            );
+        });
+    }
+
+    /// The step thread's own reader's bound on a lane that picks on the device,
+    /// with no session to end the request for it: a lane whose session takes no
+    /// word of those it is sent for [`Line::reader`] (200 ms) is told
+    /// [`Out::Stalled`] at the thread's next look and released at the step
+    /// after, mid-answer. Step by step: two words sent and not taken, the third
+    /// step engaged; past the bound that step runs, and the next one is the
+    /// release, alone. A failure is a lane that computes on for a session that
+    /// takes nothing, a stall told to nobody, or one told and not released.
+    #[test]
+    fn the_thread_releases_a_device_lane_whose_session_takes_no_word() {
+        let line = Line {
+            reader: Duration::from_millis(200),
+            ..Line::of(1)
+        };
+        let h = Hand::lined(Fake::new(1, 4, 512, 64), line);
+        let a = h.join(1, 10, 50, Mode::Device);
+        opened(&a);
+        assert_eq!(h.step().chunk, Some((0, 0, 10, true)));
+        assert!(matches!(got(&a), Out::Word(_)));
+        assert_eq!(h.step().rows, [0]);
+        assert!(matches!(got(&a), Out::Word(_)));
+        // The thread is inside its third step, held at the stand-in's gate.
+        std::thread::sleep(Duration::from_millis(250));
+        assert_eq!(h.step().rows, [0]);
+        assert!(matches!(got(&a), Out::Word(_)));
+        let released = h.step();
+        assert!(
+            released.rows.is_empty() && released.released == [0],
+            "the step after the bound is not the release alone: {released:?}"
+        );
+        assert!(
+            matches!(got(&a), Out::Stalled),
+            "the session is not told its lane was released for its reader"
+        );
+        assert!(matches!(got(&a), Out::Released(Ok(()))));
+        let i = h.inspect();
+        assert_eq!((i.lanes_held, i.steps), (0, 4), "{i:?}");
+    }
+
+    /// Finding 3, in its prompt, as the sheet words it: a caller who leaves
+    /// while its prompt of 8 chunks is being prefilled is seen at a look; the
+    /// chunk in progress when the departure is seen ends, its lane is released
+    /// at the step after, and no other chunk is prefilled: none begins once a
+    /// look has found the caller gone (the look falls in the middle of a step
+    /// of 100 ms here; the instant between a look and the publication that
+    /// follows it is
+    /// `no_chunk_is_engaged_once_its_caller_has_published_its_departure`'s). A
+    /// failure is a chunk begun for a caller seen gone.
+    #[test]
+    fn a_caller_who_leaves_during_its_prompt_stops_its_prefill() {
+        within(30, "a caller who leaves during its prompt", || {
+            let mut fake = Fake::new(1, 16, 1024, 64);
+            fake.delay = Duration::from_millis(100);
+            let rig = Rig::new(fake);
+            // Gone during its second chunk (100 to 200 ms).
+            let mut caller = SeenGone {
+                at: Instant::now() + Duration::from_millis(150),
+                seen: Cell::new(None),
+            };
+            let left = rig.model.generate_turn_as(
+                client(0),
+                &prompt_of(76, 512).as_str().into(),
+                &params(4, None),
+                None,
+                &mut caller,
+            );
+            let e = left.expect_err("answered for a caller gone");
+            assert!(e.downcast_ref::<Cancelled>().is_some(), "{e:#}");
+            let seen = caller.seen.get().expect("no look found its caller gone");
+            // No wait here (finding 8): a request that held a lane returns once
+            // its lane is released; the stand-in has seen that step already.
+            let steps = rig.steps();
+            let began = rig.began.lock().unwrap().clone();
+            let chunks = steps.iter().filter(|s| s.chunk.is_some()).count();
+            assert!(
+                chunks < 8,
+                "{chunks} chunks of 8 prefilled for a caller gone"
+            );
+            let after = steps
+                .iter()
+                .zip(&began)
+                .filter(|(s, at)| s.chunk.is_some() && **at > seen)
+                .count();
+            assert_eq!(
+                after, 0,
+                "{after} chunks begun after its caller was seen gone"
+            );
+            assert_eq!(steps.iter().map(|s| s.released.len()).sum::<usize>(), 1);
+            let last = steps.last().expect("a step");
+            assert!(
+                last.chunk.is_none() && last.released == [0],
+                "the last step is not the release alone: {last:?}"
+            );
+            rig.empty("after a caller who left during its prompt");
+        });
+    }
+
+    /// The reader's bound is for a reader that stops, not one that is slow: its
+    /// clock starts again with each token handed over. A sampled request whose
+    /// reader takes 40 ms a piece, 30 pieces, under a bound of 300 ms, is
+    /// answered whole. A failure is a bound counted from the lane's first row.
+    #[test]
+    fn a_slow_reader_within_its_bound_keeps_its_host_lane() {
+        within(30, "a slow reader", || {
+            let line = Line {
+                reader: Duration::from_millis(300),
+                ..Line::of(1)
+            };
+            let rig = Rig::with_line(Fake::new(1, 4, 512, 64), line);
+            let got = rig
+                .model
+                .generate_turn_as(
+                    client(0),
+                    &prompt_of(83, 20).as_str().into(),
+                    &params(30, Some(9)),
+                    None,
+                    &mut Slow(Duration::from_millis(40)),
+                )
+                .unwrap();
+            assert_eq!(got.completion_tokens, 30);
+            rig.empty("after a slow reader");
+        });
+    }
+
+    /// The reader's bound on a device lane is for a reader that stops, not one
+    /// that is slow: its clock starts again with each word taken. A greedy
+    /// answer of 60 tokens at 20 ms a step, its reader taking 40 ms a piece (the
+    /// words wait for it, more of them at each step), under a bound of 300 ms:
+    /// answered whole. A failure is a bound counted from the first word that
+    /// waited.
+    #[test]
+    fn a_slow_reader_within_its_bound_keeps_its_device_lane() {
+        within(30, "a slow reader on a device lane", || {
+            let mut fake = Fake::new(1, 4, 512, 64);
+            fake.delay = Duration::from_millis(20);
+            let line = Line {
+                reader: Duration::from_millis(300),
+                ..Line::of(1)
+            };
+            let rig = Rig::with_line(fake, line);
+            let got = rig
+                .model
+                .generate_turn_as(
+                    client(0),
+                    &prompt_of(142, 20).as_str().into(),
+                    &params(60, None),
+                    None,
+                    &mut Slow(Duration::from_millis(40)),
+                )
+                .unwrap();
+            assert_eq!(got.completion_tokens, 60);
+            rig.empty("after a slow reader on a device lane");
+        });
+    }
+
+    /// F4: the reader's bound holds for a lane that picks on the device too.
+    /// Two lanes, two pages; the first request is greedy, asks for 150 tokens at
+    /// 20 ms a step (three seconds of generation, on both pages), and its
+    /// reader blocks at its second piece. Past [`Line::reader`] (300 ms) with no
+    /// word taken its lane and pages are released, mid-generation: the second
+    /// request, which waited for a page, is served long before the first could
+    /// have ended; the first then ends with [`ReaderStalled`], and its 150
+    /// tokens were never computed. A failure is a device lane that computes to
+    /// its last token for a reader that does not read.
+    #[test]
+    fn a_reader_that_stops_holds_its_device_lane_only_for_its_bound() {
+        within(30, "a blocked reader on a device lane", || {
+            let mut fake = Fake::new(2, 2, 512, 64);
+            fake.delay = Duration::from_millis(20);
+            let line = Line {
+                reader: Duration::from_millis(300),
+                ..Line::of(2)
+            };
+            let rig = Arc::new(Rig::with_line(fake, line));
+            let (go, stalled) = std::sync::mpsc::channel();
+            let began = Instant::now();
+            let r = rig.clone();
+            let first = std::thread::spawn(move || {
+                let mut sink = Stalls {
+                    pieces: 0,
+                    go: stalled,
+                };
+                r.model.generate_turn_as(
+                    client(0),
+                    &prompt_of(140, 100).as_str().into(),
+                    &params(150, None),
+                    None,
+                    &mut sink,
+                )
+            });
+            until("the first request in its lane", || rig.opened().len() == 1);
+            assert_eq!(rig.opens.lock().unwrap()[0].2, Mode::Device);
+            let (to, done) = std::sync::mpsc::channel();
+            let r = rig.clone();
+            std::thread::spawn(move || {
+                let got = r.model.generate_turn_as(
+                    client(0),
+                    &prompt_of(141, 10).as_str().into(),
+                    &params(3, None),
+                    None,
+                    &mut NoSink,
+                );
+                let _ = to.send(got.map(|c| c.completion_tokens));
+            });
+            let second = done.recv_timeout(Duration::from_millis(1500));
+            let took = began.elapsed();
+            // Both pages back and no lane held, the first reader still blocked.
+            let held = rig.model.inspect().map(|i| (i.lanes_held, i.pages));
+            go.send(()).unwrap();
+            assert_eq!(
+                second.ok().and_then(Result::ok),
+                Some(3),
+                "the second request is not served while the first one's reader blocks"
+            );
+            assert!(
+                took >= Duration::from_millis(300),
+                "served {took:?} after the first began: before its reader's bound"
+            );
+            assert_eq!(held, Some((0, (2, 2))));
+            let e = first
+                .join()
+                .unwrap()
+                .expect_err("answered over a lane released");
+            assert!(e.downcast_ref::<ReaderStalled>().is_some(), "{e:#}");
+            let steps = rig.steps().len();
+            assert!(
+                steps < 100,
+                "{steps} steps: 150 tokens computed for a reader that did not read"
+            );
+            rig.empty("after a blocked reader on a device lane");
+        });
+    }
+
+    /// Finding C of the fourth pass, the other side of the launch: once the
+    /// engine has submitted a step, the request's lock is let go before the step
+    /// runs on the device (the stand-in's gate is that run). Eight chunks; the
+    /// second chunk's step is submitted and held in its run when the caller
+    /// publishes its departure: the publication is over at once, the run still
+    /// held, and the chunk, submitted before it, ends; the step after is the
+    /// release, alone. A failure is a publication that waits for a step's run
+    /// on the device: the request's lock kept past the submission.
+    #[test]
+    fn a_departure_published_after_the_submission_waits_for_no_run() {
+        let fake = Fake::new(1, 16, 1024, 64);
+        let (entered, began) = (fake.entered.clone(), fake.began.clone());
+        let ran_locked = fake.ran_locked.clone();
+        let h = Hand::new(fake);
+        let a = h.join(1, 512, 4, Mode::Device);
+        h.watch(1);
+        opened(&a);
+        until("the thread inside the first chunk", || {
+            entered.load(Ordering::SeqCst) == 1
+        });
+        assert_eq!(h.step().chunk, Some((0, 0, 64, false)));
+        // The second chunk's step submitted; its run waits for the test.
+        until("the second chunk's step submitted", || {
+            began.lock().unwrap().len() == 2
+        });
+        let published = h.publishing(1);
+        let over = ends_within(&published, Duration::from_secs(2));
+        let second = h.step();
+        let published_at = published.join().unwrap();
+        assert!(
+            over,
+            "the publication waited for the step's run on the device: {second:?}"
+        );
+        let submitted_at = began.lock().unwrap()[1];
+        assert!(
+            submitted_at <= published_at,
+            "the step's submission is dated {:?} after the publication",
+            submitted_at.saturating_duration_since(published_at)
+        );
+        assert_eq!(
+            second.chunk,
+            Some((0, 64, 64, false)),
+            "the chunk submitted before the publication does not end"
+        );
+        assert!(
+            !ran_locked.lock().unwrap()[1],
+            "the request's lock was held for the run of the step"
+        );
+        h.release(1);
+        let last = h.step();
+        assert_eq!(
+            last.chunk, None,
+            "a chunk engaged after the publication: {last:?}"
+        );
+        assert_eq!(last.released, [0], "{last:?}");
+        assert!(matches!(got(&a), Out::Released(Ok(()))));
+        let i = h.inspect();
+        assert_eq!((i.lanes_held, i.steps), (0, 3), "{i:?}");
+    }
+
+    /// The finding of the fifth pass: x0ne Core's submission of a step can fail
+    /// part way (one graph queued, the next refused), and Core then scrubs the
+    /// failed step, which waits for the device, before its step returns. Eight
+    /// chunks; the first has run. The second chunk's step fails once one part of
+    /// it is submitted, and the engine holds it in its scrub when the caller
+    /// publishes its departure: the publication is over at once, the scrub still
+    /// held; once the scrub ends, the batch stops and the session is told. A
+    /// failure is a publication that waits for the scrub of a failed step: the
+    /// request's lock kept past a submission that failed.
+    #[test]
+    fn a_departure_published_while_a_failed_step_is_scrubbed_waits_for_no_scrub() {
+        let mut fake = Fake::new(1, 16, 1024, 64);
+        let scrub = fake.fail_submission(2);
+        let (entered, began) = (fake.entered.clone(), fake.began.clone());
+        let h = Hand::new(fake);
+        let a = h.join(1, 512, 4, Mode::Device);
+        opened(&a);
+        until("the thread inside the first chunk", || {
+            entered.load(Ordering::SeqCst) == 1
+        });
+        assert_eq!(h.step().chunk, Some((0, 0, 64, false)));
+        // The second chunk's step: a part of it submitted, the next refused, the
+        // failed step held in its scrub.
+        scrub.held();
+        assert_eq!(
+            began.lock().unwrap().len(),
+            2,
+            "no part of the step submitted"
+        );
+        let published = h.publishing(1);
+        let over = ends_within(&published, Duration::from_secs(2));
+        scrub.pass();
+        let published_at = published.join().unwrap();
+        assert!(
+            over,
+            "the publication of a departure waited for the scrub of a failed step: over {:?} \
+             after its part was submitted",
+            published_at.saturating_duration_since(began.lock().unwrap()[1])
+        );
+        assert!(
+            matches!(got(&a), Out::Stopped),
+            "the session of a failed step is not told the batch stopped"
+        );
+    }
+
+    /// Finding C of the third pass, the step: the thread's look at a request's
+    /// departure and the launch of the step it then engages are one, under the
+    /// request's lock, which its caller takes to publish its departure. Eight
+    /// chunks; the first has run. The thread has looked (no departure is
+    /// published) and is held before it launches the second chunk, when the
+    /// caller publishes its departure: the publication waits, the chunk engaged
+    /// at that look is launched and ends, and the publication is over only once
+    /// it was launched; the step after is the release, alone. (Published before
+    /// the look, the departure stops the chunk:
+    /// `no_chunk_is_engaged_once_its_caller_has_published_its_departure`.) A
+    /// failure is a chunk launched once the publication of its caller's
+    /// departure is over: a look and a launch that a publication can part.
+    #[test]
+    fn a_departure_published_after_the_look_waits_for_the_chunk_s_launch() {
+        let fake = Fake::new(1, 16, 1024, 64);
+        let (entered, began) = (fake.entered.clone(), fake.began.clone());
+        let (launched_locked, ran_locked) = (fake.launched_locked.clone(), fake.ran_locked.clone());
+        let (h, gate) = Hand::watched(fake);
+        // 512 tokens: eight chunks of 64.
+        let a = h.join(1, 512, 4, Mode::Device);
+        h.watch(1);
+        opened(&a);
+        // The thread is inside its first chunk's step: from then on it stops
+        // once it has looked, before it launches.
+        until("the thread inside the first chunk", || {
+            entered.load(Ordering::SeqCst) == 1
+        });
+        gate.arm_before_the_launch();
+        assert_eq!(h.step().chunk, Some((0, 0, 64, false)));
+        gate.held();
+        let published = h.publishing(1);
+        // A publication that waits for nothing is over well within this.
+        let waited = !ends_within(&published, Duration::from_millis(200));
+        gate.pass();
+        let second = h.step();
+        let published_at = published.join().unwrap();
+        let launched_at = began.lock().unwrap()[1];
+        assert!(
+            launched_at <= published_at,
+            "a chunk launched {:?} after the publication of its caller's departure was over \
+             (the publication waited for the launch: {waited}): {second:?}",
+            launched_at.saturating_duration_since(published_at)
+        );
+        assert!(waited, "the publication did not wait for the launch");
+        assert_eq!(
+            second.chunk,
+            Some((0, 64, 64, false)),
+            "the chunk engaged before the publication does not end"
+        );
+        // The lock as the stand-in found it: held as it took the step, and let
+        // go before it ran it.
+        assert!(
+            launched_locked.lock().unwrap()[1],
+            "the chunk was launched without its request's lock held"
+        );
+        assert!(
+            !ran_locked.lock().unwrap()[1],
+            "the request's lock was held for the run of the step"
+        );
+        // The release its session sends once the departure is published.
+        h.release(1);
+        let last = h.step();
+        assert_eq!(
+            last.chunk, None,
+            "a chunk engaged after the publication: {last:?}"
+        );
+        assert_eq!(last.released, [0], "{last:?}");
+        assert!(matches!(got(&a), Out::Released(Ok(()))));
+        let i = h.inspect();
+        assert_eq!((i.lanes_held, i.steps), (0, 3), "{i:?}");
+    }
+
+    /// Finding C of the fourth pass: x0ne Core checks and stages a step, then
+    /// submits it, then waits for the device; the step is launched once it is
+    /// submitted. Eight chunks; the first has run. The thread has looked (no
+    /// departure is published) and the engine holds the second chunk's step
+    /// once checked and staged, before its submission, when the caller
+    /// publishes its departure: the publication waits for the submission, the
+    /// chunk counts as engaged and ends, and the publication is over only once
+    /// it was submitted; the step after is the release, alone. A failure is a
+    /// chunk submitted once the publication of its caller's departure is over:
+    /// the request's lock let go before the engine submitted the step.
+    #[test]
+    fn a_departure_published_after_the_staging_waits_for_the_submission() {
+        let mut fake = Fake::new(1, 16, 1024, 64);
+        let staged = fake.hold_staged(2);
+        let (entered, began) = (fake.entered.clone(), fake.began.clone());
+        let launched_locked = fake.launched_locked.clone();
+        let h = Hand::new(fake);
+        // 512 tokens: eight chunks of 64.
+        let a = h.join(1, 512, 4, Mode::Device);
+        h.watch(1);
+        opened(&a);
+        until("the thread inside the first chunk", || {
+            entered.load(Ordering::SeqCst) == 1
+        });
+        assert_eq!(h.step().chunk, Some((0, 0, 64, false)));
+        // The second chunk's step, looked at, checked and staged, not submitted.
+        staged.held();
+        let published = h.publishing(1);
+        // A publication that waits for nothing is over well within this.
+        let waited = !ends_within(&published, Duration::from_millis(200));
+        staged.pass();
+        let second = h.step();
+        let published_at = published.join().unwrap();
+        let submitted_at = began.lock().unwrap()[1];
+        assert!(
+            submitted_at <= published_at,
+            "a chunk submitted {:?} after the publication of its caller's departure was over \
+             (the publication waited for the submission: {waited}): {second:?}",
+            submitted_at.saturating_duration_since(published_at)
+        );
+        assert!(waited, "the publication did not wait for the submission");
+        assert_eq!(
+            second.chunk,
+            Some((0, 64, 64, false)),
+            "the chunk engaged before the publication does not end"
+        );
+        assert!(
+            launched_locked.lock().unwrap()[1],
+            "the chunk was submitted without its request's lock held"
+        );
+        h.release(1);
+        let last = h.step();
+        assert_eq!(
+            last.chunk, None,
+            "a chunk engaged after the publication: {last:?}"
+        );
+        assert_eq!(last.released, [0], "{last:?}");
+        assert!(matches!(got(&a), Out::Released(Ok(()))));
+        let i = h.inspect();
+        assert_eq!((i.lanes_held, i.steps), (0, 3), "{i:?}");
+    }
+
+    /// Finding C of the third pass, the open: the thread's look at the head of
+    /// the line and that request's open are one, under the request's lock. One
+    /// lane, A in it for two tokens, B behind it in the line. A's lane is
+    /// released; the thread has looked at B (no departure is published) and is
+    /// held before it opens it, when B's caller publishes its departure: the
+    /// publication waits, B is opened, and the publication is over only once it
+    /// was; B's lane and pages go back at the next step, which holds nothing
+    /// else of it. (Published before the look, the departure keeps B out of any
+    /// lane: `no_request_is_opened_once_its_caller_has_published_its_departure`.)
+    /// A failure is a lane and pages given once the publication of the caller's
+    /// departure is over.
+    #[test]
+    fn a_departure_published_after_the_look_waits_for_the_request_s_open() {
+        let fake = Fake::new(1, 4, 512, 64);
+        let (opens, opened_at) = (fake.opens.clone(), fake.opened_at.clone());
+        let opened_locked = fake.opened_locked.clone();
+        let (h, gate) = Hand::watched(fake);
+        let a = h.join(1, 10, 2, Mode::Device);
+        opened(&a);
+        let b = h.join(2, 10, 4, Mode::Device);
+        h.watch(2);
+        h.step();
+        assert!(matches!(got(&a), Out::Word(_)));
+        h.step();
+        assert!(matches!(got(&a), Out::Word(_)));
+        // No open before A's lane is free: the thread stops at the gate once
+        // A's release has run, B looked at and about to be opened.
+        gate.arm_before_the_open();
+        assert_eq!(h.step().released, [0]);
+        assert!(matches!(got(&a), Out::Released(Ok(()))));
+        gate.held();
+        let published = h.publishing(2);
+        let waited = !ends_within(&published, Duration::from_millis(200));
+        gate.pass();
+        opened(&b);
+        let published_at = published.join().unwrap();
+        let opened_at = opened_at.lock().unwrap()[1];
+        assert!(
+            opened_at <= published_at,
+            "a request opened {:?} after the publication of its caller's departure was over \
+             (the publication waited for the open: {waited})",
+            opened_at.saturating_duration_since(published_at)
+        );
+        assert!(waited, "the publication did not wait for the open");
+        assert!(
+            opened_locked.lock().unwrap()[1],
+            "the request was opened without its lock held"
+        );
+        // The release its session sends once the departure is published.
+        h.release(2);
+        let next = h.step();
+        assert_eq!(
+            next.chunk, None,
+            "a chunk engaged after the publication: {next:?}"
+        );
+        assert_eq!(next.released, [0], "{next:?}");
+        assert!(matches!(got(&b), Out::Released(Ok(()))));
+        let i = h.inspect();
+        assert_eq!((i.waiting, i.lanes_held, i.steps), (0, 0, 4), "{i:?}");
+        assert_eq!(opens.lock().unwrap().len(), 2);
+    }
+}

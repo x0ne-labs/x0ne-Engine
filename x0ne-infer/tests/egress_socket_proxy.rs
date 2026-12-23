@@ -50,7 +50,7 @@ async fn egress_socket_carries_no_proxy_credentials() {
         nonce: "0".repeat(64),
         evidence_list: Vec::new(),
         arch: "HOPPER".into(),
-        claims_version: "3.0".into(),
+        claims_version: x0ne_infer::nras::CLAIMS_VERSION.into(),
     };
     nras::attest_gpu(nras::EGRESS_NRAS_ATTEST_URL, &req, None, &egress)
         .await

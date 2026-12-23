@@ -13,8 +13,10 @@
 #              the device's greedy path equal to the host's. Without Qwen3-8B or the prompts, the
 #              GPU tests that name them (#[ignore = "GPU: ..."] in core_backend/tests.rs) are not
 #              run and the step is skipped, reason "partial: ..." with their names       (GPU)
-#   reference  x0ne-core/oracle's GPU tests: every kernel and the engine against the CPU
-#              reference, determinism, the routes that must agree, sessions              (GPU)
+#   reference  x0ne-core/oracle's GPU tests: the kernels of the engine of one answer at a time
+#              and that engine against the CPU reference (not the two batches' kernels nor
+#              gpt-oss's: x0ne-core/PROVENANCE.md), determinism, the routes that must agree,
+#              sessions                                                                  (GPU)
 #   sanitize   compute-sanitizer memcheck and initcheck over the Qwen3-0.6B suite        (GPU)
 #   perf       the core-perf example on Qwen3-0.6B (and Qwen3-8B when given), held to
 #              ci/core-perf-baseline.json by ci/core-perf.sh                            (GPU)

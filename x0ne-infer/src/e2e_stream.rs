@@ -1465,8 +1465,9 @@ mod tests {
         // on 2026-11-18, the caller's reference too: 10938 B; on 2026-12-18,
         // a thinking answer's reasoning commitment (refused on this stream,
         // counted all the same): 11160 B; gpt-oss's reasoning effort too:
-        // 11224 B.
-        assert_eq!((block, widest, real), (11_224, -4435, -3697));
+        // 11224 B; on 2026-12-22, a model's reservation, gpt-oss:120b's (it
+        // is not streamed, counted all the same): 12093 B.
+        assert_eq!((block, widest, real), (12_093, -5304, -4566));
     }
 
     /// A finale whose `x0ne` block is `bytes` long.
@@ -1481,7 +1482,7 @@ mod tests {
     }
 
     /// At L = 4096, texts of 16, 31 and 62 events of L bytes, the model
-    /// faster than a tick: the largest real receipt (11224 bytes) does not
+    /// faster than a tick: the largest real receipt (12093 bytes) does not
     /// fit behind the queue left at 16, 32 and 64 chunks, and the stream
     /// ends a size later, its text, receipt and `[DONE]` whole; the H100's
     /// block (7322 bytes) and a small one fit. A failure is a receipt lost,

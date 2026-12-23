@@ -14,9 +14,13 @@
 # digest_sha256 is the served-model digest (v2, docs/cloud.md): the sha256 of
 # "x0ne-model-digest/2\n" followed by the sha256sum lines of config.json,
 # tokenizer.json and the weights (model.safetensors, or the index and every
-# shard), sorted by name; LICENSE and NOTICE are left out. It follows from the
-# sha256s listed, and the parser refuses a pin that does not. Without it, cloud
-# mode does not serve the entry.
+# shard), sorted by name; LICENSE, NOTICE and USAGE_POLICY are left out. It
+# follows from the sha256s listed, and the parser refuses a pin that does not.
+# Without it, cloud mode does not serve the entry.
+#
+# reservation is what every receipt of the model signs as model_reservation
+# (docs/api.md): one line of printable ASCII, 512 bytes at most. A receipt of
+# the model without it, or with another, is not signed.
 
 schema = 1
 
@@ -166,4 +170,86 @@ files = [
   { path = "model-00004-of-00006.safetensors", size = 4865565968, sha256 = "e7d394bc2e748439194f5ccbea3900e31987f5e740cfdef24c94a3ada1097290" },
   { path = "model-00005-of-00006.safetensors", size = 4865565968, sha256 = "727054c31319d016cce95822b67d0dfee7b67793f59c9d1fd171931692bee12c" },
   { path = "model-00006-of-00006.safetensors", size = 3502340328, sha256 = "56eb280079466b136fd33638f1b3095cfa9fdb84006a23b36c8944dc7156fdb7" },
+]
+
+# gpt-oss-20b (OpenAI), its experts in MXFP4 and every other tensor in bf16,
+# as published: x0ne Core reads it so. Pinned on 2026-12-19, served by
+# `--backend core` and in cloud mode one answer at a time, in harmony, whole
+# answers within 2048 tokens of context, the prompt and the completion
+# together: Engine's decode loop drives x0ne Core's gpt-oss session
+# (core_backend/gpt_oss.rs); no batch takes the family, and local mode
+# refuses it. The revision is the one whose chat_template.jinja the
+# harmony prompt was read from (x0ne-infer/src/harmony.rs). Sizes and sha256
+# measured 2026-12-19 (sha256sum, stat) on the files downloaded at the pinned
+# commit on 2026-12-18. The shards are numbered from 00000, as published.
+# chat_template.jinja, generation_config.json, tokenizer_config.json and
+# special_tokens_map.json are not taken: the engine writes the harmony prompt
+# itself and reads the tokens that end an answer by name. USAGE_POLICY,
+# OpenAI's usage policy for the model, is listed beside LICENSE and, like it,
+# downloaded and never read (size and sha256 measured 2026-12-21 on the file
+# downloaded at the pinned commit on 2026-12-18).
+[[model]]
+name = "gpt-oss:20b"
+repo = "openai/gpt-oss-20b"
+revision = "6cee5e81ee83917806bbde320786a8fb61efebee"
+architecture = "gpt_oss"
+license = "Apache-2.0"
+measured = "2026-12-19"
+digest_sha256 = "3d675142eb550fc787556e9c129489bfe0372c4c5786e228b747cc2c817dc2f1"
+files = [
+  { path = "config.json", size = 1806, sha256 = "3a2a26ded679375b7928ddeca59764df7cea83220c1961035f6d6e232659e9ce" },
+  { path = "tokenizer.json", size = 27868174, sha256 = "0614fe83cadab421296e664e1f48f4261fa8fef6e03e63bb75c20f38e37d07d3" },
+  { path = "model.safetensors.index.json", size = 36355, sha256 = "0e085b977c4c9942f85938828e8c989ed7d5cdabf852e4da6a67c116cd502cd1" },
+  { path = "model-00000-of-00002.safetensors", size = 4792272488, sha256 = "16d0f997dcfc4462089d536bffe51b4bcea2f872f5c430be09ef8ed392312427" },
+  { path = "model-00001-of-00002.safetensors", size = 4798702184, sha256 = "4fbe328ab445455d6f58dc73852b85873bd626986310abd91cd4d2ce3245eaea" },
+  { path = "model-00002-of-00002.safetensors", size = 4170342232, sha256 = "a18106b209e9ab35c3406db4f6f12a927364a058b21e9d1373d682e20674b303" },
+  { path = "LICENSE", size = 11357, sha256 = "58d1e17ffe5109a7ae296caafcadfdbe6a7d176f0bc4ab01e12a689b0499d8bd" },
+  { path = "USAGE_POLICY", size = 200, sha256 = "d6387ef7985019c45db8d9801e6ac5fd9f98f02b9f1c56f8c5af80c3e8f385d0" },
+]
+
+# gpt-oss-120b (OpenAI), pinned on 2026-12-20 as gpt-oss-20b is: the same
+# selection of files, the same family, the same serving (one answer at a
+# time, in harmony, within 2048 tokens of context, the prompt and the
+# completion together). Its tokenizer.json is the 20b's, byte for byte, and
+# so are the files not taken: its chat_template.jinja (sha256 a4c9919c...,
+# the template the harmony prompt was read from), generation_config.json,
+# tokenizer_config.json and special_tokens_map.json, measured the same day.
+# Its USAGE_POLICY is listed beside LICENSE as the 20b's is; it names the
+# 120b where the 20b's names the 20b, a byte longer.
+# Sizes and sha256 measured 2026-12-20 (sha256sum, stat) on the files
+# downloaded at the pinned commit on 2026-12-19; the 16 LFS files agree with
+# the sha256 the Hub publishes for them, the 8 others with the Hub's git blob
+# ids. The shards are numbered from 00000, as published. 65 GB of weights:
+# more than the 32 GB of an RTX 5090, where no test of this tree loads them;
+# they ran on an H100 (docs/models.md).
+[[model]]
+name = "gpt-oss:120b"
+repo = "openai/gpt-oss-120b"
+revision = "b5c939de8f754692c1647ca79fbf85e8c1e70f8a"
+architecture = "gpt_oss"
+license = "Apache-2.0"
+measured = "2026-12-20"
+digest_sha256 = "b5f2242d4341d80bc5ad2c490287c21161f92c44809ede1ccebad681e41ec296"
+reservation = "x0ne Core's quality gate go5 is red for gpt-oss-120b on an H100 (2026-12-20): largest KL divergence over the last four positions of prompt dev-multiturn 0.391, threshold 0.2 at most; top-1 agreement on prompt en-capital 89.9 %, threshold 90 % at least. Thresholds unchanged. docs/limitations.md#gpt-oss-120b-does-not-pass-its-quality-gate-on-the-h100"
+files = [
+  { path = "config.json", size = 2089, sha256 = "933aeb666a3fd851133ddd7686414f369bc564c4185fb5704416550879f10566" },
+  { path = "tokenizer.json", size = 27868174, sha256 = "0614fe83cadab421296e664e1f48f4261fa8fef6e03e63bb75c20f38e37d07d3" },
+  { path = "model.safetensors.index.json", size = 54511, sha256 = "ede2655fdc05008561983b6e0829c600727c28d591e071077377059f03a6c00e" },
+  { path = "model-00000-of-00014.safetensors", size = 4625017896, sha256 = "695218884684c611fe08a74751ee443f971e9bd9bc062edba822da3fe45969b7" },
+  { path = "model-00001-of-00014.safetensors", size = 4115586736, sha256 = "a881aa5f561b26a22b14a8262aa61849ace349ffd73d74769e030ac90a1fcf8a" },
+  { path = "model-00002-of-00014.safetensors", size = 4625017888, sha256 = "022478dd04398c5bdb545a5be0a6437ecc2eb53d1dbd29edafcfff4b3ddf0a41" },
+  { path = "model-00003-of-00014.safetensors", size = 4115586752, sha256 = "47aee9e7b9d5bedb215042c01ccededd9bd9c30b0dddea862dc2506b9d6c74de" },
+  { path = "model-00004-of-00014.safetensors", size = 4625017896, sha256 = "f6c2752acda607b1d5ca52df9e75c1b9b2761e6875ff10c9bd6ddac473c0262e" },
+  { path = "model-00005-of-00014.safetensors", size = 4115586696, sha256 = "0c8dd401544c31cb93b8459eee7da20ea2a07626a59455d7d92b85257df9b46c" },
+  { path = "model-00006-of-00014.safetensors", size = 4625017856, sha256 = "28d839f2e027985a8b14e45f2323798862eddb7770ee9800ea6b7c803abee489" },
+  { path = "model-00007-of-00014.safetensors", size = 4060267176, sha256 = "c8958c5f183c04f6ea959cfd90562b5128124154b2bbf979b8a22b9405b30ed8" },
+  { path = "model-00008-of-00014.safetensors", size = 4625017896, sha256 = "bf1f2a88868ffc37d520dcf77d26f0e823710b5e682d473ff10f6974fa3b7517" },
+  { path = "model-00009-of-00014.safetensors", size = 4170906304, sha256 = "f72d34a4004241b45c332b61f8ffa124e9a913bc1ab442b66e717d3e94e741ce" },
+  { path = "model-00010-of-00014.safetensors", size = 4625017896, sha256 = "f48c867c2cb0a44bfc2f8768cb98e4aec9a350946fceacfebdcad5d32ad4a471" },
+  { path = "model-00011-of-00014.safetensors", size = 4115586752, sha256 = "a06851b2cfd35f48722f823bc1ab8f7bcb4a878a5b8e975f4d3544f230454eeb" },
+  { path = "model-00012-of-00014.safetensors", size = 4064660808, sha256 = "3af33667c307e20ae2a7648ea52653de46dd0171601ec5c696e47a2f5d5bf1e4" },
+  { path = "model-00013-of-00014.safetensors", size = 4625017896, sha256 = "bcbcb74b043e071d1e05471d500d74dcf661175e00878ed302ccdf1801a75aef" },
+  { path = "model-00014-of-00014.safetensors", size = 4115586736, sha256 = "54b1be1609696c307cc5ca117b1fa54feaddebffa04e9c2db117652a01964230" },
+  { path = "LICENSE", size = 11357, sha256 = "58d1e17ffe5109a7ae296caafcadfdbe6a7d176f0bc4ab01e12a689b0499d8bd" },
+  { path = "USAGE_POLICY", size = 201, sha256 = "fc48d386a7a7ff8b066f743cfe62df683ab16892450f5bb7357bb4de261cd037" },
 ]

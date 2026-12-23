@@ -20,156 +20,9 @@ fn shipped(name: &str) -> String {
     without_test_items(&src(name))
 }
 
-/// What no shipped build compiles: tests; the tests of a file x0ne-sdk
-/// compiles too; and a bench's NRAS pin, whose cfg only x0ne-sdk's build
-/// script sets, for its `test-anchor` feature
-/// (`the_test_anchor_cfg_is_set_by_the_sdks_test_anchor_feature_alone`).
-const NOT_SHIPPED: &[&[u8]] = &[
-    b"#[cfg(test)]",
-    b"#[cfg(all(test, not(x0ne_sdk)))]",
-    b"#[cfg(x0ne_sdk_test_anchor)]",
-];
-
-/// `source` minus each item under one of [`NOT_SHIPPED`], attribute
-/// included. An item ends at its `;` or `,`, after its outermost `{…}`, or
-/// before the `}` closing the block around it; only braces that are code
-/// count. Unsure (a `,` in `<…>`, another `#[cfg(all(test, …))]`), it cuts
-/// less, never more.
-fn without_test_items(source: &str) -> String {
-    let (b, code) = (source.as_bytes(), code_mask(source));
-    let (mut out, mut kept, mut i) = (String::new(), 0, 0);
-    while i < b.len() {
-        match NOT_SHIPPED
-            .iter()
-            .find(|a| code[i] && b[i..].starts_with(a))
-        {
-            Some(attr) => {
-                out.push_str(&source[kept..i]);
-                i = item_end(b, &code, i + attr.len());
-                kept = i;
-            }
-            None => i += 1,
-        }
-    }
-    out + &source[kept..]
-}
-
-fn item_end(b: &[u8], code: &[bool], from: usize) -> usize {
-    let mut depth = 0usize; // ( and [
-    for i in from..b.len() {
-        if !code[i] {
-            continue;
-        }
-        match b[i] {
-            b'(' | b'[' => depth += 1,
-            b')' | b']' if depth > 0 => depth -= 1,
-            b')' | b']' | b'}' if depth == 0 => return i,
-            b';' | b',' if depth == 0 => return i + 1,
-            b'{' if depth == 0 => {
-                let mut braces = 0usize;
-                for j in i..b.len() {
-                    match (code[j], b[j]) {
-                        (true, b'{') => braces += 1,
-                        (true, b'}') => {
-                            braces -= 1;
-                            if braces == 0 {
-                                return j + 1;
-                            }
-                        }
-                        _ => {}
-                    }
-                }
-                return b.len();
-            }
-            _ => {}
-        }
-    }
-    b.len()
-}
-
-/// Per byte: true for code, false inside a comment, a string or a char
-/// literal. A lifetime (`'a`) is code.
-fn code_mask(s: &str) -> Vec<bool> {
-    let b = s.as_bytes();
-    let mut mask = vec![true; b.len()];
-    let mut i = 0;
-    while i < b.len() {
-        let text_end = if b[i..].starts_with(b"//") {
-            Some(
-                b[i..]
-                    .iter()
-                    .position(|&c| c == b'\n')
-                    .map_or(b.len(), |p| i + p),
-            )
-        } else if b[i..].starts_with(b"/*") {
-            let (mut depth, mut j) = (0usize, i);
-            while j < b.len() {
-                if b[j..].starts_with(b"/*") {
-                    (depth, j) = (depth + 1, j + 2);
-                } else if b[j..].starts_with(b"*/") {
-                    (depth, j) = (depth - 1, j + 2);
-                    if depth == 0 {
-                        break;
-                    }
-                } else {
-                    j += 1;
-                }
-            }
-            Some(j.min(b.len()))
-        } else if let Some(end) = raw_string_end(b, i) {
-            Some(end)
-        } else if b[i] == b'"' {
-            let mut j = i + 1;
-            while j < b.len() && b[j] != b'"' {
-                j += if b[j] == b'\\' { 2 } else { 1 };
-            }
-            Some((j + 1).min(b.len()))
-        } else if b[i] == b'\'' && b.get(i + 1) == Some(&b'\\') {
-            let j = (i + 3).min(b.len());
-            Some(
-                b[j..]
-                    .iter()
-                    .position(|&c| c == b'\'')
-                    .map_or(b.len(), |p| j + p + 1),
-            )
-        } else if b[i] == b'\'' {
-            let len = s[i + 1..].chars().next().map_or(0, char::len_utf8);
-            (len > 0 && b.get(i + 1 + len) == Some(&b'\'')).then_some(i + 2 + len)
-        } else {
-            None
-        };
-        match text_end {
-            Some(end) => {
-                mask[i..end].fill(false);
-                i = end;
-            }
-            None => i += 1,
-        }
-    }
-    mask
-}
-
-/// End of a raw string (`r"…"`, `r#"…"#`, `br…`, `cr…`) starting at `i`.
-fn raw_string_end(b: &[u8], i: usize) -> Option<usize> {
-    let ident = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
-    let prefixed = |k: usize| matches!(b[k], b'b' | b'c') && (k == 0 || !ident(b[k - 1]));
-    if b[i] != b'r' || (i > 0 && ident(b[i - 1]) && !prefixed(i - 1)) {
-        return None;
-    }
-    let hashes = b[i + 1..].iter().take_while(|&&c| c == b'#').count();
-    if b.get(i + 1 + hashes) != Some(&b'"') {
-        return None;
-    }
-    let mut close = vec![b'#'; hashes + 1];
-    close[0] = b'"';
-    let body = i + 2 + hashes;
-    Some(
-        b[body..]
-            .windows(close.len())
-            .position(|w| w == close.as_slice())
-            .map_or(b.len(), |p| body + p + close.len()),
-    )
-}
+#[path = "support/shipped_code.rs"]
+mod shipped_code;
+use shipped_code::{code_mask, without_test_items};
 
 /// The cut keeps shipped code after a test module, and counts only braces
 /// that are code. A failure means a sweep reads test code as shipped, or
@@ -523,6 +376,62 @@ fn the_nras_pins_are_built_in_nras_rs_alone() {
             "nras.rs edits {field}"
         );
     }
+}
+
+/// NRAS's claims have one version, `nras::CLAIMS_VERSION`: the TD's request
+/// (`nras_client.rs`) and x0ne-sdk's (`attest.rs`) both name it, and no
+/// source writes a value of its own. The two said "3.0" each on its own until
+/// 2026-12-23; one raised alone leaves the other's evidence refused.
+#[test]
+fn the_nras_claims_version_has_one_value() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+    let (mut naming, mut others) = (Vec::new(), Vec::new());
+    for dir in [
+        "x0ne-infer/src",
+        "x0ne-infer/examples",
+        "x0ne-sdk/src",
+        "x0ne-engine-cloud/src",
+        "x0ne-cli/src",
+        "x0ne-confidential/src",
+        "x0ne-ohttp/src",
+    ] {
+        let mut files = Vec::new();
+        sources(&root.join(dir), "", &mut files);
+        assert!(!files.is_empty(), "{dir}");
+        for f in files {
+            let body = std::fs::read_to_string(root.join(dir).join(&f)).unwrap();
+            for line in without_test_items(&body).lines().map(str::trim) {
+                if line.starts_with("//") || !line.contains("claims_version") {
+                    continue;
+                }
+                if line.contains("crate::nras::CLAIMS_VERSION") {
+                    naming.push(format!("{dir}/{f}"));
+                } else {
+                    others.push(format!("{dir}/{f}: {line}"));
+                }
+            }
+        }
+    }
+    assert_eq!(
+        others,
+        ["x0ne-infer/src/nras_client.rs: pub claims_version: String,"],
+        "a claims version that is not nras::CLAIMS_VERSION"
+    );
+    for builder in ["x0ne-infer/src/nras_client.rs", "x0ne-sdk/src/attest.rs"] {
+        let named = naming.iter().filter(|f| *f == builder).count();
+        assert_eq!(named, 1, "{builder}");
+    }
+    let nras = shipped("nras.rs");
+    let defined: Vec<&str> = nras
+        .lines()
+        .filter(|l| l.contains("CLAIMS_VERSION: "))
+        .collect();
+    assert_eq!(defined, ["pub const CLAIMS_VERSION: &str = \"4.0\";"]);
+    let js = std::fs::read_to_string(root.join("x0ne-sdk/js/x0ne-sdk.mjs")).unwrap();
+    assert!(
+        !js.contains("claims_version"),
+        "the wasm builds the request"
+    );
 }
 
 /// The cfg under which `nras.rs` builds a bench's pin (`throwaway_pin`) is
@@ -1051,7 +960,8 @@ fn the_transparency_log_is_pinned_and_the_test_log_never_ships() {
     assert!(t.contains("let Some(rest) = url.strip_prefix(\"https://\") else {"));
 }
 
-/// Shipped Rust sources under `dir`, relative to the workspace, sorted.
+/// Shipped Rust sources under `dir`, relative to the workspace, sorted:
+/// each without its test items, wherever they sit.
 fn rust_files(dir: &Path, root: &Path, out: &mut Vec<(String, String)>) {
     let mut entries: Vec<_> = std::fs::read_dir(dir)
         .unwrap_or_else(|e| panic!("{}: {e}", dir.display()))
@@ -1063,7 +973,7 @@ fn rust_files(dir: &Path, root: &Path, out: &mut Vec<(String, String)>) {
             rust_files(&path, root, out);
         } else if path.extension().is_some_and(|x| x == "rs") {
             let text = std::fs::read_to_string(&path).unwrap();
-            let shipped = text[..text.find("#[cfg(test)]").unwrap_or(text.len())].to_string();
+            let shipped = without_test_items(&text);
             let rel = path.strip_prefix(root).unwrap().display().to_string();
             out.push((rel, shipped));
         }
@@ -1079,6 +989,32 @@ fn reaches_ssh(body: &str) -> bool {
         || body.contains("Command::new(\"ssh")
         || body.contains("\"scp\"")
         || body.contains("Command::new(\"gcloud")
+}
+
+/// SECURITY: the sweeps over whole directories (`rust_files`) read every
+/// shipped line of a file, wherever its test items sit: a shipped line that
+/// reaches SSH after a test item in the middle of a file is seen, and one
+/// inside a test item is not. A failure is a sweep that stops at the first
+/// `#[cfg(test)]`: a test helper put near the top of `cloud_serve.rs`
+/// (2026-12-19) took most of its shipped lines out of every such sweep.
+#[test]
+fn a_shipped_line_after_a_test_item_in_the_middle_of_a_file_is_swept() {
+    let root = Path::new(env!("CARGO_TARGET_TMPDIR")).join("sweep-mid-file-test-item");
+    let dir = root.join("src");
+    std::fs::create_dir_all(&dir).unwrap();
+    let after = "pub fn a() {}\n#[cfg(test)]\nfn helper() {}\n\
+                 pub fn b() { let _ = std::process::Command::new(\"ssh\"); }\n";
+    let inside = "pub fn a() {}\n#[cfg(test)]\n\
+                  fn helper() { let _ = std::process::Command::new(\"ssh\"); }\n";
+    std::fs::write(dir.join("after.rs"), after).unwrap();
+    std::fs::write(dir.join("inside.rs"), inside).unwrap();
+    let mut files = Vec::new();
+    rust_files(&dir, &root, &mut files);
+    let swept: Vec<(&str, bool)> = files
+        .iter()
+        .map(|(rel, body)| (rel.as_str(), reaches_ssh(body)))
+        .collect();
+    assert_eq!(swept, [("src/after.rs", true), ("src/inside.rs", false)]);
 }
 
 /// SECURITY (downgrade to SSH): nothing on the attested path can reach the
@@ -1326,11 +1262,21 @@ fn the_cloud_td_sends_a_streams_head_a_tick_after_the_request() {
 /// answer per lane, none waiting, `server::Admission::cloud()` without a
 /// batch), whatever `--max-queue` parses to: its lanes come from the cloud
 /// config's batch alone. A batch this build cannot step exits 80 before
-/// anything is collected (`core_backend::CoreEngine::linked`). Its quote
-/// limits are `cloud_serve::QuoteLimits::default()`, which no flag moves.
+/// anything is collected (`core_backend::CoreEngine::linked`). The limits
+/// of its two quote gates are `cloud_serve::GateLimits::for_lanes` of those
+/// same lanes, the connections a relay opens to it at once and the callers
+/// behind them, and of nothing else: no flag and no variable moves them.
+/// `run_cloud` binds the engine once, to the config's batch, takes the
+/// limits of both gates from it on one line, and `main.rs` names no quote
+/// limits anywhere else: not one gate's (`QuoteLimits`), and so not
+/// `QuoteLimits::default()`, the limits of a TD without lanes.
+/// `cloud_serve.rs` gives each gate its own of the pair, and
+/// `CloudState::new` refuses a pair past the ceiling before it builds
+/// anything; the shipped file has no other way to a state (the tests' own,
+/// for a bucket out of a test's way, is not compiled in).
 /// The simulated TDs of the tests are built so; this holds `main.rs` to it.
 #[test]
-fn the_cloud_td_keeps_no_queue_and_the_default_quote_limits() {
+fn the_cloud_td_keeps_no_queue_and_sizes_its_quote_limits_on_its_lanes() {
     let main = shipped("main.rs");
     let start = "\nasync fn run_cloud(";
     let body = &main[main.find(start).unwrap_or_else(|| panic!("{start}"))..];
@@ -1339,13 +1285,92 @@ fn the_cloud_td_keeps_no_queue_and_the_default_quote_limits() {
         "let engine = x0ne_infer::core_backend::CoreEngine::of(loaded.config.batch.as_ref());",
         "engine.linked().map_err(|e| (80, e))?;",
         "admission: x0ne_infer::server::Admission::cloud_lanes(engine.lanes()),",
-        "quote_limits: cloud_serve::QuoteLimits::default(),",
+        "quote_limits: cloud_serve::GateLimits::for_lanes(engine.lanes()),",
     ] {
         assert!(body.contains(line), "run_cloud must say {line:?}");
     }
     assert!(
+        !body.contains("QuoteLimits::default()"),
+        "run_cloud must not take the quote limits of a TD without lanes"
+    );
+    assert_eq!(
+        body.matches("let engine").count() + body.matches("let mut engine").count(),
+        1,
+        "run_cloud must bind the engine once, to the config's batch"
+    );
+    for named in ["GateLimits", "quote_limits"] {
+        assert_eq!(
+            main.matches(named).count(),
+            1,
+            "main.rs must name {named} once, where run_cloud takes them from the engine's lanes"
+        );
+    }
+    assert_eq!(
+        main.matches("QuoteLimits").count(),
+        0,
+        "main.rs must not name one gate's limits: both come from the pair run_cloud takes"
+    );
+    let serve = shipped("cloud_serve.rs");
+    for line in [
+        "quotes: QuoteGate::new(p.quote_limits.session),",
+        "e2e_quotes: QuoteGate::new(p.quote_limits.key_documents),",
+    ] {
+        assert!(serve.contains(line), "cloud_serve.rs must say {line:?}");
+    }
+    assert_eq!(
+        serve.matches("QuoteGate::new(").count(),
+        2,
+        "cloud_serve.rs must build its two gates and no other"
+    );
+    let start = "\n    pub fn new(p: CloudParts) -> Arc<Self> {\n";
+    let new = &serve[serve.find(start).unwrap_or_else(|| panic!("{start}")) + start.len()..];
+    let new = &new[..new.find("\n    }\n").unwrap()];
+    let new = new.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(
+        new.starts_with(
+            "// SECURITY: the ceiling is held here, not in the limits' constructor alone. \
+             if let Err(why) = p.quote_limits.within_the_ceiling() { panic!("
+        ) && new.ends_with("} Self::build(p)"),
+        "CloudState::new must refuse quote limits past the ceiling, then build: {new}"
+    );
+    assert_eq!(
+        serve.matches("-> Arc<Self>").count(),
+        2,
+        "cloud_serve.rs must have one way to a state: new, and what it builds once it has checked"
+    );
+    assert_eq!(
+        serve.matches("Self::build(p)").count(),
+        1,
+        "what builds a state must be called by new alone"
+    );
+    assert!(
         main.contains("\n80 CUDA not built in, or a batch this build cannot step,\n"),
         "--help must name both reasons for 80"
+    );
+}
+
+/// SECURITY (denial of service): the quote bucket of a build that serves
+/// refills on the clock and nothing else. A test drives the refill on a
+/// time of its own (`QuoteGate::clock`): the field, its value and its
+/// reading are `#[cfg(test)]`, which no build that serves compiles. A
+/// failure is another time reaching the bucket outside `cfg(test)`: remove
+/// it, or put it back under `cfg(test)`.
+#[test]
+fn the_quote_bucket_refills_on_the_clock_outside_cfg_test() {
+    let flat = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ");
+    let serve = shipped("cloud_serve.rs");
+    let start = serve
+        .find("\npub struct QuoteGate {\n")
+        .expect("pub struct QuoteGate");
+    let fields = &serve[start..start + serve[start..].find("\n}\n").unwrap()];
+    assert!(!fields.contains("clock:"), "{fields}");
+    let gate = inherent_impl(&serve, "QuoteGate");
+    assert!(!gate.contains("clock"), "{gate}");
+    assert!(
+        flat(&gate).contains(
+            "let now = Instant::now(); let every = self.limits.refill_every.as_secs_f64();"
+        ),
+        "QuoteGate::take_token must read the clock: {gate}"
     );
 }
 
@@ -1411,6 +1436,78 @@ fn the_cloud_td_batches_by_secret_under_the_sealed_caller_scope_alone() {
         calls,
         [("main.rs".to_string(), 1)],
         "who turns a gateway to it"
+    );
+}
+
+/// SECURITY (stage 4b): the session batch a TD serves and its
+/// recording twin of the tests step one engine. `core_backend.rs` builds
+/// x0ne Core's session engine at one place (`session_engine`);
+/// `load_session` hands it to `SessionBatchModel::over`, and
+/// `load_session_recording` to `SessionBatchModel::over_recording` with the
+/// history `StepKeys::from_env` opens. The twin is a `#[cfg(test)]` item:
+/// the shipped code has no recorder. A failure is a GPU test that reads the
+/// history of another engine than the served one, a twin that records
+/// nothing, or a recorder in a build that serves.
+#[test]
+fn the_recording_twin_of_the_session_batch_steps_the_served_engine() {
+    let flat = |s: &str| s.split_whitespace().collect::<String>();
+    let (whole, served) = (src("core_backend.rs"), shipped("core_backend.rs"));
+    // A function of the linked module, from its `fn` to its closing brace.
+    let body_of = |source: &str, name: &str| -> String {
+        let start = format!("fn {name}(");
+        let from = source
+            .find(&start)
+            .unwrap_or_else(|| panic!("core_backend.rs: no {start}"));
+        assert!(
+            !source[from + 1..].contains(&start),
+            "core_backend.rs: two {start}"
+        );
+        let rest = &source[from..];
+        let end = rest
+            .find("\n    }\n")
+            .unwrap_or_else(|| panic!("core_backend.rs: {start} has no end"));
+        flat(&rest[..end])
+    };
+    assert_eq!(
+        whole.matches("SessionEngine::build(").count(),
+        1,
+        "the session engine is built at one place"
+    );
+    assert!(
+        body_of(&served, "session_engine").contains("letengine=SessionEngine::build("),
+        "session_engine builds the session engine"
+    );
+    let built = "let(engine,opened)=session_engine(artifacts,weights,device,shape)?;";
+    let handed = "Box::new(CoreSessionStep::new(engine)),opened.tokenizer,opened.eos_ids,\
+                  opened.digest_hex,device.into(),";
+    let serves = body_of(&served, "load_session");
+    for line in [built, &format!("SessionBatchModel::over({handed})")] {
+        assert!(serves.contains(line), "load_session must say {line:?}");
+    }
+    for recorder in ["fn load_session_recording(", "over_recording(", "StepKeys"] {
+        assert!(
+            !served.contains(recorder),
+            "the shipped core_backend.rs names {recorder:?}"
+        );
+    }
+    let twin = body_of(&whole, "load_session_recording");
+    for line in [
+        built,
+        "letkeys=crate::step_keys::StepKeys::from_env()?.ok_or_else(",
+        &format!("SessionBatchModel::over_recording({handed}keys,)"),
+    ] {
+        assert!(
+            twin.contains(line),
+            "load_session_recording must say {line:?}"
+        );
+    }
+    assert!(
+        !twin.contains("SessionBatchModel::over("),
+        "the twin builds a model that records nothing"
+    );
+    assert!(
+        flat(&whole).contains("#[cfg(test)]pub(crate)fnload_session_recording("),
+        "the twin is an item of the tests alone"
     );
 }
 
