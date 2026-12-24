@@ -209,8 +209,9 @@ template, 535 with Ministral 3's). The long prompt is `"Here is a list. " +
   (31 of 31 requests). The one-token answer took 1.203, 1.214, 1.302 and
   2.810 s (medians): padded times, as are those of the 129-token answers, so
   no decode rate is derived from them ([Method](#method)).
-- `ministral3:14b` is no longer served ([CHANGELOG](../CHANGELOG.md),
-  2026-11-04); its rows stay as dated measurements.
+- `ministral3:14b` left the catalog on 2026-11-04 and is back since
+  2026-12-12, on x0ne Core ([CHANGELOG](../CHANGELOG.md)); its rows are of the
+  engine before x0ne Core.
 - The Engine in the TD is not the same from one run to the next. The 42.51
   and 71.17 tok/s of `qwen3:8b` come from different sources (the 2026-10-22
   ones include the decode change of 2026-10-21, CHANGELOG) on different VMs;
@@ -246,7 +247,7 @@ run of 2026-11-04 streamed instead
 ([its section](#this-engine-on-x0ne-core-h100-streamed-through-the-relay)):
 
 ```sh
-x0ne-engine cloud up --zone us-central1-a --model qwen3:8b --reference x0ne-cvm-<version>.json
+x0ne cloud up --zone us-central1-a --model qwen3:8b --reference x0ne-cvm-<version>.json
 K=$(cat "$XDG_RUNTIME_DIR/x0ne-engine/local.key")
 body() { jq -nc --arg m qwen3:8b --arg c "$1" --argjson n "$2" '{model:$m,messages:[{role:"user",content:$c}],max_tokens:$n}'; }
 req() { curl -s -o "$1.json" -w "$1: %{time_total} s, HTTP %{http_code}\n" -H "Authorization: Bearer $K" \
@@ -277,9 +278,9 @@ each answer, `usage`, `finish_reason` and the receipt fields named in
   `qwen3:32b` ran once, n = 3, on one VM; `qwen3:8b` on three (2026-10-17,
   2026-10-22, 2026-11-04) and `ministral3:14b` on two, with different Engine
   sources.
-- **The decode rate of `ministral3:14b` on the H100**, a model no longer
-  served. Its two runs
-  (2026-10-28 and 2026-10-31) answered through a TD that padded the time
+- **The decode rate of `ministral3:14b` on the H100**, on either
+  engine. Its two runs, on the engine before x0ne Core
+  (2026-10-28 and 2026-10-31), answered through a TD that padded the time
   of a whole answer, and their times do not give it ([Method](#method)).
 - **Long prompts on the H100** beyond one 16,021-token and one 32,021-token
   stream (n = 1 each) and the 16,590-token turns of the session KV cache

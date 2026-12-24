@@ -194,6 +194,11 @@ impl Decoder {
                  (no query scale, no weights prefix here)"
             );
         }
+        if cfg.arch == Architecture::GptOss {
+            candle_core::bail!(
+                "gpt_oss is not computed by this decoder (no attention sinks, no MXFP4 experts)"
+            );
+        }
         let device = vb.device().clone();
         let m = vb.pp("model");
         let embed = m.get((cfg.vocab_size, cfg.hidden_size), "embed_tokens.weight")?;

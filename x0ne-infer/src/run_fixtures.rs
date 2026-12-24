@@ -5,9 +5,12 @@
 //! and `reference/x0ne-cvm-<image version>.json`. Nothing is written unless the
 //! relay's report in the document says VERIFIED with this very reference, the
 //! quote verifies to the pinned Intel root, the log replays to the quote, the
-//! reference passes that log (`reference::check_image_rtmr0_reported`, the
-//! lab's replay: the run's reference reported RTMR0) and the release archive
-//! key signed it; `test_key` accepts a TEST-key run and says so in the notes.
+//! reference passes that log and the release archive key signed it; `test_key`
+//! accepts a TEST-key run and says so in the notes. A reference that pins RTMR0
+//! (`gce-endorsed`, the only policy the relay takes since 2026-10-31) passes by
+//! the relay's own checks, on Google's firmware binary and its endorsement,
+//! given as files and verified first; one that reports it, by the lab's replay
+//! (`reference::check_image_rtmr0_reported`), which takes no such file.
 //! `make run-fixtures` (ci/ci.sh), `examples/run_fixtures.rs`.
 
 use crate::pcs::TrustAnchor;
@@ -35,6 +38,13 @@ pub struct Inputs<'a> {
     pub machine: &'a str,
     /// The root the quote's PCK chain must end on: Intel's, outside tests.
     pub tdx: &'a TrustAnchor,
+    /// Google's firmware binary of the run and its launch endorsement
+    /// (`.binarypb`): both for a reference that pins RTMR0 (`gce-endorsed`),
+    /// neither for one that reports it.
+    pub firmware: Option<&'a [u8]>,
+    pub endorsement: Option<&'a [u8]>,
+    /// The root the endorsement's signer must chain to: Google's, outside tests.
+    pub gce_root_der: &'a [u8],
     /// The clock the quote's certificates and the signature are judged at.
     pub now_unix: u64,
     /// Accept a reference the release archive key did not sign (TEST key).
@@ -62,6 +72,72 @@ fn sha256_hex(b: &[u8]) -> String {
         .iter()
         .map(|x| format!("{x:02x}"))
         .collect()
+}
+
+/// The run's log against its reference, RTMR0 included. `gce-endorsed`: the
+/// relay's own checks (`remote_verify.rs`, steps 5 and 6) on the binary and
+/// the endorsement given, each verified first. Any other policy: the lab's
+/// replay, which reads neither and so refuses to be given one.
+fn check_image(
+    i: &Inputs,
+    doc: &serde_json::Value,
+    r: &reference::Reference,
+    claims: &x0ne_confidential::tdx_quote::TdxQuoteClaims,
+    events: &[ccel::Event],
+) -> Result<(reference::ImageReport, Option<String>), String> {
+    let against = |e: String| format!("reference against this run: {e}");
+    if r.rtmr0.policy != reference::RTMR0_GCE_ENDORSED {
+        if i.firmware.is_some() || i.endorsement.is_some() {
+            return Err(format!(
+                "a firmware binary or an endorsement was given, and the reference's rtmr0.policy \
+                 {:?} checks neither",
+                r.rtmr0.policy
+            ));
+        }
+        return reference::check_image_rtmr0_reported(r, i.machine, claims, events)
+            .map(|report| (report, None))
+            .map_err(against);
+    }
+    let (Some(binary), Some(blob)) = (i.firmware, i.endorsement) else {
+        return Err(
+            "the reference pins RTMR0 to Google's endorsed firmware (gce-endorsed): it needs that \
+             binary (--firmware, RUN_FIRMWARE) and its endorsement (--endorsement, \
+             RUN_ENDORSEMENT), both"
+                .into(),
+        );
+    };
+    let root = ccel::hex(&crate::tls::spki_sha256_of_cert(i.gce_root_der)?);
+    if r.mrtd.root_spki_sha256 != root {
+        return Err(format!(
+            "the reference names Google root {}, this tool pins {root}",
+            r.mrtd.root_spki_sha256
+        ));
+    }
+    // The signer's certificate is judged on the day of the run, as the relay judged it.
+    let day = crate::tcb::date_unix(&format!("{}T00:00:00Z", i.date))
+        .ok_or_else(|| format!("date {:?}: no such day", i.date))?;
+    let endorsement = crate::gce_endorsement::verify(blob, i.gce_root_der, day)
+        .map_err(|e| format!("Google endorsement: {e}"))?;
+    reference::check_mrtd(r, i.machine, &endorsement, &claims.mr_td)
+        .map_err(|e| format!("MRTD: {e}"))?;
+    let firmware = crate::tdvf::verify_endorsed(binary, &endorsement, &claims.mr_td)
+        .map_err(|e| format!("firmware: {e}"))?;
+    let said = doc["report"]["firmware_sha384_hex"]
+        .as_str()
+        .ok_or("the relay's report names no firmware (firmware_sha384_hex)")?;
+    if said != firmware.sha384_hex {
+        return Err(format!(
+            "the run's relay measured firmware {said}, the binary given is {}",
+            firmware.sha384_hex
+        ));
+    }
+    let report =
+        reference::check_image_with(r, i.machine, claims, events, &firmware).map_err(against)?;
+    let note = format!(
+        "RTMR0 pinned to Google's firmware {} (svn {}), endorsed by {}",
+        firmware.sha384_hex, firmware.tdx_svn, endorsement.signer_subject
+    );
+    Ok((report, Some(note)))
 }
 
 pub fn build(i: &Inputs) -> Result<Fixtures, String> {
@@ -118,8 +194,7 @@ pub fn build(i: &Inputs) -> Result<Fixtures, String> {
         ));
     }
     let r = reference::parse(i.reference).map_err(|e| format!("reference: {e}"))?;
-    let report = reference::check_image_rtmr0_reported(&r, i.machine, &claims, &events)
-        .map_err(|e| format!("reference against this run: {e}"))?;
+    let (report, firmware_note) = check_image(i, &doc, &r, &claims, &events)?;
     // A relay pinning the TEST key says VERIFIED too (remote_verify.rs).
     let release = crate::archive_key::RELEASE
         .as_ref()
@@ -172,6 +247,7 @@ pub fn build(i: &Inputs) -> Result<Fixtures, String> {
         ),
         format!("reference sha256 {}", sha256_hex(i.reference)),
     ];
+    notes.extend(firmware_note);
     if let Some(n) = test_note {
         notes.insert(0, n);
     }
@@ -261,6 +337,9 @@ mod tests {
             image: IMAGE,
             machine: "a3-highgpu-1g",
             tdx,
+            firmware: None,
+            endorsement: None,
+            gce_root_der: crate::gce_endorsement::ROOT_1_DER,
             now_unix: NOW,
             test_key: true,
         }
@@ -379,6 +458,290 @@ mod tests {
         for rtmr in ["RTMR1 758a634e6bf5d06a", "RTMR2 8b1d6ce2e48f55ac"] {
             assert!(f.notes.iter().any(|n| n.starts_with(rtmr)), "{:?}", f.notes);
         }
+    }
+
+    /// The 0.2.3 reference with RTMR0 pinned, from the boot of 2026-10-18.
+    const PINNED_023: &[u8] =
+        include_bytes!("../tests/run_fixtures/x0ne-cvm-0.2.3-rtmr0-pinned.json");
+    /// Google's endorsement of the MRTD that boot quoted.
+    const ENDORSED_1018: &[u8] = include_bytes!("../tests/gce_endorsement_tdx_c1ee9c16.binarypb");
+
+    /// The boot of 2026-10-18 as it would read on the synthetic firmware
+    /// (`tdvf.rs` tests): the log with that firmware's configuration volume in
+    /// its slot, the TD report with its MRTD and the RTMR0 the log replays to,
+    /// signed under the `pcs` tests' root, and the reference that pins RTMR0,
+    /// naming the TEST Google root of the endorsement. Google's own binary is
+    /// not in the tree: the good case under Google's root is the real run's.
+    struct Pinned {
+        quote: Vec<u8>,
+        log: Vec<u8>,
+        reference: serde_json::Value,
+        endorsement: Vec<u8>,
+        tdx: TrustAnchor,
+    }
+
+    /// What a test changes of the tool's inputs.
+    struct Given<'a> {
+        date: &'a str,
+        firmware: Option<&'a [u8]>,
+        endorsement: Option<&'a [u8]>,
+        gce_root_der: &'a [u8],
+    }
+
+    fn google() -> &'static crate::gce_endorsement::tests::fake_google::FakeGoogle {
+        crate::gce_endorsement::tests::fake_google::fake_google()
+    }
+
+    fn put(bytes: &mut [u8], from: &[u8; 48], to: &[u8; 48]) {
+        let at = bytes.windows(48).position(|w| w == from).unwrap();
+        bytes[at..at + 48].copy_from_slice(to);
+    }
+
+    fn pinned() -> Pinned {
+        use crate::tdvf::tests::{synthetic, synthetic_cfv, synthetic_mrtd, unhex48};
+        let mut log = LOG_1018.to_vec();
+        let cfv = unhex48(crate::reference::tests::CFV_53C558FE);
+        put(&mut log, &cfv, &synthetic_cfv());
+        let (events, _) = ccel::parse_with_end(&log).unwrap();
+        let claims = x0ne_confidential::tdx_quote::parse(QUOTE_1018).unwrap();
+        let mut quote = QUOTE_1018[..TD_REPORT.end].to_vec();
+        put(&mut quote, &claims.mr_td, &synthetic_mrtd());
+        let rtmr0 = ccel::replay(&events).unwrap()[0];
+        put(&mut quote, &claims.rtmr[0], &rtmr0);
+        let signed = crate::pcs::tests::fixture_signing(&quote);
+        let mut reference: serde_json::Value = serde_json::from_slice(PINNED_023).unwrap();
+        let root = crate::tls::spki_sha256_of_cert(&google().root_der).unwrap();
+        reference["mrtd"]["root_spki_sha256"] = ccel::hex(&root).into();
+        Pinned {
+            quote: signed.quote,
+            log,
+            reference,
+            endorsement: google().endorse_binary(synthetic(), &[synthetic_mrtd()]),
+            tdx: TrustAnchor::RootDer(signed.root_der),
+        }
+    }
+
+    impl Pinned {
+        /// What the relay reported of the run: this reference, this firmware.
+        fn report(&self) -> serde_json::Value {
+            let mut said = report("Verified", &self.reference_bytes());
+            let binary = sha2::Sha384::digest(crate::tdvf::tests::synthetic());
+            said["firmware_sha384_hex"] = ccel::hex(&binary).into();
+            said
+        }
+
+        fn reference_bytes(&self) -> Vec<u8> {
+            serde_json::to_vec(&self.reference).unwrap()
+        }
+
+        /// The fixtures of this run, `edit` applied to what the tool is given.
+        fn build_with<'a>(&'a self, edit: impl FnOnce(&mut Given<'a>)) -> Result<Fixtures, String> {
+            self.build_reported(self.report(), edit)
+        }
+
+        fn build_reported<'a>(
+            &'a self,
+            report: serde_json::Value,
+            edit: impl FnOnce(&mut Given<'a>),
+        ) -> Result<Fixtures, String> {
+            let mut given = Given {
+                date: "2026-10-18",
+                firmware: Some(crate::tdvf::tests::synthetic()),
+                endorsement: Some(&self.endorsement),
+                gce_root_der: &google().root_der,
+            };
+            edit(&mut given);
+            let doc = document(&self.quote, &self.log, report);
+            let reference = self.reference_bytes();
+            build(&Inputs {
+                date: given.date,
+                firmware: given.firmware,
+                endorsement: given.endorsement,
+                gce_root_der: given.gce_root_der,
+                ..inputs(&doc, &reference, &self.tdx)
+            })
+        }
+    }
+
+    /// A reference that pins RTMR0 gives its fixtures once the binary and its
+    /// endorsement verify, and the notes name the firmware.
+    #[test]
+    fn a_run_whose_reference_pins_rtmr0_gives_its_fixtures() {
+        let run = pinned();
+        let f = run.build_with(|_| ()).expect("the pinned run");
+        assert_eq!(f.files.len(), 4);
+        assert_eq!(f.files[3].1, run.reference_bytes());
+        let m: serde_json::Value = serde_json::from_slice(&f.files[0].1).unwrap();
+        let claims = x0ne_confidential::tdx_quote::parse(QUOTE_1018).unwrap();
+        for n in [1, 2] {
+            assert_eq!(
+                m["registers"][format!("rtmr{n}")],
+                ccel::hex(&claims.rtmr[n]).as_str()
+            );
+        }
+        let binary = ccel::hex(&sha2::Sha384::digest(crate::tdvf::tests::synthetic()));
+        assert!(
+            f.notes
+                .iter()
+                .any(|n| n.starts_with("RTMR0 pinned") && n.contains(&binary)),
+            "{:?}",
+            f.notes
+        );
+    }
+
+    /// SECURITY: RTMR0 pinned and nothing to check it on: refused, naming both
+    /// files, whichever is missing. Never the replay that reports RTMR0.
+    #[test]
+    fn a_run_that_pins_rtmr0_needs_the_binary_and_its_endorsement() {
+        let run = pinned();
+        let without: [fn(&mut Given); 3] = [
+            |i| (i.firmware, i.endorsement) = (None, None),
+            |i| i.firmware = None,
+            |i| i.endorsement = None,
+        ];
+        for edit in without {
+            let e = run.build_with(edit).unwrap_err();
+            assert!(
+                e.contains("RUN_FIRMWARE") && e.contains("RUN_ENDORSEMENT"),
+                "{e}"
+            );
+        }
+    }
+
+    /// A reference that reports RTMR0 checks no firmware: a file given for it
+    /// is refused, not passed over.
+    #[test]
+    fn a_firmware_given_for_a_reference_that_checks_none_is_refused() {
+        let intel = TrustAnchor::intel_production();
+        let doc = document(QUOTE_1018, LOG_1018, report("Verified", REFERENCE_023));
+        let synthetic = crate::tdvf::tests::synthetic();
+        for (firmware, endorsement) in [
+            (Some(synthetic), Some(ENDORSED_1018)),
+            (Some(synthetic), None),
+            (None, Some(ENDORSED_1018)),
+        ] {
+            let e = build(&Inputs {
+                firmware,
+                endorsement,
+                ..run_1018(&doc, &intel)
+            })
+            .unwrap_err();
+            assert!(e.contains("checks neither"), "{e}");
+        }
+    }
+
+    /// SECURITY: one byte of the binary changed, wherever it is, and an empty
+    /// file: not the firmware Google endorsed.
+    #[test]
+    fn a_binary_google_did_not_endorse_is_refused() {
+        let run = pinned();
+        let good = crate::tdvf::tests::synthetic();
+        let mut others = vec![Vec::new()];
+        for at in [0, good.len() / 2, good.len() - 1] {
+            let mut b = good.to_vec();
+            b[at] ^= 1;
+            others.push(b);
+        }
+        for other in others {
+            let e = run.build_with(|i| i.firmware = Some(&other)).unwrap_err();
+            assert!(e.contains("is not the firmware Google endorsed"), "{e}");
+        }
+    }
+
+    /// SECURITY: an endorsement of another MRTD than the quote's: our Google's
+    /// for this very binary, and Google's own of the real boot. The real boot
+    /// with Google's endorsement and another binary is refused on the binary.
+    #[test]
+    fn an_endorsement_of_another_mrtd_is_refused() {
+        let run = pinned();
+        let synthetic = crate::tdvf::tests::synthetic();
+        let other = google().endorse_binary(synthetic, &[[0x66; 48]]);
+        let e = run
+            .build_with(|i| i.endorsement = Some(&other))
+            .unwrap_err();
+        assert!(e.contains("is not in the Google endorsement"), "{e}");
+
+        let mut under_google = pinned();
+        under_google.reference = serde_json::from_slice(PINNED_023).unwrap();
+        let e = under_google
+            .build_with(|i| {
+                i.endorsement = Some(ENDORSED_1018);
+                i.gce_root_der = crate::gce_endorsement::ROOT_1_DER;
+            })
+            .unwrap_err();
+        assert!(e.contains("is not in the Google endorsement"), "{e}");
+
+        let intel = TrustAnchor::intel_production();
+        let doc = document(QUOTE_1018, LOG_1018, report("Verified", PINNED_023));
+        let e = build(&Inputs {
+            reference: PINNED_023,
+            firmware: Some(synthetic),
+            endorsement: Some(ENDORSED_1018),
+            ..run_1018(&doc, &intel)
+        })
+        .unwrap_err();
+        assert!(e.contains("is not the firmware Google endorsed"), "{e}");
+    }
+
+    /// SECURITY: the endorsement stands on the pinned root alone: its signature
+    /// altered, or signed under another root than the one pinned, refused.
+    #[test]
+    fn an_endorsement_the_pinned_root_did_not_sign_is_refused() {
+        let run = pinned();
+        let mut altered = run.endorsement.clone();
+        *altered.last_mut().unwrap() ^= 1;
+        let e = run
+            .build_with(|i| i.endorsement = Some(&altered))
+            .unwrap_err();
+        assert!(e.starts_with("Google endorsement: "), "{e}");
+
+        let mut under_google = pinned();
+        under_google.reference = serde_json::from_slice(PINNED_023).unwrap();
+        let e = under_google
+            .build_with(|i| i.gce_root_der = crate::gce_endorsement::ROOT_1_DER)
+            .unwrap_err();
+        assert!(e.contains("not issued by the pinned root"), "{e}");
+
+        // The reference names the root it was written under: another is refused.
+        let e = under_google.build_with(|_| ()).unwrap_err();
+        assert!(e.contains("names Google root"), "{e}");
+    }
+
+    /// SECURITY: the relay's report names the firmware it measured: another
+    /// one, or none, is not the run these files are of.
+    #[test]
+    fn a_report_that_names_another_firmware_is_refused() {
+        let run = pinned();
+        let mut other = run.report();
+        other["firmware_sha384_hex"] = "53".repeat(48).into();
+        let e = run.build_reported(other, |_| ()).unwrap_err();
+        assert!(e.contains("relay measured firmware"), "{e}");
+        let mut none = run.report();
+        none.as_object_mut().unwrap().remove("firmware_sha384_hex");
+        let e = run.build_reported(none, |_| ()).unwrap_err();
+        assert!(e.contains("names no firmware"), "{e}");
+    }
+
+    /// SECURITY: with a firmware that verifies, the reference still pins each
+    /// RTMR0 event of the host and the firmware's lowest SVN.
+    #[test]
+    fn a_verified_firmware_does_not_excuse_the_rest_of_the_reference() {
+        let mut run = pinned();
+        run.reference["rtmr0"]["events_sha384"]["a3-highgpu-1g"][0] = "ab".repeat(48).into();
+        let e = run.build_with(|_| ()).unwrap_err();
+        assert!(e.contains("RTMR0 event"), "{e}");
+        let mut run = pinned();
+        run.reference["mrtd"]["min_svn"] = 3.into();
+        let e = run.build_with(|_| ()).unwrap_err();
+        assert!(e.contains("below the reference's minimum"), "{e}");
+    }
+
+    /// The endorsement is judged on the day of the run: a date that is no day
+    /// of the calendar is refused.
+    #[test]
+    fn a_run_on_a_day_that_does_not_exist_is_refused() {
+        let e = pinned().build_with(|i| i.date = "2026-02-30").unwrap_err();
+        assert!(e.contains("no such day"), "{e}");
     }
 
     /// SECURITY: the reference copied is the one the run's relay

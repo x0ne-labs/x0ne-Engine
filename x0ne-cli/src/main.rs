@@ -2,7 +2,9 @@
 //! process (exec) with the program of the command, `x0ne-engine`, `x0ne-run` or `x0ne-code`,
 //! taken from the directory x0ne is installed in, never from `$PATH`, and only when that
 //! program is an ELF program for the processor x0ne was built for, in a file that no one but
-//! its owner can change, in a directory no one else can write either.
+//! its owner can change, in a directory no one else can write either. One other place, under
+//! the same checks: `x0ne-code`, which x0ne Harness installs, is looked for in `~/.local/bin`
+//! when x0ne is in `~/.local/lib/x0ne/<version>`, as install.sh puts it (`users_bin`).
 
 mod sys;
 
@@ -54,6 +56,7 @@ const ET_DYN: u16 = 3;
 const USAGE: &str = "\
 x0ne: one command for x0ne Engine. It replaces itself with the program of the
 command, taken from the directory x0ne is installed in, never from $PATH.
+An x0ne of ~/.local/lib/x0ne also looks for x0ne-code in ~/.local/bin.
 
 USAGE:
   x0ne <command> [arguments]
@@ -207,7 +210,7 @@ fn runnable(name: &str) -> Result<(PathBuf, File), Refusal> {
             quoted(dir.join("x0ne"))
         )));
     }
-    let (path, file) = checked(dir, name)?;
+    let (path, file) = sibling(dir, name)?;
     // Both were just read, the link and the open file. Should either fail now, this check is
     // skipped and the name check stops the next x0ne: the file it runs as is the one opened,
     // under the program's name.
@@ -239,6 +242,34 @@ fn dir_of_exe(exe: &Path) -> Result<&Path, Refusal> {
             "its own file {} has no directory",
             quoted(exe)
         ))),
+    }
+}
+
+/// `~/.local/bin`, for x0ne in `~/.local/lib/x0ne/<version>`: read from x0ne's own directory,
+/// never from `$HOME` or `$PATH`. install.sh puts the link to x0ne there, so whoever can
+/// write there chooses what `x0ne` is already.
+fn users_bin(dir: &Path) -> Option<PathBuf> {
+    let releases = dir.parent()?;
+    let local = releases.parent()?.parent()?;
+    releases
+        .ends_with(".local/lib/x0ne")
+        .then(|| local.join("bin"))
+}
+
+/// The sibling `name` of x0ne's directory `dir`, checked and open. x0ne-code alone has a
+/// second place, `users_bin`, and only when `dir` has no file of that name: one refused in
+/// `dir` is refused.
+fn sibling(dir: &Path, name: &str) -> Result<(PathBuf, File), Refusal> {
+    let own = checked(dir, name);
+    match (&own, users_bin(dir)) {
+        (Err(r), Some(bin)) if name == CODE && r.code == 127 => {
+            if bin.is_dir() {
+                checked(&bin, name)
+            } else {
+                Err(Refusal::missing(name, &bin.join(name)))
+            }
+        }
+        _ => own,
     }
 }
 
@@ -528,7 +559,7 @@ fn version() -> ExitCode {
     // Every sibling checked, and kept open, before any is run: what a probe does to the
     // directory changes none of the files the next probes run.
     let dir = install_dir();
-    let siblings = SIBLINGS.map(|name| dir.clone().and_then(|d| checked(&d, name)));
+    let siblings = SIBLINGS.map(|name| dir.clone().and_then(|d| sibling(&d, name)));
     for (name, sibling) in SIBLINGS.into_iter().zip(siblings) {
         let line = match sibling {
             Ok((path, file)) => {

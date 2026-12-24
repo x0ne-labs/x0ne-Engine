@@ -907,6 +907,13 @@ impl CandleBackend {
         let a = &self.artifacts;
         let digest_hex = served_digest(&a.config_json, &a.tokenizer_json, weights)?;
         let spec = ModelSpec::parse(&self.artifacts.config_json)?.served_as(&digest_hex);
+        // gpt-oss: experts in MXFP4 and attention with sinks, neither built here.
+        if spec.arch == Architecture::GptOss {
+            anyhow::bail!(
+                "{} is not implemented by the candle reference (MXFP4 experts, attention sinks)",
+                spec.arch.name()
+            );
+        }
         // No sparse block here: its checkpoint would not build as a dense model.
         if spec.arch == Architecture::Qwen3Moe {
             anyhow::bail!(
@@ -2982,78 +2989,6 @@ pub(crate) mod tests {
             }
         }
 
-        /// SECURITY: a kept conversation's keys and values are zeroed when it
-        /// ends: after its time without a turn, after a turn that asks to end
-        /// it, after a turn that fails, and with the model. A spent handle
-        /// continues nothing. A failure: a cache left resident, or freed
-        /// unzeroed, past the end the docs give.
-        #[test]
-        fn a_kept_conversation_is_zeroed_when_it_ends() {
-            // Its time passes: the reaper zeroes it.
-            let loaded = loaded(Duration::from_millis(50));
-            let p = prompt();
-            run(&loaded, &p, Some(&turn(Route::Chat, None, 1, false)));
-            let left = probe(&loaded).unwrap();
-            let deadline = Instant::now() + Duration::from_secs(10);
-            while probe(&loaded).is_some() && Instant::now() < deadline {
-                std::thread::sleep(Duration::from_millis(20));
-            }
-            assert!(
-                probe(&loaded).is_none() && zeroed(&left),
-                "zeroed by its timer"
-            );
-            let late = turn(Route::Chat, Some(1), 2, false);
-            run(&loaded, &p, Some(&late));
-            assert_eq!(reused(&late), (1, 0));
-
-            // A turn that asks to end it: nothing kept after it.
-            let loaded = loaded_for_ever();
-            run(&loaded, &p, Some(&turn(Route::Chat, None, 1, false)));
-            let left = probe(&loaded).unwrap();
-            let last = turn(Route::Chat, Some(1), 2, true);
-            run(&loaded, &p, Some(&last));
-            assert_eq!(reused(&last), (2, 19));
-            assert!(probe(&loaded).is_none() && zeroed(&left));
-            let after = turn(Route::Chat, Some(2), 3, false);
-            run(&loaded, &p, Some(&after));
-            assert_eq!(reused(&after), (1, 0), "ended");
-
-            // A spent handle: its turn ran, the next handle is the live one.
-            let again = turn(Route::Chat, Some(2), 4, false);
-            run(&loaded, &p, Some(&again));
-            assert_eq!(reused(&again), (1, 0), "spent");
-
-            // A turn that fails: nothing kept, the cache zeroed.
-            let left = probe(&loaded).unwrap();
-            let mut gone = crate::stepped::tests::Recorder {
-                break_at: Some(0),
-                ..Default::default()
-            };
-            let failed = turn(Route::Chat, Some(4), 5, false);
-            let e = loaded
-                .generate_turn(
-                    &words(&p),
-                    &GenerationParams::greedy(3),
-                    Some(&failed),
-                    &mut gone,
-                )
-                .unwrap_err();
-            assert!(e.downcast_ref::<Cancelled>().is_some(), "{e:#}");
-            assert!(failed.reused().is_none());
-            assert!(probe(&loaded).is_none() && zeroed(&left));
-
-            // With the model.
-            run(&loaded, &p, Some(&turn(Route::Chat, None, 6, false)));
-            let left = probe(&loaded).unwrap();
-            drop(loaded);
-            // Dropped here, or by the timer thread if it held the model then.
-            let deadline = Instant::now() + Duration::from_secs(10);
-            while !zeroed(&left) && Instant::now() < deadline {
-                std::thread::sleep(Duration::from_millis(20));
-            }
-            assert!(zeroed(&left), "zeroed when the model is dropped");
-        }
-
         /// A reader whose handler fails at the first delta.
         struct PanicsOnDelta;
 
@@ -3107,6 +3042,86 @@ pub(crate) mod tests {
 
         fn loaded_for_ever() -> Loaded {
             loaded(crate::conversation::KEEP_FOR)
+        }
+
+        /// The tests of this module held on the host's clock: `make ci` runs them
+        /// alone, one at a time, in steps of their own (`test-timing*`,
+        /// ci/inside.sh); the steps that run tests at once skip them: a host whose
+        /// CPUs are all taken can fail them with nothing wrong in the code.
+        mod host_clock {
+            use super::*;
+
+            /// SECURITY: a kept conversation's keys and values are zeroed when it
+            /// ends: after its time without a turn, after a turn that asks to end
+            /// it, after a turn that fails, and with the model. A spent handle
+            /// continues nothing. A failure: a cache left resident, or freed
+            /// unzeroed, past the end the docs give.
+            #[test]
+            fn a_kept_conversation_is_zeroed_when_it_ends() {
+                // Its time passes: the reaper zeroes it.
+                let loaded = loaded(Duration::from_millis(50));
+                let p = prompt();
+                run(&loaded, &p, Some(&turn(Route::Chat, None, 1, false)));
+                let left = probe(&loaded).unwrap();
+                let deadline = Instant::now() + Duration::from_secs(10);
+                while probe(&loaded).is_some() && Instant::now() < deadline {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                assert!(
+                    probe(&loaded).is_none() && zeroed(&left),
+                    "zeroed by its timer"
+                );
+                let late = turn(Route::Chat, Some(1), 2, false);
+                run(&loaded, &p, Some(&late));
+                assert_eq!(reused(&late), (1, 0));
+
+                // A turn that asks to end it: nothing kept after it.
+                let loaded = loaded_for_ever();
+                run(&loaded, &p, Some(&turn(Route::Chat, None, 1, false)));
+                let left = probe(&loaded).unwrap();
+                let last = turn(Route::Chat, Some(1), 2, true);
+                run(&loaded, &p, Some(&last));
+                assert_eq!(reused(&last), (2, 19));
+                assert!(probe(&loaded).is_none() && zeroed(&left));
+                let after = turn(Route::Chat, Some(2), 3, false);
+                run(&loaded, &p, Some(&after));
+                assert_eq!(reused(&after), (1, 0), "ended");
+
+                // A spent handle: its turn ran, the next handle is the live one.
+                let again = turn(Route::Chat, Some(2), 4, false);
+                run(&loaded, &p, Some(&again));
+                assert_eq!(reused(&again), (1, 0), "spent");
+
+                // A turn that fails: nothing kept, the cache zeroed.
+                let left = probe(&loaded).unwrap();
+                let mut gone = crate::stepped::tests::Recorder {
+                    break_at: Some(0),
+                    ..Default::default()
+                };
+                let failed = turn(Route::Chat, Some(4), 5, false);
+                let e = loaded
+                    .generate_turn(
+                        &words(&p),
+                        &GenerationParams::greedy(3),
+                        Some(&failed),
+                        &mut gone,
+                    )
+                    .unwrap_err();
+                assert!(e.downcast_ref::<Cancelled>().is_some(), "{e:#}");
+                assert!(failed.reused().is_none());
+                assert!(probe(&loaded).is_none() && zeroed(&left));
+
+                // With the model.
+                run(&loaded, &p, Some(&turn(Route::Chat, None, 6, false)));
+                let left = probe(&loaded).unwrap();
+                drop(loaded);
+                // Dropped here, or by the timer thread if it held the model then.
+                let deadline = Instant::now() + Duration::from_secs(10);
+                while !zeroed(&left) && Instant::now() < deadline {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                assert!(zeroed(&left), "zeroed when the model is dropped");
+            }
         }
     }
 }

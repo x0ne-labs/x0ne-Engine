@@ -15,7 +15,9 @@ tokens, a default of this server, so an answer may end at 256 tokens with
 `seed` (drawn from `/dev/urandom` when sampling without one), `stop` (a string
 or up to 4, each at most 256 bytes: the answer ends before the first one met,
 `finish_reason: "stop"`), `response_format` (`text` or `json_schema`, below),
-`chat_template_kwargs` (`enable_thinking` alone, [below](#qwen3s-thinking-mode))
+`chat_template_kwargs` (`enable_thinking` alone, [below](#qwen3s-thinking-mode)),
+`reasoning_effort` (`low`, `medium` or `high`, gpt-oss's alone,
+[below](#gpt-oss-harmony-its-channels-and-its-reasoning-effort))
 and `x0ne` (`conversation` and `end_conversation`,
 [below](#x0neconversation-a-conversations-keys-and-values-kept-between-turns);
 x0ne Core, the engine served, refuses `conversation` with a 400; `reference`,
@@ -211,7 +213,7 @@ over drawn schedules of bursts, callers who leave and readers who stop
 (`local_api::tests::streams::the_lanes_and_the_line_hold_over_drawn_schedules`);
 and in the lab through the relay's endpoint, 84 callers behind a held
 request: 20 told busy at once, 64 answered
-(`cloud_e2e_tests::a_flood_past_the_relays_line_is_told_busy_at_once_and_the_line_is_served`).
+(`cloud_e2e_tests::host_clock::a_flood_past_the_relays_line_is_told_busy_at_once_and_the_line_is_served`).
 A body not whole 30 s after its head
 (`local_api::BODY_WITHIN`, the TD's own bound for a body) is cut, answered
 408 and its connection closed, and one still coming when the session stops
@@ -258,7 +260,7 @@ were in: 65 senders that announce 2 MiB each hold the 65 places, a chunked
 sealed request and a request of one byte are told busy at once, the 65 are
 answered 408 at 30 s and not before, and a whole body of 2 MiB is then
 sent on
-(`local_api::tests::streams::a_request_takes_its_place_at_its_head_and_one_past_the_line_is_busy_at_once`);
+(`local_api::tests::streams::host_clock::a_request_takes_its_place_at_its_head_and_one_past_the_line_is_busy_at_once`);
 one place a request, whatever it announces, and given back when its
 sender hangs up
 (`local_api::tests::streams::a_request_takes_one_place_whatever_it_announces`);
@@ -344,7 +346,7 @@ when the refused one had gone on a connection given back).
 Tested in the lab: a refusal
 with `Retry-After: 120`, a connection given back a second later, the
 refused request answered 200 on it within 2 s, no other session quote
-asked (`cloud_e2e_tests::a_connection_given_back_ends_the_wait_of_a_refused_quote`).
+asked (`cloud_e2e_tests::host_clock::a_connection_given_back_ends_the_wait_of_a_refused_quote`).
 The requests that wait for a connection to the TD get one in the order
 they came (since 2026-12-12), by one rule: every usable connection, and
 the turn to open one, is at the request that waited longest. One lock
@@ -408,13 +410,15 @@ It opens its connections to the TD one at a time (since 2026-12-11), each
 attested as the first was before anything is sent on it, and holds that
 turn only while a connection is opened, never through a refusal's wait:
 the requests a TD of several lanes is sent at once would otherwise ask for
-as many session quotes at once, of which the TD takes 10 back to back and
-then one a second. A new connection that fails for another reason (the TD
+as many session quotes at once, which the TD takes from a bucket of as many
+as it has lanes and two more (10 at least, 34 at most; 10 whatever its
+lanes until 2026-12-19), refilled at one a second. A new connection that
+fails for another reason (the TD
 not reached, a session quote that does not come or that the session does
 not take) fails, in the same step, every request then waiting for a
 connection, unsent, the session being lost with it; a request that asks
 after that step is not touched, and keeps its rank
-(`cloud_e2e_tests::callers_behind_a_new_connection_that_fails_fail_with_it`,
+(`cloud_e2e_tests::host_clock::callers_behind_a_new_connection_that_fails_fail_with_it`,
 `remote_verify::tests::the_requests_behind_a_failed_opening_fail_whatever_is_given_back_then`,
 `remote_verify::tests::a_request_that_joins_the_line_as_an_opening_fails_keeps_its_rank`;
 until 2026-12-13 the failures were a count looked at after a connection
@@ -543,17 +547,17 @@ where until 2026-11-24 the sealed one took eleven of each and got a 503
 without the busy code after about 1.3 s; against a lab TD that closes the
 connection after each busy answer, once it has read the body, the sealed
 one is sent at most five times in the first 2 s and answered
-(`cloud_e2e_tests::a_large_request_to_a_td_that_closes_on_busy_is_sent_again_slower_and_served`),
+(`cloud_e2e_tests::host_clock::a_large_request_to_a_td_that_closes_on_busy_is_sent_again_slower_and_served`),
 and a quote refused during the wait is waited out, the question answered
-(`cloud_e2e_tests::a_quote_refused_while_the_td_is_busy_is_waited_out`);
-at T = 5 ms, the TD naming 16 lanes and its quote limits the production
-ones, 16 first requests at once are all answered, the TD never asked two
-session quotes at once
-(`cloud_e2e_tests::a_first_burst_wider_than_the_tds_quote_bucket_reaches_no_caller`),
+(`cloud_e2e_tests::host_clock::a_quote_refused_while_the_td_is_busy_is_waited_out`);
+at T = 5 ms, the TD naming 16 lanes and its quote limits those of a TD
+without lanes (10 quotes back to back), 16 first requests at once are all
+answered, the TD never asked two session quotes at once
+(`cloud_e2e_tests::host_clock::a_first_burst_wider_than_the_tds_quote_bucket_reaches_no_caller`),
 and against a TD that refuses every session quote a caller whose wait is
 2.5 s gets the relay's busy 503 at 2.5 s, a quote asked again each second
 until then
-(`cloud_e2e_tests::a_td_that_refuses_every_session_quote_fails_a_caller_at_the_end_of_its_wait`);
+(`cloud_e2e_tests::host_clock::a_td_that_refuses_every_session_quote_fails_a_caller_at_the_end_of_its_wait`);
 with the clock paused, the sends of a 1 MiB body leave 0, 100, 300, 700
 and 1500 ms after the first and none at the end of a wait of 2.5 s
 (`local_api::tests::streams::a_busy_request_is_sent_again_at_its_pace_until_its_wait`);
@@ -562,7 +566,7 @@ answer and its session quotes coming 1.5 s late, a question with a wait
 of 1 s is sent once, its next connection cut at the end of the wait, the
 question never reaching the TD again, and its caller gets the busy 503
 within 250 ms of that end
-(`cloud_e2e_tests::a_send_whose_connection_is_ready_only_after_its_wait_never_reaches_the_td`);
+(`cloud_e2e_tests::host_clock::a_send_whose_connection_is_ready_only_after_its_wait_never_reaches_the_td`);
 with the clock paused, a send whose connection is not ready in time ends
 the wait, the relay's busy 503 on a first send and the TD's last busy 503
 after one, no send after it
@@ -571,20 +575,20 @@ over an in-memory pipe, a connection not ready by a deadline 200 ms on
 gives up at that deadline, and one ready at once, given a deadline
 already reached, gives up on each of the relay's five sends, no byte
 reaching the TD's end of the pipe
-(`remote_verify::tests::nothing_is_handed_to_a_connection_once_the_deadline_has_passed`);
+(`remote_verify::tests::host_clock::nothing_is_handed_to_a_connection_once_the_deadline_has_passed`);
 at the production tick, the TD closing the connection after each busy
 answer and its session quotes coming 1.5 s late, a whole question, and a
 whole sealed request, whose caller closes its socket while the session
 quote of the next connection is awaited reaches the TD's chat routes
 once and no more, and within 500 ms of that close the relay asks the
 session quote of a connection for the next caller, who is answered
-(`cloud_e2e_tests::a_caller_who_leaves_while_a_new_connection_is_attested_is_not_sent_again`,
-`cloud_e2e_tests::a_sealed_caller_who_leaves_while_a_new_connection_is_attested_is_not_sent_again`);
+(`cloud_e2e_tests::host_clock::a_caller_who_leaves_while_a_new_connection_is_attested_is_not_sent_again`,
+`cloud_e2e_tests::host_clock::a_sealed_caller_who_leaves_while_a_new_connection_is_attested_is_not_sent_again`);
 over an in-memory pipe, a connection not ready whose caller leaves
 250 ms on gives up within 150 ms of that, and one ready at once, its
 caller already gone, gives up on each of the relay's five sends, no byte
 reaching the TD's end of the pipe
-(`remote_verify::tests::nothing_is_handed_to_a_connection_once_the_caller_has_left`),
+(`remote_verify::tests::host_clock::nothing_is_handed_to_a_connection_once_the_caller_has_left`),
 while a question of 1 MiB whose caller leaves once the TD's end has read
 its first bytes still arrives whole
 (`remote_verify::tests::a_request_handed_over_goes_out_whole_when_its_caller_leaves`);
@@ -598,15 +602,15 @@ TD's chat routes at once
 (`cloud_e2e_tests::eight_local_callers_at_once_are_all_answered`); at
 T = 5 ms, three whole questions asked 50 ms apart behind a held stream
 reach the TD's model in the order they were asked
-(`cloud_e2e_tests::callers_in_line_reach_the_td_in_the_order_they_came`),
+(`cloud_e2e_tests::host_clock::callers_in_line_reach_the_td_in_the_order_they_came`),
 and, the waits shortened to 500 ms for a sealed request and 3 s for the
 others, a whole sealed request still in line behind a held stream gets
 the busy 503 some 500 ms after it was asked and never reaches the TD
-(`cloud_e2e_tests::a_sealed_request_still_in_line_at_its_wait_is_told_busy_never_stale`),
+(`cloud_e2e_tests::host_clock::a_sealed_request_still_in_line_at_its_wait_is_told_busy_never_stale`),
 and a whole sealed request whose body comes in two halves 800 ms apart,
 its wait shortened to 500 ms, gets the busy 503 once its body is in and
 never reaches the TD
-(`cloud_e2e_tests::a_sealed_request_whose_body_comes_slower_than_its_wait_is_told_busy_never_sent`). So
+(`cloud_e2e_tests::host_clock::a_sealed_request_whose_body_comes_slower_than_its_wait_is_told_busy_never_sent`). So
 an answer's 200, its end and its count of frames or chunks depend on that
 answer alone: on the simulated TD, a sealed stream asked alone and the
 same stream asked while another was sent 0, 50 or 100 ms after it took the
@@ -621,7 +625,7 @@ behind the one running, the next gets the same busy 503, and an answer
 asked while another runs starts when that turn ends: behind a stream, it
 tells how long the stream ran to within a size; behind a whole answer, it
 tells when that answer left
-(`server::tests::a_stream_queued_behind_a_stream_does_not_tell_how_long_it_ran`).
+(`server::tests::host_clock::a_stream_queued_behind_a_stream_does_not_tell_how_long_it_ran`).
 A caller who closes the TD's connection stops its generation at
 the next token, a whole answer's as a stream's, and one who left before
 its turn has no prompt read; the turn still ends on a size of ticks, ten
@@ -642,7 +646,7 @@ as one trace, a full record and a 170-byte one, 16581 bytes (2026-10-24,
 the `x0ne-pad` header included; 16539 without it). That trace left 1.00 s
 after the request then; since 2026-12-04 it leaves when the answer is
 ready, the same two records
-(`cloud_e2e_tests::two_answers_of_different_lengths_leave_the_same_records_on_the_wire`);
+(`cloud_e2e_tests::host_clock::two_answers_of_different_lengths_leave_the_same_records_on_the_wire`);
 16 KiB of content takes a larger size, 22725 bytes, its body the sixth
 size above 16 KiB (from 16 KiB to 32 KiB the sizes step by 1 KiB); a whole
 answer that fails and one refused for an adapter leave the same records as
@@ -659,7 +663,7 @@ to 8704); when a stream starts: on the cloud TD its 200 leaves a tick
 after the request, whatever the model does (on the simulated TD, a
 generation that started 700 ms late sent its 200 within half a tick of
 100 ms, as one that started at once, its frames until then padding
-comments, `cloud_e2e_tests::a_cloud_streams_head_leaves_a_tick_after_admission`,
+comments, `cloud_e2e_tests::host_clock::a_cloud_streams_head_leaves_a_tick_after_admission`,
 2026-11-24), and on the TD served directly once the generation starts,
 after the turns queued before it; a whole answer's time as it is (since
 2026-12-04), so its prompt's length, its own, and where an error
@@ -710,8 +714,9 @@ whose `content` is an array of parts, not a string, gets a 422
 parameter is an answer to a question the caller did not ask. The receipt
 commits to the text returned, and names the sampling, its seed and the
 digest of a `json_schema` ([below](#response_format-json-held-to-a-schema)).
-The lists live in `HONOURED_FIELDS`, `PINNED_FIELDS` and
-`TOOL_FIELDS` (`openai/request.rs`); field names as in openai-python
+The lists live in `HONOURED_FIELDS`, `PINNED_FIELDS`, `TOOL_FIELDS` and
+`HARMONY_FIELDS`, read for a model that speaks harmony alone (`openai/request.rs`);
+field names as in openai-python
 (`types/chat/completion_create_params.py`).
 
 Every error before a 200 is OpenAI's shape on all three servers (the TD
@@ -730,9 +735,18 @@ model (a full queue on the TD served directly), a full set of open streams
 and a foreign `Host` leave at once, their sentences set by the server; the
 first two are 503s with `Retry-After: 5` and `code: "busy"`
 (`server::BUSY_CODE`), the one refusal a caller may send again unchanged.
-An error quotes at most 64 bytes of a
-field name or JSON path of the request, cut on a character, so that none
-grows past 16 KiB. An error after a stream's 200
+An error repeats no
+field name the caller made up: it names the object the field was in and what that
+object takes. A field of OpenAI's that is not served (`logprobs`, `user`...) is named, and
+so is a word of `response_format` where it does not belong. A body of the wrong shape is
+refused without the value found.
+Nor a property name of a `response_format` schema: an error gives the path of the
+subschema it is about in JSON Schema's own words and positions, at most 96 bytes of it
+(`schema.properties[2].items`: the items of the third property of the root). A property's
+position counts from 0 among the properties of its object sorted by the bytes of their
+names as JSON strings, which is not the order the schema wrote them in. Nor a role: a
+`messages[].role` that Ministral 3's template refuses is answered by a fixed sentence that
+names the roles the template takes there. Nor a `Host` the relay does not answer to. An error after a stream's 200
 is one event, `{"error": {"message", "type": "x0ne_engine", "code"}}`,
 without `param`. On the cloud TD, whose stream's 200 leaves a tick after
 the request, whether or not the generation has started, a refusal found
@@ -761,7 +775,7 @@ stream before its start, gets the 503 a request gets once the lease has
 ended; a stream past its start ends with the error event above,
 `generation failed`, after the text it has sent, and without a receipt
 (`server::tests::a_lease_that_ends_during_a_stream_ends_it_unsigned`,
-`server::tests::a_lease_that_ends_as_the_receipt_is_built_signs_nothing`).
+`server::tests::host_clock::a_lease_that_ends_as_the_receipt_is_built_signs_nothing`).
 
 `GET /v1/models` lists the one model a server serves, as OpenAI's `Model`
 objects: `id` is the name its answers give when a request names none (the
@@ -812,26 +826,109 @@ shown. A block the budget cut is all reasoning, `content` empty, `finish_reason:
   commitment whose text is not shown. Its check of a stream, `check_text`, reads no
   reasoning delta: it refuses a receipt that commits to a reasoning.
 - Refused with a 400 that names the field: on a model without the switch (any family
-  but Qwen3; `false` is accepted there), with a `response_format` schema, on the
+  but Qwen3 and gpt-oss, which reads it as an effort, below; `false` is accepted
+  there), with a `response_format` schema, on the
   relay's `/v1` route (a sealed request crosses the relay unread), on the
   caller-sealed stream, and on the blind batch, until each checks or frames the split.
 - A stream's frames keep their one size: the longer key and the alias take from the
   text's room, which the two copies of a reasoning delta share.
 
-### gpt-oss's reasoning effort
+### gpt-oss: harmony, its channels and its reasoning effort
 
-gpt-oss is not served yet: its prompt format is written (`x0ne-infer/src/harmony.rs`),
-its engine is not. Its system message names the effort it is to reason at: `low`,
-`medium` (its template's default) or `high`. Asked
-`chat_template_kwargs: {"enable_thinking": false}`, the prompt names the low effort
-rather than a 400; absent or `true`, medium (`harmony::thinking_effort`). Its answer is
-split by channel: `analysis` is reasoning, `final` the answer, and an answer of the final
-channel alone has an empty reasoning. The receipt signs the effort as `reasoning_effort`
-(`"low"`, `"medium"` or `"high"`, OpenAI's names for the request field of that name), and
-only beside a reasoning commitment: a receipt that would sign an effort without one is
-not built. It is absent on every other model, whose signed bytes are unchanged. How the
-two channels reach `reasoning_content`, `content` and their commitments is part of
-serving gpt-oss, not written yet.
+Since 2026-12-19 a TD whose model speaks harmony, gpt-oss's format
+(`x0ne-infer/src/harmony.rs`, `LoadedModel::speaks_harmony`), writes its prompt itself, as
+the checkpoint's template does: a system message that names the model's identity, its
+knowledge cutoff, the current date and the reasoning effort. The date is the UTC day of
+the answer's start, the receipt's signed `started_at_unix`: a client rebuilds the prompt
+from its messages, that day and the signed effort, and opens `prompt_commitment_hex` on it.
+x0ne Core runs gpt-oss one answer at a time, Engine's decode loop driving its gpt-oss
+session (`core_backend::gpt_oss`), within 2048 tokens of context, the prompt and the
+completion together (`core_backend::GPT_OSS_CONTEXT`): a prompt of 2048 tokens or more is
+a 413. The server's side is tested on a scripted model that writes ids
+(`harmony::scripted`, and gpt-oss-20b's greedy ids in `tests/harmony_tokens.rs`), and was
+run with gpt-oss-20b on a local RTX 5090 on 2026-12-20, from the catalog's files to an
+answer through the TD's server over HTTP on 127.0.0.1, each channel opened against its
+commitment and the answer checked by x0ne-sdk (`x0ne-infer/src/gpt_oss_core_tests.rs`),
+in no VM.
+
+The effort is OpenAI's `reasoning_effort` (`low`, `medium` or `high`; any other value, a
+400 that names the field) when the request names one; else
+`chat_template_kwargs.enable_thinking`: `false` asks `low` rather than a 400, absent,
+`null` or `true` `medium`, the template's default. Both given, `true` leaves the effort to
+`reasoning_effort`, and `false` allows `low` alone: `medium` or `high` beside it is a 400
+that names `reasoning_effort` (`harmony::asked_effort`); `null` is absent there. Every
+other model refuses the field with a 400 that names it, whatever its value, `null`
+included, before it runs, and so does the relay's `/v1` route on a session of such a
+model: a request parses under what its model reads (`openai::request::Reads::of`). On a
+session of gpt-oss that route refuses the family, not the field (below).
+
+The decode loop hands the split the ids the model wrote, special tokens included, and the
+end token that stopped it (`harmony::generate`): the `analysis` channel is
+`message.reasoning_content`, with `reasoning` beside it, the same text, and the `final`
+channel is `message.content`. Both are always shown, an empty reasoning as `""`, and the
+receipt always commits to both, `reasoning_commitment_hex` on `reasoning_content` and
+`output_commitment_hex` on `content`, beside the effort it signs as `reasoning_effort`
+(`"low"`, `"medium"` or `"high"`); `x0ne-sdk` checks both commitments. A receipt that would
+sign an effort without a reasoning commitment, a harmony answer without its effort, or an
+effort beside one text, whatever the digest of its model, is not built, nor one that would
+sign channels under a digest the catalog does not pin for gpt-oss or past the 2048 tokens
+it is served in, or an effort other than
+the one the committed prompt names (`harmony::effort_of`). The field is absent
+on every other model, whose signed bytes are unchanged. The signer takes gpt-oss's channels
+only as Engine's decode loop gave them at its end, on `<|return|>` or on the budget spent
+(`harmony::Answer`, which nothing else builds), and signs them under that loop's token
+counts alone: what was written of an answer that stopped short, or that was refused, cannot
+be handed to it.
+`<|return|>` ends an answer, `finish_reason: "stop"`, and is not counted in
+`usage.completion_tokens`; the budget cuts one with `"length"`, each channel as far as it
+went. An answer that ends on `<|call|>` (a tool call: no tools are offered), on
+`<|endoftext|>` with budget left, or that is not harmony as served here (the `commentary`
+channel, an unknown channel, a special token out of place, a second analysis or final
+message, a final message closed by `<|end|>`) is not signed: a 500 whose message names
+harmony and quotes nothing of the answer, without `choices` or a receipt. A marker's
+string typed in a message, `<|channel|>` included, is text, and so is one the model
+writes as text.
+
+A receipt of `gpt-oss:120b`, known by its served digest, signs the catalog's `reservation`
+on the model as `model_reservation` (since 2026-12-22): one line that names the quality
+gate the model is served with red, the prompts, the values and their thresholds
+([limitations.md](limitations.md#gpt-oss-120b-does-not-pass-its-quality-gate-on-the-h100)).
+A receipt of that model without it, or with another text, is not signed
+(`registry::catalog::reservation_of`). The field is absent on every other model, whose
+signed bytes are unchanged. `x0ne-sdk` hands it out among the signed fields
+(`receipt::Checked::signed`) and prints nothing: showing it to people is the client's part.
+What the published 0.2.0-beta.9 does with it, from its source, not run: its `x0ne-sdk`
+accepts the receipt and gives no warning of the field; its `receipt::verify_signed`
+refuses the receipt, since it rebuilds the signed bytes without a field it does not know.
+
+The reasoning is gpt-oss's analysis channel as the model wrote it, neither
+filtered nor edited, and it may say what the answer does not. A client that
+shows it to people keeps it apart from the answer: x0ne's chat shows it
+folded, under a warning that it is the model's working, not its answer.
+
+gpt-oss is served whole, on the TD's `/v1` route and on the caller-sealed whole path
+(`/v2/e2e/chat`), the first path for clients: the relay carries it unread. Refused with a
+400 that names the field, before the model runs: `stream: true`, on the TD's stream and on
+the caller-sealed stream (`harmony::WHOLE_ONLY`), a `response_format` schema, `stop`, and
+`x0ne.conversation`. The relay refuses the caller-sealed stream itself, before anything
+leaves: a stream is a media type, which the relay reads. A whole caller-sealed request it
+carries unread, so a `stop`, a schema or a conversation sealed in one leaves the relay, and
+the TD refuses it before the model runs. `/v2/ready` says `"streaming": false`. gpt-oss is loaded only under a served
+digest the catalog pins for it, whatever the start path, and a session of it with weights
+sealed by their owner is refused (exit 96), at the relay before any VM and in the TD: its
+receipt finds its reservation by that digest. A receipt over one text is never signed
+under such a digest. The relay's `/v1` route refuses a session of the `gpt-oss` family,
+known by its name or by the digest of its files (`harmony::is_gpt_oss_model`), before
+anything leaves, whatever the request's fields hold: it has parsed them by
+then, a schema compiled, and answers with the family's refusal, not with theirs
+(`local_api::RELAY_NO_GPT_OSS`): it checks each answer's text as one content, and would
+stop its session on a receipt that commits to a reasoning. A TD fails closed on a model
+it would prompt or step otherwise than its format asks (`harmony::servable`): one served
+under a name of the `gpt-oss` family, or under a digest the catalog pins for it, that does
+not speak harmony, and one that speaks harmony under another digest, under a name that is
+neither the catalog's for its files nor their digest, or that batches its
+requests, of one client or of several. Every request to it gets a 500 that says why, before
+the model runs, and the cloud TD refuses such a model at load.
 
 ### `response_format`: JSON held to a schema
 
@@ -858,7 +955,9 @@ properties only, each at most once, in any order), `items`, `minItems` and
 `maxItems`. `$schema`, `$comment`, `title`, `description`, `default` and
 `examples` are accepted and change nothing. Any other keyword (`pattern`,
 `format`, `minimum`, `minLength`, `anyOf`, `$ref`...) gets a 400 that
-names its path in the schema, before the model runs: a keyword the mask
+gives the path of its subschema, in JSON Schema's words and positions, and names it when it
+is JSON Schema's own (every keyword of draft-07, 2019-09 and 2020-12, and OpenAPI's
+`nullable`), before the model runs: a keyword the mask
 does not hold is refused rather than ignored. Bounds, each a 400 naming
 it: 16 KiB of compact schema, 10 levels of nesting, 512 subschemas, 64
 properties per object, 256 values per `enum`. The answer takes at most one
@@ -1064,7 +1163,7 @@ and that chat gets the 400 above: no chat is answered. Tool definitions are
 refused rather than ignored, because a model that never saw them would answer
 another request than the one the client sent. In Legacy mode Open WebUI sends
 no `tools`, and its chats are answered. Tested with Open WebUI 0.12.3 against
-the relay of `x0ne-engine cloud` and a simulated TD (loopback, 2026-10-22).
+the relay of `x0ne cloud` and a simulated TD (loopback, 2026-10-22).
 The setting is per user: Open WebUI 0.12.3 reads it from the parameters of
 the user's chats (`backend/open_webui/main.py`), and the test set it through
 `POST /api/v1/users/user/settings/update`. Open WebUI's server reaches the

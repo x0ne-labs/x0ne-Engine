@@ -24,4 +24,4 @@ The cloud path: - attested-channel.md: the attested channel between your machine
 The SDK was tested on synthetic TDX evidence and ran on an H100 TDX VM on 2026-10-28, 2026-10-30, 2026-10-31, 2026-11-01 and, on x0ne Core, 2026-11-04, under the TEST archive key and log.
 
 -- none key key+log: docs/running.md: x0ne-infer refuses to start outside a verified TEE and exits 87; Cargo.toml lists it as a member and builds x0ne-engine and x0ne-engine-proxy from it; no pin changes it: the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
-| Crate | What it does | | x0ne-infer | The server, which refuses by construction to serve outside a cryptographically verified trusted execution environment; also the x0ne-engine command and its relay, x0ne-engine-proxy (running.md) |
+| Crate | What it does | | x0ne-infer | The server, which refuses by construction to serve outside a cryptographically verified trusted execution environment; also the x0ne-engine program and its relay, x0ne-engine-proxy (running.md) |

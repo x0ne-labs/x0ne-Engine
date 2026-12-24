@@ -739,52 +739,6 @@ mod tests {
         Some((want, secret, control, counter))
     }
 
-    /// Linux: out of swap and core dumps, not inherited by a fork; in
-    /// `memfd_secret` memory wherever the kernel gives this process some.
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn on_linux_the_secret_is_unevictable_undumped_and_not_inherited() {
-        let s = SecretBytes::from_slice(&[1; 32]).unwrap();
-        let block = vma_of(s.expose().as_ptr() as usize);
-        let flags = vm_flags(&block);
-        let has = |f: &str| flags.iter().any(|x| x == f);
-        match kernel_offers_memfd_secret() {
-            Ok(()) => {
-                let why = SecretBytes::with_backing(32, Backing::SecretMem).err();
-                assert_eq!(s.backing(), Backing::SecretMem, "memfd_secret: {why:?}");
-                assert_eq!(mapped_file(&block), "/secretmem (deleted)", "{block}");
-                // dd: the kernel's VM_DONTDUMP; dc: our MADV_DONTFORK.
-                assert!(has("dd") && has("dc"), "{block}");
-                // No VM_LOCKED ("lo") since 97d34aa65c29 (stable 6.12.113; 6.12.115, 2026-11-05):
-                // the pages stay unevictable, which is what keeps them out of swap.
-                match secretmem_and_ordinary_gains() {
-                    Some((len, secret, control, counter)) => {
-                        assert!(
-                            control < len / 4,
-                            "control: {control} of {len} kB, {counter}"
-                        );
-                        assert!(
-                            secret >= len * 3 / 4,
-                            "{secret} of {len} kB, {counter}: {block}"
-                        );
-                    }
-                    None => assert!(
-                        has("lo"),
-                        "RLIMIT_MEMLOCK leaves no room to measure that the pages are \
-                         unevictable, and this kernel does not mark them VM_LOCKED: {block}"
-                    ),
-                }
-            }
-            Err(e) => {
-                eprintln!("memfd_secret refused here ({e}): the key must be in mlock memory");
-                assert_eq!(s.backing(), Backing::Locked, "{block}");
-                assert_locked_flags(&block);
-            }
-        }
-        let locked = SecretBytes::with_backing(32, Backing::Locked).unwrap();
-        assert_locked_flags(&vma_of(locked.expose().as_ptr() as usize));
-    }
-
     /// `memfd_secret` pages are out of the kernel's direct map: not even this
     /// process reads them through `/proc/self/mem`; a heap buffer, the
     /// control, reads back.
@@ -865,5 +819,59 @@ mod tests {
             Err(Some(libc::EFAULT)),
             "secretmem read through process_vm_readv: {got:?}"
         );
+    }
+
+    /// The tests of this module held on the host's clock: `make ci` runs them
+    /// alone, one at a time, in steps of their own (`test-timing*`,
+    /// ci/inside.sh); the steps that run tests at once skip them: a host whose
+    /// CPUs are all taken can fail them with nothing wrong in the code.
+    mod host_clock {
+        use super::*;
+
+        /// Linux: out of swap and core dumps, not inherited by a fork; in
+        /// `memfd_secret` memory wherever the kernel gives this process some.
+        #[cfg(target_os = "linux")]
+        #[test]
+        fn on_linux_the_secret_is_unevictable_undumped_and_not_inherited() {
+            let s = SecretBytes::from_slice(&[1; 32]).unwrap();
+            let block = vma_of(s.expose().as_ptr() as usize);
+            let flags = vm_flags(&block);
+            let has = |f: &str| flags.iter().any(|x| x == f);
+            match kernel_offers_memfd_secret() {
+                Ok(()) => {
+                    let why = SecretBytes::with_backing(32, Backing::SecretMem).err();
+                    assert_eq!(s.backing(), Backing::SecretMem, "memfd_secret: {why:?}");
+                    assert_eq!(mapped_file(&block), "/secretmem (deleted)", "{block}");
+                    // dd: the kernel's VM_DONTDUMP; dc: our MADV_DONTFORK.
+                    assert!(has("dd") && has("dc"), "{block}");
+                    // No VM_LOCKED ("lo") since 97d34aa65c29 (stable 6.12.113; 6.12.115, 2026-11-05):
+                    // the pages stay unevictable, which is what keeps them out of swap.
+                    match secretmem_and_ordinary_gains() {
+                        Some((len, secret, control, counter)) => {
+                            assert!(
+                                control < len / 4,
+                                "control: {control} of {len} kB, {counter}"
+                            );
+                            assert!(
+                                secret >= len * 3 / 4,
+                                "{secret} of {len} kB, {counter}: {block}"
+                            );
+                        }
+                        None => assert!(
+                            has("lo"),
+                            "RLIMIT_MEMLOCK leaves no room to measure that the pages are \
+                             unevictable, and this kernel does not mark them VM_LOCKED: {block}"
+                        ),
+                    }
+                }
+                Err(e) => {
+                    eprintln!("memfd_secret refused here ({e}): the key must be in mlock memory");
+                    assert_eq!(s.backing(), Backing::Locked, "{block}");
+                    assert_locked_flags(&block);
+                }
+            }
+            let locked = SecretBytes::with_backing(32, Backing::Locked).unwrap();
+            assert_locked_flags(&vma_of(locked.expose().as_ptr() as usize));
+        }
     }
 }

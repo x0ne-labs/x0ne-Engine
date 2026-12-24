@@ -11,6 +11,8 @@ use axum::response::{IntoResponse, Response};
 use axum::Json;
 use serde_json::{json, Value};
 
+use super::request::unquoted;
+
 /// `error.type` of every error the engine writes: the relay's since it was
 /// written, and the one the error event of a stream carries.
 pub const TYPE: &str = "x0ne_engine";
@@ -19,31 +21,27 @@ pub const TYPE: &str = "x0ne_engine";
 /// payload, which may quote the request.
 pub const INTERNAL: &str = "internal error: this request failed; the server is still serving";
 
-/// The most of a name or JSON path of the request an error quotes. Measured
-/// 2026-10-27: a field name of 20001 bytes made the TD's padded refusal
-/// 20480 bytes, where a 200 is 16384.
-pub const MAX_QUOTED_BYTES: usize = 64;
-
-/// `fragment`'s first [`MAX_QUOTED_BYTES`] bytes at most, cut on a character.
-pub fn quoted(fragment: &str) -> &str {
-    let mut end = fragment.len().min(MAX_QUOTED_BYTES);
-    while !fragment.is_char_boundary(end) {
-        end -= 1;
-    }
-    &fragment[..end]
-}
-
 /// axum's sentence for a body serde_json refused is `{axum's}: {path}:
 /// {serde_json's}` (axum 0.8, serde_path_to_error), the path the request's
-/// own keys: cut by [`quoted`]. serde_json's quotes nothing of a `Value`.
-fn path_cut(text: &str) -> String {
-    let Some((axum, rest)) = text.split_once(": ") else {
-        return text.into();
-    };
-    match rest.rsplit_once(": ") {
-        Some((path, serde)) => format!("{axum}: {}: {serde}", quoted(path)),
-        None => text.into(),
+/// own keys: left out. serde_json's names where the JSON broke, a line and a
+/// column, and quotes nothing of a `Value`.
+fn without_path(text: &str) -> String {
+    match (text.split_once(": "), text.rsplit_once(": ")) {
+        (Some((axum, _)), Some((_, serde))) => format!("{axum}: {serde}"),
+        _ => text.into(),
     }
+}
+
+/// The same for a body of the wrong shape: serde's sentence quotes the value
+/// it found, so its words come from the fixed lists of [`unquoted`]. It
+/// starts at the last of serde's openings, past every key of the path.
+fn without_value(text: &str) -> String {
+    let axum = text.split_once(": ").map_or(text, |(axum, _)| axum);
+    let serde = ["invalid type: ", "invalid value: ", "invalid length "]
+        .iter()
+        .filter_map(|opening| text.rfind(opening))
+        .max();
+    format!("{axum}: {}", unquoted(serde.map_or("", |at| &text[at..])))
 }
 
 /// One refusal: the status, the sentence, and what OpenAI's shape adds.
@@ -178,17 +176,16 @@ impl BodyLate {
 
 impl From<JsonRejection> for ApiError {
     /// Malformed JSON 400, a body that is not JSON's shape 422, no JSON
-    /// content type 415: axum's status and sentence, in this shape, its
-    /// JSON path cut by [`quoted`]. A body that was not whole in time
+    /// content type 415: axum's status and sentence, in this shape, without
+    /// its JSON path (`without_path`) nor a value of it (`without_value`). A body that was not whole in time
     /// ([`BodyLate`]) 408, its own sentence.
     fn from(e: JsonRejection) -> Self {
         if let Some(late) = BodyLate::within(&e) {
             return Self::new(StatusCode::REQUEST_TIMEOUT, late.to_string());
         }
         let text = match e {
-            JsonRejection::JsonSyntaxError(_) | JsonRejection::JsonDataError(_) => {
-                path_cut(&e.body_text())
-            }
+            JsonRejection::JsonSyntaxError(_) => without_path(&e.body_text()),
+            JsonRejection::JsonDataError(_) => without_value(&e.body_text()),
             _ => e.body_text(),
         };
         Self::new(e.status(), text)
@@ -206,27 +203,24 @@ impl IntoResponse for ApiError {
 mod tests {
     use super::*;
 
-    /// A fragment of the request is quoted to 64
-    /// bytes, cut on a character; axum's JSON path too, with serde_json's
-    /// sentence kept whole, whatever the key holds.
+    /// SECURITY: a body that is not JSON is refused with where it broke and
+    /// none of its keys, whatever they hold. A failure: a key of the request
+    /// in an error.
     #[test]
-    fn a_quoted_fragment_stops_at_64_bytes_on_a_character() {
-        assert_eq!(quoted("model"), "model");
-        assert_eq!(quoted(&"k".repeat(64)), "k".repeat(64));
-        assert_eq!(quoted(&"k".repeat(65)), "k".repeat(64));
-        // The 64th byte inside an é: 63 bytes.
-        let long = format!("k{}", "é".repeat(10_000));
-        assert_eq!(quoted(&long), format!("k{}", "é".repeat(31)));
-        for key in [long.clone(), format!("a: b{}", "x".repeat(20_000))] {
+    fn a_broken_bodys_refusal_repeats_none_of_its_keys() {
+        for key in [
+            "client-2741".to_string(),
+            format!("k{}", "é".repeat(10_000)),
+            format!("a: b{}", "x".repeat(20_000)),
+        ] {
             let body = format!(r#"{{"{key}": ["#);
             let rejected = Json::<Value>::from_bytes(body.as_bytes()).unwrap_err();
-            let said = ApiError::from(rejected).message;
-            let tail = format!(": EOF while parsing a list at line 1 column {}", body.len());
             assert_eq!(
-                said,
+                ApiError::from(rejected).message,
                 format!(
-                    "Failed to parse the request body as JSON: {}{tail}",
-                    quoted(&key)
+                    "Failed to parse the request body as JSON: EOF while parsing a list at \
+                     line 1 column {}",
+                    body.len()
                 )
             );
         }
@@ -235,6 +229,39 @@ mod tests {
             ApiError::from(trailing).message,
             "Failed to parse the request body as JSON: trailing characters at line 1 column 4"
         );
+    }
+
+    /// SECURITY: a value of the wrong type is refused with the sentence of a
+    /// fixed list, and neither the value, whatever its type, nor the path of
+    /// the request's keys that led to it. A failure: a number, a flag or a
+    /// text of the request in an error.
+    #[test]
+    fn a_value_of_the_wrong_type_is_not_repeated() {
+        const KEY: &str = "$serde_json::private::RawValue";
+        for (value, found) in [
+            ("87412365", "integer"),
+            ("-87412365", "integer"),
+            ("8741.2365", "floating point"),
+            ("true", "boolean"),
+            ("null", "null"),
+            (r#"["87412365"]"#, "sequence"),
+            (r#"{"87412365": 1}"#, "map"),
+        ] {
+            let body = format!(r#"{{"client: 2741": {{"a": [{{"{KEY}": {value}}}]}}}}"#);
+            let rejected = Json::<Value>::from_bytes(body.as_bytes()).unwrap_err();
+            let error = ApiError::from(rejected);
+            assert_eq!(error.status, StatusCode::UNPROCESSABLE_ENTITY, "{error:?}");
+            let said = error.message;
+            for own in ["8741", "2365", "true", "2741", "client", "private"] {
+                assert!(!said.contains(own), "{value}: {said}");
+            }
+            assert!(
+                said.starts_with(
+                    "Failed to deserialize the JSON body into the target type: invalid type"
+                ) && said.contains(found),
+                "{value}: {said}"
+            );
+        }
     }
 
     async fn parts(r: Response) -> (StatusCode, Option<String>, Value) {

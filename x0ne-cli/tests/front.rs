@@ -811,6 +811,144 @@ fn a_symbolic_link_to_x0ne_runs_the_siblings_of_its_real_directory() {
     );
 }
 
+/// x0ne as install.sh lays it out: its file in `home/.local/lib/x0ne/v9`, with `x0ne-engine`
+/// and no other sibling, and a link to it in `home/.local/bin`, returned.
+fn user_install() -> (Install, PathBuf) {
+    user_install_at(&[".local", "lib", "x0ne", "v9"])
+}
+
+/// `user_install`, x0ne's file in the directory `home/<below>`.
+fn user_install_at(below: &[&str]) -> (Install, PathBuf) {
+    let mut i = Install::bare();
+    let home = mkdir(&i.root.join("home"));
+    let bin = mkdir(&mkdir(&home.join(".local")).join("bin"));
+    let mut dir = home;
+    for name in below {
+        dir = dir.join(name);
+        if !dir.exists() {
+            mkdir(&dir);
+        }
+    }
+    copy_exe(&i.x0ne(), &dir.join("x0ne"));
+    i.dir = dir;
+    i.fake(&i.dir, "x0ne-engine", "real");
+    symlink(i.x0ne(), bin.join("x0ne")).unwrap();
+    (i, bin)
+}
+
+// 6a. x0ne Harness installs x0ne-code in ~/.local/bin, where install.sh puts the link to
+// x0ne: found there when x0ne's own directory has none. The place comes from x0ne's own
+// file: $PATH and $HOME, set here to directories with fakes of their own, choose nothing.
+#[test]
+fn x0ne_code_of_the_users_bin_runs_when_x0ne_s_directory_has_none() {
+    let (i, bin) = user_install();
+    i.fake(&bin, "x0ne-code", "bin");
+    let path_dir = mkdir(&i.root.join("path"));
+    i.fake(&path_dir, "x0ne-code", "path");
+    let other = mkdir(&i.root.join("other"));
+    let other_bin = mkdir(&mkdir(&other.join(".local")).join("bin"));
+    i.fake(&other_bin, "x0ne-code", "home");
+    for x0ne in [i.x0ne(), bin.join("x0ne")] {
+        i.clear();
+        let mut c = i.command(&x0ne, &["code", "m", "--flag"]);
+        c.env("PATH", format!("{}:{PATH}", path_dir.display()))
+            .env("HOME", &other);
+        assert_ok(&run(c), "x0ne code");
+        assert_eq!(i.ran(), set(["bin.x0ne-code"]));
+        assert_eq!(i.record("bin", "x0ne-code").args, os(&["m", "--flag"]));
+    }
+    let lines = version_lines(&i);
+    assert_eq!(lines[3], format!("x0ne-code {FAKE_VERSION}"), "{lines:?}");
+}
+
+// 6b. x0ne-code alone: another program of x0ne's in ~/.local/bin is not run.
+#[test]
+fn no_other_sibling_is_looked_for_in_the_users_bin() {
+    let (i, bin) = user_install();
+    fs::remove_file(i.dir.join("x0ne-engine")).unwrap();
+    for name in ["x0ne-engine", "x0ne-run"] {
+        i.fake(&bin, name, "bin");
+    }
+    for (name, args) in [("x0ne-engine", ["pull", "m"]), ("x0ne-run", ["run", "m"])] {
+        let own = q(&i.dir.join(name));
+        assert_refused(&i.run(&args), 127, &[&own], name);
+    }
+    assert!(i.ran().is_empty(), "{:?}", i.ran());
+}
+
+// 6c. x0ne's own directory comes first, and one refused there is refused: the other place
+// does not make up for it.
+#[test]
+fn x0ne_code_of_x0ne_s_own_directory_comes_first() {
+    let (i, bin) = user_install();
+    i.fake(&bin, "x0ne-code", "bin");
+    let own = i.fake(&i.dir, "x0ne-code", "real");
+    assert_ok(&i.run(&["code"]), "both");
+    assert_eq!(i.ran(), set(["real.x0ne-code"]));
+    i.clear();
+    chmod(&own, 0o775);
+    assert_refused(&i.run(&["code"]), 126, &[&q(&own)], "its own, writable");
+    assert!(i.ran().is_empty(), "{:?}", i.ran());
+}
+
+// 6d. The checks of x0ne's own directory hold for ~/.local/bin and what is there.
+#[test]
+fn x0ne_code_of_the_users_bin_passes_the_same_checks() {
+    let (i, bin) = user_install();
+    let code = i.fake(&bin, "x0ne-code", "bin");
+    let refused = |holds: &str, what: &str| {
+        assert_refused(&i.run(&["code"]), 126, &[&q(&code), holds], what);
+        assert!(i.ran().is_empty(), "{what}: {:?}", i.ran());
+    };
+    chmod(&code, 0o775);
+    refused("group or others can write to it", "writable");
+    chmod(&code, 0o755);
+    chmod(&bin, 0o775);
+    refused("group or others can write to", "in a writable directory");
+    chmod(&bin, 0o755);
+    fs::remove_file(&code).unwrap();
+    let elsewhere = mkdir(&i.root.join("elsewhere"));
+    symlink(i.fake(&elsewhere, "x0ne-code", "target"), &code).unwrap();
+    refused("symbolic link", "a link");
+    fs::remove_file(&code).unwrap();
+    fs::hard_link(i.x0ne(), &code).unwrap();
+    refused("x0ne's own file", "x0ne itself");
+    fs::remove_file(&code).unwrap();
+    write_exe(&code, b"#!/bin/sh\nexit 0\n");
+    refused("a script", "a script");
+}
+
+// 6e. Another layout has no second place: only a directory of ~/.local/lib/x0ne has one.
+#[test]
+fn x0ne_elsewhere_looks_in_no_other_directory() {
+    for below in [
+        &["x0ne"][..],
+        &[".local", "lib", "x0ne"],
+        &[".local", "lib", "other", "v9"],
+        &[".local", "share", "x0ne", "v9"],
+        &[".local", "lib", "x0ne", "v9", "bin"],
+    ] {
+        let (i, bin) = user_install_at(below);
+        i.fake(&bin, "x0ne-code", "bin");
+        let own = q(&i.dir.join("x0ne-code"));
+        assert_refused(&i.run(&["code"]), 127, &[&own], &below.join("/"));
+        assert!(i.ran().is_empty(), "{below:?}: {:?}", i.ran());
+    }
+}
+
+// 6f. In neither place: the sentence names ~/.local/bin, which outlives a version of x0ne,
+// whether or not that directory is there.
+#[test]
+fn x0ne_code_in_neither_place_is_named_in_the_users_bin() {
+    let (i, bin) = user_install();
+    let named = q(&bin.join("x0ne-code"));
+    assert_refused(&i.run(&["code"]), 127, &[&named], "no x0ne-code");
+    fs::remove_file(bin.join("x0ne")).unwrap();
+    fs::remove_dir(&bin).unwrap();
+    assert_refused(&i.run(&["code"]), 127, &[&named], "no ~/.local/bin");
+    assert_eq!(version_lines(&i)[3], "x0ne-code: not installed");
+}
+
 // 7. A sibling that group or others can write is refused, and nothing runs.
 #[test]
 fn a_sibling_writable_by_group_or_others_is_refused() {

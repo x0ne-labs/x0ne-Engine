@@ -52,7 +52,9 @@
 #         taken) without RUN_OVERWRITE=1; a measurements file naming no image and no
 #         register is a placeholder, filled. RUN_REFERENCE.sig is mounted when
 #         present; RUN_TEST_KEY=1 accepts a reference the release archive key did not
-#         sign, a TEST-key run, and the example says so.
+#         sign, a TEST-key run, and the example says so. RUN_FIRMWARE and
+#         RUN_ENDORSEMENT, files: Google's firmware binary of the run and its launch
+#         endorsement, required together by a reference that pins RTMR0 (gce-endorsed).
 #
 # Environment: CI_CACHE (default ${XDG_CACHE_HOME:-~/.cache}/x0ne-engine-ci), CI_JOBS (nproc),
 # CI_MIN_DISK_GB (150, free on / and on the filesystems of CI_CACHE, DEB_TARGET
@@ -621,8 +623,10 @@ replaced_files() {
 
 run_fixtures() {
   local att=${RUN_ATTESTATION:-} ref=${RUN_REFERENCE:-} day=${RUN_DATE:-} name=${RUN_IMAGE:-}
-  local machine=${RUN_MACHINE:-a3-highgpu-1g}
+  local machine=${RUN_MACHINE:-a3-highgpu-1g} fw=${RUN_FIRMWARE:-} en=${RUN_ENDORSEMENT:-}
   [ -s "$att" ] && [ -s "$ref" ] && [ -n "$name" ] || die "run-fixtures: RUN_ATTESTATION, RUN_REFERENCE (files), RUN_DATE and RUN_IMAGE are required"
+  [ -z "$fw" ] || [ -s "$fw" ] || die "run-fixtures: RUN_FIRMWARE $fw: no such file, or empty"
+  [ -z "$en" ] || [ -s "$en" ] || die "run-fixtures: RUN_ENDORSEMENT $en: no such file, or empty"
   case $day in [0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]) ;; *) die "run-fixtures: RUN_DATE ${day:-unset}: expected YYYY-MM-DD" ;; esac
   local out=$REPO/out/run-fixtures/$day
   disk_guard / "$CI_CACHE"
@@ -632,16 +636,19 @@ run_fixtures() {
   local sig=() tk=()
   [ -f "$ref.sig" ] && sig=(-v "$(readlink -f "$ref.sig")":/in/reference.json.sig:ro)
   [ "${RUN_TEST_KEY:-0}" = 1 ] && tk=(--test-key)
+  local gce=() given=()
+  if [ -n "$fw" ]; then gce+=(-v "$(readlink -f "$fw")":/in/firmware.fd:ro); given+=(--firmware /in/firmware.fd); fi
+  if [ -n "$en" ]; then gce+=(-v "$(readlink -f "$en")":/in/endorsement.binarypb:ro); given+=(--endorsement /in/endorsement.binarypb); fi
   set +e
   flock -w "$CI_WAIT_MAX" "$LOCK" $NICE $BUILD_RUN --userns=keep-id \
     --name "engine-run-fixtures-$$" \
     -v "$REPO":/src:ro -v "$VENDOR":/vendor:ro -v "$CI_CACHE/target":/target -v "$out":/out \
-    -v "$(readlink -f "$att")":/in/attestation.json:ro -v "$(readlink -f "$ref")":/in/reference.json:ro "${sig[@]}" \
+    -v "$(readlink -f "$att")":/in/attestation.json:ro -v "$(readlink -f "$ref")":/in/reference.json:ro "${sig[@]}" "${gce[@]}" \
     "$IMG" bash -c 'export HOME=/tmp/home CARGO_HOME=/tmp/cargo-home CARGO_TARGET_DIR=/target
       mkdir -p "$CARGO_HOME" && cp /vendor/config.toml "$CARGO_HOME/config.toml" && cd /src &&
       cargo run --locked --offline -q -p x0ne-infer --features probe --example run_fixtures -- \
         --attestation /in/attestation.json --reference /in/reference.json \
-        --date "$1" --image "$2" --machine "$3" --out /out --check /src "${@:4}"' run-fixtures "$day" "$name" "$machine" "${tk[@]}"
+        --date "$1" --image "$2" --machine "$3" --out /out --check /src "${@:4}"' run-fixtures "$day" "$name" "$machine" "${given[@]}" "${tk[@]}"
   local rc=$?
   set -e
   case $rc in

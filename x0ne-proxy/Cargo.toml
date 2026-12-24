@@ -1,0 +1,59 @@
+[package]
+name = "x0ne-proxy"
+description = "x0ne proxy, preview: an OpenAI-compatible API on the caller's own machine, over x0ne's sealed path only. It verifies the TD's key with x0ne-sdk, seals the question, and checks the receipt and the usage record of every answer."
+version.workspace = true
+edition.workspace = true
+license = "Apache-2.0"
+authors.workspace = true
+repository.workspace = true
+homepage.workspace = true
+readme = "README.md"
+rust-version.workspace = true
+publish.workspace = true
+
+[features]
+# x0ne-sdk's TEST anchors (TEST release key, TEST log, simulated CPU-only TDs): what a
+# development node is verified under. A build with it refuses every real node's release.
+dev-node = ["x0ne-sdk/test-anchor"]
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "x0ne-proxy"
+path = "src/main.rs"
+
+# tests/no_gateway_code.rs holds this list: a dependency added here fails that test until it
+# is added there too. No crate of the server (x0ne-infer, x0ne-engine-cloud) is one of them.
+[dependencies]
+# Key verification, the sealed path's client end, receipt and usage record checks.
+x0ne-sdk = { path = "../x0ne-sdk" }
+# The local listener (loopback) and the client to the gateway.
+axum.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net", "signal", "sync"] }
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+toml = "0.8"
+sha2 = "0.11"
+subtle = "2"
+getrandom = "0.3"
+bytes = "1"
+
+[dev-dependencies]
+tempfile.workspace = true
+# tests/no_gateway_code.rs: the forbidden strings searched in the binary (memmem, not a naive scan).
+memchr = "2.8"
+# tests/fail_closed.rs runs the binary and waits for it, with a deadline; test-util pauses
+# the clock of a test that waits as long as a node starts; io-util reads the binary's stderr
+# line by line (tests/chat_page.rs).
+tokio = { workspace = true, features = ["process", "time", "test-util", "io-util"] }
+# tests/fail_closed.rs: a TLS server whose certificate no public root signs.
+rcgen = "0.14"
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+# tests/chat_page.rs: its stand-in for a TD signs a receipt and a usage record. x0ne-sdk links
+# it already.
+ed25519-dalek = "3.0.0"
+
+[lints]
+workspace = true

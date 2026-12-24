@@ -265,58 +265,6 @@ const SHORT: Duration = Duration::from_millis(5);
 /// together would have to arrive this far apart to be counted apart.
 const STEADY: Duration = Duration::from_millis(250);
 
-/// The relay's verdict asks Intel and Google eight things. One GET first
-/// (Intel's clock, before anything is judged on a date), then the six that
-/// wait for no other answer together, then the firmware binary the verified
-/// endorsement names: three round trips, not eight.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn the_relay_fetches_a_verdicts_collateral_abreast() {
-    let s = Scene::new(MEASURED).await;
-    let started = Instant::now();
-    s.verdict().await.expect("the honest document passes");
-    let took = started.elapsed();
-    println!(
-        "collateral, relay verdict: 8 GETs at {} ms each took {} ms, {} in flight at most",
-        MEASURED.as_millis(),
-        took.as_millis(),
-        s.wire.peak()
-    );
-    assert_eq!(s.wire.seen().len(), 8);
-    s.wire.slow_to(STEADY);
-    s.verdict().await.expect("the honest document passes");
-    let seen = s.wire.seen();
-    assert_eq!(seen.len(), 8, "{seen:?}");
-    for one in [
-        QE_STANDARD,
-        TCB_STANDARD,
-        QE_EARLY,
-        TCB_EARLY,
-        PCK_CRL,
-        ROOT_CRL,
-        ENDORSEMENT,
-        FIRMWARE,
-    ] {
-        let n = seen
-            .iter()
-            .filter(|(what, _, _)| one.iter().all(|n| what.contains(n)))
-            .count();
-        assert_eq!(n, 1, "{one:?} in {seen:?}");
-    }
-    // The clock's answer is read before anything else is asked.
-    let (first, _, first_answered) = &seen[0];
-    assert!(QE_STANDARD.iter().all(|n| first.contains(n)), "{seen:?}");
-    assert!(seen[1..]
-        .iter()
-        .all(|(_, arrived, _)| arrived >= first_answered));
-    // The firmware binary is asked for once everything else is answered.
-    let (last, last_arrived, _) = &seen[7];
-    assert!(last.contains(".fd"), "{seen:?}");
-    assert!(seen[..7]
-        .iter()
-        .all(|(_, _, answered)| answered <= last_arrived));
-    assert_eq!(s.wire.peak(), 6, "GETs in flight at once: {seen:?}");
-}
-
 /// When several answers fail at once, the refusal is the one of the first
 /// of them in the order the checks run: the same code and the same words as
 /// when that one fails alone, also when it is the last to come back.
@@ -399,166 +347,226 @@ async fn the_relays_refusal_is_the_serial_one_when_several_answers_fail() {
     }
 }
 
-/// Intel's `early` answer is named, never a refusal: with both `early`
-/// answers failing the verdict names the tcbInfo, as when it fails alone.
-/// And a refusal does not wait for an answer the serial run never asked for.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn an_early_answer_not_fetched_is_named_and_a_refusal_does_not_wait() {
-    let s = Scene::new(SHORT).await;
-    let named = |r: crate::remote_verify::Report| {
-        let tcb = serde_json::to_value(r.tcb).unwrap();
-        (
-            tcb["intel"]["latest_unavailable"].clone(),
-            r.tcb_platform,
-            r.tcb_qe,
-        )
-    };
-    s.wire.reset(vec![broken(TCB_EARLY, 404)]);
-    let alone = named(s.verdict().await.expect("early is not a refusal"));
-    assert!(
-        alone.0.to_string().contains("early tcbInfo not fetched"),
-        "{alone:?}"
-    );
-    s.wire
-        .reset(vec![broken(TCB_EARLY, 404), broken(QE_EARLY, 404)]);
-    let both = named(s.verdict().await.expect("early is not a refusal"));
-    assert_eq!(both, alone);
+/// The tests of this module held on the host's clock: `make ci` runs them
+/// alone, one at a time, in steps of their own (`test-timing*`,
+/// ci/inside.sh); the steps that run tests at once skip them: a host whose
+/// CPUs are all taken can fail them with nothing wrong in the code.
+mod host_clock {
+    use super::*;
 
-    let mut slow_root_crl = broken(ROOT_CRL, 404);
-    slow_root_crl.delay = Some(Duration::from_secs(4));
-    s.wire.reset(vec![broken(TCB_STANDARD, 404), slow_root_crl]);
-    let started = Instant::now();
-    let r = s.verdict().await.unwrap_err();
-    assert!(r.reason.contains("/tcb?"), "{r}");
-    assert!(started.elapsed() < Duration::from_secs(2), "{r}");
-}
+    /// The relay's verdict asks Intel and Google eight things. One GET first
+    /// (Intel's clock, before anything is judged on a date), then the six that
+    /// wait for no other answer together, then the firmware binary the verified
+    /// endorsement names: three round trips, not eight.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn the_relay_fetches_a_verdicts_collateral_abreast() {
+        let s = Scene::new(MEASURED).await;
+        let started = Instant::now();
+        s.verdict().await.expect("the honest document passes");
+        let took = started.elapsed();
+        println!(
+            "collateral, relay verdict: 8 GETs at {} ms each took {} ms, {} in flight at most",
+            MEASURED.as_millis(),
+            took.as_millis(),
+            s.wire.peak()
+        );
+        assert_eq!(s.wire.seen().len(), 8);
+        s.wire.slow_to(STEADY);
+        s.verdict().await.expect("the honest document passes");
+        let seen = s.wire.seen();
+        assert_eq!(seen.len(), 8, "{seen:?}");
+        for one in [
+            QE_STANDARD,
+            TCB_STANDARD,
+            QE_EARLY,
+            TCB_EARLY,
+            PCK_CRL,
+            ROOT_CRL,
+            ENDORSEMENT,
+            FIRMWARE,
+        ] {
+            let n = seen
+                .iter()
+                .filter(|(what, _, _)| one.iter().all(|n| what.contains(n)))
+                .count();
+            assert_eq!(n, 1, "{one:?} in {seen:?}");
+        }
+        // The clock's answer is read before anything else is asked.
+        let (first, _, first_answered) = &seen[0];
+        assert!(QE_STANDARD.iter().all(|n| first.contains(n)), "{seen:?}");
+        assert!(seen[1..]
+            .iter()
+            .all(|(_, arrived, _)| arrived >= first_answered));
+        // The firmware binary is asked for once everything else is answered.
+        let (last, last_arrived, _) = &seen[7];
+        assert!(last.contains(".fd"), "{seen:?}");
+        assert!(seen[..7]
+            .iter()
+            .all(|(_, _, answered)| answered <= last_arrived));
+        assert_eq!(s.wire.peak(), 6, "GETs in flight at once: {seen:?}");
+    }
 
-/// The TD's own live check (start-up, then hourly) asks Intel six things,
-/// none of which waits for another: one round trip, not six. Its failure is
-/// the serial one.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn the_td_fetches_its_live_collateral_abreast() {
-    let s = Scene::new(MEASURED).await;
-    let started = Instant::now();
-    s.td_judgement().await.expect("the honest quote passes");
-    println!(
-        "collateral, TD live check: 6 GETs at {} ms each took {} ms, {} in flight at most",
-        MEASURED.as_millis(),
-        started.elapsed().as_millis(),
-        s.wire.peak()
-    );
-    assert_eq!(s.wire.seen().len(), 6);
-    s.wire.slow_to(STEADY);
-    s.td_judgement().await.expect("the honest quote passes");
-    let seen = s.wire.seen();
-    assert_eq!(seen.len(), 6, "{seen:?}");
-    assert_eq!(s.wire.peak(), 6, "GETs in flight at once: {seen:?}");
+    /// The TD's own live check (start-up, then hourly) asks Intel six things,
+    /// none of which waits for another: one round trip, not six. Its failure is
+    /// the serial one.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn the_td_fetches_its_live_collateral_abreast() {
+        let s = Scene::new(MEASURED).await;
+        let started = Instant::now();
+        s.td_judgement().await.expect("the honest quote passes");
+        println!(
+            "collateral, TD live check: 6 GETs at {} ms each took {} ms, {} in flight at most",
+            MEASURED.as_millis(),
+            started.elapsed().as_millis(),
+            s.wire.peak()
+        );
+        assert_eq!(s.wire.seen().len(), 6);
+        s.wire.slow_to(STEADY);
+        s.td_judgement().await.expect("the honest quote passes");
+        let seen = s.wire.seen();
+        assert_eq!(seen.len(), 6, "{seen:?}");
+        assert_eq!(s.wire.peak(), 6, "GETs in flight at once: {seen:?}");
 
-    s.wire.slow_to(SHORT);
-    let order = [
-        (broken(TCB_STANDARD, 404), "not fetched: tcbInfo: "),
-        (broken(QE_STANDARD, 404), "not fetched: QE identity: "),
-        (broken(PCK_CRL, 404), "not fetched: PCK CRL: "),
-        (broken(ROOT_CRL, 404), "not fetched: root CA CRL: "),
-    ];
-    for k in 0..order.len() {
-        let (rule, says) = &order[k];
-        s.wire.reset(vec![rule.clone()]);
-        let alone = s.td_judgement().await.expect_err("one answer fails");
-        assert!(alone.starts_with(says), "{k}: {alone}");
-        let mut last_back = rule.clone();
-        last_back.delay = Some(Duration::from_millis(60));
-        let rest = order[k + 1..].iter().map(|(r, _)| {
-            let mut r = r.clone();
-            r.delay = Some(Duration::ZERO);
-            r
-        });
+        s.wire.slow_to(SHORT);
+        let order = [
+            (broken(TCB_STANDARD, 404), "not fetched: tcbInfo: "),
+            (broken(QE_STANDARD, 404), "not fetched: QE identity: "),
+            (broken(PCK_CRL, 404), "not fetched: PCK CRL: "),
+            (broken(ROOT_CRL, 404), "not fetched: root CA CRL: "),
+        ];
+        for k in 0..order.len() {
+            let (rule, says) = &order[k];
+            s.wire.reset(vec![rule.clone()]);
+            let alone = s.td_judgement().await.expect_err("one answer fails");
+            assert!(alone.starts_with(says), "{k}: {alone}");
+            let mut last_back = rule.clone();
+            last_back.delay = Some(Duration::from_millis(60));
+            let rest = order[k + 1..].iter().map(|(r, _)| {
+                let mut r = r.clone();
+                r.delay = Some(Duration::ZERO);
+                r
+            });
+            s.wire
+                .reset(std::iter::once(last_back).chain(rest).collect());
+            let together = s.td_judgement().await.expect_err("several answers fail");
+            assert_eq!(together, alone, "{k}");
+        }
+        // `early` not fetched is named in the judgement, not a failure.
         s.wire
-            .reset(std::iter::once(last_back).chain(rest).collect());
-        let together = s.td_judgement().await.expect_err("several answers fail");
-        assert_eq!(together, alone, "{k}");
+            .reset(vec![broken(TCB_EARLY, 404), broken(QE_EARLY, 404)]);
+        s.td_judgement().await.expect("early is not a refusal");
     }
-    // `early` not fetched is named in the judgement, not a failure.
-    s.wire
-        .reset(vec![broken(TCB_EARLY, 404), broken(QE_EARLY, 404)]);
-    s.td_judgement().await.expect("early is not a refusal");
-}
 
-/// The collateral the relay hands an SDK is the same eight answers: seven
-/// together, then the firmware binary the endorsement names. Its error is
-/// the serial one.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn the_relay_fetches_an_sdks_collateral_abreast() {
-    let s = Scene::new(MEASURED).await;
-    let started = Instant::now();
-    let c = s
-        .sdk_collateral()
-        .await
-        .expect("the honest quote's collateral");
-    println!(
-        "collateral, for an SDK: 8 GETs at {} ms each took {} ms, {} in flight at most",
-        MEASURED.as_millis(),
-        started.elapsed().as_millis(),
-        s.wire.peak()
-    );
-    for (name, field) in [
-        ("tcb_info", &c.tcb_info),
-        ("qe_identity", &c.qe_identity),
-        ("tcb_info_standard", &c.tcb_info_standard),
-        ("qe_identity_standard", &c.qe_identity_standard),
-        ("pck_crl", &c.pck_crl_der_b64),
-        ("root_ca_crl", &c.root_ca_crl_der_b64),
-        ("gce_endorsement", &c.gce_endorsement_b64),
-        ("gce_firmware", &c.gce_firmware_b64),
-    ] {
-        assert!(!field.is_empty(), "{name} is empty");
-    }
-    assert_eq!(s.wire.seen().len(), 8);
-    s.wire.slow_to(STEADY);
-    s.sdk_collateral()
-        .await
-        .expect("the honest quote's collateral");
-    let seen = s.wire.seen();
-    assert_eq!(seen.len(), 8, "{seen:?}");
-    assert_eq!(s.wire.count(".fd"), 1);
-    assert_eq!(s.wire.peak(), 7, "GETs in flight at once: {seen:?}");
+    /// The collateral the relay hands an SDK is the same eight answers: seven
+    /// together, then the firmware binary the endorsement names. Its error is
+    /// the serial one.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn the_relay_fetches_an_sdks_collateral_abreast() {
+        let s = Scene::new(MEASURED).await;
+        let started = Instant::now();
+        let c = s
+            .sdk_collateral()
+            .await
+            .expect("the honest quote's collateral");
+        println!(
+            "collateral, for an SDK: 8 GETs at {} ms each took {} ms, {} in flight at most",
+            MEASURED.as_millis(),
+            started.elapsed().as_millis(),
+            s.wire.peak()
+        );
+        for (name, field) in [
+            ("tcb_info", &c.tcb_info),
+            ("qe_identity", &c.qe_identity),
+            ("tcb_info_standard", &c.tcb_info_standard),
+            ("qe_identity_standard", &c.qe_identity_standard),
+            ("pck_crl", &c.pck_crl_der_b64),
+            ("root_ca_crl", &c.root_ca_crl_der_b64),
+            ("gce_endorsement", &c.gce_endorsement_b64),
+            ("gce_firmware", &c.gce_firmware_b64),
+        ] {
+            assert!(!field.is_empty(), "{name} is empty");
+        }
+        assert_eq!(s.wire.seen().len(), 8);
+        s.wire.slow_to(STEADY);
+        s.sdk_collateral()
+            .await
+            .expect("the honest quote's collateral");
+        let seen = s.wire.seen();
+        assert_eq!(seen.len(), 8, "{seen:?}");
+        assert_eq!(s.wire.count(".fd"), 1);
+        assert_eq!(s.wire.peak(), 7, "GETs in flight at once: {seen:?}");
 
-    s.wire.slow_to(SHORT);
-    let order = [
-        (broken(PCK_CRL, 404), "PCK CRL: "),
-        (broken(ROOT_CRL, 404), "root CA CRL: "),
-        (broken(ENDORSEMENT, 500), "Google endorsement: "),
-    ];
-    for k in 0..order.len() {
-        let (rule, says) = &order[k];
-        s.wire.reset(vec![rule.clone()]);
-        let Err(alone) = s.sdk_collateral().await else {
-            panic!("{k}: one answer fails");
+        s.wire.slow_to(SHORT);
+        let order = [
+            (broken(PCK_CRL, 404), "PCK CRL: "),
+            (broken(ROOT_CRL, 404), "root CA CRL: "),
+            (broken(ENDORSEMENT, 500), "Google endorsement: "),
+        ];
+        for k in 0..order.len() {
+            let (rule, says) = &order[k];
+            s.wire.reset(vec![rule.clone()]);
+            let Err(alone) = s.sdk_collateral().await else {
+                panic!("{k}: one answer fails");
+            };
+            assert!(alone.starts_with(says), "{k}: {alone}");
+            let mut last_back = rule.clone();
+            last_back.delay = Some(Duration::from_millis(60));
+            let rest = order[k + 1..].iter().map(|(r, _)| {
+                let mut r = r.clone();
+                r.delay = Some(Duration::ZERO);
+                r
+            });
+            s.wire
+                .reset(std::iter::once(last_back).chain(rest).collect());
+            let Err(together) = s.sdk_collateral().await else {
+                panic!("{k}: several answers fail");
+            };
+            assert_eq!(together, alone, "{k}");
+        }
+        s.wire.reset(vec![broken(FIRMWARE, 500)]);
+        let Err(e) = s.sdk_collateral().await else {
+            panic!("no firmware binary");
         };
-        assert!(alone.starts_with(says), "{k}: {alone}");
-        let mut last_back = rule.clone();
-        last_back.delay = Some(Duration::from_millis(60));
-        let rest = order[k + 1..].iter().map(|(r, _)| {
-            let mut r = r.clone();
-            r.delay = Some(Duration::ZERO);
-            r
-        });
+        assert!(e.starts_with("Google firmware binary: "), "{e}");
+        // An answer Intel did not give is left empty, for the SDK to judge.
         s.wire
-            .reset(std::iter::once(last_back).chain(rest).collect());
-        let Err(together) = s.sdk_collateral().await else {
-            panic!("{k}: several answers fail");
-        };
-        assert_eq!(together, alone, "{k}");
+            .reset(vec![broken(TCB_EARLY, 404), broken(TCB_STANDARD, 404)]);
+        let c = s.sdk_collateral().await.expect("left empty, not an error");
+        assert!(c.tcb_info.is_empty() && c.qe_identity.is_empty());
+        assert!(c.tcb_info_standard.is_empty() && c.qe_identity_standard.is_empty());
     }
-    s.wire.reset(vec![broken(FIRMWARE, 500)]);
-    let Err(e) = s.sdk_collateral().await else {
-        panic!("no firmware binary");
-    };
-    assert!(e.starts_with("Google firmware binary: "), "{e}");
-    // An answer Intel did not give is left empty, for the SDK to judge.
-    s.wire
-        .reset(vec![broken(TCB_EARLY, 404), broken(TCB_STANDARD, 404)]);
-    let c = s.sdk_collateral().await.expect("left empty, not an error");
-    assert!(c.tcb_info.is_empty() && c.qe_identity.is_empty());
-    assert!(c.tcb_info_standard.is_empty() && c.qe_identity_standard.is_empty());
+
+    /// Intel's `early` answer is named, never a refusal: with both `early`
+    /// answers failing the verdict names the tcbInfo, as when it fails alone.
+    /// And a refusal does not wait for an answer the serial run never asked for.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn an_early_answer_not_fetched_is_named_and_a_refusal_does_not_wait() {
+        let s = Scene::new(SHORT).await;
+        let named = |r: crate::remote_verify::Report| {
+            let tcb = serde_json::to_value(r.tcb).unwrap();
+            (
+                tcb["intel"]["latest_unavailable"].clone(),
+                r.tcb_platform,
+                r.tcb_qe,
+            )
+        };
+        s.wire.reset(vec![broken(TCB_EARLY, 404)]);
+        let alone = named(s.verdict().await.expect("early is not a refusal"));
+        assert!(
+            alone.0.to_string().contains("early tcbInfo not fetched"),
+            "{alone:?}"
+        );
+        s.wire
+            .reset(vec![broken(TCB_EARLY, 404), broken(QE_EARLY, 404)]);
+        let both = named(s.verdict().await.expect("early is not a refusal"));
+        assert_eq!(both, alone);
+
+        let mut slow_root_crl = broken(ROOT_CRL, 404);
+        slow_root_crl.delay = Some(Duration::from_secs(4));
+        s.wire.reset(vec![broken(TCB_STANDARD, 404), slow_root_crl]);
+        let started = Instant::now();
+        let r = s.verdict().await.unwrap_err();
+        assert!(r.reason.contains("/tcb?"), "{r}");
+        assert!(started.elapsed() < Duration::from_secs(2), "{r}");
+    }
 }

@@ -11,7 +11,7 @@ README's statement of what the product is not.
 
 The code this note names is that of the engine before x0ne Core, which
 x0ne Core replaced on 2026-11-04 ([CHANGELOG](../CHANGELOG.md)), and of
-families no longer served (Ministral 3, OLMo). That engine's backend,
+the other families it served (Ministral 3, OLMo). That engine's backend,
 `candle_backend.rs`, is now the CPU reference of the tests and is never in
 a build that serves. x0ne Core keeps no conversation in this version: a
 request that asks for one gets a 400 naming `x0ne.conversation`, on every

@@ -7,17 +7,20 @@
 //! instead of a row of logits, and gets the same token.
 //!
 //! Qwen3 dense, Qwen3-MoE and Ministral 3 (its text model) configs are taken,
-//! bf16, `head_dim` 128, on GPU 0 only; anything else is refused at load. The
-//! context is the model's `max_position_embeddings`, and for Ministral 3 no
-//! more than the positions before its query scale
+//! bf16, `head_dim` 128, and gpt-oss's, its experts in MXFP4, served one
+//! answer at a time in harmony ([`gpt_oss`](crate::core_backend::gpt_oss)), on
+//! GPU 0 only; anything else is refused at load. The context is the model's
+//! `max_position_embeddings`, for Ministral 3 no more than the positions
+//! before its query scale, and for gpt-oss no more than
+//! [`GPT_OSS_CONTEXT`](crate::core_backend::GPT_OSS_CONTEXT)
 //! ([`core_context`](crate::core_backend::core_context)); a model whose arena
 //! does not fit the GPU is refused at load. A chat is prompted with its
 //! family's template and the messages it holds, nothing added
 //! ([`core_chat_prompt`](crate::core_backend::core_chat_prompt)); what
 //! Ministral 3's template refuses is refused, a 400
 //! ([`core_try_chat_prompt`](crate::core_backend::core_try_chat_prompt)), and
-//! Ministral 3 is served with the release's tokenizer.json alone
-//! ([`core_tokenizer_check`](crate::core_backend::core_tokenizer_check)). Core's
+//! Ministral 3 and gpt-oss are each served with the release's tokenizer.json
+//! alone ([`core_tokenizer_check`](crate::core_backend::core_tokenizer_check)). Core's
 //! crates are `x0ne-core/` (its `PROVENANCE.md`), linked with the `cuda`
 //! feature only: their kernels are
 //! compiled by nvcc. What reads a config or a device name, renders a chat or
@@ -30,28 +33,33 @@ use crate::model_spec::ModelSpec;
 use crate::prompt::Prompt;
 use crate::server::ChatMessage;
 
+pub mod gpt_oss;
+pub use gpt_oss::{GPT_OSS_CONTEXT, GPT_OSS_PREFILL_CHUNK, GPT_OSS_TOKENIZER_SHA256};
+
 /// The fingerprint `x0ne-core/PROVENANCE.md` gives the copy of Core's files.
 pub const CORE_COPY_SHA256: &str =
-    "e35ef86e581fe11d61157d3b9c2b24f5cf93e76156b8871cf6034f6193138da8";
+    "7b33bc0e19fa9d953032573e33a41333d6084b2c9de26355213aef258726b85b";
 
 /// `config.json` for Core's strict reader, read first by Engine's parser. A
 /// Qwen3 dense or Qwen3-MoE config: `rope_theta` nested under
 /// `rope_parameters` (recent `transformers`) is lifted to the top, any other
 /// RoPE type is refused. A Ministral 3 config, alone or in its `mistral3`
 /// envelope: the text as written, since Core's reader takes its
-/// `rope_parameters` (YaRN, the query scale) where the release puts them.
-/// Nothing else is changed: which variants of a family are served is Core's
-/// reader's to say. Any other family is refused.
+/// `rope_parameters` (YaRN, the query scale) where the release puts them. A
+/// gpt-oss config: the text as written too, which x0ne Core's gpt-oss reader
+/// takes as published (`GptOssConfig::from_json`). Nothing else is changed:
+/// which variants of a family are served is Core's reader's to say. Any other
+/// family is refused.
 pub fn core_config(config_json: &[u8]) -> anyhow::Result<String> {
     let spec = ModelSpec::parse(config_json)?;
     match spec.arch {
         Architecture::Qwen3 | Architecture::Qwen3Moe => {}
-        Architecture::Ministral3 => {
+        Architecture::Ministral3 | Architecture::GptOss => {
             return String::from_utf8(config_json.to_vec())
                 .map_err(|_| anyhow::anyhow!("config.json: not UTF-8"));
         }
         _ => anyhow::bail!(
-            "--backend core serves Qwen3 dense, Qwen3-MoE and Ministral 3 only, not {}",
+            "--backend core serves Qwen3 dense, Qwen3-MoE, Ministral 3 and gpt-oss only, not {}",
             spec.arch.name()
         ),
     }
@@ -77,19 +85,21 @@ pub fn core_config(config_json: &[u8]) -> anyhow::Result<String> {
 }
 
 /// The tokens of the context Core serves a model with: its
-/// `max_position_embeddings`, and for Ministral 3 no more than its
+/// `max_position_embeddings`; for Ministral 3 no more than its
 /// `original_max_position_embeddings` (16 384 for Ministral-3-14B, whose own
-/// bound is 262 144). Past that position the family multiplies q by a scale
-/// that grows with the position (Llama 4's): x0ne Core checks it on its
-/// kernel, and no reference of the whole model reaches it yet, so no answer
-/// is computed there. A prompt of that many tokens or more is a 413, as past
-/// any model's context.
+/// bound is 262 144), past which the family multiplies q by a scale that
+/// grows with the position (Llama 4's): x0ne Core checks it on its kernel,
+/// and its reference of the whole model covers the first 1,024 positions
+/// past that bound alone (`docs/models.md`), so no answer is computed there;
+/// for gpt-oss no more than [`GPT_OSS_CONTEXT`]. A prompt of that many tokens
+/// or more is a 413, as past any model's context.
 pub fn core_context(spec: &ModelSpec) -> usize {
     let whole = spec.decoder.max_position_embeddings;
     match (spec.arch, &spec.decoder.query_scale) {
         (Architecture::Ministral3, Some(scale)) => {
             whole.min(scale.original_max_position_embeddings)
         }
+        (Architecture::GptOss, _) => whole.min(GPT_OSS_CONTEXT),
         _ => whole,
     }
 }
@@ -130,31 +140,38 @@ pub const MINISTRAL3_TOKENIZER_SHA256: &str =
 /// a typed `[/INST]` as the control token
 /// (`generation_prop_tests::a_tokenizer_that_reads_a_whole_word_from_its_vocabulary_is_not_refused_at_load_today`).
 /// The release's file cuts every marker typed in a message
-/// (`tests/control_tokens.rs`), so it alone is taken. The Qwen3 families keep
-/// the check of their markers ([`crate::prompt::require_control_markers`]).
+/// (`tests/control_tokens.rs`), so it alone is taken. gpt-oss is held the same
+/// way to its release's file, [`GPT_OSS_TOKENIZER_SHA256`], the one whose
+/// markers a message types as text (`tests/harmony_tokens.rs`). The Qwen3
+/// families keep the check of their markers
+/// ([`crate::prompt::require_control_markers`]), as both these do.
 pub fn core_tokenizer_check(arch: Architecture, tokenizer_json: &[u8]) -> anyhow::Result<()> {
-    if arch != Architecture::Ministral3 {
-        return Ok(());
-    }
+    let (family, pinned) = match arch {
+        Architecture::Ministral3 => ("Ministral 3", MINISTRAL3_TOKENIZER_SHA256),
+        Architecture::GptOss => ("gpt-oss", GPT_OSS_TOKENIZER_SHA256),
+        _ => return Ok(()),
+    };
     use sha2::{Digest, Sha256};
     let got: String = Sha256::digest(tokenizer_json)
         .iter()
         .map(|b| format!("{b:02x}"))
         .collect();
-    if got != MINISTRAL3_TOKENIZER_SHA256 {
+    if got != pinned {
         anyhow::bail!(
-            "tokenizer.json: SHA-256 {got}; x0ne Core serves Ministral 3 with the release's \
-             tokenizer.json alone ({MINISTRAL3_TOKENIZER_SHA256}), whose markers no message can type"
+            "tokenizer.json: SHA-256 {got}; x0ne Core serves {family} with the release's \
+             tokenizer.json alone ({pinned}), whose markers no message can type"
         );
     }
     Ok(())
 }
 
 /// The names of the tokens that end an answer of `arch` on Core: Ministral
-/// 3's `</s>`, ChatML's two for the Qwen3 families.
+/// 3's `</s>`, harmony's three for gpt-oss ([`crate::harmony::EOS_NAMES`],
+/// its `generation_config.json`'s), ChatML's two for the Qwen3 families.
 pub fn core_eos_names(arch: Architecture) -> &'static [&'static str] {
     match arch {
         Architecture::Ministral3 => &["</s>"],
+        Architecture::GptOss => &crate::harmony::EOS_NAMES,
         _ => &["<|im_end|>", "<|endoftext|>"],
     }
 }
@@ -173,7 +190,7 @@ pub fn check_device(device: &str) -> anyhow::Result<()> {
 /// never one for the other. Off unless the config names a batch:
 /// the relay names the session batch only when it is asked for one, which
 /// no caller of this tree asks; the tests and the bench ask for it too. Both batches take Qwen3 dense models alone
-/// ([`CoreEngine::admits`]): Ministral 3 is served one answer at a time.
+/// ([`CoreEngine::admits`]): Ministral 3 and gpt-oss are served one answer at a time.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CoreEngine {
     /// One answer at a time, on one lane.
@@ -247,22 +264,26 @@ impl CoreEngine {
     /// Whether this engine takes a model of the family `arch`, judged from
     /// its config before anything is loaded (`open_engine`) and again by
     /// each batch's load. One answer at a time takes every family Core
-    /// reads: Qwen3 dense, Qwen3-MoE and Ministral 3. The blind batch and the
-    /// session batch take Qwen3 dense alone: their reader takes the two Qwen3
-    /// families only (`config::read_any`), they build no Qwen3-MoE, and their
-    /// layers need the q and k norms Ministral 3 has none of. A model either
+    /// reads through Engine: Qwen3 dense, Qwen3-MoE, Ministral 3 and gpt-oss,
+    /// whose session Engine's decode loop drives ([`gpt_oss`]). The blind
+    /// batch and the session batch take Qwen3 dense alone: their reader takes
+    /// the two Qwen3 families only (`config::read_any`), they build no
+    /// Qwen3-MoE, their layers need the q and k norms Ministral 3 has none
+    /// of, and gpt-oss has an engine of its own, which batches nothing (nor
+    /// would a batch split its channels: `harmony::servable`). A model either
     /// batch refuses is served one answer at a time, by a config that names
     /// no batch.
     pub fn admits(&self, arch: Architecture) -> Result<(), String> {
         let batch = match self {
             Self::One => {
                 return match arch {
-                    Architecture::Qwen3 | Architecture::Qwen3Moe | Architecture::Ministral3 => {
-                        Ok(())
-                    }
+                    Architecture::Qwen3
+                    | Architecture::Qwen3Moe
+                    | Architecture::Ministral3
+                    | Architecture::GptOss => Ok(()),
                     other => Err(format!(
-                        "--backend core serves Qwen3 dense, Qwen3-MoE and Ministral 3 only, \
-                         not {}",
+                        "--backend core serves Qwen3 dense, Qwen3-MoE, Ministral 3 and gpt-oss \
+                         only, not {}",
                         other.name()
                     )),
                 }
@@ -306,20 +327,24 @@ impl CoreEngine {
     }
 }
 
-/// Core's session as the Engine's loop drives it, for the GPU test of the ids
-/// an answer is made of (`ministral3_core_tests`).
+/// Core's sessions as the Engine's loop drives them, for the GPU tests of the
+/// ids an answer is made of (`ministral3_core_tests`, `gpt_oss_core_tests`).
+#[cfg(all(test, feature = "cuda"))]
+pub(crate) use gpt_oss::GptOssCoreSession;
+#[cfg(feature = "cuda")]
+pub use gpt_oss::GptOssModel;
 #[cfg(all(test, feature = "cuda"))]
 pub(crate) use linked::CoreSession;
 #[cfg(feature = "cuda")]
 pub use linked::{
-    open_engine, CoreBackend, CoreBatchStep, CoreEntry, CoreModel, CoreSessionStep, EngineFacts,
-    PREFILL_CHUNK,
+    open_engine, open_engine_with, CoreBackend, CoreBatchStep, CoreEntry, CoreModel,
+    CoreSessionStep, EngineFacts, PREFILL_CHUNK,
 };
 
 /// x0ne Core's session batch over weights already open, as itself: for the tests that read
-/// what its step thread holds.
+/// what its step thread holds, and, recording, the history of its launches.
 #[cfg(all(feature = "cuda", test))]
-pub(crate) use linked::load_session;
+pub(crate) use linked::{load_session, load_session_recording};
 
 // x0ne Core's fault hooks (calls that make the driver's next zeroings, stream
 // synchronizations or event records fail, or a request panic) are for Core's tests. A
@@ -331,6 +356,22 @@ const _: () = assert!(
     !x0ne_core_runtime::FAULT_HOOKS,
     "x0ne-infer is not built with x0ne Core's fault hooks (x0ne-core-runtime/fault-hooks)"
 );
+
+/// The GPU driver's text in a failure of x0ne Core, which names no value of
+/// a request (`linked::step_error`); `None` for any other failure.
+#[cfg(feature = "cuda")]
+pub(crate) fn driver_text(e: &anyhow::Error) -> Option<String> {
+    match e.downcast_ref::<x0ne_core_runtime::error::Error>()? {
+        x0ne_core_runtime::error::Error::Gpu(text) => Some(format!("x0ne Core: {text}")),
+        _ => None,
+    }
+}
+
+/// A build without the engine has none of its failures.
+#[cfg(not(feature = "cuda"))]
+pub(crate) fn driver_text(_: &anyhow::Error) -> Option<String> {
+    None
+}
 
 #[cfg(feature = "cuda")]
 mod linked {
@@ -398,10 +439,10 @@ mod linked {
     pub(super) struct Opened {
         pub(super) config: String,
         pub(super) arch: Architecture,
-        digest_hex: String,
-        tokenizer: Tokenizer,
-        eos_ids: Vec<u32>,
-        context_tokens: usize,
+        pub(super) digest_hex: String,
+        pub(super) tokenizer: Tokenizer,
+        pub(super) eos_ids: Vec<u32>,
+        pub(super) context_tokens: usize,
     }
 
     impl Opened {
@@ -466,6 +507,11 @@ mod linked {
                 eos_ids,
                 context_tokens,
             } = Opened::of(artifacts, weights, device)?;
+            if arch == Architecture::GptOss {
+                anyhow::bail!(
+                    "gpt_oss is loaded by x0ne Core's gpt-oss engine (core_backend::GptOssModel)"
+                );
+            }
             let source = SliceSource::new(weights.index_json, &weights.files)?;
             let engine = Engine::load_from(
                 &config,
@@ -654,15 +700,24 @@ mod linked {
         artifacts: ModelArtifacts,
         device: String,
         engine: CoreEngine,
+        /// gpt-oss's prompt positions per prefill pass (`--gpt-oss-prefill-chunk`).
+        gpt_oss_prefill_chunk: usize,
     }
 
     impl CoreBackend {
-        /// The model `engine` asks for, over `weights`.
+        /// The model `engine` asks for, over `weights`: one answer at a time
+        /// on x0ne Core's engine of the family, gpt-oss's its own.
         fn model(&self, weights: &WeightFiles<'_>) -> anyhow::Result<Box<dyn LoadedModel>> {
             let model: Box<dyn LoadedModel> = match self.engine {
-                CoreEngine::One => {
-                    Box::new(CoreModel::load(&self.artifacts, weights, &self.device)?)
-                }
+                CoreEngine::One => match Architecture::detect(&self.artifacts.config_json)? {
+                    Architecture::GptOss => Box::new(super::GptOssModel::load(
+                        &self.artifacts,
+                        weights,
+                        &self.device,
+                        self.gpt_oss_prefill_chunk,
+                    )?),
+                    _ => Box::new(CoreModel::load(&self.artifacts, weights, &self.device)?),
+                },
                 CoreEngine::Batch { shape, windows } => Box::new(load_batch(
                     &self.artifacts,
                     weights,
@@ -764,12 +819,12 @@ mod linked {
     /// ([`BatchStep::launch`]).
     fn step_error(e: CoreError) -> anyhow::Error {
         match e {
-            CoreError::Gpu(text) => anyhow::anyhow!("x0ne Core: {text}"),
+            CoreError::Gpu(text) => crate::backend::Disclosed(format!("x0ne Core: {text}")).into(),
             CoreError::Format(_) => anyhow::anyhow!("x0ne Core refused the step's input"),
             CoreError::Arena(_) => anyhow::anyhow!("x0ne Core: an arena misuse"),
             CoreError::Io(_) => anyhow::anyhow!("x0ne Core: an I/O error"),
             CoreError::NotImplemented(what) => {
-                anyhow::anyhow!("x0ne Core: {what} is not implemented")
+                crate::backend::Disclosed(format!("x0ne Core: {what} is not implemented")).into()
             }
         }
     }
@@ -871,15 +926,17 @@ mod linked {
     }
 
     /// x0ne Core's session engine over `weights`, as `shape` asks (`pages` 0:
-    /// as many as the device holds): dense models only, its decode GEMMs at
-    /// one width whatever the rows (`DecodeGemm::Fixed`), so that a request's
-    /// tokens do not follow its neighbours.
-    pub(crate) fn load_session(
+    /// as many as the device holds), and the model's metadata: dense models
+    /// only, its decode GEMMs at one width whatever the rows
+    /// (`DecodeGemm::Fixed`), so that a request's tokens do not follow its
+    /// neighbours. What [`load_session`] serves, and what its recording twin
+    /// of the tests steps: one engine, built here.
+    fn session_engine(
         artifacts: &ModelArtifacts,
         weights: &WeightFiles<'_>,
         device: &str,
         shape: SessionShape,
-    ) -> anyhow::Result<SessionBatchModel> {
+    ) -> anyhow::Result<(SessionEngine, Opened)> {
         shape.check()?;
         let opened = Opened::of(artifacts, weights, device)?;
         CoreEngine::Session { shape }
@@ -902,6 +959,18 @@ mod linked {
                 decode_gemm: core_session::DecodeGemm::Fixed,
             },
         )?;
+        Ok((engine, opened))
+    }
+
+    /// The session batch over [`session_engine`]: x0ne Core's session engine
+    /// over `weights`, as `shape` asks.
+    pub(crate) fn load_session(
+        artifacts: &ModelArtifacts,
+        weights: &WeightFiles<'_>,
+        device: &str,
+        shape: SessionShape,
+    ) -> anyhow::Result<SessionBatchModel> {
+        let (engine, opened) = session_engine(artifacts, weights, device, shape)?;
         let (kernel_set_sha256, nvcc_release) = x0ne_core_runtime::kernel_set();
         eprintln!(
             "x0ne-infer: core: copy {}, kernels {}, {}; {}",
@@ -916,6 +985,31 @@ mod linked {
             opened.eos_ids,
             opened.digest_hex,
             device.into(),
+        )
+    }
+
+    /// [`load_session`] for the tests of the TD (stage 4b): the
+    /// same engine ([`session_engine`]), its step thread recording each
+    /// launch to the file `X0NE_STEP_KEYS` names (`crate::step_keys`), each
+    /// whole answer naming its request. A test build with `cuda` alone has
+    /// it: no build that serves does. Without the variable it loads nothing.
+    #[cfg(test)]
+    pub(crate) fn load_session_recording(
+        artifacts: &ModelArtifacts,
+        weights: &WeightFiles<'_>,
+        device: &str,
+        shape: SessionShape,
+    ) -> anyhow::Result<SessionBatchModel> {
+        let keys = crate::step_keys::StepKeys::from_env()?
+            .ok_or_else(|| anyhow::anyhow!("{} names no history file", crate::step_keys::ENV))?;
+        let (engine, opened) = session_engine(artifacts, weights, device, shape)?;
+        SessionBatchModel::over_recording(
+            Box::new(CoreSessionStep::new(engine)),
+            opened.tokenizer,
+            opened.eos_ids,
+            opened.digest_hex,
+            device.into(),
+            keys,
         )
     }
 
@@ -1142,6 +1236,25 @@ mod linked {
         device: &str,
         engine: CoreEngine,
     ) -> anyhow::Result<Box<dyn InferenceBackend + Send + Sync>> {
+        open_engine_with(artifacts, device, engine, super::GPT_OSS_PREFILL_CHUNK)
+    }
+
+    /// `open_engine`, gpt-oss's prompts fed in passes of `gpt_oss_prefill_chunk`
+    /// positions (the server's `--gpt-oss-prefill-chunk`), refused unless 1 to
+    /// [`super::GPT_OSS_CONTEXT`]; the load refuses one past a model's smaller
+    /// context. The other families ignore it.
+    pub fn open_engine_with(
+        artifacts: ModelArtifacts,
+        device: &str,
+        engine: CoreEngine,
+        gpt_oss_prefill_chunk: usize,
+    ) -> anyhow::Result<Box<dyn InferenceBackend + Send + Sync>> {
+        if !(1..=super::GPT_OSS_CONTEXT).contains(&gpt_oss_prefill_chunk) {
+            anyhow::bail!(
+                "--gpt-oss-prefill-chunk {gpt_oss_prefill_chunk}: 1 to {}",
+                super::GPT_OSS_CONTEXT
+            );
+        }
         check_device(device)?;
         core_config(&artifacts.config_json)?;
         let arch = ModelSpec::parse(&artifacts.config_json)?.arch;
@@ -1156,15 +1269,17 @@ mod linked {
             artifacts,
             device: device.into(),
             engine,
+            gpt_oss_prefill_chunk,
         }))
     }
 
     impl InferenceBackend for CoreBackend {
-        /// Named by the family it serves when that is Ministral 3;
-        /// `core-qwen3` otherwise, its name since its first version.
+        /// Named by the family it serves when that is Ministral 3 or
+        /// gpt-oss; `core-qwen3` otherwise, its name since its first version.
         fn name(&self) -> &'static str {
             match Architecture::detect(&self.artifacts.config_json) {
                 Ok(Architecture::Ministral3) => "core-ministral3",
+                Ok(Architecture::GptOss) => "core-gpt-oss",
                 _ => "core-qwen3",
             }
         }

@@ -86,8 +86,8 @@ async fn the_relay_writes_the_session_batch_it_is_asked_for_and_none_otherwise()
 /// SECURITY (invariant 8): the relay asks for a session batch
 /// only for a model x0ne Core's session engine takes
 /// (`CoreEngine::admits`): every catalog model is tried, a Qwen3 dense one
-/// gets its config, any other (Ministral 3) is refused with 96 before the
-/// config, which the lifecycle waits for before it creates the VM: nothing
+/// gets its config, any other (Ministral 3, gpt-oss) is refused with 96
+/// before the config, which the lifecycle waits for before it creates the VM: nothing
 /// is created, nothing is paid for. Without the batch, the same model gets
 /// its config. A failure is a VM booted for a batch its TD would refuse at
 /// its load, or a refusal that does not name why.
@@ -137,6 +137,10 @@ async fn a_session_batch_for_a_model_the_session_engine_refuses_is_refused_befor
     assert!(
         refused.iter().any(|m| m.starts_with("ministral3")),
         "no Ministral 3 was refused: {refused:?}"
+    );
+    assert!(
+        refused.iter().any(|m| m.starts_with("gpt-oss")),
+        "no gpt-oss was refused: {refused:?}"
     );
     assert!(
         taken.iter().any(|m| m.starts_with("qwen3")),

@@ -47,7 +47,7 @@ core-gpu: ## x0ne Core in x0ne-infer (--features cuda) on the local NVIDIA GPU, 
 bench: ## x0ne Engine measured on the local NVIDIA GPU, tier by tier (BENCH_STEPS: build core engine load soak baseline): Core alone per prompt length, the server on Core streamed and whole, 1 to 32 clients, a soak, llama.cpp on the same ids; held to ci/bench-baseline.json per GPU; BENCH_RUNNER=<launcher> as CORE_GPU_RUNNER (scripts/bench.sh, docs/benchmarks.md "The suite"; out/bench/<sha>.json and .md)
 	scripts/bench.sh run
 
-run-fixtures: ## Fixtures of a real boot from its run: RUN_ATTESTATION RUN_REFERENCE RUN_DATE RUN_IMAGE, out/run-fixtures/<date>/ compared with the tree (RUN_WRITE=1 copies, RUN_OVERWRITE=1 replaces, RUN_TEST_KEY=1 accepts a TEST-key reference)
+run-fixtures: ## Fixtures of a real boot from its run: RUN_ATTESTATION RUN_REFERENCE RUN_DATE RUN_IMAGE, out/run-fixtures/<date>/ compared with the tree (RUN_WRITE=1 copies, RUN_OVERWRITE=1 replaces, RUN_TEST_KEY=1 accepts a TEST-key reference, RUN_FIRMWARE and RUN_ENDORSEMENT for one that pins RTMR0)
 	ci/ci.sh run-fixtures
 
 .PHONY: coverage coverage-update coverage-status

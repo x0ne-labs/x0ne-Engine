@@ -10,3 +10,8 @@
 #include "moe.cu"
 #include "batch.cu"
 #include "session.cu"
+#include "gpt_oss.cu"
+#include "mla.cu"
+#include "nvfp4.cu"
+#include "mla_prefill.cu"
+#include "mla_mma.cu"

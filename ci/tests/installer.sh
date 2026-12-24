@@ -22,10 +22,12 @@
 # the three commands links to them; the directories made 0755), X0NE_ENGINE_INSTALL_DIR,
 # X0NE_ENGINE_BINARIES_DIR and TMPDIR ignored, a PATH whose every program is a fake that
 # leaves a trace (none runs); an upgrade (the links switched, the older version kept), the
-# same version again (its eight files replaced, a file put there since kept), the layouts of
-# 0.2.0-beta.8 and 0.2.0-beta.7 (their links and copies replaced, the rest kept), a directory
-# where a command goes (refused before any request), a link there (replaced, never
-# followed); three installs at once, and two of two versions, the first held between two
+# same version again (its eight files replaced, a file put there since kept), the layout of
+# 0.2.0-beta.8 (its links replaced, the rest kept); what is at a command's name and is no link
+# of this script's, a program, a link, a broken one, a directory, a copy of 0.2.0-beta.7:
+# refused before anything is written, HOME as it was, its words whole; --replace-x0ne, for
+# x0ne alone (a link replaced, never followed); another x0ne that comes while the install is
+# at work: refused, kept; three installs at once, and two of two versions, the first held between two
 # links (one lock, ~/.local/.x0ne-install.lock: the others refused, each of the three commands
 # of one version); an install beside an uninstall held where it reads the directories, and
 # beside one held before its lock (never an install that succeeds with its commands gone, nor
@@ -135,9 +137,12 @@
 # and the list verify, and gives dpkg the .deb by its name in that directory. No block of the
 # README or of docs/install.md copies a file or enters a directory named in it, and each
 # curl of theirs starts with -q, is held to https, a size and a time, and each download that
-# is then verified goes through head -c of that size. Then the README's two commands, which
-# docs/install.md repeats, replayed with sh and bash: the block that verifies install.sh
-# against the release key comes first on both pages, and installs; it stops before
+# is then verified goes through head -c of that size. The README opens on a command that
+# needs no install, gives the block that verifies install.sh against the release key, whole
+# and shown, and sends to docs/install.md for the one-line command that does not, under the
+# words that say what it trusts; no line of it is over 300 characters. Then the two commands
+# of docs/install.md, the block the same bytes as the README's, replayed with sh and bash:
+# the block that verifies comes first on that page, and installs; it stops before
 # install.sh is requested or run on a list replaced, of another key or release, without its
 # signature, answered without end (the file kept no larger than the size given), without
 # curl, a head or an awk that fails, and at sha256sum on an install.sh replaced; and it
@@ -306,7 +311,7 @@ if [ -f "$wf" ]; then
             r && /^ *- (name|uses):/ { exit }
             r { print }' "$wf" | sed 's/^          //' >"$tmp/sums-step.sh"
         mkdir -p "$tmp/ws/dist"
-        for f in a.tar.gz b.deb c.cdx.json binaries.sha256; do printf '%s\n' "$f" >"$tmp/ws/dist/$f"; done
+        for f in a.tar.gz b.deb c.cdx.json binaries.sha256 x0ne-proxy.sha256; do printf '%s\n' "$f" >"$tmp/ws/dist/$f"; done
         cp "$installer" "$tmp/ws/install.sh"
         rc=0
         (cd "$tmp/ws" && TAG="v$version" bash "$tmp/sums-step.sh") >"$tmp/sums-step.log" 2>&1 || rc=$?
@@ -497,10 +502,13 @@ misnamed() {
         # And the one more, in a subshell too: find run from /, where it can come back; what it
         # compares each name with reaches the sh it runs through the environment (BIN_AT),
         # never as an argument, in which find would put the name wherever it holds {}.
-        code == "[ -z \"$LIB_OK\" ] || same=$(cd / && BIN_AT=$BIN find \"$LIB\" -maxdepth 1 ! -type l -exec sh -c \047[ \"$1\" -ef \"$BIN_AT\" ]\047 sh {} \\; -print 2>&1) ||" && fn == "home_dirs" { found++ }
-        /(^|[^A-Za-z0-9_.-])(mktemp|cd)([^A-Za-z0-9_-]|$)/ && fn != "home_dirs" { print FNR ": mktemp or cd is run: " $0 }
-        /(^|[^A-Za-z0-9_.-])(mktemp|cd)([^A-Za-z0-9_-]|$)/ && fn == "home_dirs" && code != "H=$(cd -P -- \"$HOME\" 2>/dev/null && pwd -P && echo .) ||" &&
-            code != "[ -z \"$LIB_OK\" ] || same=$(cd / && BIN_AT=$BIN find \"$LIB\" -maxdepth 1 ! -type l -exec sh -c \047[ \"$1\" -ef \"$BIN_AT\" ]\047 sh {} \\; -print 2>&1) ||" {
+        code == "same=$(cd / && BIN_AT=$BIN find \"$LIB\" -maxdepth 1 ! -type l -exec sh -c \047[ \"$1\" -ef \"$BIN_AT\" ]\047 sh {} \\; -print 2>&1) ||" && fn == "apart" { found++ }
+        # Run before anything is written, and again once the directories are held.
+        code == "! plain \"$LIB\" || apart" && fn == "home_dirs" { apart_first++ }
+        code == "[ -z \"$LIB_OK\" ] || apart" && fn == "home_dirs" { apart_held++ }
+        /(^|[^A-Za-z0-9_.-])(mktemp|cd)([^A-Za-z0-9_-]|$)/ && fn != "home_dirs" && fn != "apart" { print FNR ": mktemp or cd is run: " $0 }
+        /(^|[^A-Za-z0-9_.-])(mktemp|cd)([^A-Za-z0-9_-]|$)/ && (fn == "home_dirs" || fn == "apart") && code != "H=$(cd -P -- \"$HOME\" 2>/dev/null && pwd -P && echo .) ||" &&
+            code != "same=$(cd / && BIN_AT=$BIN find \"$LIB\" -maxdepth 1 ! -type l -exec sh -c \047[ \"$1\" -ef \"$BIN_AT\" ]\047 sh {} \\; -print 2>&1) ||" {
             print FNR ": mktemp or cd is run: " $0
         }
         /(^|[^A-Za-z0-9_])(getent|getfacl)([^A-Za-z0-9_]|$)/ { print FNR ": a group or an ACL is read (getent, getfacl): " $0 }
@@ -542,6 +550,7 @@ misnamed() {
             if (inits != 1 || made != 1) print "end: WORK is not set once empty and once after its mkdir and its check (" inits + 0 ", " made + 0 ")"
             if (resolved != 1) print "end: HOME is not resolved once by cd -P and pwd -P (" resolved + 0 ")"
             if (found != 1) print "end: not one find of what ~/.local/lib/x0ne holds, run from / (" found + 0 ")"
+            if (apart_first != 1 || apart_held != 1) print "end: home_dirs does not run apart once before it writes and once on the directories it holds (" apart_first + 0 ", " apart_held + 0 ")"
             if (renames != 2) print "end: not the two renames of put_in_place, each of the link just made (" renames + 0 ")"
             if (nof != 1) print "end: not one line set -euf (" nof + 0 ")"
             if (planned != 2) print "end: not the two rm of uninstall, each of a name of its plan (" planned + 0 ")"
@@ -593,7 +602,9 @@ planted exit-status '    trap '"'"'cleanup "$?"'"'"' EXIT' '    trap cleanup EXI
 planted signals-left-ignored '    WORK=${LIB}/.install.$$' '    WORK=${LIB}/.install.$$; trap "" HUP INT QUIT PIPE TERM'
 planted tmpdir-read '    WORK=${LIB}/.install.$$' '    WORK=${TMPDIR:-${LIB}}/.install.$$'
 planted cd '    ME=$(id -u)' '    ME=$(id -u); cd /'
-planted find-from-cwd '    [ -z "$LIB_OK" ] || same=$(cd / && BIN_AT=$BIN find "$LIB" -maxdepth 1 ! -type l -exec sh -c '"'"'[ "$1" -ef "$BIN_AT" ]'"'"' sh {} \; -print 2>&1) ||' '    [ -z "$LIB_OK" ] || same=$(BIN_AT=$BIN find "$LIB" -maxdepth 1 ! -type l -exec sh -c '"'"'[ "$1" -ef "$BIN_AT" ]'"'"' sh {} \; -print 2>&1) ||'
+planted find-from-cwd '    same=$(cd / && BIN_AT=$BIN find "$LIB" -maxdepth 1 ! -type l -exec sh -c '"'"'[ "$1" -ef "$BIN_AT" ]'"'"' sh {} \; -print 2>&1) ||' '    same=$(BIN_AT=$BIN find "$LIB" -maxdepth 1 ! -type l -exec sh -c '"'"'[ "$1" -ef "$BIN_AT" ]'"'"' sh {} \; -print 2>&1) ||'
+planted apart-late '        ! plain "$LIB" || apart' '        :'
+planted apart-unheld '    [ -z "$LIB_OK" ] || apart' '    :'
 planted cd-logical '    H=$(cd -P -- "$HOME" 2>/dev/null && pwd -P && echo .) ||' '    H=$(cd -- "$HOME" 2>/dev/null && pwd && echo .) ||'
 planted mktemp '    ME=$(id -u)' '    ME=$(id -u); w=$(mktemp -d)'
 planted home-elsewhere '    ME=$(id -u)' '    ME=$(id -u); H=$HOME'
@@ -953,7 +964,7 @@ for site in cut cutasset cutclean; do
     r=$(release "$site")
     cp "$goodrel/$asset" "$goodrel/SHA256SUMS" "$goodrel/SHA256SUMS.sig" "$r/"
 done
-# (cut serves install.sh too, cut short like the rest: the README's one-line command.)
+# (cut serves install.sh too, cut short like the rest: docs/install.md's one-line command.)
 cp "$goodrel/install.sh" "$tmp/www/cut/download/v$version/"
 # over-sums, over-sig, over-inst: the good release, install.sh with it, one file of which
 # (SHA256SUMS, its signature, install.sh) the server answers, the first time it is asked for
@@ -1556,6 +1567,18 @@ case $t:\$last in rm:\${FAKE_RM_FAIL:-/nonexistent} | rmdir:\${FAKE_RMDIR_FAIL:-
 esac
 exec "$(command -v "$t")" "\$@"
 EOF
+done
+# A mkdir and an ssh-keygen that first, on the arguments FAKE_LATE_AT gives after the program's
+# name and a colon (a pattern), write FAKE_LATE, a file: another installer's, put there meanwhile.
+mkdir "$tmp/late"
+for p in mkdir ssh-keygen; do
+    cat >"$tmp/late/$p" <<EOF
+#!/bin/sh
+# TEST fake $p, see above.
+case "$p:\$*" in \${FAKE_LATE_AT:-none}) echo late >"\$FAKE_LATE" ;; esac
+exec "$(command -v "$p")" "\$@"
+EOF
+    chmod 0755 "$tmp/late/$p"
 done
 chmod 0755 "$tmp/fakemv/mv" "$tmp/tarcut/tar" "$tmp/plantlink/readlink" "$tmp/keepchmod/chmod" "$tmp/uidls/ls" "$tmp/openmkdir/mkdir" \
     "$tmp/fakeln/ln" "$tmp/fakelock/mkdir" "$tmp/fakelock/ls" "$tmp/pidsh/sh" "$tmp/noglob/sh" "$tmp/fakerm/rm" "$tmp/fakerm/rmdir"
@@ -2532,33 +2555,167 @@ if [ "$(id -u)" = 0 ] && command -v unshare >/dev/null 2>&1 &&
 else
     echo "skip  bin-mount, uninstall-mount: no mount can be made here (root, and unshare -rm)"
 fi
-# The layout of 0.2.0-beta.7: copies in ~/.local/bin. x0ne-engine and x0ne-engine-proxy
-# become the links; x0ne-engine-cloud, which no link replaces, and another program stay.
+# ── The names of the commands: what is there and is not this script's is not replaced ──
+# A name in ~/.local/bin is this script's when it is a link with the text an install gives it,
+# ../lib/x0ne/<version>/<name>, or ../lib/x0ne/bin/<name> (0.2.0-beta.8), whether that version
+# is still there or not. Such a link is switched without a word. Anything else is refused
+# before anything is written: no request, no directory made, no mode changed, no lock taken
+# (snapshot: every name under HOME, its type, mode, owner, size, times, and what it holds).
+# snapshot <dir>
+snapshot() {
+    python3 -I - "$1" <<'PY'
+import hashlib, os, stat, sys
+def line(p):
+    s = os.lstat(p)
+    held = os.readlink(p) if stat.S_ISLNK(s.st_mode) else hashlib.sha256(open(p, "rb").read()).hexdigest() if stat.S_ISREG(s.st_mode) else ""
+    print(repr(p), oct(s.st_mode), s.st_uid, s.st_gid, s.st_ino, s.st_size, s.st_mtime_ns, s.st_ctime_ns, repr(held))
+line(sys.argv[1])
+for top, dirs, files in os.walk(sys.argv[1]):
+    for n in sorted(dirs + files):
+        line(os.path.join(top, n))
+PY
+}
+# The words of the refusal, whole: those of the name x0ne are fixed (x0ne Harness's documents
+# quote them), and name the option; those of the two other names say to remove it.
+no_x0ne() { echo "error: $1 is there and x0ne Engine did not install it. x0ne Harness 0.2.0 installs a command of that name; from 0.2.1 its command is x0ne-code. Nothing was installed. To replace it, run this script again with --replace-x0ne."; }
+no_name() { echo "error: $1 is there and x0ne Engine did not install it$2. Nothing was installed. Remove it, then run this script again."; }
+beta7_copy=" (or v0.2.0-beta.7 did, which put a copy there, not a link)"
+# another <case> <kind> <name>: HOME of that case, with only ~/.local/bin in ~/.local (which
+# its group can write: an install would change that), and in it <name>, another program's.
+another() {
+    h="$tmp/home-$1" at="$tmp/home-$1/.local/bin/$3" led="$tmp/home-$1/opt/$3"
+    (umask 022 && mkdir -p "$h/.local/bin" "$h/opt")
+    chmod 0775 "$h/.local"
+    printf '#!/bin/sh\necho "another %s"\n' "$3" >"$led"
+    chmod 0755 "$led"
+    case $2 in
+        file) cp "$led" "$at" && chmod 0755 "$at" ;;
+        link) ln -s "$led" "$at" ;;
+        broken) ln -s "$h/opt/gone" "$at" ;;
+        by-path) ln -s "$h/.local/lib/x0ne/v$version/$3" "$at" ;;
+        other-name) ln -s "../lib/x0ne/v$version/x0ne-engine-cloud" "$at" ;;
+        no-version) ln -s "../lib/x0ne/latest/$3" "$at" ;;
+        line-feed) ln -s "../lib/x0ne/v$version/$3
+" "$at" ;;
+    esac
+}
+# refused_whole <case> <the refusal> [variable ...]: exit 1, that line and no other, no
+# request, and HOME as it was.
+refused_whole() {
+    label=$1 words=$2
+    shift 2
+    snapshot "$tmp/home-$label" >"$tmp/before"
+    : >"$tmp/requests"
+    run "$label" "$url/good" "$@"
+    snapshot "$tmp/home-$label" >"$tmp/after"
+    whole=0
+    if cmp -s "$tmp/before" "$tmp/after" && [ ! -s "$tmp/requests" ]; then whole=1; fi
+    if [ "$rc" = 1 ] && [ "$whole" = 1 ] && [ "$(cat "$tmp/$label.log")" = "$words" ]; then
+        ok "$label: refused before anything is written (exit $rc), HOME as it was, no request: $(cut -c1-90 "$tmp/$label.log")"
+    else
+        ko "$label: exit $rc, HOME as it was and no request: $whole (1 expected), wanted alone: $words"
+        sed 's/^/      /' "$tmp/$label.log"
+    fi
+}
+# Nothing of these names there: installed, with the option or without, which is then not said.
+try names-absent installed "Linked $tmp/home-names-absent/.local/bin/x0ne -> ../lib/x0ne/v$version/x0ne" "$url/good"
+ARGS=--replace-x0ne
+try names-absent-option installed "Linked $tmp/home-names-absent-option/.local/bin/x0ne -> ../lib/x0ne/v$version/x0ne" "$url/good"
+check names-absent-option "nothing said to be replaced" sh -c "! grep -qi 'in place of' '$tmp/names-absent-option.log'"
+ARGS=
+# The links of an install of this script whose version went, and those of 0.2.0-beta.8 whose
+# directory went: broken, and this script's: switched without a question.
+for v in v0.2.0-beta.9 bin; do
+    h="$tmp/home-names-ours-$v"
+    (umask 022 && mkdir -p "$h/.local/bin")
+    for l in $links; do ln -s "../lib/x0ne/$v/$l" "$h/.local/bin/$l"; done
+    try "names-ours-$v" installed "Linked $h/.local/bin/x0ne -> ../lib/x0ne/v$version/x0ne" "$url/good"
+    check "names-ours-$v" "the broken links of ../lib/x0ne/$v switched, nothing said to be replaced" \
+        sh -c "! grep -qi 'in place of' '$tmp/names-ours-$v.log'"
+done
+# Another x0ne: a program, a link to one, a broken link, a link by its path to where this
+# script installs, and links whose text is close to the one it makes. Refused; with the
+# option, replaced by this script's link: what a link led to stays as it was, and the
+# next install asks nothing, nor does --uninstall, which removes it.
+for k in file link broken by-path other-name no-version line-feed; do
+    another "other-x0ne-$k" "$k" x0ne
+    refused_whole "other-x0ne-$k" "$(no_x0ne "$at")"
+    ARGS=--replace-x0ne
+    try "other-x0ne-$k" installed "Linked $at -> ../lib/x0ne/v$version/x0ne, in place of what x0ne Engine did not install" "$url/good"
+    ARGS=
+    check "other-x0ne-$k" "with --replace-x0ne: what is outside ~/.local kept as it was, the two other names said to replace nothing" \
+        sh -c "[ \"\$(sh '$led')\" = 'another x0ne' ] && [ ! -e '$h/opt/gone' ] && [ \"\$(grep -c 'in place of' '$tmp/other-x0ne-$k.log')\" = 1 ]"
+done
+try other-x0ne-file installed "Linked $tmp/home-other-x0ne-file/.local/bin/x0ne -> ../lib/x0ne/v$version/x0ne" "$url/good2"
+rc=0
+env PATH="$tmp/nogh" HOME="$tmp/home-other-x0ne-file" sh "$installer" --uninstall >"$tmp/other-x0ne-file.uninstall.log" 2>&1 || rc=$?
+check other-x0ne-file "then an install without the option, then --uninstall: exit $rc, nothing left in ~/.local/bin" \
+    sh -c "[ '$rc' = 0 ] && [ -z \"\$(ls -A '$tmp/home-other-x0ne-file/.local/bin')\" ]"
+# Another x0ne-engine or x0ne-engine-proxy: refused, without the words about x0ne, and the
+# option does not cover it: it replaces x0ne only.
+for l in x0ne-engine x0ne-engine-proxy; do
+    for k in file link broken; do
+        another "$l-$k" "$k" "$l"
+        was=
+        [ "$k" != file ] || was=$beta7_copy
+        refused_whole "$l-$k" "$(no_name "$at" "$was")"
+        ARGS=--replace-x0ne
+        refused_whole "$l-$k" "$(no_name "$at" "$was")"
+        ARGS=
+    done
+done
+# The layout of 0.2.0-beta.7: copies in ~/.local/bin, which nothing there tells from another's
+# program: refused. Once the two are removed by hand (docs/install.md): installed, and
+# x0ne-engine-cloud, which no command replaces, and another program stay.
 h="$tmp/home-migrate-beta7"
 (umask 022 && mkdir -p "$h/.local/bin")
 for b in x0ne-engine x0ne-engine-cloud x0ne-engine-proxy other-tool; do printf '#!/bin/sh\necho "%s BETA7"\n' "$b" >"$h/.local/bin/$b"; done
 chmod 0755 "$h/.local/bin"/*
+refused_whole migrate-beta7 "$(no_name "$h/.local/bin/x0ne-engine" "$beta7_copy")"
+rm -f "$h/.local/bin/x0ne-engine" "$h/.local/bin/x0ne-engine-proxy"
 try migrate-beta7 installed "Linked $h/.local/bin/x0ne-engine -> ../lib/x0ne/v$version/x0ne-engine" "$url/good"
-check migrate-beta7 "x0ne-engine-proxy a link now; x0ne-engine-cloud and other-tool kept" \
+check migrate-beta7 "the two copies removed by hand; x0ne-engine-cloud and other-tool kept" \
     sh -c "[ -L '$h/.local/bin/x0ne-engine-proxy' ] && grep -q BETA7 '$h/.local/bin/x0ne-engine-cloud' && grep -q BETA7 '$h/.local/bin/other-tool'"
-# A directory where a command goes: refused before any request, the directory kept.
+# A directory where a command goes: refused before anything is written, with the option too,
+# which removes no directory.
 h="$tmp/home-link-dir"
 (umask 022 && mkdir -p "$h/.local/bin/x0ne")
 : >"$h/.local/bin/x0ne/kept"
-: >"$tmp/requests"
-try link-dir refused "$h/.local/bin/x0ne is a directory, where the command x0ne goes" "$url/good"
-check link-dir "no request; that directory and its file kept; no version installed" \
-    sh -c "[ ! -s '$tmp/requests' ] && [ -f '$h/.local/bin/x0ne/kept' ] && [ -z \"\$(ls -A '$h/.local/lib/x0ne')\" ]"
-# Links where the commands go, to a file and to a directory elsewhere: replaced, never
-# followed; what they led to stays as it was.
-h="$tmp/home-link-foreign"
-(umask 022 && mkdir -p "$h/.local/bin" "$tmp/foreign-dir")
-echo foreign >"$tmp/foreign-x0ne"
-ln -s "$tmp/foreign-x0ne" "$h/.local/bin/x0ne"
-ln -s "$tmp/foreign-dir" "$h/.local/bin/x0ne-engine"
-try link-foreign installed "Linked $h/.local/bin/x0ne-engine -> ../lib/x0ne/v$version/x0ne-engine" "$url/good"
-check link-foreign "the links replaced, what they led to untouched" \
-    sh -c "[ \"\$(cat '$tmp/foreign-x0ne')\" = foreign ] && [ -z \"\$(ls -A '$tmp/foreign-dir')\" ]"
+for a in '' --replace-x0ne; do
+    ARGS=$a
+    refused_whole link-dir "error: $h/.local/bin/x0ne is a directory, where the command x0ne goes: remove it, then run this script again. Nothing was installed."
+done
+ARGS=
+# Another x0ne put there while the install is at work: as it takes its lock (read again under
+# it), and as it verifies the release, once the archive is on its way (read again before a
+# version is put in place). Refused, that program kept, no version installed.
+for at_work in mkdir:'*/.x0ne-install.lock' ssh-keygen:'*verify*'; do
+    p=${at_work%%:*}
+    h="$tmp/home-x0ne-late-$p"
+    (umask 022 && mkdir -p "$h/.local/bin")
+    run "x0ne-late-$p" "$url/good" PATH="$tmp/late:$tmp/nogh" FAKE_LATE_AT="$p:${at_work#*:}" FAKE_LATE="$h/.local/bin/x0ne"
+    check "x0ne-late-$p" "put there by another as $p runs: refused (exit $rc), kept, no version installed, nothing of the install's left" \
+        sh -c "[ '$rc' = 1 ] && [ \"\$(tail -n 1 '$tmp/x0ne-late-$p.log')\" = \"\$(printf '%s\n' '$(no_x0ne "$h/.local/bin/x0ne")')\" ] && [ \"\$(cat '$h/.local/bin/x0ne')\" = late ] && [ -z \"\$(ls -A '$h/.local/lib/x0ne')\" ] && [ \"\$(ls -A '$h/.local')\" = \"\$(printf 'bin\nlib')\" ]"
+done
+# The option is an install's: with --uninstall, refused, nothing removed.
+for a in '--uninstall --replace-x0ne' '--replace-x0ne --uninstall'; do
+    rc=0
+    # shellcheck disable=SC2086 # two options
+    env PATH="$tmp/nogh" HOME="$tmp/home-other-x0ne-link" sh "$installer" $a >"$tmp/option-uninstall.log" 2>&1 || rc=$?
+    check option-uninstall "$a: refused (exit $rc), the commands kept" \
+        sh -c "[ '$rc' = 1 ] && grep -qF -e 'and takes neither --version nor --replace-x0ne' '$tmp/option-uninstall.log' && [ -L '$tmp/home-other-x0ne-link/.local/bin/x0ne' ]"
+done
+# Of an install beside another's x0ne, a broken link or a program, --uninstall removes what is
+# this script's and keeps that name.
+for k in broken file; do
+    run "uninstall-beside-$k" "$url/good"
+    rm -f "$dir/x0ne"
+    another "uninstall-beside-$k" "$k" x0ne
+    rc=0
+    env PATH="$tmp/nogh" HOME="$h" sh "$installer" --uninstall >"$tmp/uninstall-beside-$k.log" 2>&1 || rc=$?
+    check "uninstall-beside-$k" "exit $rc: another's x0ne kept and named, all that is this script's removed" \
+        sh -c "[ '$rc' = 0 ] && [ ! -e '$h/.local/lib/x0ne' ] && [ \"\$(ls -A '$h/.local/bin')\" = x0ne ] && grep -q '^Kept $at: ' '$tmp/uninstall-beside-$k.log'"
+done
 # A stale name where the installer makes a command's link before it renames it (a file left
 # by an install that was killed, under the same process ID, made by the sh that becomes the
 # installer): that command is not linked, the install says so, and the name, which it did
@@ -4505,37 +4662,59 @@ else
     ko "docs/install.md and install.sh on the lock (install.sh names it '${lock_in_sh:-nothing}', expected $lockname), or on a version"
 fi
 
-# ── README.md: the block that verifies the installer, and the one-liner, replayed ──
+# ── docs/install.md: the block that verifies the installer, and the one-liner, replayed ──
 # The block the page leads with checks the signed list and the script's SHA-256 before the
 # script runs, and downloads it only once the list verifies. The one-liner fetches install.sh
 # of the tag that install.sh's VERSION names, the release asset, never a branch, into a new
 # file of its own (mktemp under /tmp, 0600), never into the current directory, and fails when
 # curl is missing, the download fails or the file comes empty (a pipe into sh would exit 0).
-readme=$root/README.md
+readme=$root/docs/install.md
 # shellcheck disable=SC2016 # the literal text of the block
 if ! block "$readme" '&& sh "$f"' >"$tmp/oneliner.block" ||
     ! block "$readme" 'sha256sum -c install.sha256' >"$tmp/verifyfirst.block"; then
-    ko "README.md: no sh block with \"&& sh \"\$f\"\", or none with \"sha256sum -c install.sha256\""
+    ko "docs/install.md: no sh block with \"&& sh \"\$f\"\", or none with \"sha256sum -c install.sha256\""
 else
     asset_url="$releases/download/v$version/install.sh"
-    # Both pages lead with the block that verifies install.sh against the release key before
+    # The page leads with the block that verifies install.sh against the release key before
     # it runs; the one-line command comes after it, under the words that say what it trusts.
-    for f in README.md docs/install.md; do
-        tr '\n' ' ' <"$root/$f" | tr -s ' ' >"$tmp/flat.txt"
-        # shellcheck disable=SC2016 # the text of the pages
-        if awk -v a='sha256sum -c install.sha256 sh install.sh )' -v b="This command trusts GitHub's HTTPS and not the release key" -v c='f=$(mktemp /tmp/x0ne-install.' '
-            { i = index($0, a); j = index($0, b); k = index($0, c); exit !(i && j && k && i < j && j < k) }' "$tmp/flat.txt" &&
-            ! grep -q '<details' "$root/$f"; then
-            ok "$f: the block that verifies install.sh against the release key comes first, shown; the one-line command after it, said to trust GitHub's HTTPS and not the release key"
-        else
-            ko "$f: not the verified block first (shown, not folded), then \"This command trusts GitHub's HTTPS and not the release key\", then the one-line command"
-        fi
-    done
-    if block "$root/docs/install.md" 'sha256sum -c install.sha256' | cmp -s - "$tmp/verifyfirst.block"; then
-        ok "docs/install.md: the same block as the README's verifies install.sh first"
+    f=docs/install.md
+    tr '\n' ' ' <"$root/$f" | tr -s ' ' >"$tmp/flat.txt"
+    # shellcheck disable=SC2016 # the text of the page
+    if awk -v a='sha256sum -c install.sha256 sh install.sh )' -v b="This command trusts GitHub's HTTPS and not the release key" -v c='f=$(mktemp /tmp/x0ne-install.' '
+        { i = index($0, a); j = index($0, b); k = index($0, c); exit !(i && j && k && i < j && j < k) }' "$tmp/flat.txt" &&
+        ! grep -q '<details' "$root/$f"; then
+        ok "$f: the block that verifies install.sh against the release key comes first, shown; the one-line command after it, said to trust GitHub's HTTPS and not the release key"
     else
-        ko "docs/install.md: its block that verifies install.sh is not the README's"
+        ko "$f: not the verified block first (shown, not folded), then \"This command trusts GitHub's HTTPS and not the release key\", then the one-line command"
     fi
+    # The README: the same block, shown, and no other way to install in a block of its own: it
+    # names the one-line command, where it is, and what it trusts.
+    f=README.md
+    tr '\n' ' ' <"$root/$f" | tr -s ' ' >"$tmp/flat.txt"
+    if block "$root/$f" 'sha256sum -c install.sha256' | cmp -s - "$tmp/verifyfirst.block" && ! grep -q '<details' "$root/$f"; then
+        ok "$f: the same block as docs/install.md's verifies install.sh first, shown"
+    else
+        ko "$f: its block that verifies install.sh is not docs/install.md's, or is folded"
+    fi
+    all_blocks "$root/$f" >"$tmp/blocks.txt"
+    # shellcheck disable=SC2016 # the text of the page
+    if [ "$(grep -cE '(^|[^A-Za-z0-9_.-])sh +("?[$]|install[.]sh)|[|] *(ba)?sh( |$)' "$tmp/blocks.txt")" = 1 ] &&
+        grep -qF -e "[docs/install.md](docs/install.md) also has a one-line command without that check: it trusts GitHub's HTTPS and not the release key" "$tmp/flat.txt"; then
+        ok "$f: its blocks run install.sh once, verified; the one-line command is named, with what it trusts, and is in docs/install.md"
+    else
+        ko "$f: a block runs an installer that the release key did not verify, or the one-line command is not said to be in docs/install.md and to trust GitHub's HTTPS and not the release key"
+    fi
+    # Its first command is one a reader can run without installing anything, near the top, and
+    # its lines are read without scrolling sideways for long.
+    first_at=$(grep -n -m 1 '^ *```sh$' "$root/$f" | cut -d : -f 1)
+    first_is=$(awk '!inb && /^ *```sh$/ { inb = 1; next } inb && /^ *```$/ { exit } inb' "$root/$f")
+    if [ "${first_at:-999}" -le 40 ] && [ "$(printf '%s\n' "$first_is" | wc -l)" -le 3 ] && [ "${first_is#*cargo test -p x0ne-sdk --test real_quote_2026_10_18}" != "$first_is" ]; then
+        ok "$f: opens (line $first_at) on the check of a recorded proof, in at most three lines"
+    else
+        ko "$f: its first sh block (line ${first_at:-none}) is not the check of a recorded proof, in three lines at most, in its first 40 lines"
+    fi
+    long=$(awk 'length($0) > 300 { printf "%s ", FNR }' "$root/$f")
+    if [ -z "$long" ]; then ok "$f: no line over 300 characters"; else ko "$f: over 300 characters: line ${long% }"; fi
     # Each download of that block gives curl's exit status a way of its own, as the one-line
     # command does: written to descriptor 3 once curl has ended (under set -e: s=0; curl ... ||
     # s=$?), read from there into rc, apart from the bytes, which go through head -c to the
@@ -4568,15 +4747,15 @@ else
         'n=$(sed -n "s/.* --max-filesize \([0-9]*\) .*/\1/p" "$1") && [ -n "$n" ] && grep -qF -e "; } 3>&1) && [ \"\$rc\" = 0 ] && [ \"\$(wc -c < \"\$f\")\" -lt $n ] && l=\$(head -n 1 \"\$f\") && [ \"\$l\" = '"'"'#!/bin/sh'"'"' ] && sh \"\$f\"" "$1"' sh "$tmp/oneliner.block"
     check readme-oneliner "it fetches $asset_url, no branch" sh -c \
         "grep -qF -e '$asset_url' '$tmp/oneliner.block' && ! grep -qE 'raw[.]githubusercontent|/main/' '$tmp/oneliner.block'"
-    check readme-oneliner "the same command in docs/install.md" sh -c \
-        "grep -qxF -e \"\$(cat '$tmp/oneliner.block')\" '$root/docs/install.md'"
     if [ "$(grep -cF -e "echo '$allowed' > allowed_signers" "$tmp/verifyfirst.block")" = 1 ] &&
         grep -qF -e "tag=v$version" "$tmp/verifyfirst.block" && grep -qF -e "url=$releases/download/" "$tmp/verifyfirst.block"; then
-        ok "README.md, verify-first block: install.sh's release key, tag v$version, $releases"
+        ok "docs/install.md, verify-first block: install.sh's release key, tag v$version, $releases"
     else
-        ko "README.md, verify-first block: not install.sh's ALLOWED_SIGNER, or not tag=v$version, or not url=$releases/download/"
+        ko "docs/install.md, verify-first block: not install.sh's ALLOWED_SIGNER, or not tag=v$version, or not url=$releases/download/"
     fi
-    if grep -qF -e "$release_fp" "$readme"; then ok "README.md names $release_fp"; else ko "README.md does not name $release_fp"; fi
+    for f in README.md docs/install.md; do
+        if grep -qF -e "$release_fp" "$root/$f"; then ok "$f names $release_fp"; else ko "$f does not name $release_fp"; fi
+    done
     # readme_case <label> <oneliner|verifyfirst> <site> <installs|stops|stops-early|runs> [VAR=value ...]:
     # the block, its URL on <site>, the TEST key, its mktemp under $tmp (at_tmp), run in a new
     # directory with sh and bash, TMPDIR a directory that must stay empty. installs: exit 0,

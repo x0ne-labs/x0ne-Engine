@@ -67,7 +67,9 @@ unsafe fn scan(block: *const u8, len: usize) {
         if n == 0 || len < n {
             continue;
         }
-        let mut needle = [0u8; MAX_LEN];
+        // Zeroed when dropped: left on the stack, this copy of the witness could
+        // end in the padding of a block made next (a channel's), and count.
+        let mut needle = Zeroizing::new([0u8; MAX_LEN]);
         for (i, b) in needle[..n].iter_mut().enumerate() {
             *b = PATTERN[k][i].load(SeqCst);
         }
@@ -1131,4 +1133,67 @@ fn a_stream_leaves_no_copy_of_its_text() {
         drop(body);
     });
     assert_eq!(hits, [0], "freed blocks that held the streamed text");
+}
+
+/// [`WORDS`], the word `final` and three of harmony's special tokens after
+/// them, without a decoder, as [`tokenizer`] is.
+fn harmony_tokenizer() -> tokenizers::Tokenizer {
+    let words: Vec<&str> = WORDS.iter().copied().chain(["final"]).collect();
+    let vocab: serde_json::Map<String, serde_json::Value> = words
+        .iter()
+        .enumerate()
+        .map(|(i, t)| ((*t).to_string(), i.into()))
+        .collect();
+    let added: Vec<serde_json::Value> = ["<|channel|>", "<|message|>", "<|return|>"]
+        .iter()
+        .enumerate()
+        .map(|(i, m)| {
+            serde_json::json!({"id": words.len() + i, "content": m, "single_word": false,
+                "lstrip": false, "rstrip": false, "normalized": false, "special": true})
+        })
+        .collect();
+    let json = serde_json::json!({
+        "version": "1.0", "truncation": null, "padding": null, "added_tokens": added,
+        "normalizer": null, "pre_tokenizer": {"type": "WhitespaceSplit"},
+        "post_processor": null, "decoder": null,
+        "model": {"type": "WordLevel", "vocab": vocab, "unk_token": words[0]},
+    });
+    let t = tokenizers::Tokenizer::from_bytes(serde_json::to_vec(&json).unwrap()).unwrap();
+    x0ne_infer::prompt::text_only(t)
+}
+
+/// The harmony split's own copies of a gpt-oss answer: the ids of each run
+/// it decodes at once, as the run grows, is emptied and is dropped, and the
+/// text of its channels.
+#[test]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "the scan of freed blocks is the C library's memmem, declared for Linux only"
+)]
+fn a_harmony_split_leaves_no_copy_of_the_ids_it_decodes() {
+    let _one = one_at_a_time();
+    let tk = harmony_tokenizer();
+    let n = WORDS.len() as u32;
+    let (word_final, channel, message, returned) = (n, n + 1, n + 2, n + 3);
+    // The final message: the answer eight times over, so that its run of ids grows.
+    let mut written = vec![channel, word_final, message];
+    written.extend(ANSWER.iter().cycle().take(96));
+    written.push(returned);
+    let text: String = ANSWER[..6]
+        .iter()
+        .map(|&i| WORDS[i as usize])
+        .collect::<Vec<_>>()
+        .join(" ");
+    let ids = le_u32(&ANSWER[..6]);
+    let hits = freed_holding(&[text.as_bytes(), ids.as_slice()], || {
+        let split = x0ne_infer::harmony::split_ids(&tk, &written, false).unwrap();
+        assert!(split.content().starts_with("kj yh qz dr vb lc "));
+        assert_eq!(split.reasoning(), "");
+        drop(split);
+    });
+    assert_eq!(
+        hits,
+        [0, 0],
+        "freed blocks that held the final message's text, its ids"
+    );
 }

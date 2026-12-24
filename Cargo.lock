@@ -3685,14 +3685,14 @@ dependencies = [
 
 [[package]]
 name = "x0ne-cli"
-version = "0.2.0-beta.9"
+version = "0.2.0-beta.10"
 dependencies = [
  "tempfile",
 ]
 
 [[package]]
 name = "x0ne-confidential"
-version = "0.2.0-beta.9"
+version = "0.2.0-beta.10"
 dependencies = [
  "serde",
  "serde_json",
@@ -3719,7 +3719,7 @@ dependencies = [
 
 [[package]]
 name = "x0ne-engine-cloud"
-version = "0.2.0-beta.9"
+version = "0.2.0-beta.10"
 dependencies = [
  "axum",
  "base64 0.22.1",
@@ -3737,7 +3737,7 @@ dependencies = [
 
 [[package]]
 name = "x0ne-infer"
-version = "0.2.0-beta.9"
+version = "0.2.0-beta.10"
 dependencies = [
  "aes-gcm",
  "anyhow",
@@ -3783,7 +3783,7 @@ dependencies = [
 
 [[package]]
 name = "x0ne-ohttp"
-version = "0.2.0-beta.9"
+version = "0.2.0-beta.10"
 dependencies = [
  "aes-gcm",
  "axum",
@@ -3801,8 +3801,30 @@ dependencies = [
 ]
 
 [[package]]
+name = "x0ne-proxy"
+version = "0.2.0-beta.10"
+dependencies = [
+ "axum",
+ "bytes",
+ "ed25519-dalek",
+ "getrandom 0.3.4",
+ "memchr",
+ "rcgen",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "sha2 0.11.1",
+ "subtle",
+ "tempfile",
+ "tokio",
+ "tokio-rustls",
+ "toml",
+ "x0ne-sdk",
+]
+
+[[package]]
 name = "x0ne-sdk"
-version = "0.2.0-beta.9"
+version = "0.2.0-beta.10"
 dependencies = [
  "aes-gcm",
  "base64 0.22.1",

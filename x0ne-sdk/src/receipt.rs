@@ -33,7 +33,8 @@ pub const OUTPUT_LABEL: &[u8] = b"x0ne-infer/commit/output/v1\0";
 pub const PROMPT_LABEL: &[u8] = b"x0ne-infer/commit/prompt/v1\0";
 
 /// The label of the reasoning commitment, on an answer that asked for
-/// Qwen3's thinking mode (`reasoning_commitment_hex`, since 2026-12-18).
+/// Qwen3's thinking mode (`reasoning_commitment_hex`, since 2026-12-18) and
+/// on every gpt-oss answer (since 2026-12-19).
 pub const REASONING_LABEL: &[u8] = b"x0ne-infer/commit/reasoning/v1\0";
 
 /// An answer whose receipt checked: the text, and the signed payload.

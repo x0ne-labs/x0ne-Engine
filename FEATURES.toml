@@ -96,7 +96,7 @@ title_en = "GPU inference inside the confidential VM"
 sentence_en = "x0ne Core serves the model on the GPU inside the confidential VM, through this Engine: a test run on an H100, not a release."
 figure = "qwen3:8b on an H100 in CC mode, through this Engine and the relay: 136.87 tok/s after 58 prompt tokens (TEST); x0ne Core alone, its own bench: 138.62 tok/s after 20"
 proof = "docs/hardware-runs.md 2026-11-04 (this Engine on x0ne Core, VERIFIED under transparent, a TEST measurement; earlier that day up refused the run's test relay, exit 95) and 2026-11-03 (x0ne Core alone, bench image, CC mode); bench/results/2026-11-04-h100-tdx-cc-core-e2e; bench/results/2026-11-03-h100-tdx-cc-core; the runs of 2026-10-17 to 2026-11-01 served on the engine before x0ne Core"
-limit = "One measured run through this Engine, a TEST measurement: TEST archive key and TEST log, up from an earlier build; the run of 2026-12-07, its relay pinning the release archive key, has no figure published. qwen3:8b only on that path; under strict the SDK refused this host (76). Qwen3 dense in BF16 only in a VM (Ministral 3 14B has run on a local RTX 5090 alone); one GPU, no MIG, no multi-GPU run."
+limit = "One measured run through this Engine, a TEST measurement: TEST archive key and TEST log, up from an earlier build; the run of 2026-12-07, its relay pinning the release archive key, has no figure published. qwen3:8b only on that path; under strict the SDK refused this host (76). On x0ne Core in x0ne's VM image, only Qwen3 dense in BF16 is recorded here; one GPU, no MIG, no multi-GPU run."
 
 [[feature]]
 id = "tdx-quote-verification-live-pcs"
@@ -194,9 +194,9 @@ hardware_since = "2026-10-14"
 version = "0.2.0-beta.2"
 title_en = "Each version pins its own boot measurements"
 sentence_en = "Each version embeds and pins its measurements file; a release with nothing to pin refuses to serve (87)."
-figure = "beta.7: the measurements of 2026-10-18 equal what x0ne OS predicted"
+figure = "beta.7: the measurements of 2026-10-25 equal what x0ne OS predicted"
 proof = "CHANGELOG 2026-10-13 (published measurements), 0.2.0-beta.3 (beta.2 run registers), beta.5, beta.7; docs/pinning.md; docs/hardware-runs.md 2026-10-14 (recorded in one pass, matched when pinned in the next)"
-limit = "Provenance test-archive-key, release false: no measurements file has release provenance; cloud mode pins the image reference instead."
+limit = "Provenance test-archive-key, release false: no measurements file before 0.2.0-beta.10's has release provenance; cloud mode pins the image reference instead."
 
 [[feature]]
 id = "google-launch-endorsement-mrtd"
@@ -429,11 +429,11 @@ order = 35
 since = "2026-10-10"
 hardware_since = "2026-10-14"
 version = "0.2.0-beta.1"
-title_en = "6 models, pinned file by file"
-sentence_en = "The built-in catalog pins 6 Apache-2.0 models (5 Qwen3, Ministral 3 14B) to one Hugging Face commit, with every file's size and SHA-256."
-figure = "6 models: Qwen3 0.6B to 32B, Ministral 3 14B; safetensors only"
-proof = "CHANGELOG 2026-10-10, 0.2.0-beta.4 (qwen3 8b, 14b, 32b), 0.2.0-beta.7 (Qwen3 only, 2026-11-04), 0.2.0-beta.9 (ministral3:14b again, 2026-12-12); x0ne-infer/catalog/models.toml; pulled in the VM on every run"
-limit = "No cloud-hosted weights: the VM pulls from the catalog's source at boot. ministral3:14b was last pulled in a VM on 2026-11-01, for the engine before x0ne Core; on x0ne Core it has run on a local RTX 5090 only, in no VM."
+title_en = "8 models, pinned file by file"
+sentence_en = "The catalog pins 8 Apache-2.0 models (5 Qwen3, Ministral 3 14B, 2 gpt-oss) to one Hugging Face commit, with every file's size and SHA-256."
+figure = "8 models: Qwen3 0.6B to 32B, Ministral 3 14B, gpt-oss 20b and 120b; safetensors only"
+proof = "CHANGELOG 2026-10-10, 0.2.0-beta.4 (qwen3 8b, 14b, 32b), 0.2.0-beta.7 (Qwen3 only, 2026-11-04), 0.2.0-beta.9 (ministral3:14b again, 2026-12-12), 0.2.0-beta.10 (gpt-oss:20b, 2026-12-19; gpt-oss:120b, 2026-12-20); x0ne-infer/catalog/models.toml; pulled in the VM on every run"
+limit = "No cloud-hosted weights: the VM pulls from the catalog's source at boot. ministral3:14b was last pulled in a VM on 2026-11-01, for the engine before x0ne Core; on x0ne Core, x0ne's hosted service has served it on an H100 (2026-12-23), a run this repository does not record. gpt-oss:20b and gpt-oss:120b are served by x0ne Core one answer at a time, within 2048 tokens of context, the prompt and the answer together, and neither has a recorded run in x0ne's own VM image: gpt-oss:20b has run on a local RTX 5090 and, in x0ne Core's own tests, on one H100; gpt-oss:120b, whose weights do not fit that card, on one H100; both H100 runs in a separate test VM, from files a test kit fetched. x0ne's hosted service has served gpt-oss:120b on an H100 (2026-12-23), a run not recorded here (docs/models.md)."
 
 [[feature]]
 id = "pull-resume-parallel"
@@ -468,7 +468,7 @@ since = "2026-10-14"
 hardware_since = "2026-10-14"
 version = "0.2.0-beta.2"
 title_en = "One command runs the VM on Google Cloud"
-sentence_en = "x0ne-engine cloud creates the confidential VM, waits until it serves, chats, and always deletes the VM on exit or signal."
+sentence_en = "x0ne cloud creates the confidential VM, waits until it serves, chats, and always deletes the VM on exit or signal."
 figure = "a down takes about 69 s (VM) plus 4 s (firewall rule)"
 proof = "docs/hardware-runs.md 2026-10-14 (9 VMs, 6.02 USD) through 2026-11-01; CHANGELOG 0.2.0-beta.4 (run), beta.5 (signals, dead up detection)"
 limit = "Google Cloud only; no gcloud is ever run by the shipped binaries."
@@ -530,7 +530,7 @@ since = "2026-10-16"
 hardware_since = "2026-10-17"
 version = "0.2.0-beta.4"
 title_en = "A verified chat in your terminal"
-sentence_en = "x0ne-engine cloud run brings a model up and opens a chat; each answer says whether its receipt verified."
+sentence_en = "x0ne cloud run brings a model up and opens a chat; each answer says whether its receipt verified."
 proof = "CHANGELOG 0.2.0-beta.4; docs/hardware-runs.md 2026-10-17 (real cloud run)"
 limit = "Open WebUI 0.12.3 works through the relay's local endpoint (docs/api.md); no browser path is attested."
 
@@ -554,9 +554,9 @@ since = "2026-09-19"
 hardware_since = "2026-10-17"
 version = "pre-beta"
 title_en = "Outside a confidential VM, the engine refuses to serve"
-sentence_en = "Off a TDX VM the engine stops (64) before any port opens; a release with nothing to pin stops too (87)."
-proof = "CHANGELOG 2026-09-19 (exits 64 outside an enclave), 0.2.0-beta.3 (evidence before pull), 2026-10-13 (exit 87); ci/release-refusal.sh (22 refusals on each release binary, make ci, 2026-11-04); README; docs/hardware-runs.md 2026-11-04 (exit 64 on a VM with confidential computing off, port 443 never opened)"
-limit = "The OS image's engine exited 64 on 2026-10-17 without the boot log: a refusal, as designed."
+sentence_en = "Outside a confidential VM the engine stops before any port opens: 64, or 87 (release, nothing to pin), or 80 (no GPU engine)."
+proof = "CHANGELOG 2026-09-19 (exits 64 outside an enclave), 0.2.0-beta.3 (evidence before pull), 2026-10-13 (exit 87); ci/release-refusal.sh (23 refusals on each release binary, make ci, 2026-11-04); README; docs/hardware-runs.md 2026-11-04 (exit 64 on a VM with confidential computing off, port 443 never opened)"
+limit = "The OS image's engine exited 64 on 2026-10-17 without the boot log: a refusal, as designed. A step-keys test build refuses to serve anywhere (88)."
 
 [[feature]]
 id = "benchmarks-published"
@@ -618,7 +618,7 @@ title_en = "Proofs and connections are bounded"
 sentence_en = "One hardware proof at a time, a bounded queue, 429 or 503 with a wait time beyond; 256 handshakes at most, 10 s each."
 figure = "600 silent sockets against a 512-descriptor VM: the relay was served, the sockets closed within 15 s"
 proof = "CHANGELOG 2026-10-13 (bounded quotes), 2026-10-16 (bounded TLS handshakes; Host checked); cloud_e2e_tests"
-limit = "Eight simultaneous local requests against --max-queue 2 lost the session on 2026-10-22, before the relay's 503 fix. Since 2026-11-23 the proof limits are fixed (8 waiting, a burst of 10) and no longer follow --max-queue, which the cloud VM refuses above 0."
+limit = "Eight simultaneous local requests against --max-queue 2 lost the session on 2026-10-22, before the relay's 503 fix. Since 2026-11-23 the proof limits no longer follow --max-queue, which the cloud VM refuses above 0: 8 waiting and a burst of 10; since 2026-12-19, for a VM whose batch has more than 8 lanes or slots, a burst of two more than its lanes (34 at most), and for the SDK's key documents as many waiting as it has lanes (32 at most)."
 
 [[feature]]
 id = "process-hardening-secret-memory"
@@ -711,7 +711,7 @@ title_en = "Qwen3 runs on x0ne Core, our own GPU engine"
 sentence_en = "x0ne Core runs Qwen3 on the GPU with its own kernels, compiled ahead of time, and replays one CUDA graph per generated token."
 figure = "qwen3:8b on an H100 in CC mode: 136.87 tok/s through this Engine and the relay (TEST); x0ne Core alone: 138.62 tok/s in CC mode"
 proof = "CHANGELOG 0.2.0-beta.7 (x0ne Core is the served engine, 2026-11-04); x0ne-core/PROVENANCE.md; docs/hardware-runs.md 2026-11-04 (this Engine on x0ne Core, a TEST measurement), 2026-11-03 (x0ne Core alone, bench image, CC mode); bench/results/2026-11-04-h100-tdx-cc-core-e2e; bench/results/2026-11-03-h100-tdx-cc-core"
-limit = "Qwen3 dense in BF16, on one GPU only; Ministral 3 14B (text) since 2026-12-12, run on a local RTX 5090 only, on no H100 and in no VM. Through this Engine, one run of qwen3:8b on an H100 in a TDX VM in CC mode (2026-11-04), a TEST measurement, not a release. x0ne Core alone ran on an H100 in CC mode on 2026-11-03, from a bench image without NVIDIA attestation."
+limit = "Qwen3 dense in BF16, on one GPU only; Ministral 3 14B (text) since 2026-12-12: x0ne's hosted service has served it on an H100 (2026-12-23), a run this repository does not record. Through this Engine, one run of qwen3:8b on an H100 in a TDX VM in CC mode (2026-11-04), a TEST measurement, not a release. x0ne Core alone ran on an H100 in CC mode on 2026-11-03, from a bench image without NVIDIA attestation."
 
 
 [[feature]]
@@ -723,7 +723,7 @@ version = "0.2.0-beta.4"
 title_en = "The context fits the GPU memory left"
 sentence_en = "On a GPU the model's whole context must fit beside its weights, or it is not loaded; a longer prompt gets a 413."
 proof = "CHANGELOG 0.2.0-beta.4; 0.2.0-beta.6 (/v2/ready context_tokens); on x0ne Core: the context served reserved in the arena at load, or no load: a Qwen3 model's whole max_position_embeddings, and Ministral 3's 16,384 tokens of its 262,144, whatever the memory (core_backend::core_context; x0ne-infer/src/core_backend.rs, read in the code; built with cuda only, not run by the tests without a GPU); the 413 is the shared loop's (tests the_context_cuts_the_budget and the_context_window_is_enforced_before_the_model_runs)"
-limit = "On hardware, qwen3:8b has loaded on x0ne Core through this Engine on an H100 with its whole context of 40,960 tokens (2026-11-04, a TEST measurement), where no prompt went past 16,068 tokens, so the 413 was not exercised there; ministral3:14b on an RTX 5090 alone (2026-12-12), with 16,384 tokens, where a prompt of 16,384 got its 413. Ministral 3's context is cut to 16,384 tokens by rule, not by memory: past them its query scale has no test of the whole model. Whether a model's whole context fits an H100 80 GB is computed from its weights and KV cache in docs/pull-run.md, without x0ne Core's working buffers."
+limit = "On hardware, qwen3:8b has loaded on x0ne Core through this Engine on an H100 with its whole context of 40,960 tokens (2026-11-04, a TEST measurement), where no prompt went past 16,068 tokens, so the 413 was not exercised there; ministral3:14b on an RTX 5090 (2026-12-12), with 16,384 tokens, where a prompt of 16,384 got its 413. Ministral 3's context is cut to 16,384 tokens by rule, not by memory: past them x0ne Core's quality gate covers 1,024 positions (docs/models.md). Whether a model's whole context fits an H100 80 GB is computed from its weights and KV cache in docs/pull-run.md, without x0ne Core's working buffers."
 
 [[feature]]
 id = "model-key-release"
@@ -802,7 +802,7 @@ version = "0.2.0-beta.7"
 title_en = "The image reference must be in a public log"
 sentence_en = "The relay requires a transparency-log proof of the image reference, consistent with the last checkpoint it verified, and fresh or refreshed from the log."
 proof = "CHANGELOG 0.2.0-beta.7 (tlog-proof, 2026-10-22; tests/tlog_http.rs); docs/pinning.md (no public log has been read)"
-limit = "Tested on a TEST log only, no public log has been read; the relay compares with its state directory and reads the log's tiles; the SDK's memory is the caller's (sdk-log-memory)."
+limit = "A proof of x0ne's own log was checked in a cloud run (2026-12-07). Reading the log over the network is tested on a TEST log only. The relay compares with its state directory; the SDK's memory is the caller's (sdk-log-memory)."
 
 [[feature]]
 id = "stripped-binaries"
@@ -936,7 +936,7 @@ order = 2
 title_en = "Signed binaries and a published image"
 sentence_en = "Planned: signed binaries and a published VM image you can pin. The archive key is pinned since 2026-12-02."
 proof = "docs/limitations.md (What is left, in full); CHANGELOG (the archive key pinned on 2026-12-02); docs/cloud.md, The image reference (the key, and scripts/pin-archive-key.sh, which pinned it); x0ne-infer/tests/pin_archive_key.rs (the pin, on keys the test makes)"
-limit = "Until then every reference, image and measurements file is TEST."
+limit = "No VM image is published yet. The signed reference of x0ne-cvm 0.2.17 is in x0ne proxy's pins, and the measurements file of 0.2.0-beta.10 is the first with release provenance."
 
 [[feature]]
 id = "public-transparency-log"
@@ -945,7 +945,7 @@ order = 3
 title_en = "A relay run by a third party"
 sentence_en = "Planned: a relay run by a third party. The transparency log of image references is pinned since 2026-12-06."
 proof = "docs/limitations.md (What is left, in full); docs/pinning.md (no public log has been read)"
-limit = "Tested on a TEST log only, no public log has been read; the SDK already holds each checkpoint to the one it remembers (sdk-log-memory)."
+limit = "A proof of x0ne's own log was checked in a cloud run (2026-12-07). Reading the log over the network is tested on a TEST log only. The SDK already holds each checkpoint to the one it remembers (sdk-log-memory)."
 
 [[feature]]
 id = "external-audit"

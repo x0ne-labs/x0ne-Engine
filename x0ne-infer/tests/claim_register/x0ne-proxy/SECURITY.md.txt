@@ -1,0 +1,6 @@
+== x0ne-proxy/SECURITY.md
+-- key+log: the code and tests of x0ne-proxy it describes (x0ne-proxy/src, x0ne-proxy/tests); no pin changes it: the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+- x0ne-proxy/README.md, "What it does not do", lists the limits. x0ne-proxy does not make the service end-to-end confidential. Metadata is visible to the gateway. The machine it runs on is not protected. The transparency log's witnesses are run by x0ne. A report that restates one of them is welcome as a question, not as a vulnerability.
+
+-- key+log: the code and tests of x0ne-proxy it describes (x0ne-proxy/src, x0ne-proxy/tests); no pin changes it: the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+x0ne proxy (x0ne-proxy) runs on the client's own machine. It verifies the node that will read a question before the question leaves, and it checks the answer before it shows it. The reports that matter most show a way to make it: - admit an image reference that the pinned release key and transparency log do not prove;

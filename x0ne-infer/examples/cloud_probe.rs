@@ -26,7 +26,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use x0ne_infer::cloud_probe::{self as probe, ms};
-use x0ne_infer::cloud_serve::QuoteLimits;
+use x0ne_infer::cloud_serve::GateLimits;
 use x0ne_infer::{attest_v2, cloud_config, measurements, reference, registry, remote_verify, tls};
 
 fn now_unix() -> u64 {
@@ -116,8 +116,10 @@ async fn main() {
         path: out.join("probe.json"),
         map: serde_json::Map::new(),
     };
-    // The TD's limits, as main.rs sets them: the cloud TD keeps no queue.
-    let limits = QuoteLimits::default();
+    // The limits of the TD's session quotes, as main.rs sets them: the cloud
+    // TD keeps no queue, and the config written below names no batch, so its
+    // engine has no lanes.
+    let limits = GateLimits::for_lanes(None).session;
     report.put(
         "quote_limits",
         serde_json::json!({

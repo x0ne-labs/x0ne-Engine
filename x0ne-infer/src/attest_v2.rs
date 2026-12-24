@@ -2050,6 +2050,10 @@ pub(crate) mod fixtures {
         Expired,
         /// Every token valid only from an hour on (`nbf`).
         NotYetValid,
+        /// NRAS's answer in claims 3.0 for the driver 595.112.13 (an H100,
+        /// 2026-12-23): overall false, and per GPU `measres` null, no
+        /// `secboot`, no `dbgstat`, and error 4024.
+        Error4024,
     }
 
     /// The report a simulated GPU signs for `nonce_hex`: it echoes the nonce,
@@ -2171,6 +2175,16 @@ pub(crate) mod fixtures {
                 if i == 0 && lie == NrasLie::DebugEnabled {
                     claims["dbgstat"] = "enabled".into();
                 }
+                if lie == NrasLie::Error4024 {
+                    claims = serde_json::from_str(include_str!(
+                        "../tests/nras_live/gpu0_2026-12-23_error4024.claims.json"
+                    ))
+                    .unwrap();
+                    claims["exp"] = exp.into();
+                    claims["nbf"] = (exp - 3600).into();
+                    claims["eat_nonce"] = nonce.clone().into();
+                    claims["ueid"] = ueid.into();
+                }
                 per_gpu_claims.push((format!("GPU-{i}"), claims));
             }
             let mint = |shift: u64| -> Vec<(String, String)> {
@@ -2201,7 +2215,9 @@ pub(crate) mod fixtures {
                 "iat": exp - 3600,
                 "nbf": nbf,
                 "eat_nonce": nonce,
-                "x-nvidia-overall-att-result": all_match && lie != NrasLie::OverallFalse,
+                "x-nvidia-overall-att-result": all_match
+                    && lie != NrasLie::OverallFalse
+                    && lie != NrasLie::Error4024,
                 "submods": submods_of(&named),
             });
             let map: serde_json::Map<String, serde_json::Value> = per_gpu
@@ -2344,9 +2360,19 @@ pub(crate) mod fixtures {
                     .gpu_nonce_override
                     .clone()
                     .unwrap_or_else(|| hex(gpu_nonce));
-                Ok(self
-                    .nvidia
-                    .attest(&nonce, self.now, self.other_nras_signer.as_ref()))
+                let mut attested =
+                    self.nvidia
+                        .attest(&nonce, self.now, self.other_nras_signer.as_ref());
+                if self.nras_lie == NrasLie::Error4024 {
+                    let request = serde_json::json!({
+                        "nonce": nonce,
+                        "evidence_list": self.gpu_evidence(gpu_nonce)?,
+                    });
+                    let answer = self.nvidia.answer(&request, self.now, self.nras_lie);
+                    (attested.overall_token, attested.per_gpu) =
+                        crate::nras_client::split_attest_response(&answer).unwrap();
+                }
+                Ok(attested)
             })
         }
 
@@ -2384,7 +2410,7 @@ pub(crate) mod fixtures {
                     "nonce": hex(gpu_nonce),
                     "evidence_list": evidence,
                     "arch": "HOPPER",
-                    "claims_version": "3.0",
+                    "claims_version": crate::nras::CLAIMS_VERSION,
                 });
                 Ok(NrasVerdict {
                     answer: self.nvidia.answer(&request, self.now, self.nras_lie),
@@ -3392,6 +3418,14 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(e.code, 65, "{e}");
+        // An error NRAS signed in a 200: refused as evidence, its code named.
+        let mut td = FakeTd::honest(intel.clone(), nvidia.clone(), NOW);
+        td.nras_lie = NrasLie::Error4024;
+        let e = attest_td(&td, &b, true, &pcs.base_url, &anchors, &|| NOW)
+            .await
+            .unwrap_err();
+        assert_eq!(e.code, 65, "{e}");
+        assert!(e.message.contains("(NRAS error 4024)"), "{e}");
         let td = FakeTd::honest(intel.clone(), nvidia.clone(), NOW);
         let e = attest_td(&td, &b, true, "http://127.0.0.1:9", &anchors, &|| NOW)
             .await
@@ -3899,131 +3933,6 @@ mod tests {
         );
     }
 
-    /// The attest call and the JWKS wait for nothing from each other: NRAS
-    /// sees both in flight at once, one round trip for a connection's GPU
-    /// proof, not two. When both fail, the failure is the attest call's,
-    /// also when it comes back last.
-    #[tokio::test]
-    async fn the_nras_call_and_its_jwks_are_asked_for_together() {
-        use axum::routing::{get, post};
-        use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
-        use std::time::Duration;
-        struct Seen {
-            in_flight: AtomicUsize,
-            peak: AtomicUsize,
-        }
-        // An NRAS waiting `attest` then answering `status`, its JWKS
-        // waiting `jwks` then answering `jwks_status`.
-        async fn nras(
-            seen: Arc<Seen>,
-            (attest, status): (Duration, u16),
-            (jwks, jwks_status): (Duration, u16),
-        ) -> String {
-            async fn held(seen: &Seen, wait: Duration) {
-                let now = seen.in_flight.fetch_add(1, SeqCst) + 1;
-                seen.peak.fetch_max(now, SeqCst);
-                tokio::time::sleep(wait).await;
-                seen.in_flight.fetch_sub(1, SeqCst);
-            }
-            let (a, j) = (seen.clone(), seen);
-            let app = axum::Router::new()
-                .route(
-                    "/v4/attest/gpu",
-                    post(move || async move {
-                        held(&a, attest).await;
-                        (
-                            axum::http::StatusCode::from_u16(status).unwrap(),
-                            axum::Json(serde_json::json!([["JWT", "o.o.o"], {"GPU-0": "g.g.g"}])),
-                        )
-                    }),
-                )
-                .route(
-                    "/.well-known/jwks.json",
-                    get(move || async move {
-                        held(&j, jwks).await;
-                        (
-                            axum::http::StatusCode::from_u16(jwks_status).unwrap(),
-                            axum::Json(serde_json::json!({"keys": [{"kty": "EC"}]})),
-                        )
-                    }),
-                );
-            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let addr = listener.local_addr().unwrap();
-            tokio::spawn(async move {
-                let _ = axum::serve(listener, app).await;
-            });
-            format!("http://{addr}")
-        }
-        let source = |base: &str| SystemEvidence {
-            nras_url: format!("{base}/v4/attest/gpu"),
-            nras_jwks_url: format!("{base}/.well-known/jwks.json"),
-            nras_key: None,
-            gpu_arch: "HOPPER".into(),
-            egress: crate::nras_http::Egress::Direct,
-        };
-        let evidence = vec![crate::nras_client::GpuEvidence {
-            evidence: "ZXY=".into(),
-            certificate: "Y2M=".into(),
-        }];
-        let ms = Duration::from_millis;
-        let seen = Arc::new(Seen {
-            in_flight: AtomicUsize::new(0),
-            peak: AtomicUsize::new(0),
-        });
-        let base = nras(seen.clone(), (ms(50), 200), (ms(50), 200)).await;
-        let started = std::time::Instant::now();
-        let verdict = source(&base).nras(&[7; 32], &evidence).await.unwrap();
-        println!(
-            "NRAS, one connection's GPU proof: POST and GET at 50 ms each took {} ms, {} in flight at most",
-            started.elapsed().as_millis(),
-            seen.peak.load(SeqCst)
-        );
-        assert_eq!(
-            verdict.answer,
-            nras_answer("o.o.o", &[("GPU-0".into(), "g.g.g".into())])
-        );
-        assert_eq!(verdict.jwks["keys"][0]["kty"], "EC");
-        // Counted on a longer wait: the two calls would have to arrive
-        // 300 ms apart to be counted apart.
-        let seen = Arc::new(Seen {
-            in_flight: AtomicUsize::new(0),
-            peak: AtomicUsize::new(0),
-        });
-        let base = nras(seen.clone(), (ms(300), 200), (ms(300), 200)).await;
-        source(&base).nras(&[7; 32], &evidence).await.unwrap();
-        assert_eq!(seen.peak.load(SeqCst), 2, "calls in flight at once");
-
-        for (attest_wait, jwks_wait) in [(0, 0), (60, 0), (0, 60)] {
-            let seen = Arc::new(Seen {
-                in_flight: AtomicUsize::new(0),
-                peak: AtomicUsize::new(0),
-            });
-            let base = nras(seen, (ms(attest_wait), 500), (ms(jwks_wait), 503)).await;
-            let Err(e) = source(&base).nras(&[7; 32], &evidence).await else {
-                panic!("served");
-            };
-            assert_eq!(e.code, 75, "{}", e.message);
-            assert!(e.message.contains("NRAS answered 500"), "{}", e.message);
-        }
-        let base = nras(
-            Arc::new(Seen {
-                in_flight: AtomicUsize::new(0),
-                peak: AtomicUsize::new(0),
-            }),
-            (ms(0), 200),
-            (ms(0), 503),
-        )
-        .await;
-        let Err(e) = source(&base).nras(&[7; 32], &evidence).await else {
-            panic!("served");
-        };
-        assert!(
-            e.message.contains("JWKS endpoint answered 503"),
-            "{}",
-            e.message
-        );
-    }
-
     /// SECURITY: with its egress on a Unix socket, the production source
     /// asks NRAS and its JWKS there and dials no host of its URLs.
     #[tokio::test]
@@ -4066,5 +3975,140 @@ mod tests {
             0,
             "connections to the URL host"
         );
+    }
+
+    /// The tests of this module held on the host's clock: `make ci` runs them
+    /// alone, one at a time, in steps of their own (`test-timing*`,
+    /// ci/inside.sh); the steps that run tests at once skip them: a host whose
+    /// CPUs are all taken can fail them with nothing wrong in the code.
+    mod host_clock {
+        use super::*;
+
+        /// The attest call and the JWKS wait for nothing from each other: NRAS
+        /// sees both in flight at once, one round trip for a connection's GPU
+        /// proof, not two. When both fail, the failure is the attest call's,
+        /// also when it comes back last.
+        #[tokio::test]
+        async fn the_nras_call_and_its_jwks_are_asked_for_together() {
+            use axum::routing::{get, post};
+            use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+            use std::time::Duration;
+            struct Seen {
+                in_flight: AtomicUsize,
+                peak: AtomicUsize,
+            }
+            // An NRAS waiting `attest` then answering `status`, its JWKS
+            // waiting `jwks` then answering `jwks_status`.
+            async fn nras(
+                seen: Arc<Seen>,
+                (attest, status): (Duration, u16),
+                (jwks, jwks_status): (Duration, u16),
+            ) -> String {
+                async fn held(seen: &Seen, wait: Duration) {
+                    let now = seen.in_flight.fetch_add(1, SeqCst) + 1;
+                    seen.peak.fetch_max(now, SeqCst);
+                    tokio::time::sleep(wait).await;
+                    seen.in_flight.fetch_sub(1, SeqCst);
+                }
+                let (a, j) = (seen.clone(), seen);
+                let app = axum::Router::new()
+                    .route(
+                        "/v4/attest/gpu",
+                        post(move || async move {
+                            held(&a, attest).await;
+                            (
+                                axum::http::StatusCode::from_u16(status).unwrap(),
+                                axum::Json(
+                                    serde_json::json!([["JWT", "o.o.o"], {"GPU-0": "g.g.g"}]),
+                                ),
+                            )
+                        }),
+                    )
+                    .route(
+                        "/.well-known/jwks.json",
+                        get(move || async move {
+                            held(&j, jwks).await;
+                            (
+                                axum::http::StatusCode::from_u16(jwks_status).unwrap(),
+                                axum::Json(serde_json::json!({"keys": [{"kty": "EC"}]})),
+                            )
+                        }),
+                    );
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let addr = listener.local_addr().unwrap();
+                tokio::spawn(async move {
+                    let _ = axum::serve(listener, app).await;
+                });
+                format!("http://{addr}")
+            }
+            let source = |base: &str| SystemEvidence {
+                nras_url: format!("{base}/v4/attest/gpu"),
+                nras_jwks_url: format!("{base}/.well-known/jwks.json"),
+                nras_key: None,
+                gpu_arch: "HOPPER".into(),
+                egress: crate::nras_http::Egress::Direct,
+            };
+            let evidence = vec![crate::nras_client::GpuEvidence {
+                evidence: "ZXY=".into(),
+                certificate: "Y2M=".into(),
+            }];
+            let ms = Duration::from_millis;
+            let seen = Arc::new(Seen {
+                in_flight: AtomicUsize::new(0),
+                peak: AtomicUsize::new(0),
+            });
+            let base = nras(seen.clone(), (ms(50), 200), (ms(50), 200)).await;
+            let started = std::time::Instant::now();
+            let verdict = source(&base).nras(&[7; 32], &evidence).await.unwrap();
+            println!(
+                "NRAS, one connection's GPU proof: POST and GET at 50 ms each took {} ms, {} in flight at most",
+                started.elapsed().as_millis(),
+                seen.peak.load(SeqCst)
+            );
+            assert_eq!(
+                verdict.answer,
+                nras_answer("o.o.o", &[("GPU-0".into(), "g.g.g".into())])
+            );
+            assert_eq!(verdict.jwks["keys"][0]["kty"], "EC");
+            // Counted on a longer wait: the two calls would have to arrive
+            // 300 ms apart to be counted apart.
+            let seen = Arc::new(Seen {
+                in_flight: AtomicUsize::new(0),
+                peak: AtomicUsize::new(0),
+            });
+            let base = nras(seen.clone(), (ms(300), 200), (ms(300), 200)).await;
+            source(&base).nras(&[7; 32], &evidence).await.unwrap();
+            assert_eq!(seen.peak.load(SeqCst), 2, "calls in flight at once");
+
+            for (attest_wait, jwks_wait) in [(0, 0), (60, 0), (0, 60)] {
+                let seen = Arc::new(Seen {
+                    in_flight: AtomicUsize::new(0),
+                    peak: AtomicUsize::new(0),
+                });
+                let base = nras(seen, (ms(attest_wait), 500), (ms(jwks_wait), 503)).await;
+                let Err(e) = source(&base).nras(&[7; 32], &evidence).await else {
+                    panic!("served");
+                };
+                assert_eq!(e.code, 75, "{}", e.message);
+                assert!(e.message.contains("NRAS answered 500"), "{}", e.message);
+            }
+            let base = nras(
+                Arc::new(Seen {
+                    in_flight: AtomicUsize::new(0),
+                    peak: AtomicUsize::new(0),
+                }),
+                (ms(0), 200),
+                (ms(0), 503),
+            )
+            .await;
+            let Err(e) = source(&base).nras(&[7; 32], &evidence).await else {
+                panic!("served");
+            };
+            assert!(
+                e.message.contains("JWKS endpoint answered 503"),
+                "{}",
+                e.message
+            );
+        }
     }
 }

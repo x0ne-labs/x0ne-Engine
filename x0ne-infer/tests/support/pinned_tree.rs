@@ -312,7 +312,7 @@ pub const PIN_SENTENCES: &[(&[&str], Said, &str)] = &[
     (
         &["docs/verification.md"],
         Said::Key,
-        "it stays test provenance: no measurements file has release provenance",
+        "it stays test provenance: no measurements file before 0.2.0-beta.10's has release provenance",
     ),
     (
         &["docs/sdk-e2e.md"],
@@ -387,7 +387,7 @@ pub const PIN_SENTENCES: &[(&[&str], Said, &str)] = &[
     (
         &["x0ne-infer/THREAT_MODEL.md"],
         Said::Key,
-        "and no release measurements exist yet",
+        "and release measurements exist since 0.2.0-beta.10 only",
     ),
     (
         &["x0ne-infer/THREAT_MODEL.md"],
@@ -451,7 +451,7 @@ pub const PIN_SENTENCES: &[(&[&str], Said, &str)] = &[
     (
         BOTH_LISTS,
         Said::Key,
-        "release false: no measurements file has release provenance",
+        "release false: no measurements file before 0.2.0-beta.10's has release provenance",
     ),
     (BOTH_LISTS, Said::Key, "signed binaries and a published image"),
     (BOTH_LISTS, Said::Both, "it pins the transparency log since"),

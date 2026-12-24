@@ -4,7 +4,7 @@
 
 use crate::error::{format_err, Error, Result};
 use safetensors::{Dtype, SafeTensors};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 
 /// Refuse anything larger: 64 GiB per file, far above any Qwen3 shard.
@@ -38,7 +38,9 @@ pub struct Safetensors {
 }
 
 enum Buffer {
-    // The file must not change while mapped; model files are read-only inputs.
+    // The caller must keep the file unchanged while it is mapped: nothing here can. Truncated,
+    // a read past its new end kills the process (SIGBUS); rewritten, a view gives other bytes
+    // than those checked, and a Rust reference to memory another process writes is undefined.
     Mapped(memmap2::Mmap),
     Owned(Vec<u8>),
 }
@@ -61,17 +63,64 @@ fn map_capped(path: &Path, cap: u64) -> Result<memmap2::Mmap> {
             path.display()
         ));
     }
-    // SAFETY: read-only mapping of a file this process does not write; see `Buffer::Mapped`.
+    // SAFETY: this process maps the file read-only and never writes it. That no other process
+    // changes it is assumed, not checked: the caller owes it (`Buffer::Mapped`, `open_dir`).
     let map = unsafe { memmap2::MmapOptions::new().map(&file)? };
     Ok(map)
+}
+
+/// The member of an index that names the shard of each tensor.
+const WEIGHT_MAP: &str = "weight_map";
+
+/// `weight_map` if the index `text`, valid JSON, holds it twice, or the first name twice in it: a
+/// map would keep one of the two in silence. The other members are not read, and not judged. In
+/// valid JSON a string is a name exactly when a colon follows it.
+fn name_twice(text: &[u8]) -> Option<String> {
+    // The names met in each open object, and the last one: the member whose value is read.
+    let mut open: Vec<(HashSet<String>, String)> = Vec::new();
+    let mut i = 0;
+    while i < text.len() {
+        match text[i] {
+            b'{' | b'[' => open.push(Default::default()),
+            b'}' | b']' => drop(open.pop()),
+            b'"' => {
+                let start = i;
+                i += 1;
+                while *text.get(i)? != b'"' {
+                    i += if text[i] == b'\\' { 2 } else { 1 };
+                }
+                let after = text[i + 1..].iter().find(|b| !b.is_ascii_whitespace());
+                if after == Some(&b':') {
+                    // Decoded: an escaped spelling is the same name.
+                    let name: String = serde_json::from_slice(&text[start..=i]).ok()?;
+                    let read = match open.as_slice() {
+                        [_] => name == WEIGHT_MAP,
+                        [(_, member), _] => member == WEIGHT_MAP,
+                        _ => false,
+                    };
+                    let (names, last) = open.last_mut()?;
+                    if !names.insert(name.clone()) && read {
+                        return Some(name);
+                    }
+                    *last = name;
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    None
 }
 
 /// The shard file names of an index, in first-seen order, and the shard of each tensor.
 fn parse_index(text: &[u8]) -> Result<(Vec<String>, HashMap<String, usize>)> {
     let v: serde_json::Value =
         serde_json::from_slice(text).map_err(|e| Error::Format(format!("index: {e}")))?;
+    if let Some(name) = name_twice(text) {
+        return format_err(format!("index: {name:?} is there twice"));
+    }
     let map = v
-        .get("weight_map")
+        .get(WEIGHT_MAP)
         .and_then(|m| m.as_object())
         .ok_or_else(|| Error::Format("index: no weight_map".into()))?;
     let mut files: Vec<String> = Vec::new();
@@ -154,7 +203,8 @@ fn view<'b>(
 
 impl Safetensors {
     /// Opens `dir/model.safetensors`, or the shards listed by `dir/model.safetensors.index.json`.
-    /// Both present is ambiguous and refused.
+    /// Both present is ambiguous and refused. The files are mapped, not copied: nothing may write
+    /// or truncate them while this value lives, which only the caller can ensure.
     pub fn open_dir(dir: &Path, cap: u64) -> Result<Self> {
         let single = dir.join("model.safetensors");
         let index = dir.join("model.safetensors.index.json");
@@ -176,6 +226,34 @@ impl Safetensors {
             }
             (false, false) => format_err(format!("{}: no safetensors file", dir.display())),
         }
+    }
+
+    /// Opens the shards of Mistral's native format: those `dir/consolidated.safetensors.index.json`
+    /// lists, each named `consolidated*.safetensors`, under the checks of `open_dir`. The
+    /// transformers files a directory may also hold (`model*.safetensors`) are never read here,
+    /// and `open_dir` never reads these: the caller chooses the format by the call.
+    pub fn open_dir_consolidated(dir: &Path, cap: u64) -> Result<Self> {
+        let index = dir.join("consolidated.safetensors.index.json");
+        if !index.exists() {
+            return format_err(format!(
+                "{}: no consolidated.safetensors.index.json",
+                dir.display()
+            ));
+        }
+        let (files, owner) = parse_index(&std::fs::read(&index)?)?;
+        if let Some(f) = files
+            .iter()
+            .find(|f| !(f.starts_with("consolidated") && f.ends_with(".safetensors")))
+        {
+            return format_err(format!(
+                "index: shard name {f:?} is not consolidated*.safetensors"
+            ));
+        }
+        let mut buffers = Vec::with_capacity(files.len());
+        for f in &files {
+            buffers.push(Buffer::Mapped(map_capped(&dir.join(f), cap)?));
+        }
+        Self::from_buffers(buffers, Some(owner))
     }
 
     /// One in-memory file. Used by tests that build their own tensors.

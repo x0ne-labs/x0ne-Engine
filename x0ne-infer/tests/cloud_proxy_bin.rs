@@ -1410,3 +1410,132 @@ fn the_session_batch_flag_writes_the_scope_and_is_refused_for_ministral_before_t
         "{event}"
     );
 }
+
+/// SECURITY (invariant 8): gpt-oss, which x0ne Core serves through Engine
+/// one answer at a time and whose family the session batch's reader does not
+/// take, asked with `--session-batch`: the relay refuses with 96 before the
+/// config, by the family's name, so the lifecycle creates no VM. A failure
+/// means a VM would be paid for a TD that refuses the model at its load.
+#[cfg(debug_assertions)]
+#[test]
+fn the_session_batch_is_refused_for_gpt_oss_before_the_config() {
+    let dir = tempfile::tempdir().unwrap();
+    let reference = reference_file(dir.path());
+    let mut args = valid_args(reference.to_str().unwrap(), "127.0.0.1:0");
+    let at = args.iter().position(|a| a == "qwen3:0.6b").unwrap();
+    args[at] = "gpt-oss:20b".to_string();
+    args.extend(["--session-batch", "32,16384,512"].map(String::from));
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    let (code, out, err) = run(&args, Stdio::null(), dir.path());
+    let event: serde_json::Value = serde_json::from_str(out.lines().next().unwrap_or("null"))
+        .unwrap_or_else(|e| panic!("{e}: {out}{err}"));
+    assert_eq!(code, 96, "{event} {err}");
+    assert_eq!(event["event"], "refused", "{event}");
+    let reason = event["reason"].as_str().unwrap();
+    assert_eq!(
+        reason,
+        "gpt-oss:20b: the session batch serves Qwen3 dense only, not gpt_oss; \
+         asked with a session batch, nothing was created"
+    );
+}
+
+/// gpt-oss, whose family x0ne Core's engine of one answer at a time takes
+/// since Engine drives its session, asked without `--session-batch`: the
+/// relay writes its config, which names no batch, as for any model cloud mode
+/// serves (`engine_takes`, the TD's own judgement at its load); so does
+/// Ministral 3, whose owner may seal its weights. A failure means a model the
+/// TD serves is refused before any VM, or is given a batch.
+#[cfg(debug_assertions)]
+#[test]
+fn the_relay_gives_a_model_of_one_answer_at_a_time_its_config() {
+    for (model, sealed) in [
+        ("gpt-oss:20b", false),
+        ("ministral3:14b", false),
+        ("ministral3:14b", true),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let reference = reference_file(dir.path());
+        let policy = policy_file(dir.path(), model);
+        let mut args = valid_args(reference.to_str().unwrap(), "127.0.0.1:8478");
+        let at = args.iter().position(|a| a == "qwen3:0.6b").unwrap();
+        args[at] = model.to_string();
+        if sealed {
+            args.extend(
+                [
+                    "--owner-key-from-client",
+                    "--key-policy",
+                    policy.to_str().unwrap(),
+                ]
+                .map(String::from),
+            );
+        }
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        let (code, out, err) = run(&args, Stdio::null(), dir.path());
+        let event: serde_json::Value = serde_json::from_str(out.lines().next().unwrap_or("null"))
+            .unwrap_or_else(|e| panic!("{model}, sealed {sealed}: {e}: {out}{err}"));
+        assert_eq!(
+            code, 2,
+            "{model}, sealed {sealed}: stdin closed after the config: {event} {err}"
+        );
+        assert_eq!(
+            event["event"], "config",
+            "{model}, sealed {sealed}: {event}"
+        );
+        let bytes = {
+            use base64::Engine as _;
+            base64::engine::general_purpose::STANDARD
+                .decode(event["config_b64"].as_str().unwrap())
+                .unwrap()
+        };
+        let loaded = x0ne_infer::cloud_config::parse(&bytes).expect("a valid config");
+        assert_eq!(loaded.config.model, model);
+        assert_eq!(
+            loaded.config.batch, None,
+            "{model}, sealed {sealed}: one answer at a time"
+        );
+        assert_eq!(
+            loaded.config.sealed.is_some(),
+            sealed,
+            "{model}, sealed {sealed}: the owner's sealed weights named"
+        );
+    }
+}
+
+/// SECURITY: gpt-oss is served from the catalog's files alone: asked with
+/// weights its owner sealed, whose digest is the owner's word, the relay
+/// refuses with 96 by name before the config, so no VM is created; the TD
+/// refuses the same config (`cloud_fetch::sealed_intake`). A failure: a
+/// gpt-oss of other bytes, its reservation absent from its receipts.
+#[cfg(debug_assertions)]
+#[test]
+fn gpt_oss_with_its_owners_sealed_weights_is_refused_before_the_config() {
+    for model in ["gpt-oss:20b", "gpt-oss:120b"] {
+        let dir = tempfile::tempdir().unwrap();
+        let reference = reference_file(dir.path());
+        let policy = policy_file(dir.path(), model);
+        let mut args = valid_args(reference.to_str().unwrap(), "127.0.0.1:8478");
+        let at = args.iter().position(|a| a == "qwen3:0.6b").unwrap();
+        args[at] = model.to_string();
+        args.extend(
+            [
+                "--owner-key-from-client",
+                "--key-policy",
+                policy.to_str().unwrap(),
+            ]
+            .map(String::from),
+        );
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        let (code, out, err) = run(&args, Stdio::null(), dir.path());
+        let event: serde_json::Value = serde_json::from_str(out.lines().next().unwrap_or("null"))
+            .unwrap_or_else(|e| panic!("{model}: {e}: {out}{err}"));
+        assert_eq!(code, 96, "{event} {err}");
+        assert_eq!(event["event"], "refused", "{event}");
+        let reason = event["reason"].as_str().unwrap();
+        assert!(
+            reason.starts_with(&format!("{model}: "))
+                && reason.contains("sealed")
+                && reason.ends_with("nothing was created"),
+            "{reason}"
+        );
+    }
+}

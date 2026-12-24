@@ -8,6 +8,7 @@
 use crate::arena::{Arena, Backing, Building, Class, Frozen, Slice};
 use crate::config::{Ministral3Config, Qwen3Config, Qwen3MoeConfig};
 use crate::error::{format_err, Error, Result};
+use crate::gpt_oss::GptOssConfig;
 use crate::st::TensorSource;
 use safetensors::Dtype;
 
@@ -646,4 +647,354 @@ pub fn bf16_to_f32(bytes: &[u8]) -> Vec<f32> {
         .iter()
         .map(|&b| half::bf16::from_bits(u16::from_le_bytes(b)).to_f32())
         .collect()
+}
+
+// ---- gpt-oss ---------------------------------------------------------------------------------
+
+/// The regions of one gpt-oss layer. Attention as Qwen3's ([q; k; v] by rows) with its biases
+/// packed the same way; the experts as the checkpoint holds them, MXFP4 blocks and E8M0 scales
+/// apart, gate and up interleaved by row (gate at 2j, up at 2j + 1).
+#[derive(Debug, Clone)]
+pub struct GptOssLayerSlices {
+    pub input_norm: Slice,
+    /// `[q_dim + 2 kv_dim, hidden]` bf16.
+    pub qkv: Slice,
+    /// `[q_dim + 2 kv_dim]` bf16.
+    pub qkv_bias: Slice,
+    /// `[hidden, q_dim]` bf16 and its bias `[hidden]`.
+    pub o: Slice,
+    pub o_bias: Slice,
+    /// `[q_heads]` bf16.
+    pub sinks: Slice,
+    pub post_norm: Slice,
+    /// `[experts, hidden]` bf16 and its bias `[experts]`.
+    pub router: Slice,
+    pub router_bias: Slice,
+    /// `[experts][2 intermediate][hidden / 32][16]` u8, `[experts][2 intermediate][hidden / 32]` u8,
+    /// `[experts][2 intermediate]` bf16.
+    pub gate_up_blocks: Slice,
+    pub gate_up_scales: Slice,
+    pub gate_up_bias: Slice,
+    /// `[experts][hidden][intermediate / 32][16]` u8, `[experts][hidden][intermediate / 32]` u8,
+    /// `[experts][hidden]` bf16.
+    pub down_blocks: Slice,
+    pub down_scales: Slice,
+    pub down_bias: Slice,
+}
+
+#[derive(Debug, Clone)]
+pub struct GptOssWeightSlices {
+    pub embed: Slice,
+    pub layers: Vec<GptOssLayerSlices>,
+    pub final_norm: Slice,
+    pub lm_head: Slice,
+}
+
+/// `model.layers.<l>.<leaf>`: gpt-oss leaves carry their own suffix (`.weight`, `.bias`, none).
+fn gpt_oss_name(l: usize, leaf: &str) -> String {
+    format!("model.layers.{l}.{leaf}")
+}
+
+/// The checkpoint tensors of each region of a gpt-oss layer, in the order of
+/// `GptOssLayerSlices`; a region of several tensors holds them concatenated.
+const GPT_OSS_REGIONS: [&[&str]; 15] = [
+    &["input_layernorm.weight"],
+    &[
+        "self_attn.q_proj.weight",
+        "self_attn.k_proj.weight",
+        "self_attn.v_proj.weight",
+    ],
+    &[
+        "self_attn.q_proj.bias",
+        "self_attn.k_proj.bias",
+        "self_attn.v_proj.bias",
+    ],
+    &["self_attn.o_proj.weight"],
+    &["self_attn.o_proj.bias"],
+    &["self_attn.sinks"],
+    &["post_attention_layernorm.weight"],
+    &["mlp.router.weight"],
+    &["mlp.router.bias"],
+    &["mlp.experts.gate_up_proj_blocks"],
+    &["mlp.experts.gate_up_proj_scales"],
+    &["mlp.experts.gate_up_proj_bias"],
+    &["mlp.experts.down_proj_blocks"],
+    &["mlp.experts.down_proj_scales"],
+    &["mlp.experts.down_proj_bias"],
+];
+
+/// The scale regions of `GPT_OSS_REGIONS` and the block region each one scales.
+const GPT_OSS_SCALES: [(&str, &str); 2] = [
+    (
+        "mlp.experts.gate_up_proj_scales",
+        "mlp.experts.gate_up_proj_blocks",
+    ),
+    (
+        "mlp.experts.down_proj_scales",
+        "mlp.experts.down_proj_blocks",
+    ),
+];
+
+impl GptOssLayerSlices {
+    fn regions(&self) -> [Slice; 15] {
+        [
+            self.input_norm,
+            self.qkv,
+            self.qkv_bias,
+            self.o,
+            self.o_bias,
+            self.sinks,
+            self.post_norm,
+            self.router,
+            self.router_bias,
+            self.gate_up_blocks,
+            self.gate_up_scales,
+            self.gate_up_bias,
+            self.down_blocks,
+            self.down_scales,
+            self.down_bias,
+        ]
+    }
+}
+
+/// (name, bytes) of every tensor of `c`, checked: a size past u64 is refused by its name.
+fn gpt_oss_tensor_bytes(c: &GptOssConfig) -> Result<std::collections::HashMap<String, u64>> {
+    crate::gpt_oss::expected_checked(c)?
+        .into_iter()
+        .map(|(name, dtype, shape)| {
+            let bytes = crate::gpt_oss::tensor_bytes(&name, dtype, &shape)?;
+            Ok((name, bytes))
+        })
+        .collect()
+}
+
+/// The bytes of the region holding `leaves` of layer `l`.
+fn gpt_oss_region_bytes(
+    sizes: &std::collections::HashMap<String, u64>,
+    l: usize,
+    leaves: &[&str],
+) -> Result<u64> {
+    leaves.iter().try_fold(0u64, |sum, leaf| {
+        let name = gpt_oss_name(l, leaf);
+        let n = sizes
+            .get(&name)
+            .ok_or_else(|| Error::Format(format!("{name}: not a gpt-oss tensor")))?;
+        sum.checked_add(*n).ok_or_else(|| {
+            Error::Format(format!("gpt-oss: the region that holds {name} overflows"))
+        })
+    })
+}
+
+/// Plans every gpt-oss weight region of `c` in a building arena: the embedding, per layer the
+/// regions of `GptOssLayerSlices`, the final norm and the LM head (gpt-oss never ties them).
+/// Refused, with `a` left as it was, when a size overflows or when one allocation cannot hold
+/// the plan after the regions `a` holds: it is laid out first in an empty builder.
+pub fn plan_gpt_oss(c: &GptOssConfig, a: &mut Arena<Building>) -> Result<GptOssWeightSlices> {
+    let mut scratch = a.after();
+    lay_out_gpt_oss(c, &mut scratch).map_err(|e| match e {
+        Error::Arena(m) => Error::Arena(format!("gpt-oss weights, arena size: {m}")),
+        e => e,
+    })?;
+    let bytes = scratch.planned_bytes();
+    if bytes > isize::MAX as u64 {
+        return Err(Error::Format(format!(
+            "gpt-oss weights: arena size {bytes} past one allocation ({})",
+            isize::MAX
+        )));
+    }
+    lay_out_gpt_oss(c, a)
+}
+
+/// The regions of `plan_gpt_oss`, added to `a` one by one.
+fn lay_out_gpt_oss(c: &GptOssConfig, a: &mut Arena<Building>) -> Result<GptOssWeightSlices> {
+    let sizes = gpt_oss_tensor_bytes(c)?;
+    let w = Class::Weights;
+    let outer = |name: &str| sizes[name];
+    let embed = a.alloc("embed", outer(EMBED), w)?;
+    let mut layers = Vec::with_capacity(c.num_hidden_layers);
+    for l in 0..c.num_hidden_layers {
+        let mut r = Vec::with_capacity(GPT_OSS_REGIONS.len());
+        for leaves in GPT_OSS_REGIONS {
+            let label = format!("l{l}.{}", leaves[0]);
+            r.push(a.alloc(&label, gpt_oss_region_bytes(&sizes, l, leaves)?, w)?);
+        }
+        layers.push(GptOssLayerSlices {
+            input_norm: r[0],
+            qkv: r[1],
+            qkv_bias: r[2],
+            o: r[3],
+            o_bias: r[4],
+            sinks: r[5],
+            post_norm: r[6],
+            router: r[7],
+            router_bias: r[8],
+            gate_up_blocks: r[9],
+            gate_up_scales: r[10],
+            gate_up_bias: r[11],
+            down_blocks: r[12],
+            down_scales: r[13],
+            down_bias: r[14],
+        });
+    }
+    let final_norm = a.alloc("final_norm", outer(FINAL_NORM), w)?;
+    let lm_head = a.alloc("lm_head", outer(LM_HEAD), w)?;
+    Ok(GptOssWeightSlices {
+        embed,
+        layers,
+        final_norm,
+        lm_head,
+    })
+}
+
+/// The first MXFP4 block of `scales` and `blocks` (one scale byte per 16-byte block) that the
+/// kernels cannot take: a scale of 0xFF (NaN in E8M0), or a value whose product with its scale
+/// leaves f32. Values have at most two significant bits, so a finite product is exact in f32
+/// and in bf16. Only scales of 253 and above can leave f32 (6 x 2^125 does not).
+fn mxfp4_refusal(scales: &[u8], blocks: &[u8]) -> Option<(usize, &'static str)> {
+    // The largest |E2M1| by nibble magnitude (bits 0-2): 0, 0.5, 1, 1.5, 2, 3, 4, 6.
+    const MAG: [f32; 8] = [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0];
+    for (b, &s) in scales.iter().enumerate() {
+        if s == 0xFF {
+            return Some((b, "a NaN scale (0xFF)"));
+        }
+        if s >= 253 {
+            let scale = f32::from_bits(u32::from(s) << 23);
+            let Some(block) = blocks.get(b * 16..(b + 1) * 16) else {
+                return Some((b, "no block"));
+            };
+            if block.iter().any(|&x| {
+                !(MAG[usize::from(x & 7)] * scale).is_finite()
+                    || !(MAG[usize::from((x >> 4) & 7)] * scale).is_finite()
+            }) {
+                return Some((b, "a value past f32"));
+            }
+        }
+    }
+    None
+}
+
+/// Scales per host copy of `upload_gpt_oss`, each with its 16-byte block: 8.5 MiB.
+const MXFP4_COPY: usize = 1 << 19;
+
+/// Copies a gpt-oss checkpoint into the arena planned by `plan_gpt_oss` for the same config.
+/// Before any byte is written: the tensor set (`gpt_oss::check`: names, dtypes, shapes, bytes),
+/// the plan (its layers, the size of every region, no two over the same bytes), and every MXFP4
+/// block (`mxfp4_refusal`). Each tensor is asked for once and its checked view is written.
+///
+/// The bytes of a mapped file can still change under that view (`st::Buffer::Mapped`): scales
+/// and blocks are copied to host memory a part at a time and each copy is checked again, then
+/// written, so no block reaches the arena that the kernels cannot take; the call fails with a
+/// part of the arena written. The bf16 tensors have no refused value: they are written as read.
+/// Returns the bytes written.
+pub fn upload_gpt_oss<B: Backing>(
+    c: &GptOssConfig,
+    src: &impl TensorSource,
+    ws: &GptOssWeightSlices,
+    a: &mut Arena<Frozen<B>>,
+) -> Result<u64> {
+    let views = crate::gpt_oss::checked_views(c, src)?;
+    let view = |name: &str| {
+        views
+            .get(name)
+            .copied()
+            .ok_or_else(|| Error::Format(format!("{name}: not a gpt-oss tensor")))
+    };
+    let sizes = gpt_oss_tensor_bytes(c)?;
+    if ws.layers.len() != c.num_hidden_layers
+        || ws.embed.len() != sizes[EMBED]
+        || ws.final_norm.len() != sizes[FINAL_NORM]
+        || ws.lm_head.len() != sizes[LM_HEAD]
+    {
+        return format_err(format!(
+            "the weight plan is not this model's: {} layers for {}",
+            ws.layers.len(),
+            c.num_hidden_layers
+        ));
+    }
+    let mut placed = vec![ws.embed, ws.final_norm, ws.lm_head];
+    placed.extend(ws.layers.iter().flat_map(|l| l.regions()));
+    for s in &placed {
+        a.check_owned(*s)?;
+    }
+    placed.sort_unstable_by_key(|s| s.offset());
+    // No overflow: a slice of a planned arena ends within its u64 size.
+    if placed
+        .windows(2)
+        .any(|w| w[1].offset() - w[0].offset() < w[0].len())
+    {
+        return format_err("the weight plan is not this model's: two of its regions overlap");
+    }
+    let refused = |name: &str, at: usize, why: &str| {
+        Error::Format(format!("{name}: block {at} has {why}: refused"))
+    };
+    for (l, ls) in ws.layers.iter().enumerate() {
+        for (slice, leaves) in ls.regions().iter().zip(GPT_OSS_REGIONS) {
+            if slice.len() != gpt_oss_region_bytes(&sizes, l, leaves)? {
+                return format_err(format!(
+                    "the weight plan is not this model's: layer {l} {}",
+                    leaves[0]
+                ));
+            }
+        }
+        for (scales, blocks) in GPT_OSS_SCALES {
+            let name = gpt_oss_name(l, scales);
+            let (s, b) = (view(&name)?, view(&gpt_oss_name(l, blocks))?);
+            if let Some((at, why)) = mxfp4_refusal(s, b) {
+                return Err(refused(&name, at, why));
+            }
+        }
+    }
+    let mut written = 0u64;
+    let mut put = |a: &mut Arena<Frozen<B>>, slice: Slice, at: u64, data: &[u8]| -> Result<u64> {
+        a.write(slice, at, data)?;
+        written += data.len() as u64;
+        Ok(at + data.len() as u64)
+    };
+    put(a, ws.embed, 0, view(EMBED)?)?;
+    let (mut s_copy, mut b_copy) = (Vec::new(), Vec::new());
+    for (l, ls) in ws.layers.iter().enumerate() {
+        for (slice, leaves) in ls.regions().iter().zip(GPT_OSS_REGIONS) {
+            if GPT_OSS_SCALES
+                .iter()
+                .any(|(s, b)| leaves == [*s] || leaves == [*b])
+            {
+                continue;
+            }
+            let mut at = 0;
+            for leaf in leaves {
+                at = put(a, *slice, at, view(&gpt_oss_name(l, leaf))?)?;
+            }
+        }
+        let experts = [
+            (ls.gate_up_scales, ls.gate_up_blocks),
+            (ls.down_scales, ls.down_blocks),
+        ];
+        for ((scales, blocks), (s_slice, b_slice)) in GPT_OSS_SCALES.iter().zip(experts) {
+            let name = gpt_oss_name(l, scales);
+            let (s, b) = (view(&name)?, view(&gpt_oss_name(l, blocks))?);
+            let (mut s_at, mut b_at) = (0, 0);
+            for (s, b) in s.chunks(MXFP4_COPY).zip(b.chunks(MXFP4_COPY * 16)) {
+                s_copy.clear();
+                s_copy.extend_from_slice(s);
+                b_copy.clear();
+                b_copy.extend_from_slice(b);
+                if let Some((at, why)) = mxfp4_refusal(&s_copy, &b_copy) {
+                    return Err(refused(&name, s_at as usize + at, why));
+                }
+                s_at = put(a, s_slice, s_at, &s_copy)?;
+                b_at = put(a, b_slice, b_at, &b_copy)?;
+            }
+        }
+    }
+    put(a, ws.final_norm, 0, view(FINAL_NORM)?)?;
+    put(a, ws.lm_head, 0, view(LM_HEAD)?)?;
+    Ok(written)
+}
+
+/// Resident bytes of a gpt-oss model: every tensor of `gpt_oss::expected`.
+pub fn resident_bytes_gpt_oss(c: &GptOssConfig) -> u64 {
+    gpt_oss_tensor_bytes(c)
+        .expect("a config's weight bytes overflow; from_json refuses such a config")
+        .values()
+        .sum()
 }

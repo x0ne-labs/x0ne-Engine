@@ -1,9 +1,10 @@
 # Installing a release
 
-The README's [Install](../README.md#install) gives the two ways to install
-the client, which this page repeats. It says what they check, what the
-script does, how to remove it, the Debian package, and how to verify a
-release by hand.
+Two ways to install the client: a block that verifies the installer
+against the release key, which the README's [Install](../README.md#install)
+gives too, and a one-line command that does not. This page says what they
+check, what the script does, how to remove it, the Debian package, and how
+to verify a release by hand.
 
 Both need curl, and `ssh-keygen` from OpenSSH 8.1 or later (Debian, Ubuntu,
 as root: `apt-get update && apt-get install curl openssh-client`; Fedora:
@@ -16,7 +17,7 @@ Verify the installer against the release key, then run it:
 ```sh
 (
   set -eu
-  tag=v0.2.0-beta.9
+  tag=v0.2.0-beta.10
   url=https://github.com/x0ne-labs/x0ne-Engine/releases/download/$tag
   dir=$(mktemp -d /tmp/x0ne.XXXXXXXXXX)
   cd "$dir"
@@ -77,7 +78,7 @@ downloads, it verifies against the key written in it, which says nothing of
 the script itself. Use it where that trust is enough:
 
 ```sh
-f=$(mktemp /tmp/x0ne-install.XXXXXXXXXX) && chmod 0600 "$f" && rc=$({ { curl -q --proto '=https' --proto-redir '=https' --tlsv1.2 -fsSL --max-filesize 1048576 --max-time 120 https://github.com/x0ne-labs/x0ne-Engine/releases/download/v0.2.0-beta.9/install.sh; echo "$?" >&3; } | head -c 1048576 > "$f"; } 3>&1) && [ "$rc" = 0 ] && [ "$(wc -c < "$f")" -lt 1048576 ] && l=$(head -n 1 "$f") && [ "$l" = '#!/bin/sh' ] && sh "$f"
+f=$(mktemp /tmp/x0ne-install.XXXXXXXXXX) && chmod 0600 "$f" && rc=$({ { curl -q --proto '=https' --proto-redir '=https' --tlsv1.2 -fsSL --max-filesize 1048576 --max-time 120 https://github.com/x0ne-labs/x0ne-Engine/releases/download/v0.2.0-beta.10/install.sh; echo "$?" >&3; } | head -c 1048576 > "$f"; } 3>&1) && [ "$rc" = 0 ] && [ "$(wc -c < "$f")" -lt 1048576 ] && l=$(head -n 1 "$f") && [ "$l" = '#!/bin/sh' ] && sh "$f"
 ```
 
 The script comes from the release itself, under the tag: the file the
@@ -119,7 +120,7 @@ fails or cannot write, and a script of the size or past it.
 127.0.0.1, as an ordinary user without network, in Debian 13, Ubuntu 24.04,
 Fedora 43 and Alpine 3 containers. What the script does, and nothing else:
 
-- installs the release named on its `VERSION` line (0.2.0-beta.9);
+- installs the release named on its `VERSION` line (0.2.0-beta.10);
   `--version <v>` or `X0NE_ENGINE_VERSION` picks another (the block
   above, ending `sh install.sh --version <v>`, or the one-line command,
   ending `sh "$f" --version <v>`), by the name of a release:
@@ -237,12 +238,22 @@ Fedora 43 and Alpine 3 containers. What the script does, and nothing else:
   passes on stays), and checked before anything is made in it; a
   directory the script made stays, as its `chmod go-w` does, when the
   run stops later;
+- replaces a command of `~/.local/bin` only when it is a link this script
+  makes: its text, read whole, is `../lib/x0ne/v<version>/<name>`, or
+  `../lib/x0ne/bin/<name>` (v0.2.0-beta.8), whether that version is still
+  there or not. An update asks nothing. Anything else at the name of one of
+  the three commands (a program, another link, a broken one, a directory)
+  is refused before anything is written, with `HOME` as it was and no
+  request sent, and the message names it: see
+  [Another x0ne in ~/.local/bin](#another-x0ne-in-localbin). The three names
+  are read again under the lock, and once more after the downloads, before
+  the version is put in place;
 - lets one install or uninstall work at a time, under one lock, the
   directory `~/.local/.x0ne-install.lock` (`mkdir`, which fails when that
   name is there). An install and `--uninstall` take it alike, once `HOME`
-  and `~/.local` passed their checks and before they look at anything
-  under `~/.local`: whatever is read or changed in `~/.local/lib/x0ne`
-  and `~/.local/bin` is so under the lock. The lock comes after the
+  and `~/.local` passed their checks: whatever is changed in
+  `~/.local/lib/x0ne` and `~/.local/bin` is so under the lock, by what was
+  read under it. The lock comes after the
   checks of `HOME` and of `~/.local`: what the script did before it,
   making `~/.local` (an install) or giving it `chmod go-w`, stays when
   the run is then refused, by the lock or by anything after it. A run
@@ -333,21 +344,57 @@ Fedora 43 and Alpine 3 containers. What the script does, and nothing else:
   that name: each command switches from one version to the next at once,
   one command after the other (an install stopped between two of them
   leaves commands of two versions until it is run again).
-  A file or a link of that name is replaced, never followed (the copies
-  v0.2.0-beta.7 put there, the links of v0.2.0-beta.8); a directory there
-  stops the install before any request. A version installed before stays
-  in its directory until `--uninstall`. No `sudo`; no shell file is
-  edited: the script gives a line that adds `~/.local/bin` to `PATH`, for
+  The link there before is replaced, never followed. A version installed
+  before stays in its directory until `--uninstall`. No `sudo`; no shell
+  file is edited: the script gives a line that adds `~/.local/bin` to `PATH`, for
   a shell startup file, only when no directory above `HOME` is root's,
   sticky and writable by others (as `/tmp`: `HOME` could be removed there
   and its name taken by another account), and when that path holds no
   character a `PATH` entry or a shell line reads otherwise (a colon, a
   quote, `$`, `\`).
 
+What the script refuses: a `~/.local/bin` (or `~/.local`, `~/.local/lib`,
+`~/.local/lib/x0ne`) that is a link, to a dotfiles directory, say, or
+that is not yours; a directory above `HOME`, or `HOME` itself, that its
+group or others can write (the message names the `chmod`), or that is
+neither yours nor root's. The script installs in those places only:
+elsewhere, as root, install the Debian package below, whose binaries go
+to `/usr/bin`.
+
+Read the script before it runs, if you wish: in the block, put
+`echo "$dir/install.sh"` in place of the last line, `sh install.sh`,
+read the file it names, then run it with `sh`; or run the one-line
+command without its last `&& sh "$f"`, read the file `$f` names, then
+run `sh "$f"`.
+
+## Another x0ne in ~/.local/bin
+
+The command `x0ne` is x0ne Engine's. x0ne Harness 0.2.0 installs a command
+of that name in the same directory; from 0.2.1 its command is `x0ne-code`.
+Where an `x0ne` that no install of Engine's put there is in
+`~/.local/bin`, the install stops with nothing written, and says:
+
+```text
+error: /home/you/.local/bin/x0ne is there and x0ne Engine did not install it. x0ne Harness 0.2.0 installs a command of that name; from 0.2.1 its command is x0ne-code. Nothing was installed. To replace it, run this script again with --replace-x0ne.
+```
+
+To replace it, run the block above ending `sh install.sh --replace-x0ne`,
+or the one-line command ending `sh "$f" --replace-x0ne`: that file or link
+is gone then, what a link led to stays as it was, and later updates need no
+option. To keep it, move it to another name first. The option replaces no
+directory, and no `x0ne-engine` or `x0ne-engine-proxy`: one of these that is
+not this script's link stops the install the same way, for you to remove.
+The copies that v0.2.0-beta.7 put under these two names are files, which
+nothing there tells from another's program: remove them
+[by hand](#removing-an-install-by-hand) once, then install.
+
+## Uninstalling
+
 To uninstall, the same script with `--uninstall` (the block above, ending
 `sh install.sh --uninstall`, or the one-line command, ending
 `sh "$f" --uninstall`) removes every version it installed, and takes no
-version: with `--version` it stops before it removes anything.
+version: with `--version`, or `--replace-x0ne`, it stops before it removes
+anything.
 `X0NE_ENGINE_VERSION`, which an install reads, is not read by `--uninstall`:
 a shell that installed a version may keep it exported, and that changes
 nothing. It goes by the receipts. Each directory of
@@ -430,8 +477,10 @@ is not kept; then the directory, if it is empty. Anything else is kept and named
 release's (another version installed by that script, a file changed
 since), a file of yours there.
 
-What `--uninstall` keeps of such an install, and the copies v0.2.0-beta.7
-left, are removed by hand, each name on its own check: one that shows
+## Removing an install by hand
+
+What `--uninstall` keeps of an install made by v0.2.0-beta.8, and the
+copies v0.2.0-beta.7 left, are removed by hand, each name on its own check: one that shows
 otherwise was replaced since, is not that install's, and stays.
 
 - The binaries of v0.2.0-beta.8, only when `ls -ld ~/.local/lib/x0ne/bin`
@@ -451,20 +500,6 @@ otherwise was replaced since, is not that install's, and stays.
 - The same names in the directories you gave that install
   (`X0NE_ENGINE_INSTALL_DIR`, `X0NE_ENGINE_BINARIES_DIR`), if any, on
   the same checks.
-
-What the script refuses: a `~/.local/bin` (or `~/.local`, `~/.local/lib`,
-`~/.local/lib/x0ne`) that is a link, to a dotfiles directory, say, or
-that is not yours; a directory above `HOME`, or `HOME` itself, that its
-group or others can write (the message names the `chmod`), or that is
-neither yours nor root's. The script installs in those places only:
-elsewhere, as root, install the Debian package below, whose binaries go
-to `/usr/bin`.
-
-Read the script before it runs, if you wish: in the block, put
-`echo "$dir/install.sh"` in place of the last line, `sh install.sh`,
-read the file it names, then run it with `sh`; or run the one-line
-command without its last `&& sh "$f"`, read the file `$f` names, then
-run `sh "$f"`.
 
 ## Debian and Ubuntu package
 
@@ -492,7 +527,7 @@ a container, which often has no `sudo`: drop `sudo` from its last line.
 ```sh
 (
   set -eu
-  tag=v0.2.0-beta.9
+  tag=v0.2.0-beta.10
   url=https://github.com/x0ne-labs/x0ne-Engine/releases/download/$tag
   dir=$(mktemp -d /tmp/x0ne.XXXXXXXXXX)
   cd "$dir"
@@ -526,7 +561,7 @@ verify, and held to 128 MiB and an hour.
 ```sh
 (
   set -eu
-  tag=v0.2.0-beta.9
+  tag=v0.2.0-beta.10
   asset=x0ne-engine-x86_64-unknown-linux-gnu.tar.gz
   url=https://github.com/x0ne-labs/x0ne-Engine/releases/download/$tag
   dir=$(mktemp -d /tmp/x0ne.XXXXXXXXXX)

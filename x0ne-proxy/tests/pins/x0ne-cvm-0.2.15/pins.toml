@@ -1,0 +1,34 @@
+# x0ne-proxy's pins (--pins), written by scripts/proxy-pins.py from a pins.json of sha256
+# 1996f93cf23cf4b2ecba74310fe0ed792646e0192ee4fa597c1cc3cb103e370a. Paths are relative to this file.
+
+# x0ne-cvm 0.2.15: reference.json of sha256 3d3fc46cfa83974c2d510ab2cf98270c286d727a468c79868f82c9a5c5140dff.
+[models."ministral3:14b"]
+digest_hex = "ba565c1c9abcd7ef89a0c9e9ffbf66fc7cfee4a0a7e7d39caba4857d6b2d169b"
+reference_file = "ministral3_14b/reference.json"
+signature_file = "ministral3_14b/reference.json.sig"
+tlog_proof_file = "ministral3_14b/reference.json.tlog-proof"
+machine_type = "a3-highgpu-1g"
+
+# x0ne-cvm 0.2.15: reference.json of sha256 3d3fc46cfa83974c2d510ab2cf98270c286d727a468c79868f82c9a5c5140dff.
+[models."qwen3:14b"]
+digest_hex = "a59e04e0949a1f57b3c602fc728a5c8577e9ad06ebc96455259d1fd68452ea1f"
+reference_file = "qwen3_14b/reference.json"
+signature_file = "qwen3_14b/reference.json.sig"
+tlog_proof_file = "qwen3_14b/reference.json.tlog-proof"
+machine_type = "a3-highgpu-1g"
+
+# x0ne-cvm 0.2.15: reference.json of sha256 3d3fc46cfa83974c2d510ab2cf98270c286d727a468c79868f82c9a5c5140dff.
+[models."qwen3:32b"]
+digest_hex = "745f026c07a33ff5c1b704b04efff392168f4312244e9d1027f26b0c9ae10f51"
+reference_file = "qwen3_32b/reference.json"
+signature_file = "qwen3_32b/reference.json.sig"
+tlog_proof_file = "qwen3_32b/reference.json.tlog-proof"
+machine_type = "a3-highgpu-1g"
+
+# x0ne-cvm 0.2.15: reference.json of sha256 3d3fc46cfa83974c2d510ab2cf98270c286d727a468c79868f82c9a5c5140dff.
+[models."qwen3:8b"]
+digest_hex = "e1776f7c45e778bbca09ccad38b8b57508da04d862019453ad287cf6715a3b81"
+reference_file = "qwen3_8b/reference.json"
+signature_file = "qwen3_8b/reference.json.sig"
+tlog_proof_file = "qwen3_8b/reference.json.tlog-proof"
+machine_type = "a3-highgpu-1g"

@@ -1,0 +1,10 @@
+# x0ne-proxy's pins (--pins), written by scripts/proxy-pins.py from a pins.json of sha256
+# d83e7ddae85780b37265f47a9b7d15e6316eedb4db54c99acd35e1ca4a785425. Paths are relative to this file.
+
+# x0ne-cvm 0.2.14: reference.json of sha256 0c4afef3e508d17f17576285dc86363ef839061621976d2f0863b69165063e61.
+[models."qwen3:8b"]
+digest_hex = "e1776f7c45e778bbca09ccad38b8b57508da04d862019453ad287cf6715a3b81"
+reference_file = "qwen3_8b/reference.json"
+signature_file = "qwen3_8b/reference.json.sig"
+tlog_proof_file = "qwen3_8b/reference.json.tlog-proof"
+machine_type = "a3-highgpu-1g"

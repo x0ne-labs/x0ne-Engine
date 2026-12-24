@@ -19,7 +19,7 @@ path.
 
 | party | holds | never holds |
 |---|---|---|
-| model owner, on their machine (`x0ne-engine cloud up\|run --model-key --key-policy`, which passes both to `x0ne-engine-proxy`) | the 32-byte model key (file mode 0600), the release policy, the sealed file at the URL the policy names | the TD's X25519 private key |
+| model owner, on their machine (`x0ne cloud up\|run --model-key --key-policy`, which passes both to `x0ne-engine-proxy`) | the 32-byte model key (file mode 0600), the release policy, the sealed file at the URL the policy names | the TD's X25519 private key |
 | the TD (`x0ne-infer --cloud-config …`, the sealed file fetched from the policy's `sealed_source`, or given as `--sealed-weights`) | the sealed file; an X25519 key pair born at boot, in `memfd_secret` or `mlock`ed memory; after the release, the model key and the plaintext weights in TDX-protected memory | the model key before the release |
 | the host, the cloud, x0ne | the sealed file, its URL and size, the public config and tokenizer of the base model, the HPKE ciphertext | the model key, the plaintext weights |
 
@@ -250,7 +250,7 @@ the reference's business alone. A redirect from the source to such a host is
 refused too, before any connection. DNS resolution is not checked: a
 name that resolves to such an address is not refused. No message prints the
 URL's userinfo. `sealed_source` is copied into the
-session config, so it is in every quote, and `x0ne-engine cloud` refuses a relay
+session config, so it is in every quote, and `x0ne cloud` refuses a relay
 config that has a model key and no source, before anything is created. Without
 it the file must be on the VM already (`--sealed-weights`). The policy is judged after the
 verdict, on the registers of the verified quote: an image it does not name, a
@@ -321,7 +321,7 @@ Simulated TD, real relay, real TLS, quotes under a test root
 - a TD whose clock is held back serves past the grant's end by as much,
   within 24 hours of running time from the release: the behaviour as built
   (`model_key.rs`);
-- `x0ne-engine cloud`: `--model-key` and `--key-policy` go together, name
+- `x0ne cloud`: `--model-key` and `--key-policy` go together, name
   files, are for `up` and `run` only, and the key typed in their place is
   refused unprinted; a relay config that names sealed weights without a model
   key, none with one, or no source, is refused before anything is created
@@ -385,7 +385,7 @@ can audit a release, hardware runs, and any operation at scale.
 ## Limits
 
 - Never run on TDX hardware or with a real GPU, and no cloud run with sealed
-  weights: the `x0ne-engine cloud` path with a model key is tested at the
+  weights: the `x0ne cloud` path with a model key is tested at the
   command line and the config check only, the TD's fetch against a local
   server.
 - **The owner hosts the sealed file.** `x0ne-engine` uploads nothing: the

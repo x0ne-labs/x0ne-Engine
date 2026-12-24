@@ -1,7 +1,7 @@
 name: CodeQL
 
-# Static analysis of the Rust code and of these workflows. Required check of
-# `main`; weekly so new queries run against unchanged code.
+# Static analysis of the Rust code and of these workflows. Green before a merge
+# (docs/BRANCHING.md); weekly so new queries run against unchanged code.
 on:
   push:
     branches: [main]

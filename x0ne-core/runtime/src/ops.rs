@@ -20,8 +20,8 @@ use crate::wipe::{Plain, Wipe, Wiped};
 use half::bf16;
 
 pub use x0ne_core_kernels::{
-    BLIND_SPARE, HEAD_DIM, MOE_MAX_EXPERTS, MOE_NO_EXPERT, SESSION_NO_LANE, SESSION_NO_PAGE,
-    SESSION_PAGE, SPLIT_BLOCK, SPLIT_STATE, SPLIT_TILE,
+    BLIND_SPARE, GO_MAX_CTX, HEAD_DIM, MOE_MAX_EXPERTS, MOE_NO_EXPERT, SESSION_NO_LANE,
+    SESSION_NO_PAGE, SESSION_PAGE, SPLIT_BLOCK, SPLIT_STATE, SPLIT_TILE,
 };
 
 /// Attention geometry shared by the attention and RoPE entry points.
@@ -3029,11 +3029,650 @@ impl Kernels {
 /// plan's P (its states, the grids along P) is a method of the shape, called with the plan and
 /// before the arena (tests/e0_sizes.rs reads them so). The shapes need no GPU: their unit tests
 /// give them sizes that overflow.
+/// GO1: the gpt-oss kernels (cuda/gpt_oss.cu) as single calls, for tests/go1_kernels.rs.
+impl Kernels {
+    /// GO1 K4: MXFP4 blocks (16 bytes, low nibble first) and their E8M0 scales to bf16.
+    pub fn mxfp4_dequant(&self, blocks: &[u8], scales: &[u8]) -> Result<Vec<bf16>> {
+        let s = shapes::go_mxfp4_dequant(blocks.len(), scales.len())?;
+        let mut a = Arena::new();
+        let bs = a.alloc("blocks", s.w.blocks_bytes, Class::Weights)?;
+        let ss = a.alloc("scales", s.w.scales_bytes, Class::Weights)?;
+        let os = a.alloc("out", s.out.bytes, Class::ClientData)?;
+        self.scratch(a, |f| {
+            f.write(bs, 0, blocks)?;
+            f.write(ss, 0, scales)?;
+            let g = &self.gpu;
+            // SAFETY: slices of `f`, sized above: n x 16 bytes, n scales, n x 32 outputs.
+            unsafe {
+                launch!(g, g.f.mxfp4_dequant, s.grid.dims(), 256;
+                f.ptr(bs)?, f.ptr(ss)?, f.ptr(os)?, s.blocks32)
+            }?;
+            g.sync()?;
+            read_vec(f, os, 0, s.out.n)
+        })
+    }
+
+    /// GO1 K5: y = W x + b for the expert of each slot, W MXFP4 `[experts][rows][cols]` (blocks
+    /// `[experts][rows][cols / 32][16]`, scales `[experts][rows][cols / 32]`), bias
+    /// `[experts][rows]`, x in groups of `x_group` slots; y f32 when `f32_out`, else bf16 returned
+    /// as f32. An id >= experts gives NaN.
+    #[allow(clippy::too_many_arguments)]
+    pub fn moe_gemv_mxfp4(
+        &self,
+        blocks: &[u8],
+        scales: &[u8],
+        bias: &[bf16],
+        dims: (usize, usize, usize),
+        ids: &[u32],
+        x: &[bf16],
+        x_group: usize,
+        f32_out: bool,
+    ) -> Result<Vec<f32>> {
+        let s = shapes::go_moe_gemv_mxfp4(
+            dims,
+            (blocks.len(), scales.len(), bias.len()),
+            ids.len(),
+            x.len(),
+            x_group,
+            f32_out,
+        )?;
+        let mut a = Arena::new();
+        let bs = a.alloc("blocks", s.w.blocks_bytes, Class::Weights)?;
+        let ss = a.alloc("scales", s.w.scales_bytes, Class::Weights)?;
+        let bi = a.alloc("bias", s.bias_bytes, Class::Weights)?;
+        let is = a.alloc("ids", s.ids_bytes, Class::ClientData)?;
+        let xs = a.alloc("x", s.x_bytes, Class::ClientData)?;
+        let ys = a.alloc("y", s.y.bytes, Class::ClientData)?;
+        self.scratch(a, |f| {
+            f.write(bs, 0, blocks)?;
+            f.write(ss, 0, scales)?;
+            f.write(bi, 0, as_bytes(bias))?;
+            f.write(is, 0, as_bytes(ids))?;
+            f.write(xs, 0, as_bytes(x))?;
+            let g = &self.gpu;
+            let k = if f32_out {
+                g.f.moe_gemv_mxfp4_f32
+            } else {
+                g.f.moe_gemv_mxfp4_bf16
+            };
+            // SAFETY: slices of `f`, sized above; 256-byte aligned slices and cols % 32 == 0, so
+            // the 16-byte loads of blocks and x are aligned; x_stride = cols. An id >= experts
+            // makes the kernel write NaN, not read.
+            unsafe {
+                launch!(g, k, s.grid.dims(), 256;
+                f.ptr(bs)?, f.ptr(ss)?, f.ptr(bi)?, f.ptr(is)?, f.ptr(xs)?, f.ptr(ys)?,
+                s.rows32, s.cols32, s.experts32, s.group32, s.cols32)
+            }?;
+            g.sync()?;
+            if f32_out {
+                read_vec(f, ys, 0, s.y.n)
+            } else {
+                let y = read_wiped::<bf16>(f, ys, 0, s.y.n)?;
+                Ok(y.iter().map(|v| v.to_f32()).collect())
+            }
+        })
+    }
+
+    /// GO1 K5, prefill: x `[n][cols]` through expert `expert`, y `[n][rows]` f32, equal to
+    /// `moe_gemv_mxfp4` in f32 bit for bit.
+    #[allow(clippy::too_many_arguments)]
+    pub fn gemm_mxfp4(
+        &self,
+        blocks: &[u8],
+        scales: &[u8],
+        bias: &[bf16],
+        dims: (usize, usize, usize),
+        expert: u32,
+        x: &[bf16],
+        n: usize,
+    ) -> Result<Vec<f32>> {
+        let s = shapes::go_gemm_mxfp4(dims, (blocks.len(), scales.len(), bias.len()), n, x.len())?;
+        let mut a = Arena::new();
+        let bs = a.alloc("blocks", s.w.blocks_bytes, Class::Weights)?;
+        let ss = a.alloc("scales", s.w.scales_bytes, Class::Weights)?;
+        let bi = a.alloc("bias", s.bias_bytes, Class::Weights)?;
+        let es = a.alloc("expert", 4, Class::ClientData)?;
+        let xs = a.alloc("x", s.x_bytes, Class::ClientData)?;
+        let ys = a.alloc("y", s.y.bytes, Class::ClientData)?;
+        self.scratch(a, |f| {
+            f.write(bs, 0, blocks)?;
+            f.write(ss, 0, scales)?;
+            f.write(bi, 0, as_bytes(bias))?;
+            f.write(es, 0, &expert.to_le_bytes())?;
+            f.write(xs, 0, as_bytes(x))?;
+            let g = &self.gpu;
+            // SAFETY: slices of `f`, sized above; cols % 32 == 0, 256-byte aligned slices. An
+            // expert >= experts makes the kernel write NaN, not read.
+            unsafe {
+                launch!(g, g.f.gemm_mxfp4, s.grid.dims(), 256;
+                f.ptr(bs)?, f.ptr(ss)?, f.ptr(bi)?, f.ptr(es)?, f.ptr(xs)?, f.ptr(ys)?,
+                s.n32, s.rows32, s.cols32, s.experts32)
+            }?;
+            g.sync()?;
+            read_vec(f, ys, 0, s.y.n)
+        })
+    }
+
+    /// The MXFP4 expert products on tensor cores (refs/thresholds.json, kernel_mxfp4_mma): slot
+    /// s through expert `ids[s]`, `n` tokens each, x `[slots / x_group][n][cols]`, y
+    /// `[slots][n][rows]` f32 with the bias; each token's row the same bits whatever `n` and its
+    /// neighbours. With n = 1 it is the decode's call. After the call whose y is returned,
+    /// `rounds` more launches on the same buffers are timed: returns y and their seconds.
+    #[allow(clippy::too_many_arguments)]
+    pub fn moe_mma_mxfp4(
+        &self,
+        blocks: &[u8],
+        scales: &[u8],
+        bias: &[bf16],
+        dims: (usize, usize, usize),
+        ids: &[u32],
+        (x, n, x_group): (&[bf16], usize, usize),
+        rounds: usize,
+    ) -> Result<(Vec<f32>, f64)> {
+        let s = shapes::go_moe_mma_mxfp4(
+            dims,
+            (blocks.len(), scales.len(), bias.len()),
+            (ids.len(), n, x.len(), x_group),
+            rounds,
+        )?;
+        let mut a = Arena::new();
+        let bs = a.alloc("blocks", s.w.blocks_bytes, Class::Weights)?;
+        let ss = a.alloc("scales", s.w.scales_bytes, Class::Weights)?;
+        let bi = a.alloc("bias", s.bias_bytes, Class::Weights)?;
+        let is = a.alloc("ids", s.ids_bytes, Class::ClientData)?;
+        let xs = a.alloc("x", s.x_bytes, Class::ClientData)?;
+        let ys = a.alloc("y", s.y.bytes, Class::ClientData)?;
+        self.scratch(a, |f| {
+            f.write(bs, 0, blocks)?;
+            f.write(ss, 0, scales)?;
+            f.write(bi, 0, as_bytes(bias))?;
+            f.write(is, 0, as_bytes(ids))?;
+            f.write(xs, 0, as_bytes(x))?;
+            let g = &self.gpu;
+            let launch = || -> Result<()> {
+                // SAFETY: slices of `f`, sized above; 256-byte aligned slices and cols % 32 == 0,
+                // so the 16-byte loads of blocks and the 4-byte loads of x are aligned. An id >=
+                // experts makes the kernel write NaN, not read.
+                unsafe {
+                    launch!(g, g.f.moe_mma_mxfp4, s.grid.dims(), 256;
+                    f.ptr(bs)?, f.ptr(ss)?, f.ptr(bi)?, f.ptr(is)?, f.ptr(xs)?, f.ptr(ys)?,
+                    s.rows32, s.cols32, s.experts32, s.group32, s.n32)
+                }
+            };
+            launch()?;
+            g.sync()?;
+            // Held through the launches below, which can fail.
+            let y = read_wiped(f, ys, 0, s.y.n)?;
+            let t0 = std::time::Instant::now();
+            for _ in 0..s.rounds {
+                launch()?;
+            }
+            g.sync()?;
+            Ok((y.into_vec(), t0.elapsed().as_secs_f64()))
+        })
+    }
+
+    /// The seconds of `rounds` launches of `moe_gemv_mxfp4`'s f32 kernel on resident buffers, after
+    /// one untimed launch: the CUDA-core decode that `moe_mma_mxfp4` is compared with.
+    #[allow(clippy::too_many_arguments)]
+    pub fn moe_gemv_mxfp4_time(
+        &self,
+        blocks: &[u8],
+        scales: &[u8],
+        bias: &[bf16],
+        dims: (usize, usize, usize),
+        ids: &[u32],
+        (x, x_group): (&[bf16], usize),
+        rounds: usize,
+    ) -> Result<f64> {
+        let s = shapes::go_moe_gemv_mxfp4(
+            dims,
+            (blocks.len(), scales.len(), bias.len()),
+            ids.len(),
+            x.len(),
+            x_group,
+            true,
+        )?;
+        let mut a = Arena::new();
+        let bs = a.alloc("blocks", s.w.blocks_bytes, Class::Weights)?;
+        let ss = a.alloc("scales", s.w.scales_bytes, Class::Weights)?;
+        let bi = a.alloc("bias", s.bias_bytes, Class::Weights)?;
+        let is = a.alloc("ids", s.ids_bytes, Class::ClientData)?;
+        let xs = a.alloc("x", s.x_bytes, Class::ClientData)?;
+        let ys = a.alloc("y", s.y.bytes, Class::ClientData)?;
+        self.scratch(a, |f| {
+            f.write(bs, 0, blocks)?;
+            f.write(ss, 0, scales)?;
+            f.write(bi, 0, as_bytes(bias))?;
+            f.write(is, 0, as_bytes(ids))?;
+            f.write(xs, 0, as_bytes(x))?;
+            let g = &self.gpu;
+            let launch = || -> Result<()> {
+                // SAFETY: as `moe_gemv_mxfp4`: slices of `f`, sized above, 256-byte aligned,
+                // cols % 32 == 0, x_stride = cols.
+                unsafe {
+                    launch!(g, g.f.moe_gemv_mxfp4_f32, s.grid.dims(), 256;
+                    f.ptr(bs)?, f.ptr(ss)?, f.ptr(bi)?, f.ptr(is)?, f.ptr(xs)?, f.ptr(ys)?,
+                    s.rows32, s.cols32, s.experts32, s.group32, s.cols32)
+                }
+            };
+            launch()?;
+            g.sync()?;
+            let t0 = std::time::Instant::now();
+            for _ in 0..rounds {
+                launch()?;
+            }
+            g.sync()?;
+            Ok(t0.elapsed().as_secs_f64())
+        })
+    }
+
+    /// The seconds of `rounds` launches of `gemm_mxfp4`'s kernel on resident buffers, after one
+    /// untimed launch: the CUDA-core prefill that `moe_mma_mxfp4` is compared with.
+    #[allow(clippy::too_many_arguments)]
+    pub fn gemm_mxfp4_time(
+        &self,
+        blocks: &[u8],
+        scales: &[u8],
+        bias: &[bf16],
+        dims: (usize, usize, usize),
+        expert: u32,
+        (x, n): (&[bf16], usize),
+        rounds: usize,
+    ) -> Result<f64> {
+        let s = shapes::go_gemm_mxfp4(dims, (blocks.len(), scales.len(), bias.len()), n, x.len())?;
+        let mut a = Arena::new();
+        let bs = a.alloc("blocks", s.w.blocks_bytes, Class::Weights)?;
+        let ss = a.alloc("scales", s.w.scales_bytes, Class::Weights)?;
+        let bi = a.alloc("bias", s.bias_bytes, Class::Weights)?;
+        let es = a.alloc("expert", 4, Class::ClientData)?;
+        let xs = a.alloc("x", s.x_bytes, Class::ClientData)?;
+        let ys = a.alloc("y", s.y.bytes, Class::ClientData)?;
+        self.scratch(a, |f| {
+            f.write(bs, 0, blocks)?;
+            f.write(ss, 0, scales)?;
+            f.write(bi, 0, as_bytes(bias))?;
+            f.write(es, 0, &expert.to_le_bytes())?;
+            f.write(xs, 0, as_bytes(x))?;
+            let g = &self.gpu;
+            let launch = || -> Result<()> {
+                // SAFETY: as `gemm_mxfp4`: slices of `f`, sized above, 256-byte aligned,
+                // cols % 32 == 0.
+                unsafe {
+                    launch!(g, g.f.gemm_mxfp4, s.grid.dims(), 256;
+                    f.ptr(bs)?, f.ptr(ss)?, f.ptr(bi)?, f.ptr(es)?, f.ptr(xs)?, f.ptr(ys)?,
+                    s.n32, s.rows32, s.cols32, s.experts32)
+                }
+            };
+            launch()?;
+            g.sync()?;
+            let t0 = std::time::Instant::now();
+            for _ in 0..rounds {
+                launch()?;
+            }
+            g.sync()?;
+            Ok(t0.elapsed().as_secs_f64())
+        })
+    }
+
+    /// GO1 K3: the clamped SwiGLU of `rows` rows of interleaved f32 [gate; up].
+    pub fn swiglu_clamped(
+        &self,
+        gate_up: &[f32],
+        rows: usize,
+        alpha: f32,
+        limit: f32,
+    ) -> Result<Vec<bf16>> {
+        let s = shapes::go_swiglu_clamped(gate_up.len(), rows)?;
+        let mut a = Arena::new();
+        let gu = a.alloc("gate_up", s.in_bytes, Class::ClientData)?;
+        let os = a.alloc("out", s.out.bytes, Class::ClientData)?;
+        self.scratch(a, |f| {
+            f.write(gu, 0, as_bytes(gate_up))?;
+            let g = &self.gpu;
+            // SAFETY: slices of `f`, sized above: rows x 2 inter f32 in, rows x inter bf16 out.
+            unsafe {
+                launch!(g, g.f.swiglu_clamped, s.grid.dims(), 256;
+                f.ptr(gu)?, f.ptr(os)?, s.inter32, alpha, limit)
+            }?;
+            g.sync()?;
+            read_vec(f, os, 0, s.out.n)
+        })
+    }
+
+    /// GO1 K2: bf16(y + bias) per row, y f32 `[rows][n]`, the bias added in f32.
+    pub fn bias_add_bf16(&self, y: &[f32], bias: &[bf16]) -> Result<Vec<bf16>> {
+        let s = shapes::go_bias_add(y.len(), bias.len())?;
+        let mut a = Arena::new();
+        let ys = a.alloc("y", s.y.bytes, Class::ClientData)?;
+        let bs = a.alloc("bias", s.bias_bytes, Class::Weights)?;
+        let os = a.alloc("out", s.out.bytes, Class::ClientData)?;
+        self.scratch(a, |f| {
+            f.write(ys, 0, as_bytes(y))?;
+            f.write(bs, 0, as_bytes(bias))?;
+            let g = &self.gpu;
+            // SAFETY: slices of `f`, sized above: rows x n f32 in, rows x n bf16 out, n bias.
+            unsafe {
+                launch!(g, g.f.bias_add_bf16, s.grid.dims(), 256;
+                f.ptr(ys)?, f.ptr(bs)?, f.ptr(os)?, s.n32)
+            }?;
+            g.sync()?;
+            read_vec(f, os, 0, s.out.n)
+        })
+    }
+
+    /// GO1 K2: y + bias in f32, per row (the router's logits).
+    pub fn bias_add_f32(&self, y: &[f32], bias: &[bf16]) -> Result<Vec<f32>> {
+        let s = shapes::go_bias_add(y.len(), bias.len())?;
+        let mut a = Arena::new();
+        let ys = a.alloc("y", s.y.bytes, Class::ClientData)?;
+        let bs = a.alloc("bias", s.bias_bytes, Class::Weights)?;
+        self.scratch(a, |f| {
+            f.write(ys, 0, as_bytes(y))?;
+            f.write(bs, 0, as_bytes(bias))?;
+            let g = &self.gpu;
+            // SAFETY: slices of `f`, sized above: rows x n f32 in place, n bias.
+            unsafe {
+                launch!(g, g.f.bias_add_f32, s.grid.dims(), 256; f.ptr(ys)?, f.ptr(bs)?, s.n32)
+            }?;
+            g.sync()?;
+            read_vec(f, ys, 0, s.y.n)
+        })
+    }
+
+    /// GO1 K1: attention of one query at `pos` with one sink per q head, head_dim 64; window 0
+    /// = every key, else the last `window` keys, the query's own included. K and V
+    /// `[max_ctx][kv_heads][64]`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn attention_sinks_decode(
+        &self,
+        q: &[bf16],
+        k_cache: &[bf16],
+        v_cache: &[bf16],
+        sinks: &[bf16],
+        heads: (usize, usize),
+        max_ctx: usize,
+        pos: u32,
+        window: u32,
+        scale: f32,
+    ) -> Result<Vec<bf16>> {
+        self.attention_sinks(
+            false,
+            (q, k_cache, v_cache, sinks),
+            heads,
+            (max_ctx, pos, 1),
+            window,
+            scale,
+        )
+    }
+
+    /// GO1 K1, prefill: `rows` queries `[rows][q_heads][64]` at pos0, pos0 + 1, ..., their keys
+    /// already in the cache.
+    #[allow(clippy::too_many_arguments)]
+    pub fn attention_sinks_prefill(
+        &self,
+        q: &[bf16],
+        k_cache: &[bf16],
+        v_cache: &[bf16],
+        sinks: &[bf16],
+        heads: (usize, usize),
+        max_ctx: usize,
+        pos0: u32,
+        rows: usize,
+        window: u32,
+        scale: f32,
+    ) -> Result<Vec<bf16>> {
+        self.attention_sinks(
+            true,
+            (q, k_cache, v_cache, sinks),
+            heads,
+            (max_ctx, pos0, rows),
+            window,
+            scale,
+        )
+    }
+
+    /// GO2: the K/V write of gpt-oss, `rope_kv_write` at head_dim 64 with no query scale (a
+    /// table of one 1.0): RoPE of q and k on `inv_freq` (32 frequencies) with cos and sin times
+    /// `attention_factor`, then k and v written into the cache at `at`. Refused by its shape
+    /// before anything is allocated, as `rope_kv_write`, and for a head_dim other than 64.
+    pub fn rope_kv_write_hd64(
+        &self,
+        qkv: &[bf16],
+        heads: Heads,
+        inv_freq: &[f32],
+        attention_factor: f32,
+        at: CacheAt,
+    ) -> Result<QkvOut> {
+        const SENTINEL: u8 = 0xA5;
+        let s = shapes::rope_kv_write_hd64(qkv.len(), heads, inv_freq.len(), at)?;
+        let mut a = Arena::new();
+        let x = a.alloc("qkv", s.qkv_bytes, Class::ClientData)?;
+        let inv = a.alloc("inv_freq", s.inv_bytes, Class::Weights)?;
+        let qs = a.alloc("q_scale", s.scale_bytes, Class::Weights)?;
+        let q = a.alloc("q", s.q.bytes, Class::ClientData)?;
+        let cache = a.alloc("cache", s.cache.bytes, Class::ClientData)?;
+        let pos = a.alloc("pos", 4, Class::ClientData)?;
+        self.scratch(a, |f| {
+            f.write(x, 0, as_bytes(qkv))?;
+            f.write(inv, 0, as_bytes(inv_freq))?;
+            f.write(qs, 0, as_bytes(&[1.0f32]))?;
+            f.write(cache, 0, &vec![SENTINEL; s.cache.len])?;
+            f.write(pos, 0, &s.pos32.to_le_bytes())?;
+            let g = &self.gpu;
+            // SAFETY: slices of `f`, sized by the shape for these heads at head_dim 64; the K and V
+            // planes of layer `at.layer` hold `max_ctx` rows and `at.pos < max_ctx`; the table
+            // holds one entry and the period is 1: checked by the shape.
+            unsafe {
+                launch!(g, g.f.go_rope_kv_write, s.grid.dims(), 32;
+                    f.ptr(x)?, f.ptr(inv)?, f.ptr(qs)?, f.ptr(q)?, f.addr(cache, s.k_off)?, f.addr(cache, s.v_off)?,
+                    f.ptr(pos)?, s.qh, s.kvh, s.max_ctx32, s.period32, s.scales32, attention_factor)
+            }?;
+            g.sync()?;
+            let q_out = read_wiped::<bf16>(f, q, 0, s.q.n)?;
+            let mut all = Wiped::<u8>::zeroed(s.cache.len);
+            f.read(cache, 0, &mut all)?;
+            let row = |r: std::ops::Range<usize>| -> Vec<bf16> {
+                all[r]
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|&b| bf16::from_bits(u16::from_le_bytes(b)))
+                    .collect()
+            };
+            let k_row = row(s.k_row.clone());
+            let v_row = row(s.v_row.clone());
+            let rest_untouched = all
+                .iter()
+                .enumerate()
+                .all(|(i, &b)| s.k_row.contains(&i) || s.v_row.contains(&i) || b == SENTINEL);
+            Ok(QkvOut {
+                q: q_out.into_vec(),
+                k_row,
+                v_row,
+                rest_untouched,
+            })
+        })
+    }
+
+    /// GO2: decode attention with sinks at head_dim 64 by split-K: `splits` blocks per q head
+    /// over tiles of 128 keys from the tile of the window's first key, then the merge with the
+    /// sink. Same inputs and bound as `attention_sinks_decode`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn attention_sinks_decode_split(
+        &self,
+        q: &[bf16],
+        k_cache: &[bf16],
+        v_cache: &[bf16],
+        sinks: &[bf16],
+        heads: (usize, usize),
+        max_ctx: usize,
+        pos: u32,
+        window: u32,
+        scale: f32,
+        splits: u32,
+    ) -> Result<Vec<bf16>> {
+        let s = shapes::go_sink_attention(
+            (q.len(), k_cache.len(), v_cache.len(), sinks.len()),
+            heads,
+            max_ctx,
+            pos,
+            1,
+        )?;
+        let p = shapes::go_sink_split(heads.0, splits)?;
+        let mut a = Arena::new();
+        let qs = a.alloc("q", s.q.bytes, Class::ClientData)?;
+        let ks = a.alloc("k", s.kv_bytes, Class::ClientData)?;
+        let vs = a.alloc("v", s.kv_bytes, Class::ClientData)?;
+        let si = a.alloc("sinks", s.sinks_bytes, Class::Weights)?;
+        let st = a.alloc("state", p.state_bytes, Class::ClientData)?;
+        let os = a.alloc("out", s.q.bytes, Class::ClientData)?;
+        let ps = a.alloc("pos", 4, Class::ClientData)?;
+        self.scratch(a, |f| {
+            f.write(qs, 0, as_bytes(q))?;
+            f.write(ks, 0, as_bytes(k_cache))?;
+            f.write(vs, 0, as_bytes(v_cache))?;
+            f.write(si, 0, as_bytes(sinks))?;
+            f.write(ps, 0, &pos.to_le_bytes())?;
+            let g = &self.gpu;
+            // SAFETY: slices of `f`, sized above: q_heads x 64 queries and outputs, a cache of
+            // max_ctx rows with pos < max_ctx, q_heads x splits states of GO_SPLIT_STATE f32;
+            // 256-byte aligned for the 16-byte loads of K.
+            unsafe {
+                launch!(g, g.f.go_attention_split, p.split_grid.dims(), 128;
+                    f.ptr(qs)?, f.ptr(ks)?, f.ptr(vs)?, f.ptr(st)?, f.ptr(ps)?,
+                    p.rows32, s.q_heads32, s.kv_heads32, s.max_ctx32, window, p.splits, scale)
+            }?;
+            // SAFETY: the states written above, the sinks, q_heads x 64 outputs.
+            unsafe {
+                launch!(g, g.f.go_attention_merge, p.merge_grid.dims(), 64;
+                    f.ptr(st)?, f.ptr(si)?, f.ptr(os)?, f.ptr(ps)?, p.rows32, s.q_heads32, s.max_ctx32,
+                    window, p.splits)
+            }?;
+            g.sync()?;
+            read_vec(f, os, 0, s.q.n)
+        })
+    }
+
+    /// GO6: `rows` queries `[rows][q_heads][64]` at pos0, pos0 + 1, ..., their keys already in
+    /// the cache, through the decode's split-K kernels: row r over the tiles of its own keys, the
+    /// same `splits` slices merged in the same order, so each row is `attention_sinks_decode_split`
+    /// at its position, bit for bit.
+    #[allow(clippy::too_many_arguments)]
+    pub fn attention_sinks_prefill_split(
+        &self,
+        q: &[bf16],
+        k_cache: &[bf16],
+        v_cache: &[bf16],
+        sinks: &[bf16],
+        heads: (usize, usize),
+        max_ctx: usize,
+        pos0: u32,
+        rows: usize,
+        window: u32,
+        scale: f32,
+        splits: u32,
+    ) -> Result<Vec<bf16>> {
+        let s = shapes::go_sink_attention(
+            (q.len(), k_cache.len(), v_cache.len(), sinks.len()),
+            heads,
+            max_ctx,
+            pos0,
+            rows,
+        )?;
+        let p = shapes::go_sink_split_rows(heads.0, rows, splits)?;
+        let mut a = Arena::new();
+        let qs = a.alloc("q", s.q.bytes, Class::ClientData)?;
+        let ks = a.alloc("k", s.kv_bytes, Class::ClientData)?;
+        let vs = a.alloc("v", s.kv_bytes, Class::ClientData)?;
+        let si = a.alloc("sinks", s.sinks_bytes, Class::Weights)?;
+        let st = a.alloc("state", p.state_bytes, Class::ClientData)?;
+        let os = a.alloc("out", s.q.bytes, Class::ClientData)?;
+        let ps = a.alloc("pos", 4, Class::ClientData)?;
+        self.scratch(a, |f| {
+            f.write(qs, 0, as_bytes(q))?;
+            f.write(ks, 0, as_bytes(k_cache))?;
+            f.write(vs, 0, as_bytes(v_cache))?;
+            f.write(si, 0, as_bytes(sinks))?;
+            f.write(ps, 0, &pos0.to_le_bytes())?;
+            let g = &self.gpu;
+            // SAFETY: slices of `f`, sized above: rows x q_heads x 64 queries and outputs, a cache
+            // of max_ctx rows with pos0 + rows <= max_ctx, rows x q_heads x splits states of
+            // GO_SPLIT_STATE f32; 256-byte aligned for the 16-byte loads of K.
+            unsafe {
+                launch!(g, g.f.go_attention_split, p.split_grid.dims(), 128;
+                    f.ptr(qs)?, f.ptr(ks)?, f.ptr(vs)?, f.ptr(st)?, f.ptr(ps)?,
+                    p.rows32, s.q_heads32, s.kv_heads32, s.max_ctx32, window, p.splits, scale)
+            }?;
+            // SAFETY: the states written above, the sinks, rows x q_heads x 64 outputs.
+            unsafe {
+                launch!(g, g.f.go_attention_merge, p.merge_grid.dims(), 64;
+                    f.ptr(st)?, f.ptr(si)?, f.ptr(os)?, f.ptr(ps)?, p.rows32, s.q_heads32, s.max_ctx32,
+                    window, p.splits)
+            }?;
+            g.sync()?;
+            read_vec(f, os, 0, s.q.n)
+        })
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn attention_sinks(
+        &self,
+        prefill: bool,
+        (q, k, v, sinks): (&[bf16], &[bf16], &[bf16], &[bf16]),
+        heads: (usize, usize),
+        (max_ctx, pos0, rows): (usize, u32, usize),
+        window: u32,
+        scale: f32,
+    ) -> Result<Vec<bf16>> {
+        let s = shapes::go_sink_attention(
+            (q.len(), k.len(), v.len(), sinks.len()),
+            heads,
+            max_ctx,
+            pos0,
+            rows,
+        )?;
+        let mut a = Arena::new();
+        let qs = a.alloc("q", s.q.bytes, Class::ClientData)?;
+        let ks = a.alloc("k", s.kv_bytes, Class::ClientData)?;
+        let vs = a.alloc("v", s.kv_bytes, Class::ClientData)?;
+        let si = a.alloc("sinks", s.sinks_bytes, Class::Weights)?;
+        let os = a.alloc("out", s.q.bytes, Class::ClientData)?;
+        let ps = a.alloc("pos", 4, Class::ClientData)?;
+        self.scratch(a, |f| {
+            f.write(qs, 0, as_bytes(q))?;
+            f.write(ks, 0, as_bytes(k))?;
+            f.write(vs, 0, as_bytes(v))?;
+            f.write(si, 0, as_bytes(sinks))?;
+            f.write(ps, 0, &pos0.to_le_bytes())?;
+            let g = &self.gpu;
+            if prefill {
+                // SAFETY: slices of `f`, sized above: rows x q_heads x 64 queries and outputs,
+                // positions up to pos0 + rows - 1 < max_ctx, 256-byte aligned for 16-byte loads.
+                unsafe {
+                    launch!(g, g.f.go_attention_prefill, s.grid.dims(), 256;
+                    f.ptr(qs)?, f.ptr(ks)?, f.ptr(vs)?, f.ptr(si)?, f.ptr(os)?, f.ptr(ps)?,
+                    s.rows32, s.q_heads32, s.kv_heads32, s.max_ctx32, window, scale)
+                }?;
+            } else {
+                // SAFETY: as the prefill, one row at pos < max_ctx.
+                unsafe {
+                    launch!(g, g.f.go_attention_decode, s.grid.dims(), 256;
+                    f.ptr(qs)?, f.ptr(ks)?, f.ptr(vs)?, f.ptr(si)?, f.ptr(os)?, f.ptr(ps)?,
+                    s.q_heads32, s.kv_heads32, s.max_ctx32, window, scale)
+                }?;
+            }
+            g.sync()?;
+            read_vec(f, os, 0, s.q.n)
+        })
+    }
+}
+
 mod shapes {
     use super::{
         format_err, BatchDecode, BatchLaunch, BatchPrefill, CacheAt, ChunkDesc, DecodeAttention,
         DecodeBlindArgs, Heads, KvRowsArgs, PrefillArgs, PrefillAttention, PrefillBlindArgs,
-        Result, RowsAt, SplitArgs, SplitMerge, SplitPlan, GRID_Y, MMA_KEYS, MMA_ROWS,
+        Result, RowsAt, SplitArgs, SplitMerge, SplitPlan, GO_MAX_CTX, GRID_Y, MMA_KEYS, MMA_ROWS,
         MOE_MAX_EXPERTS, SESSION_PAGE, SPLIT_STATE, SPLIT_TILE,
     };
     use crate::error::Error;
@@ -3367,8 +4006,42 @@ mod shapes {
         scale_period: usize,
         at: CacheAt,
     ) -> Result<RopeKvWrite> {
-        const W: &str = "rope_kv_write";
         heads.check_packed()?;
+        rope_kv_write_checked(qkv, heads, inv_freq, q_scale, scale_period, at)
+    }
+
+    /// gpt-oss's K/V write (GO2): `rope_kv_write` at head_dim 64, with a query scale table of
+    /// one entry. The head counts are checked as at head_dim 128, which bounds every row at 64.
+    pub(super) fn rope_kv_write_hd64(
+        qkv: usize,
+        heads: Heads,
+        inv_freq: usize,
+        at: CacheAt,
+    ) -> Result<RopeKvWrite> {
+        if heads.head_dim != GO_HEAD_DIM {
+            return format_err(format!(
+                "rope_kv_write_hd64: head_dim {} (this kernel is built for {GO_HEAD_DIM})",
+                heads.head_dim
+            ));
+        }
+        Heads {
+            head_dim: x0ne_core_kernels::HEAD_DIM,
+            ..heads
+        }
+        .check_packed()?;
+        rope_kv_write_checked(qkv, heads, inv_freq, 1, 1, at)
+    }
+
+    /// `rope_kv_write` once the heads are checked for the kernel's head_dim.
+    fn rope_kv_write_checked(
+        qkv: usize,
+        heads: Heads,
+        inv_freq: usize,
+        q_scale: usize,
+        scale_period: usize,
+        at: CacheAt,
+    ) -> Result<RopeKvWrite> {
+        const W: &str = "rope_kv_write";
         let kvd = heads.kv_dim();
         if qkv != qkv_width(W, heads)? || inv_freq != heads.head_dim / 2 {
             return format_err("rope_kv_write: lengths");
@@ -4712,6 +5385,423 @@ mod shapes {
         })
     }
 
+    /// GO1: the bytes of an MXFP4 weight `[experts][rows][cols]`.
+    pub(super) struct GoMxfp4 {
+        pub blocks_bytes: u64,
+        pub scales_bytes: u64,
+    }
+
+    /// Blocks of 16 bytes per 32 values, one scale byte per block; cols a multiple of 32.
+    fn go_mxfp4(
+        w: &str,
+        (experts, rows, cols): (usize, usize, usize),
+        blocks: usize,
+        scales: usize,
+    ) -> Result<GoMxfp4> {
+        if experts == 0 || rows == 0 || cols == 0 || !cols.is_multiple_of(32) {
+            return format_err(format!(
+                "{w}: {experts}x{rows}x{cols}: cols is not a non-zero multiple of 32"
+            ));
+        }
+        let n = product(
+            w,
+            "scales",
+            &[
+                ("experts", experts),
+                ("rows", rows),
+                ("cols / 32", cols / 32),
+            ],
+        )?;
+        let want = product(w, "blocks", &[("scales", n), ("16", 16)])?;
+        if blocks != want || scales != n {
+            return format_err(format!(
+                "{w}: {blocks} block bytes and {scales} scales for {experts}x{rows}x{cols}, \
+                 expected {want} and {n}"
+            ));
+        }
+        Ok(GoMxfp4 {
+            blocks_bytes: bytes(w, "blocks", &[("blocks", blocks)], 1)?,
+            scales_bytes: bytes(w, "scales", &[("scales", n)], 1)?,
+        })
+    }
+
+    pub(super) struct GoDequant {
+        pub w: GoMxfp4,
+        pub out: Buf,
+        pub blocks32: u32,
+        pub grid: Grid,
+    }
+
+    /// `scales` blocks of 32 values, `blocks` bytes.
+    pub(super) fn go_mxfp4_dequant(blocks: usize, scales: usize) -> Result<GoDequant> {
+        const W: &str = "mxfp4_dequant";
+        let w = go_mxfp4(W, (1, scales, 32), blocks, scales)?;
+        // The kernel bounds its threads by n_blocks x 16 bytes, a u32 (cuda/gpt_oss.cu): past it
+        // the bound would wrap, and the blocks past it would be left unwritten.
+        product_u32(W, "block bytes", &[("blocks", scales), ("16", 16)])?;
+        Ok(GoDequant {
+            w,
+            out: buf(W, "out", &[("scales", scales), ("32", 32)], BF16)?,
+            blocks32: to_u32("blocks", scales)?,
+            grid: grid(
+                W,
+                &[("ceil(block bytes / 256)", blocks.div_ceil(256))],
+                &[("1", 1)],
+            )?,
+        })
+    }
+
+    pub(super) struct GoGemv {
+        pub w: GoMxfp4,
+        pub bias_bytes: u64,
+        pub ids_bytes: u64,
+        pub x_bytes: u64,
+        pub y: Buf,
+        pub rows32: u32,
+        pub cols32: u32,
+        pub experts32: u32,
+        pub group32: u32,
+        pub grid: Grid,
+    }
+
+    /// `slots` ids, x of `x` values in groups of `x_group` slots (`slots / x_group` rows of
+    /// cols), bias `[experts][rows]`, y `[slots][rows]` in f32 or bf16.
+    pub(super) fn go_moe_gemv_mxfp4(
+        dims: (usize, usize, usize),
+        (blocks, scales, bias): (usize, usize, usize),
+        slots: usize,
+        x: usize,
+        x_group: usize,
+        f32_out: bool,
+    ) -> Result<GoGemv> {
+        const W: &str = "moe_gemv_mxfp4";
+        let (experts, rows, cols) = dims;
+        let w = go_mxfp4(W, dims, blocks, scales)?;
+        if slots == 0 || x_group == 0 || !slots.is_multiple_of(x_group) {
+            return format_err(format!("{W}: {slots} slots in groups of {x_group}"));
+        }
+        let inputs = product(
+            W,
+            "x",
+            &[("slots / x_group", slots / x_group), ("cols", cols)],
+        )?;
+        let biases = product(W, "bias", &[("experts", experts), ("rows", rows)])?;
+        if x != inputs || bias != biases {
+            return format_err(format!(
+                "{W}: x {x} (expected {inputs}), bias {bias} (expected {biases})"
+            ));
+        }
+        Ok(GoGemv {
+            w,
+            bias_bytes: bytes(W, "bias", &[("bias", bias)], BF16)?,
+            ids_bytes: words(W, "slots", slots)?,
+            x_bytes: bytes(W, "x", &[("x", x)], BF16)?,
+            y: buf(
+                W,
+                "y",
+                &[("slots", slots), ("rows", rows)],
+                if f32_out { F32 } else { BF16 },
+            )?,
+            rows32: to_u32("rows", rows)?,
+            cols32: to_u32("cols", cols)?,
+            experts32: to_u32("experts", experts)?,
+            group32: to_u32("x_group", x_group)?,
+            grid: grid(
+                W,
+                &[("ceil(rows / 8)", rows.div_ceil(8))],
+                &[("slots", slots)],
+            )?,
+        })
+    }
+
+    pub(super) struct GoGemm {
+        pub w: GoMxfp4,
+        pub bias_bytes: u64,
+        pub x_bytes: u64,
+        pub y: Buf,
+        pub n32: u32,
+        pub rows32: u32,
+        pub cols32: u32,
+        pub experts32: u32,
+        pub grid: Grid,
+    }
+
+    /// x `[n][cols]` through one expert, bias `[experts][rows]`, y `[n][rows]` f32; tiles of 8
+    /// tokens.
+    pub(super) fn go_gemm_mxfp4(
+        dims: (usize, usize, usize),
+        (blocks, scales, bias): (usize, usize, usize),
+        n: usize,
+        x: usize,
+    ) -> Result<GoGemm> {
+        const W: &str = "gemm_mxfp4";
+        let (experts, rows, cols) = dims;
+        let w = go_mxfp4(W, dims, blocks, scales)?;
+        let inputs = product(W, "x", &[("n", n), ("cols", cols)])?;
+        let biases = product(W, "bias", &[("experts", experts), ("rows", rows)])?;
+        if n == 0 || x != inputs || bias != biases {
+            return format_err(format!(
+                "{W}: x {x} for {n} tokens of {cols}, bias {bias} (expected {biases})"
+            ));
+        }
+        Ok(GoGemm {
+            w,
+            bias_bytes: bytes(W, "bias", &[("bias", bias)], BF16)?,
+            x_bytes: bytes(W, "x", &[("x", x)], BF16)?,
+            y: buf(W, "y", &[("n", n), ("rows", rows)], F32)?,
+            n32: to_u32("n", n)?,
+            rows32: to_u32("rows", rows)?,
+            cols32: to_u32("cols", cols)?,
+            experts32: to_u32("experts", experts)?,
+            grid: grid(
+                W,
+                &[("ceil(rows / 8)", rows.div_ceil(8))],
+                &[("ceil(n / 8)", n.div_ceil(8))],
+            )?,
+        })
+    }
+
+    pub(super) struct GoMma {
+        pub w: GoMxfp4,
+        pub bias_bytes: u64,
+        pub ids_bytes: u64,
+        pub x_bytes: u64,
+        pub y: Buf,
+        pub rows32: u32,
+        pub cols32: u32,
+        pub experts32: u32,
+        pub group32: u32,
+        pub n32: u32,
+        pub rounds: usize,
+        pub grid: Grid,
+    }
+
+    /// `slots` ids, `n` tokens per slot, x of `x` values `[slots / x_group][n][cols]`, bias
+    /// `[experts][rows]`, y `[slots][n][rows]` f32; blocks of 64 weight rows by 64 tokens, the
+    /// tiles of tokens of every slot along y.
+    pub(super) fn go_moe_mma_mxfp4(
+        dims: (usize, usize, usize),
+        (blocks, scales, bias): (usize, usize, usize),
+        (slots, n, x, x_group): (usize, usize, usize, usize),
+        rounds: usize,
+    ) -> Result<GoMma> {
+        const W: &str = "moe_mma_mxfp4";
+        let (experts, rows, cols) = dims;
+        let w = go_mxfp4(W, dims, blocks, scales)?;
+        if slots == 0 || n == 0 || x_group == 0 || !slots.is_multiple_of(x_group) {
+            return format_err(format!(
+                "{W}: {slots} slots in groups of {x_group}, {n} tokens per slot"
+            ));
+        }
+        let inputs = product(
+            W,
+            "x",
+            &[
+                ("slots / x_group", slots / x_group),
+                ("n", n),
+                ("cols", cols),
+            ],
+        )?;
+        let biases = product(W, "bias", &[("experts", experts), ("rows", rows)])?;
+        if x != inputs || bias != biases {
+            return format_err(format!(
+                "{W}: x {x} (expected {inputs}), bias {bias} (expected {biases})"
+            ));
+        }
+        Ok(GoMma {
+            w,
+            bias_bytes: bytes(W, "bias", &[("bias", bias)], BF16)?,
+            ids_bytes: words(W, "slots", slots)?,
+            x_bytes: bytes(W, "x", &[("x", x)], BF16)?,
+            y: buf(W, "y", &[("slots", slots), ("n", n), ("rows", rows)], F32)?,
+            rows32: to_u32("rows", rows)?,
+            cols32: to_u32("cols", cols)?,
+            experts32: to_u32("experts", experts)?,
+            group32: to_u32("x_group", x_group)?,
+            n32: to_u32("n", n)?,
+            rounds,
+            grid: grid(
+                W,
+                &[("ceil(rows / 64)", rows.div_ceil(64))],
+                &[("slots", slots), ("ceil(n / 64)", n.div_ceil(64))],
+            )?,
+        })
+    }
+
+    pub(super) struct GoSwiglu {
+        pub in_bytes: u64,
+        pub out: Buf,
+        pub inter32: u32,
+        pub grid: Grid,
+    }
+
+    /// `rows` rows of `inter` interleaved f32 pairs in, `[rows][inter]` bf16 out.
+    pub(super) fn go_swiglu_clamped(len: usize, rows: usize) -> Result<GoSwiglu> {
+        const W: &str = "swiglu_clamped";
+        let pair = product(W, "rows x 2", &[("rows", rows), ("2", 2)])?;
+        if rows == 0 || len == 0 || !len.is_multiple_of(pair) {
+            return format_err(format!("{W}: {len} values are not {rows} rows of pairs"));
+        }
+        let inter = len / pair;
+        Ok(GoSwiglu {
+            in_bytes: bytes(W, "gate_up", &[("gate_up", len)], F32)?,
+            out: buf(W, "out", &[("rows", rows), ("inter", inter)], BF16)?,
+            inter32: to_u32("inter", inter)?,
+            grid: grid(
+                W,
+                &[("ceil(inter / 256)", inter.div_ceil(256))],
+                &[("rows", rows)],
+            )?,
+        })
+    }
+
+    pub(super) struct GoBias {
+        pub y: Buf,
+        pub out: Buf,
+        pub bias_bytes: u64,
+        pub n32: u32,
+        pub grid: Grid,
+    }
+
+    /// y `[rows][n]` f32, bias `[n]` bf16: rows = len / n.
+    pub(super) fn go_bias_add(len: usize, n: usize) -> Result<GoBias> {
+        const W: &str = "bias_add";
+        if n == 0 || len == 0 || !len.is_multiple_of(n) {
+            return format_err(format!("{W}: {len} values, bias of {n}"));
+        }
+        let rows = len / n;
+        Ok(GoBias {
+            y: buf(W, "y", &[("y", len)], F32)?,
+            out: buf(W, "out", &[("y", len)], BF16)?,
+            bias_bytes: bytes(W, "bias", &[("bias", n)], BF16)?,
+            n32: to_u32("n", n)?,
+            grid: grid(W, &[("ceil(n / 256)", n.div_ceil(256))], &[("rows", rows)])?,
+        })
+    }
+
+    pub(super) struct GoSinks {
+        pub q: Buf,
+        pub kv_bytes: u64,
+        pub sinks_bytes: u64,
+        pub q_heads32: u32,
+        pub kv_heads32: u32,
+        pub max_ctx32: u32,
+        pub rows32: u32,
+        pub grid: Grid,
+    }
+
+    /// q `[rows][q_heads][64]`, K and V `[max_ctx][kv_heads][64]`, sinks `[q_heads]`, queries at
+    /// pos0 .. pos0 + rows, all below max_ctx; max_ctx at most GO_MAX_CTX, so that the kernels'
+    /// last tile and one-pass stride stay within u32.
+    pub(super) fn go_sink_attention(
+        (q, k, v, sinks): (usize, usize, usize, usize),
+        (q_heads, kv_heads): (usize, usize),
+        max_ctx: usize,
+        pos0: u32,
+        rows: usize,
+    ) -> Result<GoSinks> {
+        const W: &str = "attention_sinks";
+        let qb = buf(
+            W,
+            "q",
+            &[("rows", rows), ("q_heads", q_heads), ("64", 64)],
+            BF16,
+        )?;
+        let kv = product(
+            W,
+            "cache",
+            &[("max_ctx", max_ctx), ("kv_heads", kv_heads), ("64", 64)],
+        )?;
+        let end = sum(W, "pos0 + rows", &[("pos0", widen(pos0)), ("rows", rows)])?;
+        if rows == 0
+            || kv_heads == 0
+            || q_heads == 0
+            || !q_heads.is_multiple_of(kv_heads)
+            || q != qb.n
+            || k != kv
+            || v != kv
+            || sinks != q_heads
+            || end > max_ctx
+        {
+            return format_err(format!(
+                "{W}: q {q}, k {k}, v {v}, sinks {sinks} for {rows} rows of {q_heads} q heads, \
+                 {kv_heads} kv heads, cache {max_ctx}, positions {pos0} to {end} (excluded)"
+            ));
+        }
+        if max_ctx > GO_MAX_CTX {
+            return format_err(format!(
+                "{W}: max_ctx {max_ctx} past {GO_MAX_CTX}: the kernels' last tile of keys would \
+                 wrap u32"
+            ));
+        }
+        // The kernels step from one cache row to the next by kv_dim = kv_heads x 64, a u32
+        // (cuda/gpt_oss.cu, `attention_sinks_row` and the split kernel): past it the stride
+        // would wrap, and two positions would read the same row.
+        product_u32(W, "kv_dim", &[("kv_heads", kv_heads), ("64", GO_HEAD_DIM)])?;
+        Ok(GoSinks {
+            q: qb,
+            kv_bytes: bytes(W, "cache", &[("cache", kv)], BF16)?,
+            sinks_bytes: bytes(W, "sinks", &[("sinks", sinks)], BF16)?,
+            q_heads32: to_u32("q_heads", q_heads)?,
+            kv_heads32: to_u32("kv_heads", kv_heads)?,
+            max_ctx32: to_u32("max_ctx", max_ctx)?,
+            rows32: to_u32("rows", rows)?,
+            grid: grid(W, &[("q_heads", q_heads)], &[("rows", rows)])?,
+        })
+    }
+
+    /// The head_dim of the gpt-oss kernels (cuda/gpt_oss.cu).
+    pub(super) const GO_HEAD_DIM: usize = 64;
+    /// The split-K state of `go_sink_split`: f32 per (q head, split), m, l, 2 unused, `o[64]`.
+    pub(super) const GO_SPLIT_STATE: usize = GO_HEAD_DIM + 4;
+    /// The largest split count of `attention_sinks_decode_split`.
+    pub(super) const GO_MAX_SPLITS: u32 = 1024;
+
+    pub(super) struct GoSplit {
+        pub state_bytes: u64,
+        pub splits: u32,
+        /// The queries of one call, as the kernels take them.
+        pub rows32: u32,
+        pub split_grid: Grid,
+        pub merge_grid: Grid,
+    }
+
+    /// GO2 split-K decode with sinks: `splits` in 1..=GO_MAX_SPLITS blocks per q head, one query.
+    pub(super) fn go_sink_split(q_heads: usize, splits: u32) -> Result<GoSplit> {
+        go_sink_split_rows(q_heads, 1, splits)
+    }
+
+    /// GO6, the same kernels for `rows` queries: `splits` blocks per (query, q head), the split
+    /// grid's x the query times q_heads plus the head; states `[rows][q_heads][splits]`; the
+    /// merge's grid (q_heads, rows).
+    pub(super) fn go_sink_split_rows(q_heads: usize, rows: usize, splits: u32) -> Result<GoSplit> {
+        const W: &str = "attention_sinks_split";
+        if splits == 0 || splits > GO_MAX_SPLITS {
+            return format_err(format!("{W}: {splits} splits (1 to {GO_MAX_SPLITS})"));
+        }
+        if rows == 0 {
+            return format_err(format!("{W}: no query"));
+        }
+        let p = widen(splits);
+        Ok(GoSplit {
+            state_bytes: bytes(
+                W,
+                "state",
+                &[
+                    ("rows", rows),
+                    ("q_heads", q_heads),
+                    ("splits", p),
+                    ("state", GO_SPLIT_STATE),
+                ],
+                F32,
+            )?,
+            splits,
+            rows32: to_u32("rows", rows)?,
+            split_grid: grid(W, &[("rows", rows), ("q_heads", q_heads)], &[("splits", p)])?,
+            merge_grid: grid(W, &[("q_heads", q_heads)], &[("rows", rows)])?,
+        })
+    }
+
     pub(super) struct MoeCombine {
         pub y_bytes: u64,
         pub w_bytes: u64,
@@ -4961,6 +6051,889 @@ mod shapes {
         Ok(Argmax {
             logits_bytes: bytes("argmax", "logits", &[("logits", logits)], F32)?,
             vocab32: to_u32("vocab", logits)?,
+        })
+    }
+
+    /// Keys per tile of the MLA split kernel, heads per block, the largest latent, rope, nope
+    /// and value widths and split count, and the floats of a state ahead of its latent sum
+    /// (cuda/mla.cu: MLA_TILE, MLA_HPB, MLA_MAX_*, MLA_STATE_HEAD).
+    pub(super) const MLA_HPB: usize = 8;
+    pub(super) const MLA_MAX_LORA: usize = 512;
+    pub(super) const MLA_MAX_ROPE: usize = 64;
+    pub(super) const MLA_MAX_DIM: usize = 256;
+    pub(super) const MLA_MAX_SPLITS: u32 = 256;
+    pub(super) const MLA_STATE_HEAD: usize = 4;
+
+    pub(super) struct MlaDecode {
+        pub q_bytes: u64,
+        pub cache_bytes: u64,
+        pub w_bytes: u64,
+        pub q_lat_bytes: u64,
+        pub state_bytes: u64,
+        pub out: Buf,
+        pub heads32: u32,
+        pub kv_lora32: u32,
+        pub nope32: u32,
+        pub rope32: u32,
+        pub v32: u32,
+        pub max_ctx32: u32,
+        pub splits: u32,
+        pub rounds: usize,
+        pub absorb_grid: Grid,
+        pub split_grid: Grid,
+        pub merge_grid: Grid,
+    }
+
+    /// q `[rows][heads][nope + rope]`, the cache `[max_ctx][kv_lora + rope]`, wkv_b
+    /// `[heads][nope + v][kv_lora]`; rows at pos0 .. pos0 + rows, all below max_ctx; kv_lora a
+    /// multiple of 32 up to MLA_MAX_LORA, rope even up to MLA_MAX_ROPE, nope and v in 1 ..=
+    /// MLA_MAX_DIM, splits in 1 ..= MLA_MAX_SPLITS.
+    pub(super) fn mla_decode(
+        (q, cache, w): (usize, usize, usize),
+        d: super::MlaDims,
+        (max_ctx, pos0, rows): (usize, u32, usize),
+        splits: u32,
+        rounds: usize,
+    ) -> Result<MlaDecode> {
+        const W: &str = "mla_decode";
+        let dims_ok = d.heads > 0
+            && d.kv_lora > 0
+            && d.kv_lora.is_multiple_of(32)
+            && d.kv_lora <= MLA_MAX_LORA
+            && d.rope > 0
+            && d.rope.is_multiple_of(2)
+            && d.rope <= MLA_MAX_ROPE
+            && (1..=MLA_MAX_DIM).contains(&d.nope)
+            && (1..=MLA_MAX_DIM).contains(&d.v)
+            && (1..=MLA_MAX_SPLITS).contains(&splits);
+        if !dims_ok {
+            return format_err(format!(
+                "{W}: {d:?} with {splits} splits: kv_lora a multiple of 32 up to {MLA_MAX_LORA}, \
+                 rope even up to {MLA_MAX_ROPE}, nope and v 1 to {MLA_MAX_DIM}, heads at least 1, \
+                 splits 1 to {MLA_MAX_SPLITS}"
+            ));
+        }
+        let qk = sum(W, "nope + rope", &[("nope", d.nope), ("rope", d.rope)])?;
+        let width = sum(
+            W,
+            "kv_lora + rope",
+            &[("kv_lora", d.kv_lora), ("rope", d.rope)],
+        )?;
+        let kvw = sum(W, "nope + v", &[("nope", d.nope), ("v", d.v)])?;
+        let qn = product(
+            W,
+            "q",
+            &[("rows", rows), ("heads", d.heads), ("nope + rope", qk)],
+        )?;
+        let cn = product(
+            W,
+            "cache",
+            &[("max_ctx", max_ctx), ("kv_lora + rope", width)],
+        )?;
+        let wn = product(
+            W,
+            "wkv_b",
+            &[
+                ("heads", d.heads),
+                ("nope + v", kvw),
+                ("kv_lora", d.kv_lora),
+            ],
+        )?;
+        let end = sum(W, "pos0 + rows", &[("pos0", widen(pos0)), ("rows", rows)])?;
+        if rows == 0 || q != qn || cache != cn || w != wn || end > max_ctx {
+            return format_err(format!(
+                "{W}: q {q}, cache {cache}, wkv_b {w} for {rows} rows of {d:?}, cache of \
+                 {max_ctx} positions, positions {pos0} to {end} (excluded)"
+            ));
+        }
+        let p = widen(splits);
+        let state = sum(
+            W,
+            "state",
+            &[("MLA_STATE_HEAD", MLA_STATE_HEAD), ("kv_lora", d.kv_lora)],
+        )?;
+        Ok(MlaDecode {
+            q_bytes: bytes(W, "q", &[("q", qn)], BF16)?,
+            cache_bytes: bytes(W, "cache", &[("cache", cn)], BF16)?,
+            w_bytes: bytes(W, "wkv_b", &[("wkv_b", wn)], BF16)?,
+            q_lat_bytes: bytes(
+                W,
+                "q_lat",
+                &[("rows", rows), ("heads", d.heads), ("kv_lora", d.kv_lora)],
+                F32,
+            )?,
+            state_bytes: bytes(
+                W,
+                "state",
+                &[
+                    ("rows", rows),
+                    ("heads", d.heads),
+                    ("splits", p),
+                    ("state", state),
+                ],
+                F32,
+            )?,
+            out: buf(
+                W,
+                "out",
+                &[("rows", rows), ("heads", d.heads), ("v", d.v)],
+                BF16,
+            )?,
+            heads32: to_u32("heads", d.heads)?,
+            kv_lora32: to_u32("kv_lora", d.kv_lora)?,
+            nope32: to_u32("nope", d.nope)?,
+            rope32: to_u32("rope", d.rope)?,
+            v32: to_u32("v", d.v)?,
+            max_ctx32: to_u32("max_ctx", max_ctx)?,
+            splits,
+            rounds,
+            absorb_grid: grid(W, &[("heads", d.heads)], &[("rows", rows)])?,
+            split_grid: grid(
+                W,
+                &[("ceil(heads / MLA_HPB)", d.heads.div_ceil(MLA_HPB))],
+                &[("splits", p), ("rows", rows)],
+            )?,
+            merge_grid: grid(W, &[("heads", d.heads)], &[("rows", rows)])?,
+        })
+    }
+
+    /// The bytes and u32 sizes of an NVFP4 weight `[experts][rows][cols]` (`super::Nvfp4`).
+    pub(super) struct Nvfp4W {
+        pub packed_bytes: u64,
+        pub scales_bytes: u64,
+        pub global_bytes: u64,
+        pub rows32: u32,
+        pub cols32: u32,
+        pub experts32: u32,
+    }
+
+    /// Two values per packed byte, one scale code per 16 values, one f32 global scale per expert;
+    /// cols a non-zero multiple of 32 (cuda/nvfp4.cu reads pairs of groups, 16 bytes at a time).
+    fn nvfp4_weight(
+        w: &str,
+        (packed, scales, global): (usize, usize, usize),
+        (experts, rows, cols): (usize, usize, usize),
+    ) -> Result<Nvfp4W> {
+        if experts == 0 || rows == 0 || cols == 0 || !cols.is_multiple_of(32) {
+            return format_err(format!(
+                "{w}: {experts}x{rows}x{cols}: experts and rows at least 1, cols a non-zero \
+                 multiple of 32"
+            ));
+        }
+        let n = product(
+            w,
+            "values",
+            &[("experts", experts), ("rows", rows), ("cols", cols)],
+        )?;
+        if packed != n / 2 || scales != n / 16 || global != experts {
+            return format_err(format!(
+                "{w}: {packed} packed bytes, {scales} scales and {global} global scales for \
+                 {experts}x{rows}x{cols}, expected {} {} {experts}",
+                n / 2,
+                n / 16
+            ));
+        }
+        Ok(Nvfp4W {
+            packed_bytes: bytes(w, "packed", &[("packed", packed)], 1)?,
+            scales_bytes: bytes(w, "scales", &[("scales", scales)], 1)?,
+            global_bytes: bytes(w, "global", &[("global", global)], F32)?,
+            rows32: to_u32("rows", rows)?,
+            cols32: to_u32("cols", cols)?,
+            experts32: to_u32("experts", experts)?,
+        })
+    }
+
+    pub(super) struct Nvfp4Dequant {
+        pub w: Nvfp4W,
+        pub out: Buf,
+        pub bytes32: u32,
+        pub expert_groups32: u32,
+        pub grid: Grid,
+    }
+
+    /// out `[experts][rows][cols]` f32; one thread per packed byte.
+    pub(super) fn nvfp4_dequant(
+        lens: (usize, usize, usize),
+        dims: (usize, usize, usize),
+    ) -> Result<Nvfp4Dequant> {
+        const W: &str = "nvfp4_dequant";
+        let w = nvfp4_weight(W, lens, dims)?;
+        let (experts, rows, cols) = dims;
+        let groups = product(
+            W,
+            "expert groups",
+            &[("rows", rows), ("cols / 16", cols / 16)],
+        )?;
+        Ok(Nvfp4Dequant {
+            w,
+            out: buf(
+                W,
+                "out",
+                &[("experts", experts), ("rows", rows), ("cols", cols)],
+                F32,
+            )?,
+            bytes32: to_u32("packed", lens.0)?,
+            expert_groups32: to_u32("expert groups", groups)?,
+            grid: grid(
+                W,
+                &[("ceil(packed / 256)", lens.0.div_ceil(256))],
+                &[("1", 1)],
+            )?,
+        })
+    }
+
+    pub(super) struct Nvfp4Gemv {
+        pub w: Nvfp4W,
+        pub ids_bytes: u64,
+        pub x_bytes: u64,
+        pub y: Buf,
+        pub group32: u32,
+        pub rounds: usize,
+        pub grid: Grid,
+    }
+
+    /// `slots` ids, x of `x` values in groups of `x_group` slots (`slots / x_group` rows of
+    /// cols), y `[slots][rows]` in f32 or BF16; one row per warp, 8 per block.
+    pub(super) fn nvfp4_gemv(
+        lens: (usize, usize, usize),
+        dims: (usize, usize, usize),
+        (slots, x, x_group): (usize, usize, usize),
+        f32_out: bool,
+        rounds: usize,
+    ) -> Result<Nvfp4Gemv> {
+        const W: &str = "nvfp4_gemv";
+        let w = nvfp4_weight(W, lens, dims)?;
+        let (_, rows, cols) = dims;
+        if slots == 0 || x_group == 0 || !slots.is_multiple_of(x_group) {
+            return format_err(format!("{W}: {slots} slots in groups of {x_group}"));
+        }
+        let inputs = product(
+            W,
+            "x",
+            &[("slots / x_group", slots / x_group), ("cols", cols)],
+        )?;
+        if x != inputs {
+            return format_err(format!("{W}: x {x}, expected {inputs}"));
+        }
+        Ok(Nvfp4Gemv {
+            w,
+            ids_bytes: words(W, "slots", slots)?,
+            x_bytes: bytes(W, "x", &[("x", x)], BF16)?,
+            y: buf(
+                W,
+                "y",
+                &[("slots", slots), ("rows", rows)],
+                if f32_out { F32 } else { BF16 },
+            )?,
+            group32: to_u32("x_group", x_group)?,
+            rounds,
+            grid: grid(
+                W,
+                &[("ceil(rows / 8)", rows.div_ceil(8))],
+                &[("slots", slots)],
+            )?,
+        })
+    }
+
+    pub(super) struct Nvfp4Gemm {
+        pub w: Nvfp4W,
+        pub x_bytes: u64,
+        pub y: Buf,
+        pub n32: u32,
+        pub rounds: usize,
+        pub grid: Grid,
+    }
+
+    /// x `[n][cols]` through one expert, y `[n][rows]` in f32 or BF16; tiles of 8 tokens.
+    pub(super) fn nvfp4_gemm(
+        lens: (usize, usize, usize),
+        dims: (usize, usize, usize),
+        (n, x): (usize, usize),
+        f32_out: bool,
+        rounds: usize,
+    ) -> Result<Nvfp4Gemm> {
+        const W: &str = "nvfp4_gemm";
+        let w = nvfp4_weight(W, lens, dims)?;
+        let (_, rows, cols) = dims;
+        let inputs = product(W, "x", &[("n", n), ("cols", cols)])?;
+        if n == 0 || x != inputs {
+            return format_err(format!("{W}: x {x} for {n} tokens of {cols}"));
+        }
+        Ok(Nvfp4Gemm {
+            w,
+            x_bytes: bytes(W, "x", &[("x", x)], BF16)?,
+            y: buf(
+                W,
+                "y",
+                &[("n", n), ("rows", rows)],
+                if f32_out { F32 } else { BF16 },
+            )?,
+            n32: to_u32("n", n)?,
+            rounds,
+            grid: grid(
+                W,
+                &[("ceil(rows / 8)", rows.div_ceil(8))],
+                &[("ceil(n / 8)", n.div_ceil(8))],
+            )?,
+        })
+    }
+
+    /// Rows per group of the MLA prefill kernels (cuda/mla_prefill.cu: MLA_PF_ROWS).
+    pub(super) const MLA_PF_ROWS: usize = 4;
+
+    /// The decode's buffers and limits (`mla_decode`), the prefill's grids, and the row count.
+    pub(super) struct MlaPrefill {
+        pub base: MlaDecode,
+        pub rows32: u32,
+    }
+
+    /// The arguments of `mla_decode`, for the prefill: the same limits and buffers; the grids
+    /// of groups of MLA_PF_ROWS rows, the groups by blocks of heads along x and the splits along
+    /// y for the split kernel, so the row count is bounded by the grid's x, not its y.
+    pub(super) fn mla_prefill(
+        (q, cache, w): (usize, usize, usize),
+        d: super::MlaDims,
+        (max_ctx, pos0, rows): (usize, u32, usize),
+        splits: u32,
+        rounds: usize,
+    ) -> Result<MlaPrefill> {
+        const W: &str = "mla_prefill";
+        let dims_ok = d.heads > 0
+            && d.kv_lora > 0
+            && d.kv_lora.is_multiple_of(32)
+            && d.kv_lora <= MLA_MAX_LORA
+            && d.rope > 0
+            && d.rope.is_multiple_of(2)
+            && d.rope <= MLA_MAX_ROPE
+            && (1..=MLA_MAX_DIM).contains(&d.nope)
+            && (1..=MLA_MAX_DIM).contains(&d.v)
+            && (1..=MLA_MAX_SPLITS).contains(&splits);
+        if !dims_ok {
+            return format_err(format!(
+                "{W}: {d:?} with {splits} splits: kv_lora a multiple of 32 up to {MLA_MAX_LORA}, \
+                 rope even up to {MLA_MAX_ROPE}, nope and v 1 to {MLA_MAX_DIM}, heads at least 1, \
+                 splits 1 to {MLA_MAX_SPLITS}"
+            ));
+        }
+        let qk = sum(W, "nope + rope", &[("nope", d.nope), ("rope", d.rope)])?;
+        let width = sum(
+            W,
+            "kv_lora + rope",
+            &[("kv_lora", d.kv_lora), ("rope", d.rope)],
+        )?;
+        let kvw = sum(W, "nope + v", &[("nope", d.nope), ("v", d.v)])?;
+        let qn = product(
+            W,
+            "q",
+            &[("rows", rows), ("heads", d.heads), ("nope + rope", qk)],
+        )?;
+        let cn = product(
+            W,
+            "cache",
+            &[("max_ctx", max_ctx), ("kv_lora + rope", width)],
+        )?;
+        let wn = product(
+            W,
+            "wkv_b",
+            &[
+                ("heads", d.heads),
+                ("nope + v", kvw),
+                ("kv_lora", d.kv_lora),
+            ],
+        )?;
+        let end = sum(W, "pos0 + rows", &[("pos0", widen(pos0)), ("rows", rows)])?;
+        if rows == 0 || q != qn || cache != cn || w != wn || end > max_ctx {
+            return format_err(format!(
+                "{W}: q {q}, cache {cache}, wkv_b {w} for {rows} rows of {d:?}, cache of \
+                 {max_ctx} positions, positions {pos0} to {end} (excluded)"
+            ));
+        }
+        let p = widen(splits);
+        let state = sum(
+            W,
+            "state",
+            &[("MLA_STATE_HEAD", MLA_STATE_HEAD), ("kv_lora", d.kv_lora)],
+        )?;
+        let groups = ("ceil(rows / MLA_PF_ROWS)", rows.div_ceil(MLA_PF_ROWS));
+        let base = MlaDecode {
+            q_bytes: bytes(W, "q", &[("q", qn)], BF16)?,
+            cache_bytes: bytes(W, "cache", &[("cache", cn)], BF16)?,
+            w_bytes: bytes(W, "wkv_b", &[("wkv_b", wn)], BF16)?,
+            q_lat_bytes: bytes(
+                W,
+                "q_lat",
+                &[("rows", rows), ("heads", d.heads), ("kv_lora", d.kv_lora)],
+                F32,
+            )?,
+            state_bytes: bytes(
+                W,
+                "state",
+                &[
+                    ("rows", rows),
+                    ("heads", d.heads),
+                    ("splits", p),
+                    ("state", state),
+                ],
+                F32,
+            )?,
+            out: buf(
+                W,
+                "out",
+                &[("rows", rows), ("heads", d.heads), ("v", d.v)],
+                BF16,
+            )?,
+            heads32: to_u32("heads", d.heads)?,
+            kv_lora32: to_u32("kv_lora", d.kv_lora)?,
+            nope32: to_u32("nope", d.nope)?,
+            rope32: to_u32("rope", d.rope)?,
+            v32: to_u32("v", d.v)?,
+            max_ctx32: to_u32("max_ctx", max_ctx)?,
+            splits,
+            rounds,
+            absorb_grid: grid(W, &[("heads", d.heads)], &[groups])?,
+            split_grid: grid(
+                W,
+                &[("ceil(heads / MLA_HPB)", d.heads.div_ceil(MLA_HPB)), groups],
+                &[("splits", p)],
+            )?,
+            merge_grid: grid(W, &[("heads", d.heads)], &[groups])?,
+        };
+        Ok(MlaPrefill {
+            base,
+            rows32: to_u32("rows", rows)?,
+        })
+    }
+
+    /// Keys per tile, heads per tile, the largest rope width and split count of the tensor-core
+    /// MLA decode (cuda/mla_mma.cu: MLM_TILE, MLM_HEADS, MLM_MAX_ROPE, MLM_MAX_SPLITS); the
+    /// latent, nope and value limits and the state's head are mla.cu's.
+    pub(super) const MLM_TILE: u32 = 32;
+    pub(super) const MLM_HEADS: usize = 16;
+    pub(super) const MLM_MAX_ROPE: usize = 64;
+    pub(super) const MLM_MAX_SPLITS: usize = 1024;
+
+    pub(super) struct MlaDecodeMma {
+        pub q_bytes: u64,
+        pub cache_bytes: u64,
+        pub w_bytes: u64,
+        pub qa_bytes: u64,
+        pub state_bytes: u64,
+        pub out: Buf,
+        pub heads32: u32,
+        pub kv_lora32: u32,
+        pub nope32: u32,
+        pub rope32: u32,
+        pub v32: u32,
+        pub max_ctx32: u32,
+        pub split_keys: u32,
+        pub rounds: usize,
+        pub absorb_grid: Grid,
+        pub split_grid: Grid,
+        pub merge_grid: Grid,
+    }
+
+    /// The arguments of `mla_decode` with splits of `split_keys` keys: rope a multiple of 16 up
+    /// to MLM_MAX_ROPE (the k16 steps), split_keys a positive multiple of MLM_TILE with
+    /// ceil(max_ctx / split_keys) at most MLM_MAX_SPLITS and max_ctx + split_keys in a u32.
+    pub(super) fn mla_decode_mma(
+        (q, cache, w): (usize, usize, usize),
+        d: super::MlaDims,
+        (max_ctx, pos0, rows): (usize, u32, usize),
+        split: super::MlaSplit,
+        rounds: usize,
+    ) -> Result<MlaDecodeMma> {
+        const W: &str = "mla_decode_mma";
+        // One split size for the call: the rule's for its first and its last row.
+        let first = sum(W, "pos0 + 1", &[("pos0", widen(pos0)), ("1", 1)])?;
+        let last = sum(W, "pos0 + rows", &[("pos0", widen(pos0)), ("rows", rows)])?;
+        let split_keys = split.keys(first);
+        if split.keys(last) != split_keys {
+            return format_err(format!(
+                "{W}: rows of {first} to {last} keys take splits of {split_keys} and {} keys: \
+                 one split size per call, the prefill's entry point takes several",
+                split.keys(last)
+            ));
+        }
+        let dims_ok = d.heads > 0
+            && d.kv_lora > 0
+            && d.kv_lora.is_multiple_of(32)
+            && d.kv_lora <= MLA_MAX_LORA
+            && d.rope > 0
+            && d.rope.is_multiple_of(16)
+            && d.rope <= MLM_MAX_ROPE
+            && (1..=MLA_MAX_DIM).contains(&d.nope)
+            && (1..=MLA_MAX_DIM).contains(&d.v)
+            && split_keys > 0
+            && split_keys.is_multiple_of(MLM_TILE);
+        if !dims_ok {
+            return format_err(format!(
+                "{W}: {d:?} with splits of {split_keys} keys: kv_lora a multiple of 32 up to \
+                 {MLA_MAX_LORA}, rope a multiple of 16 up to {MLM_MAX_ROPE}, nope and v 1 to \
+                 {MLA_MAX_DIM}, heads at least 1, split_keys a positive multiple of {MLM_TILE}"
+            ));
+        }
+        let qk = sum(W, "nope + rope", &[("nope", d.nope), ("rope", d.rope)])?;
+        let width = sum(
+            W,
+            "kv_lora + rope",
+            &[("kv_lora", d.kv_lora), ("rope", d.rope)],
+        )?;
+        let kvw = sum(W, "nope + v", &[("nope", d.nope), ("v", d.v)])?;
+        let arow = sum(
+            W,
+            "3 kv_lora + rope",
+            &[
+                ("kv_lora", d.kv_lora),
+                ("kv_lora", d.kv_lora),
+                ("kv_lora", d.kv_lora),
+                ("rope", d.rope),
+            ],
+        )?;
+        let qn = product(
+            W,
+            "q",
+            &[("rows", rows), ("heads", d.heads), ("nope + rope", qk)],
+        )?;
+        let cn = product(
+            W,
+            "cache",
+            &[("max_ctx", max_ctx), ("kv_lora + rope", width)],
+        )?;
+        let wn = product(
+            W,
+            "wkv_b",
+            &[
+                ("heads", d.heads),
+                ("nope + v", kvw),
+                ("kv_lora", d.kv_lora),
+            ],
+        )?;
+        let end = sum(W, "pos0 + rows", &[("pos0", widen(pos0)), ("rows", rows)])?;
+        if rows == 0 || q != qn || cache != cn || w != wn || end > max_ctx {
+            return format_err(format!(
+                "{W}: q {q}, cache {cache}, wkv_b {w} for {rows} rows of {d:?}, cache of \
+                 {max_ctx} positions, positions {pos0} to {end} (excluded)"
+            ));
+        }
+        let sk = widen(split_keys);
+        let splits = max_ctx.div_ceil(sk);
+        let reach = sum(
+            W,
+            "max_ctx + split_keys",
+            &[("max_ctx", max_ctx), ("split_keys", sk)],
+        )?;
+        if splits > MLM_MAX_SPLITS {
+            return format_err(format!(
+                "{W}: {splits} splits of {split_keys} keys over {max_ctx} positions, at most \
+                 {MLM_MAX_SPLITS}"
+            ));
+        }
+        to_u32("max_ctx + split_keys", reach)?;
+        let state = sum(
+            W,
+            "state",
+            &[("MLA_STATE_HEAD", MLA_STATE_HEAD), ("kv_lora", d.kv_lora)],
+        )?;
+        Ok(MlaDecodeMma {
+            q_bytes: bytes(W, "q", &[("q", qn)], BF16)?,
+            cache_bytes: bytes(W, "cache", &[("cache", cn)], BF16)?,
+            w_bytes: bytes(W, "wkv_b", &[("wkv_b", wn)], BF16)?,
+            qa_bytes: bytes(
+                W,
+                "qa",
+                &[
+                    ("rows", rows),
+                    ("heads", d.heads),
+                    ("3 kv_lora + rope", arow),
+                ],
+                BF16,
+            )?,
+            state_bytes: bytes(
+                W,
+                "state",
+                &[
+                    ("rows", rows),
+                    ("heads", d.heads),
+                    ("splits", splits),
+                    ("state", state),
+                ],
+                F32,
+            )?,
+            out: buf(
+                W,
+                "out",
+                &[("rows", rows), ("heads", d.heads), ("v", d.v)],
+                BF16,
+            )?,
+            heads32: to_u32("heads", d.heads)?,
+            kv_lora32: to_u32("kv_lora", d.kv_lora)?,
+            nope32: to_u32("nope", d.nope)?,
+            rope32: to_u32("rope", d.rope)?,
+            v32: to_u32("v", d.v)?,
+            max_ctx32: to_u32("max_ctx", max_ctx)?,
+            split_keys,
+            rounds,
+            absorb_grid: grid(W, &[("heads", d.heads)], &[("rows", rows)])?,
+            split_grid: grid(
+                W,
+                &[("ceil(heads / MLM_HEADS)", d.heads.div_ceil(MLM_HEADS))],
+                &[("splits", splits), ("rows", rows)],
+            )?,
+            merge_grid: grid(W, &[("heads", d.heads)], &[("rows", rows)])?,
+        })
+    }
+
+    /// The bytes of states one chunk of the tensor-core MLA prefill may take
+    /// (refs/thresholds-ml3.json, kernel_mla_mma_prefill.order.state_budget_bytes).
+    pub(super) const MLM_PF_STATE_BUDGET: u64 = 1_073_741_824;
+
+    /// One launch of the prefill's three kernels: consecutive rows with one split size. The
+    /// kernels take the key count of its last row as their max_ctx: every row of the chunk sees
+    /// its own keys, and the chunk's states are ceil(keys / split_keys) per row and head.
+    pub(super) struct MlmChunk {
+        /// Byte offsets of its first row in q and in the output, of its first position in the
+        /// positions buffer.
+        pub q_at: u64,
+        pub out_at: u64,
+        pub pos_at: u64,
+        pub keys32: u32,
+        pub split_keys: u32,
+        pub absorb_grid: Grid,
+        pub split_grid: Grid,
+        pub merge_grid: Grid,
+    }
+
+    pub(super) struct MlaPrefillMma {
+        pub q_bytes: u64,
+        pub cache_bytes: u64,
+        pub w_bytes: u64,
+        /// The A rows and the states of the largest chunk, reused by every chunk.
+        pub qa_bytes: u64,
+        pub state_bytes: u64,
+        pub pos_bytes: u64,
+        pub out: Buf,
+        pub heads32: u32,
+        pub kv_lora32: u32,
+        pub nope32: u32,
+        pub rope32: u32,
+        pub v32: u32,
+        /// The position of each chunk's first row.
+        pub firsts: Vec<u32>,
+        pub chunks: Vec<MlmChunk>,
+        pub rounds: usize,
+    }
+
+    /// The arguments of `mla_decode_mma` for the rows of a prompt chunk, each row with the split
+    /// size `split` gives its key count: chunks of consecutive rows with one split size, each
+    /// within MLM_PF_STATE_BUDGET bytes of states and GRID_Y blocks along y, at most
+    /// MLM_MAX_SPLITS splits per row.
+    pub(super) fn mla_prefill_mma(
+        (q, cache, w): (usize, usize, usize),
+        d: super::MlaDims,
+        (max_ctx, pos0, rows): (usize, u32, usize),
+        split: super::MlaSplit,
+        rounds: usize,
+    ) -> Result<MlaPrefillMma> {
+        const W: &str = "mla_prefill_mma";
+        let fixed_ok = match split {
+            super::MlaSplit::Keys(p) => p > 0 && p.is_multiple_of(MLM_TILE),
+            super::MlaSplit::ByKeys => true,
+        };
+        let dims_ok = d.heads > 0
+            && d.kv_lora > 0
+            && d.kv_lora.is_multiple_of(32)
+            && d.kv_lora <= MLA_MAX_LORA
+            && d.rope > 0
+            && d.rope.is_multiple_of(16)
+            && d.rope <= MLM_MAX_ROPE
+            && (1..=MLA_MAX_DIM).contains(&d.nope)
+            && (1..=MLA_MAX_DIM).contains(&d.v)
+            && fixed_ok;
+        if !dims_ok {
+            return format_err(format!(
+                "{W}: {d:?} with {split:?}: kv_lora a multiple of 32 up to {MLA_MAX_LORA}, rope a \
+                 multiple of 16 up to {MLM_MAX_ROPE}, nope and v 1 to {MLA_MAX_DIM}, heads at \
+                 least 1, a split size a positive multiple of {MLM_TILE}"
+            ));
+        }
+        let qk = sum(W, "nope + rope", &[("nope", d.nope), ("rope", d.rope)])?;
+        let width = sum(
+            W,
+            "kv_lora + rope",
+            &[("kv_lora", d.kv_lora), ("rope", d.rope)],
+        )?;
+        let kvw = sum(W, "nope + v", &[("nope", d.nope), ("v", d.v)])?;
+        let arow = sum(
+            W,
+            "3 kv_lora + rope",
+            &[
+                ("kv_lora", d.kv_lora),
+                ("kv_lora", d.kv_lora),
+                ("kv_lora", d.kv_lora),
+                ("rope", d.rope),
+            ],
+        )?;
+        let qn = product(
+            W,
+            "q",
+            &[("rows", rows), ("heads", d.heads), ("nope + rope", qk)],
+        )?;
+        let cn = product(
+            W,
+            "cache",
+            &[("max_ctx", max_ctx), ("kv_lora + rope", width)],
+        )?;
+        let wn = product(
+            W,
+            "wkv_b",
+            &[
+                ("heads", d.heads),
+                ("nope + v", kvw),
+                ("kv_lora", d.kv_lora),
+            ],
+        )?;
+        let end = sum(W, "pos0 + rows", &[("pos0", widen(pos0)), ("rows", rows)])?;
+        if rows == 0 || q != qn || cache != cn || w != wn || end > max_ctx {
+            return format_err(format!(
+                "{W}: q {q}, cache {cache}, wkv_b {w} for {rows} rows of {d:?}, cache of \
+                 {max_ctx} positions, positions {pos0} to {end} (excluded)"
+            ));
+        }
+        let state = sum(
+            W,
+            "state",
+            &[("MLA_STATE_HEAD", MLA_STATE_HEAD), ("kv_lora", d.kv_lora)],
+        )?;
+        let mut chunks = crate::sizes::host_vec::<MlmChunk>(W, "chunks", rows)?;
+        let mut firsts = crate::sizes::host_vec::<u32>(W, "chunks", rows)?;
+        let (mut qa_most, mut st_most) = (0u64, 0u64);
+        let mut row = 0usize;
+        while row < rows {
+            let first = sum(W, "pos0 + row", &[("pos0", widen(pos0)), ("row", row)])?;
+            let split_keys = split.keys(sum(W, "keys", &[("position", first), ("1", 1)])?);
+            let sk = widen(split_keys);
+            // Rows while they take the first row's split size and fit the grid and the budget.
+            let (mut take, mut splits) = (0usize, 0usize);
+            loop {
+                let r = sum(W, "row + take", &[("row", row), ("take", take)])?;
+                if r >= rows {
+                    break;
+                }
+                let n = sum(W, "keys", &[("pos0", widen(pos0)), ("row", r), ("1", 1)])?;
+                if split.keys(n) != split_keys {
+                    break;
+                }
+                let ns = n.div_ceil(sk);
+                if ns > MLM_MAX_SPLITS {
+                    return format_err(format!(
+                        "{W}: a row of {n} keys in splits of {split_keys} keys: {ns} splits, at \
+                         most {MLM_MAX_SPLITS}"
+                    ));
+                }
+                let more = sum(W, "take + 1", &[("take", take), ("1", 1)])?;
+                let blocks = product(W, "splits x rows", &[("splits", ns), ("rows", more)])?;
+                let st = bytes(
+                    W,
+                    "states",
+                    &[
+                        ("rows", more),
+                        ("heads", d.heads),
+                        ("splits", ns),
+                        ("state", state),
+                    ],
+                    F32,
+                )?;
+                if take > 0 && (blocks > GRID_Y || st > MLM_PF_STATE_BUDGET) {
+                    break;
+                }
+                take = more;
+                splits = ns;
+            }
+            let keys = sum(
+                W,
+                "keys of the last row",
+                &[("first", first), ("rows", take)],
+            )?;
+            to_u32(
+                "keys + split_keys",
+                sum(
+                    W,
+                    "keys + split_keys",
+                    &[("keys", keys), ("split_keys", sk)],
+                )?,
+            )?;
+            let qa = bytes(
+                W,
+                "qa",
+                &[
+                    ("rows", take),
+                    ("heads", d.heads),
+                    ("3 kv_lora + rope", arow),
+                ],
+                BF16,
+            )?;
+            let st = bytes(
+                W,
+                "state",
+                &[
+                    ("rows", take),
+                    ("heads", d.heads),
+                    ("splits", splits),
+                    ("state", state),
+                ],
+                F32,
+            )?;
+            qa_most = qa_most.max(qa);
+            st_most = st_most.max(st);
+            let pos_at = bytes(W, "pos_at", &[("chunk", chunks.len())], WORD)?;
+            chunks.push(MlmChunk {
+                q_at: bytes(
+                    W,
+                    "q_at",
+                    &[("row", row), ("heads", d.heads), ("nope + rope", qk)],
+                    BF16,
+                )?,
+                out_at: bytes(
+                    W,
+                    "out_at",
+                    &[("row", row), ("heads", d.heads), ("v", d.v)],
+                    BF16,
+                )?,
+                pos_at,
+                keys32: to_u32("keys", keys)?,
+                split_keys,
+                absorb_grid: grid(W, &[("heads", d.heads)], &[("rows", take)])?,
+                split_grid: grid(
+                    W,
+                    &[("ceil(heads / MLM_HEADS)", d.heads.div_ceil(MLM_HEADS))],
+                    &[("splits", splits), ("rows", take)],
+                )?,
+                merge_grid: grid(W, &[("heads", d.heads)], &[("rows", take)])?,
+            });
+            firsts.push(to_u32("position", first)?);
+            row = sum(W, "row + take", &[("row", row), ("take", take)])?;
+        }
+        Ok(MlaPrefillMma {
+            q_bytes: bytes(W, "q", &[("q", qn)], BF16)?,
+            cache_bytes: bytes(W, "cache", &[("cache", cn)], BF16)?,
+            w_bytes: bytes(W, "wkv_b", &[("wkv_b", wn)], BF16)?,
+            qa_bytes: qa_most,
+            state_bytes: st_most,
+            pos_bytes: bytes(W, "positions", &[("chunks", chunks.len())], WORD)?,
+            out: buf(
+                W,
+                "out",
+                &[("rows", rows), ("heads", d.heads), ("v", d.v)],
+                BF16,
+            )?,
+            heads32: to_u32("heads", d.heads)?,
+            kv_lora32: to_u32("kv_lora", d.kv_lora)?,
+            nope32: to_u32("nope", d.nope)?,
+            rope32: to_u32("rope", d.rope)?,
+            v32: to_u32("v", d.v)?,
+            firsts,
+            chunks,
+            rounds,
         })
     }
 }
@@ -5911,5 +7884,1329 @@ mod tests {
         // q_dim + 2 kv_dim = 2^32 - 128: served.
         let a = kv_rows_args(1, heads((1 << 25) - 3, 1), 1, 1, 256, 0).expect("2^32 - 128");
         assert_eq!((a.qh, a.kvh), ((1 << 25) - 3, 1));
+    }
+}
+
+#[cfg(test)]
+mod go1_shapes {
+    use super::shapes::*;
+    use super::{CacheAt, Heads};
+
+    #[test]
+    fn mxfp4_sizes_of_gpt_oss_20b_experts() {
+        // gate_up: blocks [32][5760][90][16], scales [32][5760][90]; down: [32][2880][90][16].
+        let g = go_moe_gemv_mxfp4(
+            (32, 5760, 2880),
+            (32 * 5760 * 90 * 16, 32 * 5760 * 90, 32 * 5760),
+            4,
+            2880,
+            4,
+            true,
+        )
+        .unwrap();
+        assert_eq!(g.w.scales_bytes, 16_588_800);
+        assert_eq!(g.w.blocks_bytes, 265_420_800);
+        assert_eq!(g.grid.dims(), (720, 4));
+        assert!(go_gemm_mxfp4(
+            (32, 2880, 2880),
+            (32 * 2880 * 90 * 16, 32 * 2880 * 90, 32 * 2880),
+            1,
+            2880
+        )
+        .is_ok());
+    }
+
+    #[test]
+    fn mxfp4_refuses_a_wrong_count_or_a_partial_block() {
+        assert!(go_mxfp4_dequant(15, 1).is_err());
+        assert!(go_mxfp4_dequant(16, 2).is_err());
+        assert!(go_mxfp4_dequant(0, 0).is_err());
+        let d = go_mxfp4_dequant(32, 2).unwrap();
+        assert_eq!((d.out.n, d.blocks32, d.grid.dims()), (64, 2, (1, 1)));
+        assert!(go_gemm_mxfp4((1, 1, 48), (32, 2, 1), 1, 48).is_err());
+    }
+
+    #[test]
+    fn gemv_refuses_x_bias_and_groups_that_do_not_match() {
+        let d = (2, 8, 64);
+        let w = (2 * 8 * 2 * 16, 2 * 8 * 2, 2 * 8);
+        assert!(go_moe_gemv_mxfp4(d, w, 4, 4 * 64, 1, true).is_ok());
+        assert!(go_moe_gemv_mxfp4(d, w, 4, 64, 4, true).is_ok());
+        assert!(go_moe_gemv_mxfp4(d, w, 4, 2 * 64, 4, true).is_err());
+        assert!(go_moe_gemv_mxfp4(d, w, 4, 4 * 64, 3, true).is_err());
+        assert!(go_moe_gemv_mxfp4(d, (w.0, w.1, 8), 4, 4 * 64, 1, true).is_err());
+        let g = go_moe_gemv_mxfp4(d, w, 4, 4 * 64, 1, false).unwrap();
+        assert_eq!((g.y.n, g.y.bytes, g.grid.dims()), (32, 64, (1, 4)));
+    }
+
+    #[test]
+    fn gemm_grid_covers_partial_tiles() {
+        let d = (1, 2880, 2880);
+        let w = (2880 * 90 * 16, 2880 * 90, 2880);
+        let g = go_gemm_mxfp4(d, w, 13, 13 * 2880).unwrap();
+        assert_eq!(g.grid.dims(), (360, 2));
+        assert!(go_gemm_mxfp4(d, w, 0, 0).is_err());
+        assert!(go_gemm_mxfp4(d, w, 13, 12 * 2880).is_err());
+    }
+
+    #[test]
+    fn mma_grid_holds_every_slot_and_tile_of_tokens() {
+        // gate_up of gpt-oss: 5760 rows, 2880 columns; 128 experts.
+        let d = (128, 5760, 2880);
+        let w = (128 * 5760 * 90 * 16, 128 * 5760 * 90, 128 * 5760);
+        // The decode: 4 slots of one token sharing x.
+        let g = go_moe_mma_mxfp4(d, w, (4, 1, 2880, 4), 0).unwrap();
+        assert_eq!((g.grid.dims(), g.y.n, g.n32), ((90, 4), 4 * 5760, 1));
+        // A chunk of 1024 tokens through one expert, then through every expert.
+        let g = go_moe_mma_mxfp4(d, w, (1, 1024, 1024 * 2880, 1), 3).unwrap();
+        assert_eq!((g.grid.dims(), g.y.n, g.rounds), ((90, 16), 1024 * 5760, 3));
+        let g = go_moe_mma_mxfp4(d, w, (128, 1024, 1024 * 2880, 128), 0).unwrap();
+        assert_eq!(g.grid.dims(), (90, 128 * 16));
+        // 65 tokens take two tiles; a partial block of rows takes one block.
+        let g = go_moe_mma_mxfp4(
+            (5, 77, 480),
+            (5 * 77 * 15 * 16, 5 * 77 * 15, 5 * 77),
+            (2, 65, 2 * 65 * 480, 1),
+            0,
+        )
+        .unwrap();
+        assert_eq!(g.grid.dims(), (2, 4));
+        for bad in [
+            (0, 1, 0, 1),
+            (4, 0, 0, 4),
+            (4, 1, 2880, 3),
+            (4, 1, 2 * 2880, 4),
+            (4, 2, 4 * 2880, 1),
+            (4, 1, 2880, 0),
+        ] {
+            assert!(go_moe_mma_mxfp4(d, w, bad, 0).is_err(), "{bad:?}");
+        }
+        assert!(go_moe_mma_mxfp4(d, (w.0, w.1, 5760), (4, 1, 2880, 4), 0).is_err());
+        assert!(go_moe_mma_mxfp4((1, 8, 48), (8 * 24, 8 * 2, 8), (1, 1, 48, 1), 0).is_err());
+        // More tiles than the grid's y holds.
+        assert!(go_moe_mma_mxfp4(d, w, (128, 65536, 65536 * 2880, 128), 0).is_err());
+    }
+
+    #[test]
+    fn swiglu_and_bias_split_rows() {
+        let s = go_swiglu_clamped(3 * 2 * 2880, 3).unwrap();
+        assert_eq!(
+            (s.out.n, s.inter32, s.grid.dims()),
+            (3 * 2880, 2880, (12, 3))
+        );
+        assert!(go_swiglu_clamped(3 * 2880 + 2, 2).is_err());
+        let b = go_bias_add(5 * 4103, 4103).unwrap();
+        assert_eq!((b.out.n, b.grid.dims()), (5 * 4103, (17, 5)));
+        assert!(go_bias_add(10, 3).is_err());
+    }
+
+    #[test]
+    fn sink_attention_checks_cache_sinks_and_positions() {
+        let kv = 320 * 8 * 64;
+        let s = go_sink_attention((60 * 64 * 64, kv, kv, 64), (64, 8), 320, 100, 60).unwrap();
+        assert_eq!(s.grid.dims(), (64, 60));
+        // The last query at 319 is the last cache row; one more is refused.
+        assert!(go_sink_attention((64 * 64, kv, kv, 64), (64, 8), 320, 319, 1).is_ok());
+        assert!(go_sink_attention((64 * 64, kv, kv, 64), (64, 8), 320, 320, 1).is_err());
+        assert!(go_sink_attention((64 * 64, kv, kv, 63), (64, 8), 320, 0, 1).is_err());
+        assert!(go_sink_attention((64 * 64, 1, 1, 64), (64, 8), 320, 0, 1).is_err());
+        let kv7 = 320 * 7 * 64;
+        assert!(go_sink_attention((64 * 64, kv7, kv7, 64), (64, 7), 320, 0, 1).is_err());
+        assert!(go_sink_attention((64 * 64, kv, kv, 64), (64, 8), 320, u32::MAX, 1).is_err());
+    }
+
+    #[test]
+    fn sink_split_takes_1_to_1024_splits() {
+        let s = go_sink_split(64, 8).unwrap();
+        assert_eq!(
+            (s.split_grid.dims(), s.merge_grid.dims()),
+            ((64, 8), (64, 1))
+        );
+        assert_eq!(s.state_bytes, 64 * 8 * 68 * 4);
+        assert!(go_sink_split(64, 1024).is_ok());
+        assert!(go_sink_split(64, 0).is_err());
+        assert!(go_sink_split(64, 1025).is_err());
+    }
+
+    /// A query position whose last tile of 128 keys, or the one-pass kernel's stride of 256 keys,
+    /// would wrap the kernels' u32: refused by the shape (the audit's scenario: max_ctx 2^32 - 1,
+    /// pos0 2^32 - 2), one step inside the bound accepted.
+    #[test]
+    fn sink_attention_refuses_a_cache_whose_tiles_wrap_u32() {
+        let top = u32::MAX as usize;
+        let kv = |ctx: usize| ctx * 8 * 64;
+        assert!(go_sink_attention(
+            (64 * 64, kv(top), kv(top), 64),
+            (64, 8),
+            top,
+            u32::MAX - 1,
+            1
+        )
+        .is_err());
+        let last = top - 255;
+        assert!(go_sink_attention(
+            (64 * 64, kv(last + 1), kv(last + 1), 64),
+            (64, 8),
+            last + 1,
+            (last - 1) as u32,
+            1
+        )
+        .is_err());
+        assert!(go_sink_attention(
+            (64 * 64, kv(last), kv(last), 64),
+            (64, 8),
+            last,
+            (last - 1) as u32,
+            1
+        )
+        .is_ok());
+    }
+
+    #[test]
+    fn sink_split_by_rows_takes_rows_times_heads_blocks() {
+        let s = go_sink_split_rows(64, 129, 13).unwrap();
+        assert_eq!(
+            (s.split_grid.dims(), s.merge_grid.dims(), s.rows32),
+            ((129 * 64, 13), (64, 129), 129)
+        );
+        assert_eq!(s.state_bytes, 129 * 64 * 13 * 68 * 4);
+        let one = go_sink_split(64, 13).unwrap();
+        assert_eq!(
+            (one.split_grid.dims(), one.merge_grid.dims(), one.rows32),
+            ((64, 13), (64, 1), 1)
+        );
+        assert!(go_sink_split_rows(64, 0, 13).is_err());
+        assert!(go_sink_split_rows(64, 65_536, 13).is_err());
+        assert!(go_sink_split_rows(64, 1, 0).is_err());
+    }
+
+    #[test]
+    fn rope_kv_write_hd64_takes_head_dim_64_only() {
+        let h = Heads {
+            q_heads: 64,
+            kv_heads: 8,
+            head_dim: 64,
+        };
+        let at = CacheAt {
+            layers: 2,
+            max_ctx: 4096,
+            layer: 1,
+            pos: 4095,
+        };
+        let width = (64 + 2 * 8) * 64;
+        let s = rope_kv_write_hd64(width, h, 32, at).unwrap();
+        assert_eq!((s.scales32, s.period32), (1, 1));
+        assert_eq!(s.q.n, 64 * 64);
+        assert!(
+            rope_kv_write_hd64(width, h, 64, at).is_err(),
+            "32 frequencies"
+        );
+        let h128 = Heads { head_dim: 128, ..h };
+        assert!(rope_kv_write_hd64(2 * width, h128, 64, at).is_err());
+        assert!(
+            rope_kv_write(width, h, 32, 1, 1, at).is_err(),
+            "the head_dim 128 kernel"
+        );
+    }
+
+    /// kv_dim = kv_heads x 64 past u32: the attention kernels step a cache row by it in u32, so
+    /// it would wrap and two positions would read one row. Refused by the shape of the four entry
+    /// points of those kernels (one-pass and split-K, decode and prefill), in the audit's
+    /// scenario of 2026-12-20 (67 108 864 q and kv heads, max_ctx 2, the query at 1) and at two
+    /// rows; one kv head fewer is accepted. The split's own shape takes these heads: the
+    /// refusal is the attention shape's.
+    #[test]
+    fn sink_attention_refuses_a_kv_dim_past_u32() {
+        let shape = |heads: usize, pos0: u32, rows: usize| {
+            let (q, kv) = (rows * heads * 64, 2 * heads * 64);
+            go_sink_attention((q, kv, kv, heads), (heads, heads), 2, pos0, rows)
+        };
+        let over = 1usize << 26;
+        for (pos0, rows) in [(1, 1), (0, 2)] {
+            match shape(over, pos0, rows) {
+                Ok(_) => panic!("kv_dim 2^32 accepted at {pos0}, {rows} rows"),
+                Err(e) => assert!(e.to_string().contains("kv_dim"), "{e}"),
+            }
+            let s = shape(over - 1, pos0, rows).expect("kv_dim 2^32 - 64");
+            assert_eq!((s.kv_heads32, s.rows32), (over as u32 - 1, rows as u32));
+        }
+        assert!(go_sink_split_rows(over, 1, 1).is_ok());
+    }
+
+    /// The dequantization bounds its threads by n_blocks x 16 bytes, a u32: 2^28 blocks would
+    /// wrap it to 0 and leave every block unwritten. Refused; one block fewer accepted.
+    #[test]
+    fn mxfp4_dequant_refuses_block_bytes_past_u32() {
+        let over = 1usize << 28;
+        match go_mxfp4_dequant(over * 16, over) {
+            Ok(_) => panic!("2^32 block bytes accepted"),
+            Err(e) => assert!(e.to_string().contains("block bytes"), "{e}"),
+        }
+        let d = go_mxfp4_dequant((over - 1) * 16, over - 1).unwrap();
+        assert_eq!((d.blocks32, d.grid.dims()), (over as u32 - 1, (1 << 24, 1)));
+    }
+
+    /// The split kernel takes its row and head from blockIdx.x (r x q_heads <= blockIdx.x): the
+    /// grid's x, rows x q_heads, at most CUDA's 2^31 - 1, bounds both. At the edge and one past it.
+    #[test]
+    fn sink_split_holds_rows_times_heads_within_the_grid_x() {
+        let most = crate::sizes::GRID_X;
+        assert_eq!(
+            go_sink_split_rows(most, 1, 1).unwrap().split_grid.dims(),
+            (most as u32, 1)
+        );
+        assert!(go_sink_split_rows(1 << 30, 2, 1).is_err());
+        assert_eq!(
+            go_sink_split_rows((1 << 30) - 1, 2, 1)
+                .unwrap()
+                .split_grid
+                .dims(),
+            (most as u32 - 1, 1)
+        );
+    }
+
+    /// The K/V write reads k at q_dim + kv_head x 64 and v past it in u32: its shape checks the
+    /// row of [q; k; v] at head_dim 128, twice the kernel's, so (q + 2 kv) x 64 stays below 2^31.
+    /// At that bound and one past it.
+    #[test]
+    fn rope_kv_write_hd64_holds_the_packed_row_within_u32() {
+        let at = CacheAt {
+            layers: 1,
+            max_ctx: 1,
+            layer: 0,
+            pos: 0,
+        };
+        let h = |q_heads: usize| Heads {
+            q_heads,
+            kv_heads: 1,
+            head_dim: 64,
+        };
+        // (q + 2) x 128 = 2^32: refused.
+        let q = (1usize << 25) - 2;
+        match rope_kv_write_hd64((q + 2) * 64, h(q), 32, at) {
+            Ok(_) => panic!("a packed row of 2^32 at head_dim 128 accepted"),
+            Err(e) => assert!(e.to_string().contains("[q; k; v]"), "{e}"),
+        }
+        let s = rope_kv_write_hd64((q + 1) * 64, h(q - 1), 32, at).unwrap();
+        assert_eq!((s.qh, s.kvh), (q as u32 - 1, 1));
+    }
+
+    /// The MXFP4 GEMV and GEMM take their row as blockIdx.x x 8 + warp, within u32 for rows within
+    /// u32 (the grid holds ceil(rows / 8) blocks along x), and the GEMM its first token as
+    /// blockIdx.y x 8, within its grid's y. Each at the edge and one past it.
+    #[test]
+    fn mxfp4_gemv_and_gemm_hold_their_rows_and_tokens_within_u32() {
+        let top = u32::MAX as usize;
+        // One expert of `rows` rows of 32 columns: one block of 16 bytes per row.
+        let w = |rows: usize| (rows * 16, rows, rows);
+        let g = go_moe_gemv_mxfp4((1, top, 32), w(top), 1, 32, 1, true).unwrap();
+        assert_eq!((g.rows32, g.grid.dims()), (u32::MAX, (1 << 29, 1)));
+        assert!(go_moe_gemv_mxfp4((1, top + 1, 32), w(top + 1), 1, 32, 1, true).is_err());
+        assert_eq!(
+            go_gemm_mxfp4((1, top, 32), w(top), 1, 32).unwrap().rows32,
+            u32::MAX
+        );
+        assert!(go_gemm_mxfp4((1, top + 1, 32), w(top + 1), 1, 32).is_err());
+        let n = 8 * 65_535;
+        assert_eq!(
+            go_gemm_mxfp4((1, 8, 32), w(8), n, n * 32)
+                .unwrap()
+                .grid
+                .dims(),
+            (1, 65_535)
+        );
+        assert!(go_gemm_mxfp4((1, 8, 32), w(8), n + 1, (n + 1) * 32).is_err());
+    }
+
+    /// The MXFP4 MMA counts tiles of 64 tokens as (n + 63) / 64 in u32: its grid's y, slots x
+    /// ceil(n / 64), keeps n within 64 x 65 535. At the edge and one past it.
+    #[test]
+    fn mxfp4_mma_holds_its_tokens_within_the_grid_y() {
+        let (d, w) = ((1, 64, 32), (64 * 16, 64, 64));
+        let n = 64 * 65_535;
+        let g = go_moe_mma_mxfp4(d, w, (1, n, n * 32, 1), 0).unwrap();
+        assert_eq!((g.n32, g.grid.dims()), (n as u32, (1, 65_535)));
+        assert!(go_moe_mma_mxfp4(d, w, (1, n + 1, (n + 1) * 32, 1), 0).is_err());
+    }
+
+    /// The SwiGLU and the bias addition take their element as blockIdx.x x 256 + thread, within
+    /// u32 for inter or n within u32. At the edge and one past it.
+    #[test]
+    fn swiglu_and_bias_hold_their_elements_within_u32() {
+        let top = u32::MAX as usize;
+        assert_eq!(go_swiglu_clamped(2 * top, 1).unwrap().inter32, u32::MAX);
+        assert!(go_swiglu_clamped(2 * (top + 1), 1).is_err());
+        assert_eq!(go_bias_add(top, top).unwrap().n32, u32::MAX);
+        assert!(go_bias_add(top + 1, top + 1).is_err());
+    }
+
+    /// The bf16 GEMV of the projections (q/k/v, o, the router) takes its row as the MXFP4 one,
+    /// and steps its columns by 8 within cols / 8: rows and cols within u32 bound both. At the
+    /// edge and one past it.
+    #[test]
+    fn projection_gemv_holds_its_rows_and_columns_within_u32() {
+        let top = u32::MAX as usize;
+        let g = moe_gemv(top * 8, (1, top, 8), 1, 8, 1, true).unwrap();
+        assert_eq!((g.rows32, g.grid.dims()), (u32::MAX, (1 << 29, 1)));
+        assert!(moe_gemv((top + 1) * 8, (1, top + 1, 8), 1, 8, 1, true).is_err());
+        let cols = top - 7;
+        let g = moe_gemv(cols, (1, 1, cols), 1, cols, 1, true).unwrap();
+        assert_eq!(g.cols32, cols as u32);
+        assert!(moe_gemv(top + 1, (1, 1, top + 1), 1, top + 1, 1, true).is_err());
+    }
+}
+
+/// The sizes of one layer's MLA (Mistral Large 3): q heads, the latent and rope widths of the
+/// cache, the nope and value widths of a head.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MlaDims {
+    pub heads: usize,
+    pub kv_lora: usize,
+    pub nope: usize,
+    pub rope: usize,
+    pub v: usize,
+}
+
+/// The split size of the tensor-core MLA attention (refs/thresholds-ml3.json,
+/// kernel_mla_mma_prefill.split_rule): `(up to keys, split keys)`, the first entry whose bound
+/// holds a row's key count gives its split size. Measured on the decode of 2026-12-20: 64 best
+/// at 1024 keys, 128 at 4096, 512 at 32768; the bounds between are not measured.
+pub const MLA_SPLIT_RULE: [(usize, u32); 4] =
+    [(2048, 64), (8192, 128), (16384, 256), (usize::MAX, 512)];
+
+/// The split size of a row of the tensor-core MLA attention, the one choice the decode
+/// (`Kernels::mla_decode_mma`) and every row of the prefill (`Kernels::mla_prefill_mma`) make.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MlaSplit {
+    /// The same split size for every row: a positive multiple of the tile of 32 keys.
+    Keys(u32),
+    /// The split size of `MLA_SPLIT_RULE` for the row's key count, its position + 1, and
+    /// nothing else: not the row count, the chunk or the batch of the call.
+    ByKeys,
+}
+
+impl MlaSplit {
+    /// The split size of a row of `keys` keys.
+    pub fn keys(self, keys: usize) -> u32 {
+        match self {
+            MlaSplit::Keys(p) => p,
+            MlaSplit::ByKeys => MLA_SPLIT_RULE
+                .iter()
+                .find(|&&(up_to, _)| keys <= up_to)
+                .map_or(MLA_SPLIT_RULE[3].1, |&(_, p)| p),
+        }
+    }
+}
+
+/// Mistral Large 3's MLA decode attention in its absorbed form (cuda/mla.cu), for
+/// tests/ml3_mla_kernels.rs. Gates: refs/thresholds-ml3.json, kernel_mla.
+impl Kernels {
+    /// Rows of queries at positions pos0 .. pos0 + rows, each over the keys 0 ..= its position:
+    /// q `[rows][heads][nope + rope]` after RoPE and the query scale, the cache
+    /// `[max_ctx][kv_lora + rope]` (the normed latent, then the rotated rope key), wkv_b
+    /// `[heads][nope + v][kv_lora]`; `splits` blocks per head over tiles of keys. The output
+    /// `[rows][heads][v]`, before wo; then, when `rounds` is not zero, the wall time of `rounds`
+    /// more launches of the three kernels on the same buffers, in seconds (else 0).
+    pub fn mla_decode(
+        &self,
+        (q, cache, wkv_b): (&[bf16], &[bf16], &[bf16]),
+        dims: MlaDims,
+        at: (usize, u32, usize),
+        scale: f32,
+        splits: u32,
+        rounds: usize,
+    ) -> Result<(Vec<bf16>, f64)> {
+        let s = shapes::mla_decode(
+            (q.len(), cache.len(), wkv_b.len()),
+            dims,
+            at,
+            splits,
+            rounds,
+        )?;
+        let pos0 = at.1;
+        let mut a = Arena::new();
+        let qs = a.alloc("q", s.q_bytes, Class::ClientData)?;
+        let cs = a.alloc("cache", s.cache_bytes, Class::ClientData)?;
+        let ws = a.alloc("wkv_b", s.w_bytes, Class::Weights)?;
+        let ls = a.alloc("q_lat", s.q_lat_bytes, Class::ClientData)?;
+        let st = a.alloc("state", s.state_bytes, Class::ClientData)?;
+        let os = a.alloc("out", s.out.bytes, Class::ClientData)?;
+        let ps = a.alloc("pos0", 4, Class::ClientData)?;
+        self.scratch(a, |f| {
+            f.write(qs, 0, as_bytes(q))?;
+            f.write(cs, 0, as_bytes(cache))?;
+            f.write(ws, 0, as_bytes(wkv_b))?;
+            f.write(ps, 0, &pos0.to_le_bytes())?;
+            let g = &self.gpu;
+            let launch = || -> Result<()> {
+                // SAFETY: slices of `f`, sized above by the shape: rows x heads queries of nope
+                // + rope, the q_lat of rows x heads x kv_lora f32, wkv_b of heads x (nope + v)
+                // x kv_lora; nope at most MLA_MAX_DIM, the kernel's shared row.
+                unsafe {
+                    launch!(g, g.f.mla_absorb_q, s.absorb_grid.dims(), 256;
+                        f.ptr(qs)?, f.ptr(ws)?, f.ptr(ls)?,
+                        s.heads32, s.kv_lora32, s.nope32, s.rope32, s.v32)
+                }?;
+                // SAFETY: as above; the cache of max_ctx rows of kv_lora + rope with every
+                // position below max_ctx, the states of rows x heads x splits; kv_lora at most
+                // MLA_MAX_LORA and rope at most MLA_MAX_ROPE, the kernel's shared tile.
+                unsafe {
+                    launch!(g, g.f.mla_decode_split, s.split_grid.dims(), 256;
+                        f.ptr(ls)?, f.ptr(qs)?, f.ptr(cs)?, f.ptr(st)?, f.ptr(ps)?,
+                        s.heads32, s.kv_lora32, s.nope32, s.rope32, s.max_ctx32, s.splits, scale)
+                }?;
+                // SAFETY: the states written above (the splits that hold a key), wkv_b, rows x
+                // heads x v outputs; splits at most MLA_MAX_SPLITS, the kernel's shared factors.
+                unsafe {
+                    launch!(g, g.f.mla_merge_v, s.merge_grid.dims(), 256;
+                        f.ptr(st)?, f.ptr(ws)?, f.ptr(os)?, f.ptr(ps)?,
+                        s.heads32, s.kv_lora32, s.nope32, s.v32, s.max_ctx32, s.splits)
+                }?;
+                Ok(())
+            };
+            launch()?;
+            g.sync()?;
+            let out = read_vec(f, os, 0, s.out.n)?;
+            let t0 = std::time::Instant::now();
+            for _ in 0..s.rounds {
+                launch()?;
+            }
+            g.sync()?;
+            Ok((out, t0.elapsed().as_secs_f64()))
+        })
+    }
+}
+
+/// Wall-clock seconds of `mla_decode`'s timed launches: nothing to zero.
+impl Wipe for f64 {
+    fn wipe(&mut self) {}
+}
+
+#[cfg(test)]
+mod mla_shapes {
+    use super::shapes::*;
+    use super::MlaDims;
+
+    const REAL: MlaDims = MlaDims {
+        heads: 128,
+        kv_lora: 512,
+        nope: 128,
+        rope: 64,
+        v: 128,
+    };
+
+    fn lens(d: MlaDims, max_ctx: usize, rows: usize) -> (usize, usize, usize) {
+        (
+            rows * d.heads * (d.nope + d.rope),
+            max_ctx * (d.kv_lora + d.rope),
+            d.heads * (d.nope + d.v) * d.kv_lora,
+        )
+    }
+
+    #[test]
+    fn sizes_of_mistral_large_3() {
+        let s = mla_decode(lens(REAL, 4096, 1), REAL, (4096, 4095, 1), 16, 0).unwrap();
+        // The cache: 576 BF16 per position; wkv_b: 128 x 256 x 512 BF16.
+        assert_eq!(s.cache_bytes, 4096 * 576 * 2);
+        assert_eq!(s.w_bytes, 128 * 256 * 512 * 2);
+        assert_eq!(s.state_bytes, 128 * 16 * (4 + 512) * 4);
+        assert_eq!(s.out.n, 128 * 128);
+        assert_eq!(s.split_grid.dims(), (16, 16));
+        assert_eq!(s.absorb_grid.dims(), (128, 1));
+        assert_eq!(s.merge_grid.dims(), (128, 1));
+    }
+
+    #[test]
+    fn refuses_what_the_kernels_cannot_take_and_sizes_that_overflow() {
+        let ok = |d: MlaDims| mla_decode(lens(d, 8, 1), d, (8, 0, 1), 1, 0).is_ok();
+        assert!(ok(REAL));
+        assert!(!ok(MlaDims {
+            kv_lora: 544,
+            ..REAL
+        }));
+        assert!(!ok(MlaDims {
+            kv_lora: 500,
+            ..REAL
+        }));
+        assert!(!ok(MlaDims { rope: 66, ..REAL }));
+        assert!(!ok(MlaDims { rope: 63, ..REAL }));
+        assert!(!ok(MlaDims { nope: 257, ..REAL }));
+        assert!(!ok(MlaDims { v: 0, ..REAL }));
+        assert!(!ok(MlaDims { heads: 0, ..REAL }));
+        for p in [0, MLA_MAX_SPLITS + 1] {
+            assert!(mla_decode(lens(REAL, 8, 1), REAL, (8, 0, 1), p, 0).is_err());
+        }
+        assert!(mla_decode(lens(REAL, 8, 2), REAL, (8, 7, 2), 1, 0).is_err());
+        assert!(mla_decode((usize::MAX, 0, 0), REAL, (usize::MAX, 0, usize::MAX), 1, 0).is_err());
+        assert!(mla_decode(lens(REAL, 8, 1), REAL, (8, u32::MAX, 1), 1, 0).is_err());
+    }
+}
+
+/// An NVFP4 weight `[experts][rows][cols]` as Mistral Large 3 publishes it: `packed`
+/// `[experts][rows][cols / 2]` (two E2M1 per byte, the value of even index in the low nibble),
+/// `scales` `[experts][rows][cols / 16]` E4M3 codes, `global` one f32 `weight_global_scale` per
+/// expert. A linear is an expert of one.
+#[derive(Debug, Clone, Copy)]
+pub struct Nvfp4<'a> {
+    pub packed: &'a [u8],
+    pub scales: &'a [u8],
+    pub global: &'a [f32],
+    pub experts: usize,
+    pub rows: usize,
+    pub cols: usize,
+}
+
+/// Mistral Large 3's NVFP4 W4A16 products (cuda/nvfp4.cu), for tests/ml3_nvfp4_kernels.rs. Gates:
+/// refs/thresholds-ml3.json, kernel_nvfp4.
+impl Kernels {
+    /// The f32 values of every expert of `w`, `[experts][rows][cols]`: e2m1 x f32(scale /
+    /// global), as `x0ne_core_oracle::nvfp4::dequant`. A NaN or negative scale code, or a global
+    /// scale that is not a positive normal f32, gives NaN (the reader refuses them first).
+    pub fn nvfp4_dequant(&self, w: Nvfp4<'_>) -> Result<Vec<f32>> {
+        let s = shapes::nvfp4_dequant(
+            (w.packed.len(), w.scales.len(), w.global.len()),
+            (w.experts, w.rows, w.cols),
+        )?;
+        let mut a = Arena::new();
+        let ps = a.alloc("packed", s.w.packed_bytes, Class::Weights)?;
+        let ss = a.alloc("scales", s.w.scales_bytes, Class::Weights)?;
+        let gs = a.alloc("global", s.w.global_bytes, Class::Weights)?;
+        let os = a.alloc("out", s.out.bytes, Class::ClientData)?;
+        self.scratch(a, |f| {
+            f.write(ps, 0, w.packed)?;
+            f.write(ss, 0, w.scales)?;
+            f.write(gs, 0, as_bytes(w.global))?;
+            let g = &self.gpu;
+            // SAFETY: slices of `f`, sized above by the shape: the packed bytes (one thread each),
+            // a scale per 8 of them, a global scale per expert_groups scales, two outputs each.
+            unsafe {
+                launch!(g, g.f.nvfp4_dequant, s.grid.dims(), 256;
+                f.ptr(ps)?, f.ptr(ss)?, f.ptr(gs)?, f.ptr(os)?, s.bytes32, s.expert_groups32)
+            }?;
+            g.sync()?;
+            read_vec(f, os, 0, s.out.n)
+        })
+    }
+
+    /// Decode: y `[slots][rows]` = `W[ids[slot]] x[slot / x_group]`, x `[slots / x_group][cols]`;
+    /// f32 when `f32_out`, else BF16 returned as f32. An id >= experts gives NaN. Then, when
+    /// `rounds` is not zero, the wall time of `rounds` more launches on the same buffers, in
+    /// seconds (else 0).
+    pub fn nvfp4_gemv(
+        &self,
+        w: Nvfp4<'_>,
+        ids: &[u32],
+        (x, x_group): (&[bf16], usize),
+        f32_out: bool,
+        rounds: usize,
+    ) -> Result<(Vec<f32>, f64)> {
+        let s = shapes::nvfp4_gemv(
+            (w.packed.len(), w.scales.len(), w.global.len()),
+            (w.experts, w.rows, w.cols),
+            (ids.len(), x.len(), x_group),
+            f32_out,
+            rounds,
+        )?;
+        let mut a = Arena::new();
+        let ps = a.alloc("packed", s.w.packed_bytes, Class::Weights)?;
+        let ss = a.alloc("scales", s.w.scales_bytes, Class::Weights)?;
+        let gs = a.alloc("global", s.w.global_bytes, Class::Weights)?;
+        let is = a.alloc("ids", s.ids_bytes, Class::ClientData)?;
+        let xs = a.alloc("x", s.x_bytes, Class::ClientData)?;
+        let ys = a.alloc("y", s.y.bytes, Class::ClientData)?;
+        self.scratch(a, |f| {
+            f.write(ps, 0, w.packed)?;
+            f.write(ss, 0, w.scales)?;
+            f.write(gs, 0, as_bytes(w.global))?;
+            f.write(is, 0, as_bytes(ids))?;
+            f.write(xs, 0, as_bytes(x))?;
+            let g = &self.gpu;
+            let k = if f32_out {
+                g.f.nvfp4_gemv_f32
+            } else {
+                g.f.nvfp4_gemv_bf16
+            };
+            let launch = || -> Result<()> {
+                // SAFETY: slices of `f`, sized above; 256-byte aligned slices and cols % 32 == 0,
+                // so the 16-byte loads of packed and x and the 2-byte loads of scales are aligned;
+                // x_stride = cols. An id >= experts makes the kernel write NaN, not read.
+                unsafe {
+                    launch!(g, k, s.grid.dims(), 256;
+                    f.ptr(ps)?, f.ptr(ss)?, f.ptr(gs)?, f.ptr(is)?, f.ptr(xs)?, f.ptr(ys)?,
+                    s.w.rows32, s.w.cols32, s.w.experts32, s.group32, s.w.cols32)
+                }
+            };
+            launch()?;
+            g.sync()?;
+            let y = if f32_out {
+                read_vec(f, ys, 0, s.y.n)?
+            } else {
+                let y = read_wiped::<bf16>(f, ys, 0, s.y.n)?;
+                y.iter().map(|v| v.to_f32()).collect()
+            };
+            let t0 = std::time::Instant::now();
+            for _ in 0..s.rounds {
+                launch()?;
+            }
+            g.sync()?;
+            Ok((y, t0.elapsed().as_secs_f64()))
+        })
+    }
+
+    /// Prefill: x `[n][cols]` through expert `expert`, y `[n][rows]`; row t equal bit for bit to
+    /// `nvfp4_gemv` of token t on that expert with the same output type. `rounds` as there.
+    pub fn nvfp4_gemm(
+        &self,
+        w: Nvfp4<'_>,
+        expert: u32,
+        (x, n): (&[bf16], usize),
+        f32_out: bool,
+        rounds: usize,
+    ) -> Result<(Vec<f32>, f64)> {
+        let s = shapes::nvfp4_gemm(
+            (w.packed.len(), w.scales.len(), w.global.len()),
+            (w.experts, w.rows, w.cols),
+            (n, x.len()),
+            f32_out,
+            rounds,
+        )?;
+        let mut a = Arena::new();
+        let ps = a.alloc("packed", s.w.packed_bytes, Class::Weights)?;
+        let ss = a.alloc("scales", s.w.scales_bytes, Class::Weights)?;
+        let gs = a.alloc("global", s.w.global_bytes, Class::Weights)?;
+        let es = a.alloc("expert", 4, Class::ClientData)?;
+        let xs = a.alloc("x", s.x_bytes, Class::ClientData)?;
+        let ys = a.alloc("y", s.y.bytes, Class::ClientData)?;
+        self.scratch(a, |f| {
+            f.write(ps, 0, w.packed)?;
+            f.write(ss, 0, w.scales)?;
+            f.write(gs, 0, as_bytes(w.global))?;
+            f.write(es, 0, &expert.to_le_bytes())?;
+            f.write(xs, 0, as_bytes(x))?;
+            let g = &self.gpu;
+            let k = if f32_out {
+                g.f.nvfp4_gemm_f32
+            } else {
+                g.f.nvfp4_gemm_bf16
+            };
+            let launch = || -> Result<()> {
+                // SAFETY: slices of `f`, sized above; cols % 32 == 0, 256-byte aligned slices. An
+                // expert >= experts makes the kernel write NaN, not read.
+                unsafe {
+                    launch!(g, k, s.grid.dims(), 256;
+                    f.ptr(ps)?, f.ptr(ss)?, f.ptr(gs)?, f.ptr(es)?, f.ptr(xs)?, f.ptr(ys)?,
+                    s.n32, s.w.rows32, s.w.cols32, s.w.experts32)
+                }
+            };
+            launch()?;
+            g.sync()?;
+            let y = if f32_out {
+                read_vec(f, ys, 0, s.y.n)?
+            } else {
+                let y = read_wiped::<bf16>(f, ys, 0, s.y.n)?;
+                y.iter().map(|v| v.to_f32()).collect()
+            };
+            let t0 = std::time::Instant::now();
+            for _ in 0..s.rounds {
+                launch()?;
+            }
+            g.sync()?;
+            Ok((y, t0.elapsed().as_secs_f64()))
+        })
+    }
+}
+
+#[cfg(test)]
+mod nvfp4_shapes {
+    use super::shapes::*;
+
+    /// Buffer lengths of a weight `[experts][rows][cols]`.
+    fn lens(experts: usize, rows: usize, cols: usize) -> (usize, usize, usize) {
+        let n = experts * rows * cols;
+        (n / 2, n / 16, experts)
+    }
+
+    #[test]
+    fn sizes_of_mistral_large_3() {
+        // Every routed w1 of a layer: 128 x 4096 x 7168, 4 slots.
+        let d = (128, 4096, 7168);
+        let s = nvfp4_gemv(lens(128, 4096, 7168), d, (4, 4 * 7168, 1), true, 0).unwrap();
+        assert_eq!(s.w.packed_bytes, 128 * 4096 * 3584);
+        assert_eq!(s.w.scales_bytes, 128 * 4096 * 448);
+        assert_eq!(s.w.global_bytes, 128 * 4);
+        assert_eq!(s.y.n, 4 * 4096);
+        assert_eq!(s.y.bytes, 4 * 4096 * 4);
+        assert_eq!(s.grid.dims(), (512, 4));
+        // A dense w2: 7168 x 16384, 512 tokens, BF16 out.
+        let d = (1, 7168, 16384);
+        let s = nvfp4_gemm(lens(1, 7168, 16384), d, (512, 512 * 16384), false, 0).unwrap();
+        assert_eq!(s.y.bytes, 512 * 7168 * 2);
+        assert_eq!(s.grid.dims(), (896, 64));
+        let s = nvfp4_dequant(lens(1, 7168, 16384), d).unwrap();
+        assert_eq!(s.out.n, 7168 * 16384);
+        assert_eq!(s.expert_groups32, 7168 * 1024);
+        assert_eq!(s.grid.dims(), (7168 * 8192 / 256, 1));
+    }
+
+    #[test]
+    fn refuses_what_the_kernels_cannot_take_and_sizes_that_overflow() {
+        let ok = |e: usize, r: usize, c: usize| nvfp4_dequant(lens(e, r, c), (e, r, c)).is_ok();
+        assert!(ok(1, 1, 32));
+        for (e, r, c) in [(0, 8, 64), (2, 0, 64), (2, 8, 0), (2, 8, 16), (2, 8, 48)] {
+            assert!(!ok(e, r, c), "{e}x{r}x{c}");
+        }
+        let d = (2, 8, 64);
+        let (p, s, g) = lens(2, 8, 64);
+        for bad in [(p - 1, s, g), (p, s + 1, g), (p, s, 1), (p, s, 3)] {
+            assert!(nvfp4_dequant(bad, d).is_err(), "{bad:?}");
+        }
+        let l = lens(2, 8, 64);
+        assert!(nvfp4_gemv(l, d, (2, 128, 1), true, 0).is_ok());
+        assert!(nvfp4_gemv(l, d, (0, 0, 1), true, 0).is_err());
+        assert!(nvfp4_gemv(l, d, (3, 128, 2), true, 0).is_err());
+        assert!(nvfp4_gemv(l, d, (2, 128, 0), true, 0).is_err());
+        assert!(nvfp4_gemv(l, d, (2, 127, 1), true, 0).is_err());
+        assert!(
+            nvfp4_gemv(l, d, (1 << 16, 64 << 16, 1), true, 0).is_err(),
+            "grid y"
+        );
+        assert!(nvfp4_gemm(l, d, (3, 192), true, 0).is_ok());
+        assert!(nvfp4_gemm(l, d, (0, 0), true, 0).is_err());
+        assert!(nvfp4_gemm(l, d, (3, 191), true, 0).is_err());
+        let huge = (usize::MAX, usize::MAX, usize::MAX);
+        assert!(nvfp4_dequant(huge, (usize::MAX, usize::MAX, 1 << 40)).is_err());
+        assert!(nvfp4_gemm(l, d, (usize::MAX, usize::MAX), true, 0).is_err());
+        // More than u32 packed bytes: the dequant's thread index is a u32.
+        let big = (1 << 20, 1 << 10, 1 << 13);
+        assert!(nvfp4_dequant(lens(big.0, big.1, big.2), big).is_err());
+    }
+}
+
+/// Mistral Large 3's MLA prefill attention (cuda/mla_prefill.cu), for tests/ml3_mla_prefill.rs.
+/// Gates: refs/thresholds-ml3.json, kernel_mla_prefill.
+impl Kernels {
+    /// The arguments and the output of `mla_decode`, for the rows of a prompt chunk: each row is
+    /// the decode of its position with the same split count, bit for bit, computed for groups of
+    /// rows that share each staged tile of keys and each read of wkv_b.
+    #[allow(clippy::too_many_arguments)]
+    pub fn mla_prefill(
+        &self,
+        (q, cache, wkv_b): (&[bf16], &[bf16], &[bf16]),
+        dims: MlaDims,
+        at: (usize, u32, usize),
+        scale: f32,
+        splits: u32,
+        rounds: usize,
+    ) -> Result<(Vec<bf16>, f64)> {
+        let p = shapes::mla_prefill(
+            (q.len(), cache.len(), wkv_b.len()),
+            dims,
+            at,
+            splits,
+            rounds,
+        )?;
+        let (s, rows32, pos0) = (&p.base, p.rows32, at.1);
+        let mut a = Arena::new();
+        let qs = a.alloc("q", s.q_bytes, Class::ClientData)?;
+        let cs = a.alloc("cache", s.cache_bytes, Class::ClientData)?;
+        let ws = a.alloc("wkv_b", s.w_bytes, Class::Weights)?;
+        let ls = a.alloc("q_lat", s.q_lat_bytes, Class::ClientData)?;
+        let st = a.alloc("state", s.state_bytes, Class::ClientData)?;
+        let os = a.alloc("out", s.out.bytes, Class::ClientData)?;
+        let ps = a.alloc("pos0", 4, Class::ClientData)?;
+        self.scratch(a, |f| {
+            f.write(qs, 0, as_bytes(q))?;
+            f.write(cs, 0, as_bytes(cache))?;
+            f.write(ws, 0, as_bytes(wkv_b))?;
+            f.write(ps, 0, &pos0.to_le_bytes())?;
+            let g = &self.gpu;
+            let launch = || -> Result<()> {
+                // SAFETY: slices of `f`, sized above by the shape: rows x heads queries of nope
+                // + rope, the q_lat of rows x heads x kv_lora f32, wkv_b of heads x (nope + v)
+                // x kv_lora; nope at most MLA_MAX_DIM, the kernel's shared rows; the groups of
+                // MLA_PF_ROWS rows past `rows` are neither read nor written.
+                unsafe {
+                    launch!(g, g.f.mla_prefill_absorb_q, s.absorb_grid.dims(), 256;
+                        f.ptr(qs)?, f.ptr(ws)?, f.ptr(ls)?,
+                        s.heads32, s.kv_lora32, s.nope32, s.rope32, s.v32, rows32)
+                }?;
+                // SAFETY: as above; the cache of max_ctx rows of kv_lora + rope with every
+                // position below max_ctx, the states of rows x heads x splits; kv_lora at most
+                // MLA_MAX_LORA and rope at most MLA_MAX_ROPE, the kernel's shared tile.
+                unsafe {
+                    launch!(g, g.f.mla_prefill_split, s.split_grid.dims(), 256;
+                        f.ptr(ls)?, f.ptr(qs)?, f.ptr(cs)?, f.ptr(st)?, f.ptr(ps)?,
+                        s.heads32, s.kv_lora32, s.nope32, s.rope32, s.max_ctx32, rows32,
+                        s.splits, scale)
+                }?;
+                // SAFETY: the states written above (the splits that hold a key of each row),
+                // wkv_b, rows x heads x v outputs; splits at most MLA_MAX_SPLITS, the kernel's
+                // shared factors.
+                unsafe {
+                    launch!(g, g.f.mla_prefill_merge_v, s.merge_grid.dims(), 256;
+                        f.ptr(st)?, f.ptr(ws)?, f.ptr(os)?, f.ptr(ps)?,
+                        s.heads32, s.kv_lora32, s.nope32, s.v32, s.max_ctx32, rows32, s.splits)
+                }?;
+                Ok(())
+            };
+            launch()?;
+            g.sync()?;
+            let out = read_vec(f, os, 0, s.out.n)?;
+            let t0 = std::time::Instant::now();
+            for _ in 0..s.rounds {
+                launch()?;
+            }
+            g.sync()?;
+            Ok((out, t0.elapsed().as_secs_f64()))
+        })
+    }
+}
+
+#[cfg(test)]
+mod mla_prefill_shapes {
+    use super::shapes::*;
+    use super::MlaDims;
+
+    const REAL: MlaDims = MlaDims {
+        heads: 128,
+        kv_lora: 512,
+        nope: 128,
+        rope: 64,
+        v: 128,
+    };
+
+    fn lens(d: MlaDims, max_ctx: usize, rows: usize) -> (usize, usize, usize) {
+        (
+            rows * d.heads * (d.nope + d.rope),
+            max_ctx * (d.kv_lora + d.rope),
+            d.heads * (d.nope + d.v) * d.kv_lora,
+        )
+    }
+
+    #[test]
+    fn grids_of_groups_of_rows() {
+        let p = mla_prefill(lens(REAL, 4096, 4093), REAL, (4096, 3, 4093), 16, 0).unwrap();
+        // 1024 groups of 4 rows (the last of one), 16 blocks of 8 heads.
+        assert_eq!(p.rows32, 4093);
+        assert_eq!(p.base.split_grid.dims(), (16 * 1024, 16));
+        assert_eq!(p.base.absorb_grid.dims(), (128, 1024));
+        assert_eq!(p.base.merge_grid.dims(), (128, 1024));
+        assert_eq!(p.base.state_bytes, 4093 * 128 * 16 * (4 + 512) * 4);
+        assert_eq!(p.base.out.n, 4093 * 128 * 128);
+        // A row count the decode's grid refuses (splits x rows past 65 535 along y).
+        let (rows, d) = (32768, REAL);
+        assert!(mla_decode(lens(d, rows, rows), d, (rows, 0, rows), 16, 0).is_err());
+        let p = mla_prefill(lens(d, rows, rows), d, (rows, 0, rows), 16, 0).unwrap();
+        assert_eq!(p.base.split_grid.dims(), (16 * 8192, 16));
+    }
+
+    #[test]
+    fn refuses_what_the_kernels_cannot_take_and_sizes_that_overflow() {
+        let ok = |d: MlaDims| mla_prefill(lens(d, 8, 3), d, (8, 0, 3), 1, 0).is_ok();
+        assert!(ok(REAL));
+        for d in [
+            MlaDims {
+                kv_lora: 544,
+                ..REAL
+            },
+            MlaDims {
+                kv_lora: 500,
+                ..REAL
+            },
+            MlaDims { rope: 66, ..REAL },
+            MlaDims { rope: 63, ..REAL },
+            MlaDims { nope: 257, ..REAL },
+            MlaDims { v: 0, ..REAL },
+            MlaDims { heads: 0, ..REAL },
+        ] {
+            assert!(!ok(d), "{d:?}");
+        }
+        for p in [0, MLA_MAX_SPLITS + 1] {
+            assert!(mla_prefill(lens(REAL, 8, 1), REAL, (8, 0, 1), p, 0).is_err());
+        }
+        assert!(mla_prefill(lens(REAL, 8, 2), REAL, (8, 7, 2), 1, 0).is_err());
+        assert!(mla_prefill(lens(REAL, 8, 0), REAL, (8, 0, 0), 1, 0).is_err());
+        assert!(mla_prefill((usize::MAX, 0, 0), REAL, (usize::MAX, 0, usize::MAX), 1, 0).is_err());
+        assert!(mla_prefill(lens(REAL, 8, 1), REAL, (8, u32::MAX, 1), 1, 0).is_err());
+    }
+}
+
+/// Mistral Large 3's MLA decode attention on tensor cores (cuda/mla_mma.cu), in the order the
+/// prefill takes, for tests/ml3_mla_mma.rs. Gates: refs/thresholds-ml3.json, kernel_mla_mma.
+impl Kernels {
+    /// The arguments and the output of `mla_decode`, with splits of `split_keys` keys (a multiple
+    /// of the tile of 32 keys) in place of a split count, `split` giving it: split y holds the
+    /// keys y split_keys .. (y + 1) split_keys of each row. Every row of a call takes the same
+    /// split size (`MlaSplit::ByKeys` over rows of two sizes is refused).
+    pub fn mla_decode_mma(
+        &self,
+        (q, cache, wkv_b): (&[bf16], &[bf16], &[bf16]),
+        dims: MlaDims,
+        at: (usize, u32, usize),
+        scale: f32,
+        split: MlaSplit,
+        rounds: usize,
+    ) -> Result<(Vec<bf16>, f64)> {
+        let s =
+            shapes::mla_decode_mma((q.len(), cache.len(), wkv_b.len()), dims, at, split, rounds)?;
+        let pos0 = at.1;
+        let mut a = Arena::new();
+        let qs = a.alloc("q", s.q_bytes, Class::ClientData)?;
+        let cs = a.alloc("cache", s.cache_bytes, Class::ClientData)?;
+        let ws = a.alloc("wkv_b", s.w_bytes, Class::Weights)?;
+        let qa = a.alloc("qa", s.qa_bytes, Class::ClientData)?;
+        let st = a.alloc("state", s.state_bytes, Class::ClientData)?;
+        let os = a.alloc("out", s.out.bytes, Class::ClientData)?;
+        let ps = a.alloc("pos0", 4, Class::ClientData)?;
+        self.scratch(a, |f| {
+            f.write(qs, 0, as_bytes(q))?;
+            f.write(cs, 0, as_bytes(cache))?;
+            f.write(ws, 0, as_bytes(wkv_b))?;
+            f.write(ps, 0, &pos0.to_le_bytes())?;
+            let g = &self.gpu;
+            let launch = || -> Result<()> {
+                // SAFETY: slices of `f`, sized above by the shape: rows x heads queries of nope
+                // + rope, wkv_b of heads x (nope + v) x kv_lora, the A rows of rows x heads x
+                // (3 kv_lora + rope); nope at most MLA_MAX_DIM, the kernel's shared row.
+                unsafe {
+                    launch!(g, g.f.mla_mma_absorb_q, s.absorb_grid.dims(), 256;
+                        f.ptr(qs)?, f.ptr(ws)?, f.ptr(qa)?,
+                        s.heads32, s.kv_lora32, s.nope32, s.rope32, s.v32)
+                }?;
+                // SAFETY: as above; the cache of max_ctx rows of kv_lora + rope with every
+                // position below max_ctx, the states of rows x heads x ceil(max_ctx /
+                // split_keys); kv_lora and rope within the kernel's shared tile.
+                unsafe {
+                    launch!(g, g.f.mla_mma_split, s.split_grid.dims(), 128;
+                        f.ptr(qa)?, f.ptr(cs)?, f.ptr(st)?, f.ptr(ps)?,
+                        s.heads32, s.kv_lora32, s.rope32, s.max_ctx32, s.split_keys, scale)
+                }?;
+                // SAFETY: the states written above (the splits that hold a key), wkv_b, rows x
+                // heads x v outputs; at most MLM_MAX_SPLITS splits, the kernel's shared factors.
+                unsafe {
+                    launch!(g, g.f.mla_mma_merge_v, s.merge_grid.dims(), 256;
+                        f.ptr(st)?, f.ptr(ws)?, f.ptr(os)?, f.ptr(ps)?,
+                        s.heads32, s.kv_lora32, s.nope32, s.v32, s.max_ctx32, s.split_keys)
+                }?;
+                Ok(())
+            };
+            launch()?;
+            g.sync()?;
+            let out = read_vec(f, os, 0, s.out.n)?;
+            let t0 = std::time::Instant::now();
+            for _ in 0..s.rounds {
+                launch()?;
+            }
+            g.sync()?;
+            Ok((out, t0.elapsed().as_secs_f64()))
+        })
+    }
+}
+
+#[cfg(test)]
+mod mla_mma_shapes {
+    use super::shapes::*;
+    use super::MlaDims;
+    use super::MlaSplit::{ByKeys, Keys};
+
+    const REAL: MlaDims = MlaDims {
+        heads: 128,
+        kv_lora: 512,
+        nope: 128,
+        rope: 64,
+        v: 128,
+    };
+
+    fn lens(d: MlaDims, max_ctx: usize, rows: usize) -> (usize, usize, usize) {
+        (
+            rows * d.heads * (d.nope + d.rope),
+            max_ctx * (d.kv_lora + d.rope),
+            d.heads * (d.nope + d.v) * d.kv_lora,
+        )
+    }
+
+    #[test]
+    fn sizes_of_mistral_large_3() {
+        let s =
+            mla_decode_mma(lens(REAL, 32768, 1), REAL, (32768, 32767, 1), Keys(256), 0).unwrap();
+        // 128 splits of 256 keys, 8 tiles of 16 heads; the A rows of 3 x 512 + 64 BF16.
+        assert_eq!(s.split_grid.dims(), (8, 128));
+        assert_eq!(s.qa_bytes, 128 * (3 * 512 + 64) * 2);
+        assert_eq!(s.state_bytes, 128 * 128 * (4 + 512) * 4);
+        assert_eq!(s.absorb_grid.dims(), (128, 1));
+        assert_eq!(s.merge_grid.dims(), (128, 1));
+        let s = mla_decode_mma(lens(REAL, 100, 70), REAL, (100, 30, 70), Keys(32), 0).unwrap();
+        assert_eq!(s.split_grid.dims(), (8, 4 * 70));
+    }
+
+    #[test]
+    fn refuses_what_the_kernels_cannot_take_and_sizes_that_overflow() {
+        let ok =
+            |d: MlaDims, p: u32| mla_decode_mma(lens(d, 64, 1), d, (64, 0, 1), Keys(p), 0).is_ok();
+        assert!(ok(REAL, MLM_TILE));
+        assert!(ok(MlaDims { rope: 16, ..REAL }, 64));
+        assert!(!ok(MlaDims { rope: 8, ..REAL }, MLM_TILE));
+        assert!(!ok(
+            MlaDims {
+                rope: 48 + 8,
+                ..REAL
+            },
+            MLM_TILE
+        ));
+        assert!(!ok(MlaDims { rope: 80, ..REAL }, MLM_TILE));
+        assert!(!ok(
+            MlaDims {
+                kv_lora: 500,
+                ..REAL
+            },
+            MLM_TILE
+        ));
+        assert!(!ok(MlaDims { heads: 0, ..REAL }, MLM_TILE));
+        for p in [0, 16, MLM_TILE + 1, 48] {
+            assert!(!ok(REAL, p), "splits of {p}");
+        }
+        let small = MlaDims {
+            heads: 2,
+            kv_lora: 32,
+            nope: 4,
+            rope: 16,
+            v: 4,
+        };
+        let most = MLM_MAX_SPLITS * MLM_TILE as usize;
+        assert!(
+            mla_decode_mma(lens(small, most, 1), small, (most, 0, 1), Keys(MLM_TILE), 0).is_ok()
+        );
+        let over = most + 1;
+        assert!(
+            mla_decode_mma(lens(small, over, 1), small, (over, 0, 1), Keys(MLM_TILE), 0).is_err()
+        );
+        let huge = 1u32 << 31;
+        let big = 1usize << 32;
+        assert!(mla_decode_mma(lens(small, big, 1), small, (big, 0, 1), Keys(huge), 0).is_err());
+        assert!(mla_decode_mma(
+            (usize::MAX, 0, 0),
+            REAL,
+            (usize::MAX, 0, usize::MAX),
+            Keys(32),
+            0
+        )
+        .is_err());
+        assert!(mla_decode_mma(lens(REAL, 8, 2), REAL, (8, 7, 2), Keys(32), 0).is_err());
+    }
+
+    #[test]
+    fn the_split_rule_gives_one_size_per_call() {
+        let s = mla_decode_mma(lens(REAL, 4096, 1), REAL, (4096, 4095, 1), ByKeys, 0).unwrap();
+        assert_eq!(s.split_keys, 128);
+        assert_eq!(s.split_grid.dims(), (8, 32));
+        let s = mla_decode_mma(lens(REAL, 4096, 1), REAL, (4096, 0, 1), ByKeys, 0).unwrap();
+        assert_eq!(s.split_keys, 64);
+        // Rows of 2047 and 2048 keys take splits of 64; a row of 2049 keys takes 128.
+        assert!(mla_decode_mma(lens(REAL, 4096, 2), REAL, (4096, 2046, 2), ByKeys, 0).is_ok());
+        assert!(mla_decode_mma(lens(REAL, 4096, 3), REAL, (4096, 2046, 3), ByKeys, 0).is_err());
+    }
+}
+
+#[cfg(test)]
+mod mla_prefill_mma_shapes {
+    use super::shapes::*;
+    use super::MlaDims;
+    use super::MlaSplit::{self, ByKeys, Keys};
+
+    const REAL: MlaDims = MlaDims {
+        heads: 128,
+        kv_lora: 512,
+        nope: 128,
+        rope: 64,
+        v: 128,
+    };
+
+    fn lens(d: MlaDims, max_ctx: usize, rows: usize) -> (usize, usize, usize) {
+        (
+            rows * d.heads * (d.nope + d.rope),
+            max_ctx * (d.kv_lora + d.rope),
+            d.heads * (d.nope + d.v) * d.kv_lora,
+        )
+    }
+
+    /// The chunks cover the rows in order, each with the split size of every row it holds, within
+    /// the grid, the budget and max_splits; the buffers are the largest chunk's.
+    fn check(d: MlaDims, max_ctx: usize, pos0: u32, rows: usize, split: MlaSplit) -> usize {
+        let s =
+            mla_prefill_mma(lens(d, max_ctx, rows), d, (max_ctx, pos0, rows), split, 0).unwrap();
+        assert_eq!(s.chunks.len(), s.firsts.len());
+        assert_eq!(s.pos_bytes, 4 * s.chunks.len() as u64);
+        let state = (4 + d.kv_lora) as u64 * 4;
+        let mut next = pos0 as usize;
+        let (mut qa, mut st) = (0u64, 0u64);
+        for (i, (c, &first)) in s.chunks.iter().zip(&s.firsts).enumerate() {
+            let first = first as usize;
+            assert_eq!(first, next, "chunk {i}");
+            let keys = c.keys32 as usize;
+            let take = keys - first;
+            assert!(take >= 1);
+            for n in first + 1..=keys {
+                assert_eq!(split.keys(n), c.split_keys, "chunk {i}, {n} keys");
+            }
+            let ns = keys.div_ceil(c.split_keys as usize);
+            assert!(ns <= MLM_MAX_SPLITS);
+            assert_eq!(
+                c.split_grid.dims(),
+                (d.heads.div_ceil(16) as u32, (ns * take) as u32)
+            );
+            assert_eq!(c.absorb_grid.dims(), (d.heads as u32, take as u32));
+            assert_eq!(c.merge_grid.dims(), (d.heads as u32, take as u32));
+            let bytes = (take * d.heads * ns) as u64 * state;
+            assert!(
+                take == 1 || bytes <= MLM_PF_STATE_BUDGET,
+                "chunk {i}: {bytes} bytes"
+            );
+            let row = first - pos0 as usize;
+            assert_eq!(c.q_at, (row * d.heads * (d.nope + d.rope) * 2) as u64);
+            assert_eq!(c.out_at, (row * d.heads * d.v * 2) as u64);
+            assert_eq!(c.pos_at, 4 * i as u64);
+            qa = qa.max((take * d.heads * (3 * d.kv_lora + d.rope) * 2) as u64);
+            st = st.max(bytes);
+            next = keys;
+        }
+        assert_eq!(next, pos0 as usize + rows);
+        assert_eq!((s.qa_bytes, s.state_bytes), (qa, st));
+        assert_eq!(s.out.n, rows * d.heads * d.v);
+        s.chunks.len()
+    }
+
+    #[test]
+    fn chunks_of_one_split_size_within_the_grid_and_the_budget() {
+        check(REAL, 512, 0, 512, ByKeys);
+        // Rows of 1 to 4096 keys: splits of 64 up to 2048 keys, then 128.
+        let n = check(REAL, 4096, 0, 4096, ByKeys);
+        assert!(n >= 2);
+        // Rows of 32257 to 32768 keys, 64 splits of 512: 16.9 MB of states per row.
+        assert_eq!(check(REAL, 32768, 32256, 512, ByKeys), 9);
+        check(REAL, 300, 3, 297, Keys(96));
+        check(
+            MlaDims {
+                heads: 10,
+                kv_lora: 96,
+                nope: 24,
+                rope: 16,
+                v: 40,
+            },
+            300,
+            0,
+            300,
+            Keys(32),
+        );
+    }
+
+    #[test]
+    fn refuses_what_the_kernels_cannot_take() {
+        let ok = |p: MlaSplit| mla_prefill_mma(lens(REAL, 64, 4), REAL, (64, 0, 4), p, 0).is_ok();
+        assert!(ok(ByKeys) && ok(Keys(32)) && ok(Keys(96)));
+        for p in [0, 16, 33, 48] {
+            assert!(!ok(Keys(p)), "splits of {p}");
+        }
+        let small = MlaDims {
+            heads: 2,
+            kv_lora: 32,
+            nope: 4,
+            rope: 16,
+            v: 4,
+        };
+        let at = |max_ctx: usize, pos0: u32, rows: usize, p: MlaSplit| {
+            mla_prefill_mma(
+                lens(small, max_ctx, rows),
+                small,
+                (max_ctx, pos0, rows),
+                p,
+                0,
+            )
+        };
+        // max_splits splits of 32 keys, then one key more.
+        assert!(at(32768, 32767, 1, Keys(32)).is_ok());
+        assert!(at(32769, 32768, 1, Keys(32)).is_err());
+        // The rule up to 524288 keys.
+        assert!(at(524_288, 524_287, 1, ByKeys).is_ok());
+        assert!(at(524_289, 524_288, 1, ByKeys).is_err());
+        assert!(at(8, 7, 2, Keys(32)).is_err(), "rows past the cache");
+        assert!(at(8, 0, 0, Keys(32)).is_err(), "no row");
+        assert!(mla_prefill_mma((1, 0, 0), REAL, (usize::MAX, 0, usize::MAX), ByKeys, 0).is_err());
+        assert!(mla_prefill_mma(lens(REAL, 8, 1), REAL, (8, u32::MAX, 1), ByKeys, 0).is_err());
+    }
+}
+
+/// Mistral Large 3's MLA prefill attention on tensor cores (cuda/mla_mma.cu), each row the
+/// tensor-core decode of its position bit for bit, for tests/ml3_mla_mma_prefill.rs. Gates:
+/// refs/thresholds-ml3.json, kernel_mla_mma_prefill.
+impl Kernels {
+    /// The arguments and the output of `mla_decode_mma` for the rows of a prompt chunk, each row
+    /// with the split size `split` gives its key count.
+    pub fn mla_prefill_mma(
+        &self,
+        (q, cache, wkv_b): (&[bf16], &[bf16], &[bf16]),
+        dims: MlaDims,
+        at: (usize, u32, usize),
+        scale: f32,
+        split: MlaSplit,
+        rounds: usize,
+    ) -> Result<(Vec<bf16>, f64)> {
+        let s =
+            shapes::mla_prefill_mma((q.len(), cache.len(), wkv_b.len()), dims, at, split, rounds)?;
+        let mut a = Arena::new();
+        let qs = a.alloc("q", s.q_bytes, Class::ClientData)?;
+        let cs = a.alloc("cache", s.cache_bytes, Class::ClientData)?;
+        let ws = a.alloc("wkv_b", s.w_bytes, Class::Weights)?;
+        let qa = a.alloc("qa", s.qa_bytes, Class::ClientData)?;
+        let st = a.alloc("state", s.state_bytes, Class::ClientData)?;
+        let os = a.alloc("out", s.out.bytes, Class::ClientData)?;
+        let ps = a.alloc("positions", s.pos_bytes, Class::ClientData)?;
+        self.scratch(a, |f| {
+            f.write(qs, 0, as_bytes(q))?;
+            f.write(cs, 0, as_bytes(cache))?;
+            f.write(ws, 0, as_bytes(wkv_b))?;
+            f.write(ps, 0, as_bytes(&s.firsts))?;
+            let g = &self.gpu;
+            let launch = || -> Result<()> {
+                for c in &s.chunks {
+                    // SAFETY: slices of `f`, sized above by the shape: the chunk's rows of q from
+                    // q_at, wkv_b of heads x (nope + v) x kv_lora, the A rows of the chunk's rows
+                    // x heads x (3 kv_lora + rope) within the largest chunk's; nope at most
+                    // MLA_MAX_DIM, the kernel's shared row.
+                    unsafe {
+                        launch!(g, g.f.mla_mma_absorb_q, c.absorb_grid.dims(), 256;
+                            f.addr(qs, c.q_at)?, f.ptr(ws)?, f.ptr(qa)?,
+                            s.heads32, s.kv_lora32, s.nope32, s.rope32, s.v32)
+                    }?;
+                    // SAFETY: as above; the cache of max_ctx rows of kv_lora + rope, of which the
+                    // chunk reads the keys below keys32, at most max_ctx; the states of the
+                    // chunk's rows x heads x ceil(keys32 / split_keys) within the largest
+                    // chunk's; the chunk's first position at pos_at; kv_lora and rope within
+                    // the kernel's shared rows, its dynamic shared memory set by `Gpu::new`.
+                    unsafe {
+                        launch!(g, g.f.mla_mma_prefill_split, c.split_grid.dims(), 256;
+                            f.ptr(qa)?, f.ptr(cs)?, f.ptr(st)?, f.addr(ps, c.pos_at)?,
+                            s.heads32, s.kv_lora32, s.rope32, c.keys32, c.split_keys, scale)
+                    }?;
+                    // SAFETY: the states written above (the splits that hold a key), wkv_b, the
+                    // chunk's rows x heads x v outputs from out_at; at most MLM_MAX_SPLITS
+                    // splits, the kernel's shared factors.
+                    unsafe {
+                        launch!(g, g.f.mla_mma_merge_v, c.merge_grid.dims(), 256;
+                            f.ptr(st)?, f.ptr(ws)?, f.addr(os, c.out_at)?, f.addr(ps, c.pos_at)?,
+                            s.heads32, s.kv_lora32, s.nope32, s.v32, c.keys32, c.split_keys)
+                    }?;
+                }
+                Ok(())
+            };
+            launch()?;
+            g.sync()?;
+            let out = read_vec(f, os, 0, s.out.n)?;
+            let t0 = std::time::Instant::now();
+            for _ in 0..s.rounds {
+                launch()?;
+            }
+            g.sync()?;
+            Ok((out, t0.elapsed().as_secs_f64()))
+        })
     }
 }

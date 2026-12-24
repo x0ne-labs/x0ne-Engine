@@ -22,6 +22,7 @@ use crate::binding::{BindingV2, SessionIdentity};
 use crate::ccel::{Event, EV_IPL};
 use crate::cloud_config::{CloudConfig, Loaded};
 use crate::cloud_serve::{self, CloudParts, CloudState};
+use crate::cpu_waits::{CpuWaits, Span};
 use crate::e2e_gateway::REFUSED;
 use crate::keys::ReleasedKey;
 use crate::tls::TlsIdentity;
@@ -78,8 +79,13 @@ fn contains(hay: &[u8], needle: &[u8]) -> bool {
 
 /// The served-model digest the catalog pins for [`MODEL`].
 fn catalog_digest() -> String {
+    digest_of(MODEL)
+}
+
+/// The served-model digest the catalog pins for `name`.
+fn digest_of(name: &str) -> String {
     crate::registry::Catalog::embedded()
-        .get(MODEL)
+        .get(name)
         .unwrap()
         .digest_sha256
         .clone()
@@ -380,10 +386,21 @@ async fn start_td_lasting(
     salt_source: Arc<dyn Fn() -> [u8; 32] + Send + Sync>,
     session_secs: u64,
 ) -> Td {
+    start_td_of(MODEL, lab, spec, salt_source, session_secs).await
+}
+
+/// [`start_td_lasting`] of a session of the catalog's model `name`.
+async fn start_td_of(
+    name: &str,
+    lab: &Lab,
+    spec: Spec,
+    salt_source: Arc<dyn Fn() -> [u8; 32] + Send + Sync>,
+    session_secs: u64,
+) -> Td {
     let carrier_tls = TlsIdentity::generate("carrier").unwrap();
     let attest = if spec.gpu { "cpu+gpu" } else { "cpu" };
     let config: Loaded = CloudConfig::new(
-        MODEL,
+        name,
         carrier_tls.spki_sha256(),
         test_random(),
         now() + session_secs,
@@ -395,9 +412,9 @@ async fn start_td_lasting(
     .unwrap();
     let catalog = crate::registry::Catalog::embedded();
     let model = ModelReport {
-        name: MODEL.into(),
-        digest_hex: catalog_digest(),
-        files: catalog_files(catalog.get(MODEL).unwrap()),
+        name: name.into(),
+        digest_hex: digest_of(name),
+        files: catalog_files(catalog.get(name).unwrap()),
     };
     let identity = SessionIdentity::generate(test_random(), test_random());
     let tls = TlsIdentity::generate("td").unwrap();
@@ -439,7 +456,8 @@ async fn start_td_lasting(
         },
         salt_source,
         clock: Arc::new(move || now().saturating_add_signed(skew.load(SeqCst))),
-        quote_limits: spec.quote_limits,
+        // Both gates on the limits the test names.
+        quote_limits: cloud_serve::GateLimits::both(spec.quote_limits),
         handshake_limits: cloud_serve::HandshakeLimits::default(),
         standing: Arc::new(crate::tcb_standing::PlatformStanding::verified_at(
             now(),
@@ -551,22 +569,6 @@ fn floor() -> Duration {
 /// How far past the floor a refusal may arrive: scheduling and the hops,
 /// never a second floor nor a model run.
 const CADENCE_SLACK: Duration = Duration::from_millis(500);
-
-/// `took` is the refusals' cadence, bounded both ways.
-fn assert_cadence(took: Duration, what: &str) {
-    let floor = floor();
-    assert!(
-        took >= floor && took < floor + CADENCE_SLACK,
-        "{what}: {took:?}, the floor is {floor:?}"
-    );
-}
-
-/// `took` is under the floor: a refusal of a request not known to be a
-/// stream leaves at once, as a whole answer's error.
-fn assert_at_once(took: Duration, what: &str) {
-    let floor = floor();
-    assert!(took < floor, "{what}: {took:?}, held to the floor");
-}
 
 /// One request on a fresh connection to the TD.
 async fn call(td: &Td, method: &str, path: &str, ctype: Option<&str>, body: Vec<u8>) -> Reply {
@@ -1327,252 +1329,6 @@ async fn the_key_document_carries_the_event_log_the_relay_reads() {
     }
 }
 
-/// SECURITY (c): a carrier that flips a bit of the sealed request, replays
-/// it, sends it under another type, or one sealed an hour ago, gets one
-/// answer from the TD: 400, the same body, at once; the
-/// model never runs. The request it altered still opens afterwards.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn an_altered_replayed_or_stale_sealed_request_gets_one_uniform_refusal() {
-    let lab = Lab::new().await;
-    let runs = Arc::new(AtomicUsize::new(0));
-    let td = ready_td(&lab, &runs).await;
-    let carrier = Carrier::start(&lab, &td).await;
-    let caller = Caller::of(&carrier);
-    let client = caller.verified(&lab.policy(&lab.honest())).await.unwrap();
-    let ran = runs.load(SeqCst);
-    let (request, pending) = caller.sealed(&client, QUESTION, now()).await;
-    let mut bodies = Vec::new();
-
-    carrier.tamper(Tamper::FlipRequest);
-    let (status, body, took) = caller
-        .send(request.clone(), ohttp::MEDIA_TYPE_REQUEST)
-        .await;
-    assert_eq!(status, 400);
-    assert_at_once(took, "flipped");
-    bodies.push(body);
-    carrier.tamper(Tamper::None);
-
-    let (status, response, _) = caller
-        .send(request.clone(), ohttp::MEDIA_TYPE_REQUEST)
-        .await;
-    assert_eq!(status, 200, "the flip used nothing up");
-    assert!(pending
-        .open_verified(&response, &catalog_digest(), now())
-        .is_ok());
-
-    let (status, body, took) = caller
-        .send(request.clone(), ohttp::MEDIA_TYPE_REQUEST)
-        .await;
-    assert_eq!(status, 400, "replayed");
-    assert_at_once(took, "replayed");
-    bodies.push(body);
-
-    let (other, _) = caller.sealed(&client, QUESTION, now()).await;
-    let (status, body, took) = caller.send(other, "application/json").await;
-    assert_eq!(status, 400, "another type");
-    assert_at_once(took, "another type");
-    bodies.push(body);
-
-    let (stale, _) = caller.sealed(&client, QUESTION, now() - 3600).await;
-    let (status, body, took) = caller.send(stale, ohttp::MEDIA_TYPE_REQUEST).await;
-    assert_eq!(status, 400, "stale");
-    assert_at_once(took, "stale");
-    bodies.push(body);
-
-    let (ahead, _) = caller.sealed(&client, QUESTION, now() + 3600).await;
-    let (status, body, took) = caller.send(ahead, ohttp::MEDIA_TYPE_REQUEST).await;
-    assert_eq!(status, 400, "dated an hour ahead");
-    assert_at_once(took, "dated an hour ahead");
-    bodies.push(body);
-
-    let expected = serde_json::to_vec(&json!({ "error": REFUSED })).unwrap();
-    for body in &bodies {
-        assert_eq!(body, &expected, "{}", String::from_utf8_lossy(body));
-    }
-    assert_eq!(runs.load(SeqCst), ran + 1, "only the honest request ran");
-    let e2e = &td.state.e2e.counts;
-    assert_eq!(e2e.refused_open.load(SeqCst), 1);
-    assert_eq!(e2e.refused_replay.load(SeqCst), 3);
-    assert_carried_blind(&carrier.seen, &[QUESTION_NEEDLE, ANSWER_NEEDLE]);
-}
-
-/// SECURITY: the host sets the TD's wall clock. It lets a sealed request be
-/// answered, moves the TD's clock 130 s on, where an honest request answered
-/// makes the gateway drop the first one's entry, then sets the clock back
-/// inside the first request's window and replays it. Until 2026-10-30 the
-/// model answered it a second time: one more size and timing sample for the
-/// host. Now the route's one refusal, and the model does not run.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_request_replayed_after_the_host_set_the_tds_clock_back_gets_no_answer() {
-    let lab = Lab::new().await;
-    let runs = Arc::new(AtomicUsize::new(0));
-    let td = ready_td(&lab, &runs).await;
-    let carrier = Carrier::start(&lab, &td).await;
-    let caller = Caller::of(&carrier);
-    let client = caller.verified(&lab.policy(&lab.honest())).await.unwrap();
-    let ran = runs.load(SeqCst);
-    let (request, _) = caller.sealed(&client, QUESTION, now()).await;
-    let (status, _, _) = caller
-        .send(request.clone(), ohttp::MEDIA_TYPE_REQUEST)
-        .await;
-    assert_eq!(status, 200);
-
-    td.clock_skew.store(130, SeqCst);
-    let (later, _) = caller.sealed(&client, QUESTION, now() + 130).await;
-    let (status, _, _) = caller.send(later, ohttp::MEDIA_TYPE_REQUEST).await;
-    assert_eq!(status, 200, "a request dated at the TD's new time");
-
-    td.clock_skew.store(10, SeqCst);
-    let (status, body, took) = caller.send(request, ohttp::MEDIA_TYPE_REQUEST).await;
-    assert_eq!(status, 400, "replayed with the TD's clock set back");
-    assert_at_once(took, "replayed with the clock set back");
-    assert_eq!(
-        body,
-        serde_json::to_vec(&json!({ "error": REFUSED })).unwrap()
-    );
-    assert_eq!(runs.load(SeqCst), ran + 2, "the two honest requests only");
-    let e2e = &td.state.e2e.counts;
-    assert_eq!(e2e.refused_replay.load(SeqCst), 1);
-    assert_eq!(e2e.opened.load(SeqCst), 2);
-}
-
-/// SECURITY: requests sealed to the TD's key, so
-/// past the AEAD, that are not a chat request the gateway forwards: each gets
-/// the route's one refusal, at once, and the model does not
-/// run. Then an honest request is answered.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn opened_requests_that_are_no_chat_get_the_one_refusal() {
-    use x0ne_sdk::bhttp;
-    use x0ne_sdk::e2e::{chat_request, http_date, padded_len, CHAT_PATH, SENT_AT_HEADER};
-    let lab = Lab::new().await;
-    let runs = Arc::new(AtomicUsize::new(0));
-    let td = ready_td(&lab, &runs).await;
-    let ran = runs.load(SeqCst);
-    let config = ohttp::KeyConfig::parse(&td.state.e2e.key_config()).unwrap();
-    let chat = question(QUESTION);
-    let json = || ("content-type".to_string(), "application/json".to_string());
-    let date = || (SENT_AT_HEADER.to_string(), http_date(now()));
-    let inner =
-        |method: &str, path: &str, headers: Vec<(String, String)>, content: &[u8]| bhttp::Request {
-            method: method.into(),
-            scheme: "https".into(),
-            authority: String::new(),
-            path: path.into(),
-            headers,
-            content: content.to_vec(),
-        };
-    let padded = |req: bhttp::Request| req.encode(padded_len(req.encode(0).len()).unwrap());
-    let honest = chat_request(&chat, now()).unwrap();
-    let mut framing = honest.clone();
-    framing[0] = 1;
-    let mut trailer = honest.clone();
-    *trailer.last_mut().unwrap() = 1;
-    let mut noise = vec![0u8; x0ne_sdk::e2e::MIN_PADDED];
-    for (i, b) in noise.iter_mut().enumerate() {
-        *b = (i.wrapping_mul(2_654_435_761) >> 11) as u8 | 0x40;
-    }
-    let hostile: Vec<(&str, Vec<u8>)> = vec![
-        ("not Binary HTTP", noise),
-        ("another framing", framing),
-        ("padding not zero", trailer),
-        (
-            "unpadded",
-            inner("POST", CHAT_PATH, vec![json(), date()], &chat).encode(0),
-        ),
-        (
-            "GET",
-            padded(inner("GET", CHAT_PATH, vec![json(), date()], &chat)),
-        ),
-        (
-            "another path",
-            padded(inner("POST", "/v1/models", vec![json(), date()], &chat)),
-        ),
-        (
-            "text/plain",
-            padded(inner(
-                "POST",
-                CHAT_PATH,
-                vec![("content-type".into(), "text/plain".into()), date()],
-                &chat,
-            )),
-        ),
-        (
-            "no content-type",
-            padded(inner("POST", CHAT_PATH, vec![date()], &chat)),
-        ),
-        (
-            "stream",
-            padded(inner(
-                "POST",
-                CHAT_PATH,
-                vec![json(), date()],
-                br#"{"messages":[{"role":"user","content":"hi"}],"stream":true}"#,
-            )),
-        ),
-        (
-            "not JSON",
-            padded(inner("POST", CHAT_PATH, vec![json(), date()], b"Perrache?")),
-        ),
-        (
-            "an array",
-            padded(inner("POST", CHAT_PATH, vec![json(), date()], b"[1]")),
-        ),
-        (
-            "no date",
-            padded(inner("POST", CHAT_PATH, vec![json()], &chat)),
-        ),
-        (
-            "two dates",
-            padded(inner(
-                "POST",
-                CHAT_PATH,
-                vec![json(), date(), date()],
-                &chat,
-            )),
-        ),
-        (
-            "not an IMF-fixdate",
-            padded(inner(
-                "POST",
-                CHAT_PATH,
-                vec![json(), (SENT_AT_HEADER.into(), "yesterday".into())],
-                &chat,
-            )),
-        ),
-    ];
-    let expected = serde_json::to_vec(&json!({ "error": REFUSED })).unwrap();
-    for (what, plaintext) in &hostile {
-        let (sealed, _) = ohttp::encapsulate_request(&config, plaintext, &test_random()).unwrap();
-        let t = Instant::now();
-        let r = call(
-            &td,
-            "POST",
-            "/v2/e2e/chat",
-            Some(ohttp::MEDIA_TYPE_REQUEST),
-            sealed,
-        )
-        .await;
-        assert_eq!(r.status, 400, "{what}");
-        assert_eq!(r.body, expected, "{what}");
-        assert_at_once(t.elapsed(), what);
-    }
-    let counts = &td.state.e2e.counts;
-    assert_eq!(counts.refused_open.load(SeqCst), hostile.len() as u64);
-    assert_eq!(counts.opened.load(SeqCst), 0);
-    assert_eq!(runs.load(SeqCst), ran, "the model did not run");
-    let (sealed, _) = ohttp::encapsulate_request(&config, &honest, &test_random()).unwrap();
-    let r = call(
-        &td,
-        "POST",
-        "/v2/e2e/chat",
-        Some(ohttp::MEDIA_TYPE_REQUEST),
-        sealed,
-    )
-    .await;
-    assert_eq!(r.status, 200);
-    assert_eq!(runs.load(SeqCst), ran + 1);
-}
-
 /// The paths `cloud_serve::router` serves, read from its source: a route
 /// added there is asked through the sealed path by the test below without
 /// that test being touched.
@@ -1767,60 +1523,6 @@ async fn the_caller_refuses_an_altered_or_swapped_answer() {
     assert!(pending_a.open(&answer_a).is_ok() && pending_b.open(&answer_b).is_ok());
 }
 
-/// SECURITY: a model that panics on a question,
-/// in its template before its turn or in its generation during it, answers
-/// as a failed answer does: 200 sealed, an error padded to an answer's size
-/// inside, when it is decided, as an answer leaves; never a 500 in clear,
-/// which would tell the carrier that this question broke the model. The TD
-/// answers the next question.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_panic_of_the_model_leaves_sealed_and_padded_as_an_answer() {
-    let lab = Lab::new().await;
-    let runs = Arc::new(AtomicUsize::new(0));
-    let td = ready_td(&lab, &runs).await;
-    let carrier = Carrier::start(&lab, &td).await;
-    let caller = Caller::of(&carrier);
-    let client = caller.verified(&lab.policy(&lab.honest())).await.unwrap();
-    let floor = floor();
-    let (honest, _) = caller.sealed(&client, QUESTION, now()).await;
-    let (status, reference, _) = caller.send(honest, ohttp::MEDIA_TYPE_REQUEST).await;
-    assert_eq!(status, 200);
-
-    for marker in [PANIC_IN_TEMPLATE, PANIC_IN_GENERATION] {
-        let (request, pending) = caller.sealed(&client, marker, now()).await;
-        let (status, response, took) = caller.send(request, ohttp::MEDIA_TYPE_REQUEST).await;
-        assert_eq!(
-            status,
-            200,
-            "{marker}: {}",
-            String::from_utf8_lossy(&response)
-        );
-        assert!(took < floor, "{marker}: held, left after {took:?}");
-        assert_eq!(
-            response.len(),
-            reference.len(),
-            "{marker}: an answer's size"
-        );
-        let answer = pending.open(&response).expect("sealed for the caller");
-        assert_eq!(answer.status, 500, "{marker}");
-        assert!(
-            crate::padding::is_size(answer.body.len() as u64, crate::padding::MIN_WHOLE_BYTES),
-            "{marker}: padded"
-        );
-    }
-    let (request, pending) = caller.sealed(&client, QUESTION, now()).await;
-    let (status, response, _) = caller.send(request, ohttp::MEDIA_TYPE_REQUEST).await;
-    assert_eq!(status, 200);
-    let (answer, _) = pending
-        .open_verified(&response, &catalog_digest(), now())
-        .unwrap();
-    assert_eq!(answer.status, 200, "the TD answers after the panics");
-    assert_carried_blind(
-        &carrier.seen,
-        &[QUESTION_NEEDLE, ANSWER_NEEDLE, b"scripted panic"],
-    );
-}
-
 // ── The TD's side of the routes ──────────────────────────────────────────────
 
 /// The e2e routes answer once the model is ready, take one quote per
@@ -1941,6 +1643,32 @@ async fn key_documents_that_empty_their_bucket_leave_v1_sessions_open() {
     assert_eq!(stats.session_refused.load(SeqCst), 0);
 }
 
+/// SECURITY: `CloudState::new` holds a served TD's quote limits to their
+/// ceiling, whoever built them: a bucket one quote wider than the widest a
+/// TD takes from its lanes (34) is refused before the state exists. A
+/// failure is a ceiling that lives in the limits' constructor alone, which
+/// the next caller of `new` need not use.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[should_panic(expected = "quote limits are past their ceiling")]
+async fn a_state_is_not_built_on_quote_limits_past_their_ceiling() {
+    let lab = Lab::new().await;
+    let runs = Arc::new(AtomicUsize::new(0));
+    start_td(
+        &lab,
+        Spec {
+            td: lab.honest(),
+            gpu: false,
+            model: scripted(&runs),
+            max_completion_tokens: 64,
+            quote_limits: cloud_serve::QuoteLimits {
+                burst: 35,
+                ..cloud_serve::QuoteLimits::default()
+            },
+        },
+    )
+    .await;
+}
+
 /// SECURITY: the gateway's private scalar is in
 /// `harden::SecretBytes`, as the model key's recipient key; on Linux, never the heap.
 #[test]
@@ -1984,42 +1712,6 @@ fn the_gateway_carries_only_the_config_its_boot_binding_names() {
     );
 }
 
-/// SECURITY: the chat route reads the largest
-/// request the SDK seals, its 4 MiB bucket, and refuses one byte more as it
-/// refuses anything else, before trying to open it.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn the_chat_route_reads_the_largest_sealed_request_and_no_byte_more() {
-    let lab = Lab::new().await;
-    let runs = Arc::new(AtomicUsize::new(0));
-    let td = ready_td(&lab, &runs).await;
-    let carrier = Carrier::start(&lab, &td).await;
-    let caller = Caller::of(&carrier);
-    let client = caller.verified(&lab.policy(&lab.honest())).await.unwrap();
-    let floor = floor();
-    let counts = &td.state.e2e.counts;
-    let (largest, pending) = client
-        .seal_chat(&question(&"a".repeat(3 << 20)), &test_random(), now())
-        .unwrap();
-    assert_eq!(largest.len(), x0ne_sdk::e2e::MAX_SEALED_REQUEST);
-    let ctype = Some(ohttp::MEDIA_TYPE_REQUEST);
-    let r = call(&td, "POST", "/v2/e2e/chat", ctype, largest.clone()).await;
-    assert_eq!(r.status, 200, "{}", String::from_utf8_lossy(&r.body));
-    assert!(pending.open(&r.body).is_ok());
-    assert_eq!(counts.opened.load(SeqCst), 1);
-
-    let mut over = largest;
-    over.push(0);
-    let t = Instant::now();
-    let r = call(&td, "POST", "/v2/e2e/chat", ctype, over).await;
-    assert_eq!(r.status, 400);
-    assert!(t.elapsed() < floor, "held: {:?}", t.elapsed());
-    assert_eq!(
-        r.body,
-        serde_json::to_vec(&json!({ "error": REFUSED })).unwrap()
-    );
-    assert_eq!(counts.refused_open.load(SeqCst), 0, "not read, not opened");
-}
-
 /// A request body that never sends a byte and never ends.
 struct BodyThatNeverComes;
 
@@ -2032,82 +1724,6 @@ impl hyper::body::Body for BodyThatNeverComes {
     ) -> std::task::Poll<Option<Result<hyper::body::Frame<Bytes>, Self::Error>>> {
         std::task::Poll::Pending
     }
-}
-
-/// The TD's two queued routes give a queue place 30 s to send its body
-/// (`server::admit`): a carrier that sends a head and no body holds the
-/// place that long, not for as long as it stays connected. A sealed request
-/// is then refused as any other, 400 and [`REFUSED`], unopened; a chat in
-/// clear is told 408 in the error shape. Until 2026-11-10 neither was
-/// answered and the place stayed taken.
-///
-/// The routes are called without the TLS channel, the clock paused once the
-/// TD is ready: the wait costs no time.
-#[tokio::test]
-async fn a_request_whose_body_does_not_come_gives_the_tds_queue_place_back() {
-    use hyper::service::Service as _;
-    let lab = Lab::new().await;
-    let runs = Arc::new(AtomicUsize::new(0));
-    let td = ready_td(&lab, &runs).await;
-    let admission = &td.state.serving.admission;
-    assert_eq!(admission.in_flight(), 0);
-    tokio::time::pause();
-    let (almost, wait) = (Duration::from_secs(29), Duration::from_secs(30));
-    let ran = runs.load(SeqCst);
-    for (path, ctype) in [
-        ("/v2/e2e/chat", ohttp::MEDIA_TYPE_REQUEST),
-        ("/v2/e2e/chat", ohttp::MEDIA_TYPE_CHUNKED_REQUEST),
-        ("/v1/chat/completions", "application/json"),
-    ] {
-        let svc =
-            hyper_util::service::TowerToHyperService::new(cloud_serve::router(td.state.clone()));
-        let req = axum::http::Request::builder()
-            .method("POST")
-            .uri(path)
-            .header(header::CONTENT_TYPE, ctype)
-            .body(axum::body::Body::new(BodyThatNeverComes))
-            .unwrap();
-        let asked = tokio::time::Instant::now();
-        let answered = tokio::spawn(svc.call(req));
-        tokio::time::sleep(almost).await;
-        assert_eq!(admission.in_flight(), 1, "{path} {ctype}: held");
-        let resp = tokio::time::timeout(wait, answered)
-            .await
-            .unwrap_or_else(|_| panic!("{path} {ctype}: no answer {wait:?} past the wait"))
-            .unwrap()
-            .unwrap();
-        let took = asked.elapsed();
-        // A stream's refusal waits its floor; any other leaves at once.
-        let held = if ctype == ohttp::MEDIA_TYPE_CHUNKED_REQUEST {
-            floor()
-        } else {
-            Duration::ZERO
-        };
-        assert!(
-            took >= wait + held && took < wait + held + CADENCE_SLACK,
-            "{path} {ctype}: {took:?}"
-        );
-        let status = resp.status();
-        let body = axum::body::to_bytes(resp.into_body(), 1 << 20)
-            .await
-            .unwrap();
-        if path == "/v2/e2e/chat" {
-            assert_eq!(status, 400, "{ctype}");
-            assert_eq!(
-                body,
-                serde_json::to_vec(&json!({ "error": REFUSED })).unwrap()
-            );
-        } else {
-            assert_eq!(status, 408);
-            let said: Value = serde_json::from_slice(&body).unwrap();
-            assert_eq!(said["error"]["type"], crate::openai::error::TYPE, "{said}");
-        }
-        assert_eq!(admission.in_flight(), 0, "{path} {ctype}: given back");
-    }
-    let counts = &td.state.e2e.counts;
-    assert_eq!(counts.refused_open.load(SeqCst), 0, "not read, not opened");
-    assert_eq!(counts.opened.load(SeqCst), 0);
-    assert_eq!(runs.load(SeqCst), ran, "the model did not run");
 }
 
 /// What [`a_nonce_draw_that_panics`] saw, each time after its request.
@@ -2496,39 +2112,6 @@ async fn a_gpu_td_without_gpu_evidence_serves_no_key_document() {
     }
 }
 
-/// SECURITY: a key document's NVML collection runs outside the quote lock
-/// that session quotes share (review of 2026-10-27, finding 1): a session
-/// quote asked while a GPU key document waits on a slow NVML (3 s here)
-/// takes no longer than one asked alone, give or take a second.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_key_documents_nvml_collection_does_not_hold_the_session_quote() {
-    let lab = Lab::new().await;
-    let runs = Arc::new(AtomicUsize::new(0));
-    let mut fake = lab.honest();
-    fake.gpu_delay = Duration::from_secs(3);
-    let td = ready_gpu_td(&lab, fake, &runs).await;
-    let t = Instant::now();
-    let r = call(&td, "GET", "/v2/attestation/session", None, vec![]).await;
-    assert_eq!(r.status, 200, "{}", String::from_utf8_lossy(&r.body));
-    let alone = t.elapsed();
-    let key = format!("/v2/e2e/key?nonce={}", hex(&[0x51; 32]));
-    let (endpoint, tls) = (td.endpoint.clone(), td.carrier_tls.clone());
-    let document = tokio::spawn(async move {
-        let mut send = mtls(&endpoint, &tls).await;
-        request(&mut send, "GET", &key, None, vec![]).await.status
-    });
-    tokio::time::sleep(Duration::from_millis(300)).await;
-    let t = Instant::now();
-    let r = call(&td, "GET", "/v2/attestation/session", None, vec![]).await;
-    let behind = t.elapsed();
-    assert_eq!(r.status, 200, "{}", String::from_utf8_lossy(&r.body));
-    assert_eq!(document.await.unwrap(), 200, "the slow document is served");
-    assert!(
-        behind < alone + Duration::from_secs(1),
-        "the session quote waited {behind:?} behind a key document's NVML (alone {alone:?})"
-    );
-}
-
 /// SECURITY: no byte string a carrier sends opens, panics or reaches the
 /// model: truncations and bit flips of a real sealed request, and noise;
 /// the route still answers afterwards.
@@ -2595,6 +2178,17 @@ struct Recorded {
 }
 
 impl LoadedModel for Recorded {
+    fn speaks_harmony(&self) -> bool {
+        self.inner.speaks_harmony()
+    }
+    fn generate_harmony(
+        &self,
+        prompt: &crate::prompt::Prompt,
+        params: &crate::backend::GenerationParams,
+        sink: &mut dyn crate::backend::TokenSink,
+    ) -> anyhow::Result<crate::harmony::Answer> {
+        self.inner.generate_harmony(prompt, params, sink)
+    }
     fn generate(
         &self,
         prompt: &crate::prompt::Prompt,
@@ -3062,6 +2656,17 @@ async fn a_sealed_stream_crosses_the_carrier_chunk_by_chunk_and_its_receipt_chec
 struct Cataloged(Box<dyn LoadedModel>);
 
 impl LoadedModel for Cataloged {
+    fn speaks_harmony(&self) -> bool {
+        self.0.speaks_harmony()
+    }
+    fn generate_harmony(
+        &self,
+        prompt: &crate::prompt::Prompt,
+        params: &crate::backend::GenerationParams,
+        sink: &mut dyn crate::backend::TokenSink,
+    ) -> anyhow::Result<crate::harmony::Answer> {
+        self.0.generate_harmony(prompt, params, sink)
+    }
     fn generate(
         &self,
         prompt: &crate::prompt::Prompt,
@@ -3155,18 +2760,20 @@ impl LoadedModel for Blind {
 
 /// A verified client of a ready TD serving `model`, and its carrier.
 async fn lab_serving(model: Maker) -> (Lab, Td, Carrier, Client) {
+    lab_serving_as(MODEL, model).await
+}
+
+/// [`lab_serving`] of a session of the catalog's model `name`.
+async fn lab_serving_as(name: &str, model: Maker) -> (Lab, Td, Carrier, Client) {
     let lab = Lab::new().await;
-    let td = start_td(
-        &lab,
-        Spec {
-            td: lab.honest(),
-            gpu: false,
-            model,
-            max_completion_tokens: 64,
-            quote_limits: cloud_serve::QuoteLimits::default(),
-        },
-    )
-    .await;
+    let spec = Spec {
+        td: lab.honest(),
+        gpu: false,
+        model,
+        max_completion_tokens: 64,
+        quote_limits: cloud_serve::QuoteLimits::default(),
+    };
+    let td = start_td_of(name, &lab, spec, Arc::new(test_random), 86_400).await;
     release_and_wait(&td).await;
     let carrier = Carrier::start(&lab, &td).await;
     let client = Caller::of(&carrier)
@@ -3330,6 +2937,317 @@ async fn thinking_is_refused_on_the_sealed_stream_before_the_model() {
     assert_eq!(runs.load(SeqCst), ran, "the model did not run");
 }
 
+/// The catalog's name [`gpt_oss`] is served under, a session of its own family.
+const GPT_OSS: &str = "gpt-oss:20b";
+
+/// The scripted gpt-oss under the catalog's digest for [`GPT_OSS`], counting
+/// its runs in `runs` (`harmony::scripted`).
+fn gpt_oss(runs: &Arc<AtomicUsize>) -> Maker {
+    let runs = runs.clone();
+    Arc::new(move |_| {
+        let mut model = crate::harmony::scripted::Model::new(crate::harmony::scripted::ANSWERED);
+        model.digest = digest_of(GPT_OSS);
+        model.runs = runs.clone();
+        Ok(Box::new(model) as Box<dyn LoadedModel>)
+    })
+}
+
+/// SECURITY: gpt-oss's first client path. A question sealed whole crosses
+/// the carrier unread; the answer the caller opens shows the analysis as
+/// `reasoning_content` and the final message as `content`, and x0ne-sdk
+/// checks both against the receipt, which signs the effort asked. No byte
+/// the carrier moved holds the question, the reasoning or the answer. A
+/// failure: a gpt-oss answer the caller cannot check, or a carrier that
+/// reads it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_sealed_gpt_oss_answer_crosses_the_carrier_and_both_channels_check() {
+    let runs = Arc::new(AtomicUsize::new(0));
+    let (_lab, _td, carrier, client) = lab_serving_as(GPT_OSS, gpt_oss(&runs)).await;
+    let caller = Caller::of(&carrier);
+    let body = serde_json::to_vec(&json!({
+        "messages": [{"role": "user", "content": QUESTION}],
+        "reasoning_effort": "high", "max_completion_tokens": 32}))
+    .unwrap();
+    let (request, pending) = client.seal_chat(&body, &test_random(), now()).unwrap();
+    let (status, response, _) = caller.send(request, ohttp::MEDIA_TYPE_REQUEST).await;
+    assert_eq!(status, 200, "{}", String::from_utf8_lossy(&response));
+    assert_eq!(runs.load(SeqCst), 1, "the model ran once");
+    let (answer, checked) = pending
+        .open_verified(&response, &digest_of(GPT_OSS), now())
+        .expect("the answer opens and its receipt checks");
+    assert_eq!(answer.status, 200);
+    let shown: Value = serde_json::from_slice(&answer.body).unwrap();
+    assert_eq!(shown["choices"][0]["finish_reason"], "stop");
+    let checked = checked.expect("a 200 carries a receipt");
+    assert_eq!(checked.text, "Paris is the capital.");
+    assert_eq!(checked.reasoning.as_deref(), Some("The user asks."));
+    assert_eq!(checked.signed["reasoning_effort"], json!("high"));
+    assert!(checked.signed["reasoning_commitment_hex"].is_string());
+    assert_carried_blind(
+        &carrier.seen,
+        &[QUESTION_NEEDLE, b"user asks", b"Paris", b"reasoning_effort"],
+    );
+}
+
+/// SECURITY: no log line, no error and no `/v2/ready` of a TD that serves
+/// gpt-oss holds a word of the question, of its reasoning or of its answer.
+/// A child process serves the sealed path with the scripted gpt-oss: a whole
+/// answer, one refused because it calls a tool (500), a prompt past the
+/// context (413), and 400s: a stop, a schema, a field named by the request's
+/// own words, at the top and in an object, and a JSON cut in its middle;
+/// then a TD whose load failed is asked. It checks each error, `/v2/ready`
+/// after each request, and all it wrote on stdout and stderr is read here. A
+/// failure: the text of a request where the host reads it.
+#[test]
+fn a_gpt_oss_question_and_its_answer_are_in_no_log_no_error_and_no_ready() {
+    const NAME: &str = "a_gpt_oss_question_and_its_answer_are_in_no_log_no_error_and_no_ready";
+    let Some(journal) = journal_of_a_child(NAME, gpt_oss_asked_and_refused) else {
+        return;
+    };
+    for needle in GPT_OSS_NEEDLES {
+        assert!(
+            !journal.contains(needle),
+            "{needle:?} is written: {journal}"
+        );
+    }
+}
+
+/// What the test `name` of this file writes on stdout and stderr in a
+/// process of its own, where it runs `served` to its end; `None` there.
+fn journal_of_a_child<F: std::future::Future<Output = ()>>(
+    name: &str,
+    served: impl FnOnce() -> F,
+) -> Option<String> {
+    const CHILD: &str = "X0NE_JOURNAL_CHILD";
+    const DONE: &str = "child: every case asked";
+    if std::env::var_os(CHILD).is_some() {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(4)
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(served());
+        eprintln!("{DONE}");
+        return None;
+    }
+    let test = format!("e2e_td_tests::{name}");
+    let out = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", &test, "--nocapture", "--test-threads=1"])
+        .env(CHILD, "1")
+        .output()
+        .unwrap();
+    let journal = String::from_utf8_lossy(&[out.stdout, out.stderr].concat()).into_owned();
+    assert!(out.status.success(), "{journal}");
+    assert!(
+        journal.contains(DONE),
+        "the child served nothing: {journal}"
+    );
+    Some(journal)
+}
+
+/// SECURITY: on a model that takes a `response_format` schema, the refusal
+/// of a schema gives back the path of its subschema in JSON Schema's own
+/// words and positions, and no property name: not to the caller who sent
+/// it, and nowhere else. A child serves the sealed path; the answer the
+/// caller opens holds the path and not the name, and neither what the
+/// carrier moved, `/v2/ready` nor all the child wrote holds the name. A
+/// failure: a name of the caller's schema in an error or where the host
+/// reads it.
+#[test]
+fn the_path_a_schema_error_gives_back_is_in_no_log_and_no_ready() {
+    const NAME: &str = "the_path_a_schema_error_gives_back_is_in_no_log_and_no_ready";
+    let served = || async {
+        let (_lab, td, carrier, client, runs) = stream_lab().await;
+        let ran = runs.load(SeqCst);
+        let schema = json!({"type": "object", "properties": {"Perrache": {"pattern": "a"}}});
+        let body = serde_json::to_vec(&json!({
+            "messages": [{"role": "user", "content": "hi"}],
+            "response_format": {"type": "json_schema",
+                "json_schema": {"name": "x", "schema": schema}}}))
+        .unwrap();
+        let (request, pending) = client.seal_chat(&body, &test_random(), now()).unwrap();
+        let (_, response, _) = Caller::of(&carrier)
+            .send(request, ohttp::MEDIA_TYPE_REQUEST)
+            .await;
+        let (answer, _) = pending
+            .open_verified(&response, &catalog_digest(), now())
+            .expect("the answer opens");
+        assert_eq!(answer.status, 400);
+        assert!(
+            contains(&answer.body, b"schema.properties[0]: `pattern`"),
+            "no path given back"
+        );
+        assert!(
+            !contains(&answer.body, QUESTION_NEEDLE),
+            "a property name in the 400"
+        );
+        assert_eq!(runs.load(SeqCst), ran, "the model did not run");
+        assert_carried_blind(&carrier.seen, &[QUESTION_NEEDLE]);
+        let ready = call(&td, "GET", "/v2/ready", None, vec![]).await;
+        assert!(contains(&ready.body, b"\"ready\":true"));
+        assert!(!contains(&ready.body, QUESTION_NEEDLE), "in /v2/ready");
+    };
+    if let Some(journal) = journal_of_a_child(NAME, served) {
+        assert!(!journal.contains("Perrache"), "written: {journal}");
+    }
+}
+
+/// Words of [`QUESTION`], and of the scripted gpt-oss's reasoning and answers.
+const GPT_OSS_NEEDLES: [&str; 5] = ["Perrache", "Grenoble", "user asks", "Paris", "capital."];
+
+/// What the child of the test above does.
+async fn gpt_oss_asked_and_refused() {
+    const CALLS: &str = "<|channel|> analysis <|message|> The user asks. <|end|> <|start|> \
+        assistant <|channel|> final <|message|> Paris <|call|>";
+    for (script, status) in [(crate::harmony::scripted::ANSWERED, 200), (CALLS, 500)] {
+        let model: Maker = Arc::new(move |_| {
+            let mut model = crate::harmony::scripted::Model::new(script);
+            model.digest = digest_of(GPT_OSS);
+            Ok(Box::new(model) as Box<dyn LoadedModel>)
+        });
+        let (_lab, td, carrier, client) = lab_serving_as(GPT_OSS, model).await;
+        let caller = Caller::of(&carrier);
+        let asked = |extra: Value| {
+            let mut body = json!({"messages": [{"role": "user", "content": QUESTION}],
+                "max_completion_tokens": 32});
+            for (k, v) in extra.as_object().unwrap() {
+                body[k] = v.clone();
+            }
+            serde_json::to_vec(&body).unwrap()
+        };
+        let whole = asked(json!({}));
+        let cut = whole[..whole.len() - 40].to_vec();
+        assert!(contains(&cut, QUESTION_NEEDLE));
+        let long = format!("{QUESTION}{}", " Paris".repeat(5000));
+        let schema = json!({"type": "object", "properties": {"Paris": {"pattern": "Paris"}}});
+        // Asked after each request: a later one may write over what an earlier one left there.
+        let ready = || async {
+            let ready = call(&td, "GET", "/v2/ready", None, vec![]).await;
+            let ready = String::from_utf8_lossy(&ready.body).into_owned();
+            for needle in GPT_OSS_NEEDLES {
+                assert!(!ready.contains(needle), "/v2/ready quotes a request");
+            }
+            ready
+        };
+        for (body, want) in [
+            (whole, status),
+            (
+                asked(json!({"messages": [{"role": "user", "content": long}]})),
+                413,
+            ),
+            (asked(json!({"stop": ["Grenoble"]})), 400),
+            (
+                asked(json!({"response_format": {"type": "json_schema",
+                    "json_schema": {"name": "x", "schema": schema}}})),
+                400,
+            ),
+            (asked(json!({"Perrache": 1})), 400),
+            (asked(json!({"x0ne": {"Perrache": 1}})), 400),
+            (asked(json!({"chat_template_kwargs": {"Perrache": 1}})), 400),
+            (asked(json!({"stream_options": {"Perrache": 1}})), 400),
+            (asked(json!({"response_format": {"type": "Perrache"}})), 400),
+            (
+                asked(json!({"messages": [{"role": "user", "content": "hi", "Perrache": 1}]})),
+                400,
+            ),
+        ] {
+            let (request, pending) = client.seal_chat(&body, &test_random(), now()).unwrap();
+            let (_, response, _) = caller.send(request, ohttp::MEDIA_TYPE_REQUEST).await;
+            let (answer, _) = pending
+                .open_verified(&response, &digest_of(GPT_OSS), now())
+                .expect("the answer opens");
+            let shown = String::from_utf8_lossy(&answer.body);
+            assert_eq!(answer.status, want, "{shown}");
+            if want != 200 {
+                for needle in GPT_OSS_NEEDLES {
+                    assert!(!shown.contains(needle), "an error quotes the request");
+                }
+            }
+            ready().await;
+        }
+        // The SDK seals no body cut in its middle: on the TD's own route.
+        let json = Some("application/json");
+        let broken = call(&td, "POST", "/v1/chat/completions", json, cut).await;
+        assert_eq!(broken.status, 400);
+        for needle in GPT_OSS_NEEDLES {
+            assert!(!contains(&broken.body, needle.as_bytes()), "quoted");
+        }
+        let ready = ready().await;
+        assert!(ready.contains("\"ready\":true"), "{ready}");
+        assert!(
+            ready.contains("\"streaming\":false"),
+            "a stream announced: {ready}"
+        );
+    }
+    let lab = Lab::new().await;
+    // A loader of an adapter's own, whose diagnostic holds the key it was given.
+    let spec = Spec {
+        td: lab.honest(),
+        gpu: false,
+        model: Arc::new(|key| {
+            let key = key.with_material(|m| format!("{m:?}"));
+            anyhow::bail!("the weights do not open with {key}")
+        }),
+        max_completion_tokens: 64,
+        quote_limits: cloud_serve::QuoteLimits::default(),
+    };
+    let td = start_td(&lab, spec).await;
+    let key = crate::channel_key::KeyRequest::to_json(&[9u8; 32]).into_bytes();
+    let r = call(&td, "POST", "/v2/key", Some("application/json"), key).await;
+    assert_eq!(r.status, 202);
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        let question = json!({"messages": [{"role": "user", "content": QUESTION}]});
+        let body = serde_json::to_vec(&question).unwrap();
+        let json = Some("application/json");
+        let answer = call(&td, "POST", "/v1/chat/completions", json, body).await;
+        assert_ne!(answer.status, 200);
+        let ready = call(&td, "GET", "/v2/ready", None, vec![]).await;
+        for said in [&answer.body, &ready.body] {
+            let said = String::from_utf8_lossy(said);
+            for needle in GPT_OSS_NEEDLES {
+                assert!(!said.contains(needle), "a TD without its model: {said}");
+            }
+        }
+        let v: Value = serde_json::from_slice(&ready.body).unwrap();
+        if v["state"] == "failed" {
+            let said = format!("model load failed: {}", crate::backend::WITHHELD);
+            assert_eq!(v["detail"], said, "the loader's words are said");
+            break;
+        }
+        assert!(Instant::now() < deadline, "no failure said: {v}");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// gpt-oss on the sealed stream is refused by name, inside the stream at a
+/// success's sizes, before the model: it is served whole only, thinking
+/// asked or not. A failure: a gpt-oss stream whose channels the framer
+/// counts as one content, or a refusal that sends the caller to a stream
+/// gpt-oss does not have.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn gpt_oss_is_refused_on_the_sealed_stream_before_the_model() {
+    let runs = Arc::new(AtomicUsize::new(0));
+    let (_lab, _td, carrier, client) = lab_serving_as(GPT_OSS, gpt_oss(&runs)).await;
+    for thinking in [json!(null), json!({"enable_thinking": true})] {
+        let body = serde_json::to_vec(&json!({"stream": true,
+            "messages": [{"role": "user", "content": QUESTION}],
+            "chat_template_kwargs": thinking}))
+        .unwrap();
+        let (sizes, answer, checked) = stream_through(&client, &carrier, &body).await;
+        assert_eq!(sizes, stream_sizes(16));
+        assert!(checked.is_none());
+        assert_eq!(answer.status, 400);
+        let error = answer.error.expect("refused inside the stream");
+        assert_eq!(
+            error["message"],
+            json!(crate::harmony::WHOLE_ONLY),
+            "{error}"
+        );
+    }
+    assert_eq!(runs.load(SeqCst), 0, "the model did not run");
+}
+
 /// SECURITY: a streamed text outside the schema asked is not signed: the
 /// TD checks it again at the end and ends the stream in an error event, at
 /// a success's sizes. The deltas already handed out are not verified, as
@@ -3440,34 +3358,6 @@ async fn the_c_abi_ends_a_stream_without_a_receipt_in_an_error() {
         }
     }
     assert_carried_blind(&carrier.seen, &[QUESTION_NEEDLE, ANSWER_NEEDLE]);
-}
-
-/// SECURITY: two answers twenty times apart in length, of two subjects,
-/// streamed: the carrier records the same chunk sizes, and each chunk
-/// leaves one tick after the one before whatever the text, measured here
-/// on the real stack (the exact instants are `e2e_stream`'s paused-clock
-/// tests). The offsets are printed (`--nocapture`). A failure is a size, an
-/// early chunk, or a time that follows the answer in three pairs in a row.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn two_streamed_answers_of_different_lengths_have_one_shape_on_the_wire() {
-    let (_lab, _td, carrier, client, _) = stream_lab().await;
-    assert!(long_answer().len() / ANSWER.len() >= 20);
-    // CI test-all, 30/10, load 23 on 24 cores: 1 pair in 15 drifted 101 ms
-    // apart, the long one late from its third tick on. Wall-clock: measured again.
-    // A loaded host can also give the short answer's text to several ticks: the
-    // chunks keep their sizes and ticks, and the pair is measured again too.
-    let mut drifts = Vec::new();
-    for _ in 0..3 {
-        match one_pair_on_the_wire(&client, &carrier).await {
-            Ok(()) => break,
-            Err(drift) => drifts.push(drift),
-        }
-    }
-    assert!(drifts.len() < 3, "every pair drifted or split: {drifts:?}");
-    assert_carried_blind(
-        &carrier.seen,
-        &[QUESTION_NEEDLE, ANSWER_NEEDLE, LONG_NEEDLE],
-    );
 }
 
 /// A short then a long answer streamed: their texts, receipts and sizes
@@ -3595,129 +3485,150 @@ fn assert_busy(r: &Streamed, tick: Duration, what: &str) {
     assert!(r.head < tick, "{what}: busy after {:?}", r.head);
 }
 
-/// SECURITY: a sealed stream's head, end and count of chunks are its own.
-/// The cloud TD keeps no queue: a question that comes while a stream holds
-/// the model is refused at once (503, `Retry-After: 5`, `code: "busy"`,
-/// before its first tick) and never starts when the stream ends. A alone,
-/// then A with B sent 0, 50 and 100 ms after A took the model: A's head,
-/// last chunk and count of chunks are the same, the count exact, the
-/// instants within half a tick. A and B sent together: one is answered in
-/// 16 chunks, the other told busy; neither takes 32. Until 2026-11-23 the
-/// TD queued B behind A, and B ended at 32 chunks. A failure is a stream
-/// whose time another caller moves.
+/// The TD's busy answer as the TD's routes give it, without a carrier
+/// ([`a_question_beside_a_stream_is_told_busy_in_no_time`]): 503,
+/// `Retry-After: 5` and `code: "busy"`, [`assert_busy`]'s checks but the
+/// carrier's reading time.
+fn assert_busy_answer(status: u16, headers: &HeaderMap, body: &[u8], what: &str) {
+    assert_eq!(status, 503, "{what}");
+    let retry = headers.get(header::RETRY_AFTER).map(|v| v.as_bytes());
+    assert_eq!(retry, Some(&b"5"[..]), "{what}");
+    let said: Value = serde_json::from_slice(body).unwrap();
+    assert_eq!(
+        said["error"]["code"],
+        crate::server::BUSY_CODE,
+        "{what}: {said}"
+    );
+}
+
+/// "At once", for the test below, on the TD's own clock: paused once the TD
+/// is ready and its client verified, the TD's routes called without the TLS
+/// channel. A sealed stream takes the model; a question asked 0, 50 and
+/// 100 ms after it, and 1.5 s after it, a tick before its end, is told busy
+/// (503, `Retry-After: 5`, `code: "busy"`) with no time of that clock
+/// passed between the question and its answer, read whole: nothing of the
+/// answer waits for a tick, for a stream's floor, or for the stream that
+/// holds the model. That stream ends on its own time all the same, 16
+/// chunks, the last within the tick that follows 16 ticks after its
+/// question, and the model ran once. A failure is a busy answer held for
+/// any time of the TD's: a tick, a floor, a place in a queue.
 ///
-/// Wall-clock: on a loaded host a chunk built late moves the chunks after
-/// it (`stream::Clock`), whoever else asks. CI test-release, 27/11, load 18
-/// to 24 on 24 cores: A's last chunk came 52.6 ms later with B than alone.
-/// A pair whose head or end moved by half a tick is measured again, A alone
-/// first, three pairs at most: B moves A's time if it does in all three.
-/// The count of chunks and B's busy answer are asserted in every pair.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_sealed_stream_ends_on_its_own_time_whoever_else_asks() {
-    let runs = Arc::new(AtomicUsize::new(0));
-    let (_lab, td, carrier, client) = lab_serving(scripted(&runs)).await;
-    let ran = runs.load(SeqCst);
-    let cadence = crate::e2e_stream::cadence_of(&td.state.config.config);
-    let tick = Duration::from_millis(u64::from(cadence.tick_ms));
+/// And on the host's clock, for what the TD's clock does not see: paused,
+/// it does not move while a thread is held. The routes run here on one
+/// thread, the runtime's only one, which polls the question's task and the
+/// stream's: the time of the thread that builds a busy answer is that
+/// thread's, on the host's clock less its waits for a CPU ([`CpuWaits`]),
+/// and each busy answer comes within a tick of it, the bound the carrier's
+/// reading was held to until 2026-12-18. A failure is a busy answer that
+/// holds the TD's thread: a sleep, a lock, a blocking call.
+///
+/// `holds`: the TD's routes hold their thread that long on each busy
+/// answer before it leaves ([`a_busy_answer_that_holds_its_thread_is_not_told_at_once`]);
+/// zero for the TD as it is.
+async fn a_question_beside_a_stream_is_told_busy_in_no_time(holds: Duration) {
+    use hyper::service::Service as _;
+    let (_lab, td, _carrier, client, runs) = stream_lab().await;
     let admission = &td.state.serving.admission;
-    let kind = ohttp::MEDIA_TYPE_CHUNKED_REQUEST;
+    tokio::time::pause();
+    let ran = runs.load(SeqCst);
     let ask = || {
         client
             .seal_chat_stream(&stream_question(QUESTION), &test_random(), now())
             .unwrap()
     };
-    // Until the model is taken (`taken`), or free again: a turn may end a
-    // moment after its last chunk is read.
-    let until = |taken: bool| async move {
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while (admission.in_flight() == 1) != taken {
-            assert!(Instant::now() < deadline, "the model never became {taken}");
-            tokio::time::sleep(Duration::from_millis(1)).await;
+    let routes = || {
+        let routes = cloud_serve::router(td.state.clone());
+        if holds.is_zero() {
+            return routes;
         }
-    };
-    let mut streams = Vec::new();
-    // A alone, measured first, then again before each pair measured again.
-    let mut reference = None;
-    for offset in [0, 50, 100].map(Duration::from_millis) {
-        let what = format!("B {offset:?} after A");
-        let mut moved = Vec::new();
-        loop {
-            let alone = match reference {
-                Some(alone) => alone,
-                None => {
-                    until(false).await;
-                    let (a, pa) = ask();
-                    let r = carry_stream(&carrier.state, kind, a).await;
-                    let alone = time_of(&r);
-                    assert_eq!((r.status, alone.2), (200, 16), "{alone:?}");
-                    streams.push((r, pa));
-                    *reference.insert(alone)
-                }
-            };
-            until(false).await;
-            let ((a, pa), (b, _)) = (ask(), ask());
-            let later = async {
-                until(true).await;
-                tokio::time::sleep(offset).await;
-                carry_stream(&carrier.state, kind, b).await
-            };
-            let (ra, rb) = tokio::join!(carry_stream(&carrier.state, kind, a), later);
-            let with = time_of(&ra);
-            println!(
-                "{what}: A alone {alone:?}, with B {with:?}; B {} after {:?}",
-                rb.status, rb.head
-            );
-            assert_eq!((ra.status, with.2), (200, alone.2), "{what}: {with:?}");
-            assert_busy(&rb, tick, &what);
-            let gap = widest_gap(&ra);
-            streams.push((ra, pa));
-            if with.0.abs_diff(alone.0) < tick / 2 && with.1.abs_diff(alone.1) < tick / 2 {
-                break;
+        let hold = move |r: Response| async move {
+            if r.status() == StatusCode::SERVICE_UNAVAILABLE {
+                std::thread::sleep(holds);
             }
-            moved.push(format!(
-                "with {with:?} alone {alone:?}, widest gap {:?} before chunk {}",
-                gap.0, gap.1
-            ));
-            assert!(
-                moved.len() < 3,
-                "{what}: head or end moved in 3 pairs of 3: {moved:?}"
-            );
-            reference = None;
-        }
-    }
-    until(false).await;
-    let ((a, pa), (b, pb)) = (ask(), ask());
-    let (ra, rb) = tokio::join!(
-        carry_stream(&carrier.state, kind, a),
-        carry_stream(&carrier.state, kind, b)
-    );
-    println!("together: statuses {} {}", ra.status, rb.status);
-    // Only a 200 is read as chunks: a 503 is a JSON body.
-    let (busy, answered) = if ra.status == 200 {
-        (rb, (ra, pa))
-    } else {
-        (ra, (rb, pb))
+            r
+        };
+        routes.layer(axum::middleware::map_response(hold))
     };
-    assert_eq!(answered.0.status, 200, "together");
-    let together = time_of(&answered.0);
-    println!("together: the one answered {together:?}");
-    assert_eq!(together.2, 16, "together: {together:?}");
-    assert_busy(&busy, tick, "together");
-    streams.push(answered);
-    // Each stream answered ran the model once; no busy question did.
-    let answered = streams.len();
-    for (r, mut p) in streams {
-        for (_, frame) in &r.frames {
-            p.push(frame).unwrap();
+    let post = |sealed: Vec<u8>| {
+        let svc = hyper_util::service::TowerToHyperService::new(routes());
+        let req = axum::http::Request::builder()
+            .method("POST")
+            .uri("/v2/e2e/chat")
+            .header(header::CONTENT_TYPE, ohttp::MEDIA_TYPE_CHUNKED_REQUEST)
+            .body(axum::body::Body::from(sealed))
+            .unwrap();
+        async move {
+            let resp = svc.call(req).await.unwrap();
+            let (head, body) = resp.into_parts();
+            let body = axum::body::to_bytes(body, 8 << 20).await.unwrap();
+            (head.status.as_u16(), head.headers, body)
         }
-        let (answer, checked) = p.finish(&catalog_digest(), now()).unwrap();
-        assert_eq!((answer.text.as_str(), checked.is_some()), (ANSWER, true));
+    };
+    let (a, mut pa) = ask();
+    let t = tokio::time::Instant::now();
+    let streamed = tokio::spawn(post(a));
+    while admission.in_flight() == 0 {
+        tokio::task::yield_now().await;
     }
+    let tick = crate::stream::TICK;
+    let me = CpuWaits::of_this_thread();
+    for offset in [0, 50, 100, 1500].map(Duration::from_millis) {
+        let what = format!("B {offset:?} after A");
+        tokio::time::sleep_until(t + offset).await;
+        let (b, _) = ask();
+        let asked = tokio::time::Instant::now();
+        let span = Span::begins(Instant::now, || me.so_far());
+        let (status, headers, body) = post(b).await;
+        let own = span.own(Instant::now, || me.so_far());
+        let took = asked.elapsed();
+        assert_busy_answer(status, &headers, &body, &what);
+        assert_eq!(took, Duration::ZERO, "{what}: busy after time of the TD's");
+        assert!(
+            own < tick,
+            "{what}: busy after {own:?} of its thread's own time"
+        );
+    }
+    let (status, _, wire) = streamed.await.unwrap();
+    assert_eq!((status, chunks_of(&wire).len()), (200, 16));
+    // Its last chunk is built 16 ticks after its question, and written
+    // within the tick.
+    let ended = t.elapsed();
+    assert!(ended >= tick * 16 && ended < tick * 17, "{ended:?}");
+    pa.push(&wire).unwrap();
+    let (answer, checked) = pa.finish(&catalog_digest(), now()).unwrap();
+    assert_eq!((answer.text.as_str(), checked.is_some()), (ANSWER, true));
+    // Nothing of a busy question starts once the stream has ended.
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(admission.in_flight(), 0);
     assert_eq!(
         runs.load(SeqCst),
-        ran + answered,
-        "a busy question never reached the model"
+        ran + 1,
+        "a busy question reached the model"
     );
+}
+
+/// What the paused part of the test above holds of a busy answer's time:
+/// a TD whose routes hold their thread 150 ms on a busy answer before it
+/// leaves, the 503 it should be all the same. The TD's clock, paused, does
+/// not move while its thread is held, and the carrier on the real stack may
+/// read late; that busy answer is not told at once. A failure is a busy
+/// answer that holds the TD's thread, let through: from 2026-12-18 to
+/// 2026-12-20 only the TD's clock held it (the second audit of the tests
+/// made to hold on a loaded host, finding 2).
+#[test]
+fn a_busy_answer_that_holds_its_thread_is_not_told_at_once() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let held = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        runtime.block_on(a_question_beside_a_stream_is_told_busy_in_no_time(
+            Duration::from_millis(150),
+        ));
+    }));
+    let said = held.expect_err("a busy answer that held its thread 150 ms, told at once");
+    let said = said.downcast_ref::<String>().cloned().unwrap_or_default();
+    assert!(said.contains("of its thread's own time"), "{said}");
 }
 
 /// The widest gap between two of a stream's chunks as the carrier read
@@ -3836,72 +3747,64 @@ async fn a_cut_altered_swapped_or_replayed_stream_is_refused_by_the_caller() {
     }
 }
 
-/// SECURITY: refused before the model (an empty conversation, a panic in
-/// the template), failed in it (a panic in the generation): each answer
-/// is a stream of the same sizes as a success's, 16 chunks, at the same
-/// rhythm; the caller reads the refusal or the error inside.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_refused_or_failed_stream_has_the_shape_of_a_success() {
-    let (_lab, _td, carrier, client, _) = stream_lab().await;
-    let empty = serde_json::to_vec(&json!({ "stream": true, "messages": [] })).unwrap();
-    let cases = [
-        (empty, 400),
-        (stream_question(PANIC_IN_TEMPLATE), 500),
-        (stream_question(PANIC_IN_GENERATION), 200),
-    ];
-    for (body, want) in cases {
-        let (request, mut pending) = client
-            .seal_chat_stream(&body, &test_random(), now())
-            .unwrap();
-        let r = carry_stream(&carrier.state, ohttp::MEDIA_TYPE_CHUNKED_REQUEST, request).await;
-        assert_eq!(r.status, 200);
-        let chunks = r.chunks();
-        let sizes: Vec<usize> = chunks.iter().map(|c| c.bytes.len()).collect();
-        assert_eq!(sizes, stream_sizes(16), "{want}");
-        let last = chunks.last().unwrap().at;
-        assert!(
-            last >= Duration::from_millis(1600)
-                && last < Duration::from_millis(1600) + CADENCE_SLACK,
-            "{want}: {last:?}"
-        );
-        for (_, frame) in &r.frames {
-            pending.push(frame).unwrap();
-        }
-        let (answer, checked) = pending.finish(&catalog_digest(), now()).unwrap();
-        assert_eq!(answer.status, want);
-        assert!(answer.error.is_some(), "{want}");
-        assert!(checked.is_none());
-    }
-}
-
 /// SECURITY: the places a stream holds on the TD, which a host can probe
 /// with requests of its own (a full queue, a full set of open streams: a
 /// 503 each), are held alike for a refusal and for an answer of 16 chunks:
 /// both taken at 0.5 s and 1.3 s, both free 100 ms after the last chunk
-/// was read. The queue place ends on the stream's clock
+/// was read, which comes within the tick that follows 1.6 s after the
+/// request, for either. The queue place ends on the stream's clock
 /// (`e2e_stream::TurnEnd`), the open stream place with the body. A failure
 /// is a refusal a probe tells from an answer.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+///
+/// On the TD's own clock: paused once the TD is ready and its client
+/// verified, the TD's routes called without the TLS channel; the instants
+/// are the stream's, whatever the host. Until 2026-12-18 the places were
+/// read across a carrier, 0.5 s and 1.3 s after the carrier began, on the
+/// host's clock: with every CPU of the host taken the carrier took more
+/// than 0.5 s to reach the TD, and a place not taken yet was read as a
+/// refusal that held none (one run in fifty). They still are, by
+/// `host_clock::a_refused_stream_holds_its_places_across_a_carrier`: a place
+/// freed on the host's clock, whatever the stream's, shows there alone.
+#[tokio::test]
 async fn a_refused_stream_holds_its_places_as_long_as_an_answer() {
-    let (_lab, td, carrier, client, _) = stream_lab().await;
+    use hyper::service::Service as _;
+    let (_lab, td, _carrier, client, _) = stream_lab().await;
     let admission = &td.state.serving.admission;
     let empty = serde_json::to_vec(&json!({ "stream": true, "messages": [] })).unwrap();
+    tokio::time::pause();
     let mut seen = Vec::new();
     for body in [stream_question(QUESTION), empty] {
         let (request, _) = client
             .seal_chat_stream(&body, &test_random(), now())
             .unwrap();
-        let state = carrier.state.clone();
-        let t = Instant::now();
-        let carried = tokio::spawn(async move {
-            carry_stream(&state, ohttp::MEDIA_TYPE_CHUNKED_REQUEST, request).await
+        let svc =
+            hyper_util::service::TowerToHyperService::new(cloud_serve::router(td.state.clone()));
+        let req = axum::http::Request::builder()
+            .method("POST")
+            .uri("/v2/e2e/chat")
+            .header(header::CONTENT_TYPE, ohttp::MEDIA_TYPE_CHUNKED_REQUEST)
+            .body(axum::body::Body::from(request))
+            .unwrap();
+        let t = tokio::time::Instant::now();
+        let read = tokio::spawn(async move {
+            let resp = svc.call(req).await.unwrap();
+            let status = resp.status().as_u16();
+            let wire = axum::body::to_bytes(resp.into_body(), 8 << 20)
+                .await
+                .unwrap();
+            (status, chunks_of(&wire).len())
         });
         let mut row = Vec::new();
         for at in [500, 1300] {
-            tokio::time::sleep_until((t + Duration::from_millis(at)).into()).await;
+            tokio::time::sleep_until(t + Duration::from_millis(at)).await;
             row.push((admission.in_flight(), admission.streams_open()));
         }
-        assert_eq!(carried.await.unwrap().chunks().len(), 16);
+        assert_eq!(read.await.unwrap(), (200, 16));
+        // Its last chunk: built 16 ticks after the request, written within
+        // the tick.
+        let ended = t.elapsed();
+        let tick = crate::stream::TICK;
+        assert!(ended >= tick * 16 && ended < tick * 17, "{ended:?}");
         tokio::time::sleep(Duration::from_millis(100)).await;
         row.push((admission.in_flight(), admission.streams_open()));
         seen.push(row);
@@ -3971,108 +3874,6 @@ async fn a_stream_that_could_outlive_the_session_is_refused_before_the_model() {
     assert_eq!(answer.status, 503);
     assert_eq!(answer.chunks, 16);
     assert_eq!(runs.load(SeqCst), ran, "the model did not run");
-}
-
-/// SECURITY (RFC 9458 §6.5.1): a chunked request is answered once; sent
-/// again, it gets the one refusal at its cadence and the model does not
-/// run again. A failure is a second stream for one request.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_replayed_chunked_request_is_refused_and_not_run_again() {
-    let (_lab, td, carrier, client, runs) = stream_lab().await;
-    let (request, _) = client
-        .seal_chat_stream(&stream_question(QUESTION), &test_random(), now())
-        .unwrap();
-    let ran = runs.load(SeqCst);
-    let r = carry_stream(
-        &carrier.state,
-        ohttp::MEDIA_TYPE_CHUNKED_REQUEST,
-        request.clone(),
-    )
-    .await;
-    assert_eq!(r.chunks().len(), 16);
-    let t = Instant::now();
-    let again = call(
-        &td,
-        "POST",
-        "/v2/e2e/chat",
-        Some(ohttp::MEDIA_TYPE_CHUNKED_REQUEST),
-        request,
-    )
-    .await;
-    assert_eq!(again.status, 400);
-    assert_eq!(
-        again.body,
-        serde_json::to_vec(&json!({ "error": REFUSED })).unwrap()
-    );
-    assert_cadence(t.elapsed(), "replayed");
-    assert_eq!(td.state.e2e.counts.refused_replay.load(SeqCst), 1);
-    assert_eq!(runs.load(SeqCst), ran + 1, "the model ran once");
-}
-
-/// The two paths do not cross: a chunked request sent as a whole one, or a
-/// whole one sent as chunked, is the one refusal, unopened as a chat; the
-/// largest chunked request is read, one byte more is not.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn the_paths_do_not_cross_and_the_chunked_route_reads_no_byte_more() {
-    let (_lab, td, carrier, client, _) = stream_lab().await;
-    let counts = &td.state.e2e.counts;
-    let (chunked, _) = client
-        .seal_chat_stream(&stream_question(QUESTION), &test_random(), now())
-        .unwrap();
-    let (whole, _) = client
-        .seal_chat(&question(QUESTION), &test_random(), now())
-        .unwrap();
-    for (body, ctype) in [
-        (chunked, ohttp::MEDIA_TYPE_REQUEST),
-        (whole, ohttp::MEDIA_TYPE_CHUNKED_REQUEST),
-    ] {
-        let t = Instant::now();
-        let r = call(&td, "POST", "/v2/e2e/chat", Some(ctype), body).await;
-        assert_eq!(r.status, 400, "{ctype}");
-        assert_eq!(
-            r.body,
-            serde_json::to_vec(&json!({ "error": REFUSED })).unwrap()
-        );
-        // The wire names a stream: its floor. A whole request: at once.
-        if ctype == ohttp::MEDIA_TYPE_CHUNKED_REQUEST {
-            assert_cadence(t.elapsed(), ctype);
-        } else {
-            assert_at_once(t.elapsed(), ctype);
-        }
-    }
-    assert_eq!(counts.opened.load(SeqCst), 0);
-
-    let (largest, mut pending) = client
-        .seal_chat_stream(
-            &stream_question(&"a".repeat(3 << 20)),
-            &test_random(),
-            now(),
-        )
-        .unwrap();
-    assert_eq!(largest.len(), x0ne_sdk::e2e::MAX_SEALED_STREAM_REQUEST);
-    let mut over = largest.clone();
-    let r = carry_stream(&carrier.state, ohttp::MEDIA_TYPE_CHUNKED_REQUEST, largest).await;
-    assert_eq!(r.status, 200);
-    for (_, frame) in &r.frames {
-        pending.push(frame).unwrap();
-    }
-    assert!(pending.finish(&catalog_digest(), now()).is_ok());
-    let refused_before = counts.refused_open.load(SeqCst);
-    over.push(0);
-    let r = call(
-        &td,
-        "POST",
-        "/v2/e2e/chat",
-        Some(ohttp::MEDIA_TYPE_CHUNKED_REQUEST),
-        over,
-    )
-    .await;
-    assert_eq!(r.status, 400);
-    assert_eq!(
-        counts.refused_open.load(SeqCst),
-        refused_before,
-        "not read, not opened"
-    );
 }
 
 /// A stream's queue place is back with its last chunk: a stream whose
@@ -4379,98 +4180,919 @@ async fn steps_once_still(steps: &AtomicUsize) -> usize {
     panic!("still generating after 20 s");
 }
 
-/// A sealed question, whole then streamed, whose carrier closes the
-/// connection once the model is three steps in: the generation stops there,
-/// as on the attested route (`service_prop_tests`, item 5), and the TD's
-/// queue place comes back. A failure is a TD that computes a sealed answer
-/// to its last token for a caller who left.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_caller_who_hangs_up_on_a_sealed_answer_stops_its_generation() {
-    const STEPS: usize = 300;
-    let lab = Lab::new().await;
-    let steps = Arc::new(AtomicUsize::new(0));
-    let model: Maker = {
-        let steps = steps.clone();
-        Arc::new(move |_| {
-            Ok(Box::new(Plodder {
-                steps: steps.clone(),
-            }) as Box<dyn LoadedModel>)
-        })
-    };
-    let td = start_td(
-        &lab,
-        Spec {
-            td: lab.honest(),
-            gpu: false,
-            model,
-            max_completion_tokens: STEPS,
-            quote_limits: cloud_serve::QuoteLimits::default(),
-        },
-    )
-    .await;
-    release_and_wait(&td).await;
-    let carrier = Carrier::start(&lab, &td).await;
-    let client = Caller::of(&carrier)
-        .verified(&lab.policy(&lab.honest()))
-        .await
-        .expect("the honest TD's key verifies");
-    let ask = |stream: bool| {
-        serde_json::to_vec(&json!({
-            "stream": stream,
-            "messages": [{ "role": "user", "content": "hi" }],
-            "max_tokens": STEPS,
-        }))
-        .unwrap()
-    };
-    let whole = client
-        .seal_chat(&ask(false), &test_random(), now())
-        .unwrap()
-        .0;
-    let streamed = client
-        .seal_chat_stream(&ask(true), &test_random(), now())
-        .unwrap()
-        .0;
-    for (what, ctype, sealed) in [
-        ("whole", ohttp::MEDIA_TYPE_REQUEST, whole),
-        ("streamed", ohttp::MEDIA_TYPE_CHUNKED_REQUEST, streamed),
-    ] {
-        let before = steps.load(SeqCst);
-        let mut send = mtls(&td.endpoint, &td.carrier_tls).await;
-        let req = axum::http::Request::builder()
-            .method("POST")
-            .uri("/v2/e2e/chat")
-            .header(header::HOST, "td")
-            .header(header::CONTENT_TYPE, ctype)
-            .body(axum::body::Body::from(sealed))
-            .unwrap();
-        send.ready().await.unwrap();
-        // The connection lives as long as this task: aborted, it is closed.
-        let asked = tokio::spawn(async move {
-            let answer = send.send_request(req).await;
-            std::future::pending::<()>().await;
-            drop((answer, send));
-        });
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while steps.load(SeqCst) < before + 3 {
-            assert!(
-                Instant::now() < deadline,
-                "{what}: the generation never began"
-            );
-            tokio::time::sleep(Duration::from_millis(2)).await;
-        }
-        asked.abort();
-        let ran = steps_once_still(&steps).await - before;
+/// The tests of this module held on the host's clock: `make ci` runs them
+/// alone, one at a time, in steps of their own (`test-timing*`,
+/// ci/inside.sh); the steps that run tests at once skip them: a host whose
+/// CPUs are all taken can fail them with nothing wrong in the code.
+mod host_clock {
+    use super::*;
+
+    /// `took` is the refusals' cadence, bounded both ways.
+    fn assert_cadence(took: Duration, what: &str) {
+        let floor = floor();
         assert!(
-            ran < STEPS / 2,
-            "{what}: {ran} of {STEPS} steps ran for a caller who had left"
+            took >= floor && took < floor + CADENCE_SLACK,
+            "{what}: {took:?}, the floor is {floor:?}"
         );
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while td.state.serving.admission.in_flight() != 0 {
+    }
+
+    /// `took` is under the floor: a refusal of a request not known to be a
+    /// stream leaves at once, as a whole answer's error.
+    fn assert_at_once(took: Duration, what: &str) {
+        let floor = floor();
+        assert!(took < floor, "{what}: {took:?}, held to the floor");
+    }
+
+    /// SECURITY: a sealed stream's head, end and count of chunks are its own.
+    /// The cloud TD keeps no queue: a question that comes while a stream holds
+    /// the model is refused at once (503, `Retry-After: 5`, `code: "busy"`,
+    /// before its first tick, as the carrier reads it) and never starts when
+    /// the stream ends. A alone,
+    /// then A with B sent 0, 50 and 100 ms after A took the model: A's head,
+    /// last chunk and count of chunks are the same, the count exact, the
+    /// instants within half a tick. A and B sent together: one is answered in
+    /// 16 chunks, the other told busy; neither takes 32. Until 2026-11-23 the
+    /// TD queued B behind A, and B ended at 32 chunks. A failure is a stream
+    /// whose time another caller moves.
+    ///
+    /// Wall-clock: on a loaded host a chunk built late moves the chunks after
+    /// it (`stream::Clock`), whoever else asks. CI test-release, 27/11, load 18
+    /// to 24 on 24 cores: A's last chunk came 52.6 ms later with B than alone.
+    /// A pair whose head or end moved by half a tick is measured again, A alone
+    /// first, three pairs at most: B moves A's time if it does in all three.
+    /// The count of chunks and B's busy answer are asserted in every pair.
+    ///
+    /// On the host's clock, the busy answer read within a tick by the carrier
+    /// as on the base: `make ci` runs this test alone ([`host_clock`]); with
+    /// every CPU of a host taken one run in twelve read a busy answer 105 to
+    /// 218 ms after its question left (2026-12-18). Last, on the TD's own clock,
+    /// paused, the TD's routes without the carrier
+    /// ([`a_question_beside_a_stream_is_told_busy_in_no_time`]): checks that only
+    /// add to the above, never stand for it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_sealed_stream_ends_on_its_own_time_whoever_else_asks() {
+        let runs = Arc::new(AtomicUsize::new(0));
+        let (_lab, td, carrier, client) = lab_serving(scripted(&runs)).await;
+        let ran = runs.load(SeqCst);
+        let cadence = crate::e2e_stream::cadence_of(&td.state.config.config);
+        let tick = Duration::from_millis(u64::from(cadence.tick_ms));
+        let admission = &td.state.serving.admission;
+        let kind = ohttp::MEDIA_TYPE_CHUNKED_REQUEST;
+        let ask = || {
+            client
+                .seal_chat_stream(&stream_question(QUESTION), &test_random(), now())
+                .unwrap()
+        };
+        // Until the model is taken (`taken`), or free again: a turn may end a
+        // moment after its last chunk is read.
+        let until = |taken: bool| async move {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while (admission.in_flight() == 1) != taken {
+                assert!(Instant::now() < deadline, "the model never became {taken}");
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        };
+        let mut streams = Vec::new();
+        // A alone, measured first, then again before each pair measured again.
+        let mut reference = None;
+        for offset in [0, 50, 100].map(Duration::from_millis) {
+            let what = format!("B {offset:?} after A");
+            let mut moved = Vec::new();
+            loop {
+                let alone = match reference {
+                    Some(alone) => alone,
+                    None => {
+                        until(false).await;
+                        let (a, pa) = ask();
+                        let r = carry_stream(&carrier.state, kind, a).await;
+                        let alone = time_of(&r);
+                        assert_eq!((r.status, alone.2), (200, 16), "{alone:?}");
+                        streams.push((r, pa));
+                        *reference.insert(alone)
+                    }
+                };
+                until(false).await;
+                let ((a, pa), (b, _)) = (ask(), ask());
+                let later = async {
+                    until(true).await;
+                    tokio::time::sleep(offset).await;
+                    carry_stream(&carrier.state, kind, b).await
+                };
+                let (ra, rb) = tokio::join!(carry_stream(&carrier.state, kind, a), later);
+                let with = time_of(&ra);
+                println!(
+                    "{what}: A alone {alone:?}, with B {with:?}; B {} after {:?}",
+                    rb.status, rb.head
+                );
+                assert_eq!((ra.status, with.2), (200, alone.2), "{what}: {with:?}");
+                assert_busy(&rb, tick, &what);
+                let gap = widest_gap(&ra);
+                streams.push((ra, pa));
+                if with.0.abs_diff(alone.0) < tick / 2 && with.1.abs_diff(alone.1) < tick / 2 {
+                    break;
+                }
+                moved.push(format!(
+                    "with {with:?} alone {alone:?}, widest gap {:?} before chunk {}",
+                    gap.0, gap.1
+                ));
+                assert!(
+                    moved.len() < 3,
+                    "{what}: head or end moved in 3 pairs of 3: {moved:?}"
+                );
+                reference = None;
+            }
+        }
+        until(false).await;
+        let ((a, pa), (b, pb)) = (ask(), ask());
+        let (ra, rb) = tokio::join!(
+            carry_stream(&carrier.state, kind, a),
+            carry_stream(&carrier.state, kind, b)
+        );
+        println!("together: statuses {} {}", ra.status, rb.status);
+        // Only a 200 is read as chunks: a 503 is a JSON body.
+        let (busy, answered) = if ra.status == 200 {
+            (rb, (ra, pa))
+        } else {
+            (ra, (rb, pb))
+        };
+        assert_eq!(answered.0.status, 200, "together");
+        let together = time_of(&answered.0);
+        println!("together: the one answered {together:?}");
+        assert_eq!(together.2, 16, "together: {together:?}");
+        assert_busy(&busy, tick, "together");
+        streams.push(answered);
+        // Each stream answered ran the model once; no busy question did.
+        let answered = streams.len();
+        for (r, mut p) in streams {
+            for (_, frame) in &r.frames {
+                p.push(frame).unwrap();
+            }
+            let (answer, checked) = p.finish(&catalog_digest(), now()).unwrap();
+            assert_eq!((answer.text.as_str(), checked.is_some()), (ANSWER, true));
+        }
+        assert_eq!(
+            runs.load(SeqCst),
+            ran + answered,
+            "a busy question never reached the model"
+        );
+        // "At once", on the TD's own clock: a runtime of its own, whose clock
+        // it pauses.
+        let paused = tokio::task::spawn_blocking(|| {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(a_question_beside_a_stream_is_told_busy_in_no_time(
+                    Duration::ZERO,
+                ));
+        });
+        paused.await.unwrap();
+    }
+    /// SECURITY: refused before the model (an empty conversation, a panic in
+    /// the template), failed in it (a panic in the generation): each answer
+    /// is a stream of the same sizes as a success's, 16 chunks, at the same
+    /// rhythm; the caller reads the refusal or the error inside.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_refused_or_failed_stream_has_the_shape_of_a_success() {
+        let (_lab, _td, carrier, client, _) = stream_lab().await;
+        let empty = serde_json::to_vec(&json!({ "stream": true, "messages": [] })).unwrap();
+        let cases = [
+            (empty, 400),
+            (stream_question(PANIC_IN_TEMPLATE), 500),
+            (stream_question(PANIC_IN_GENERATION), 200),
+        ];
+        for (body, want) in cases {
+            let (request, mut pending) = client
+                .seal_chat_stream(&body, &test_random(), now())
+                .unwrap();
+            let r = carry_stream(&carrier.state, ohttp::MEDIA_TYPE_CHUNKED_REQUEST, request).await;
+            assert_eq!(r.status, 200);
+            let chunks = r.chunks();
+            let sizes: Vec<usize> = chunks.iter().map(|c| c.bytes.len()).collect();
+            assert_eq!(sizes, stream_sizes(16), "{want}");
+            let last = chunks.last().unwrap().at;
             assert!(
-                Instant::now() < deadline,
-                "{what}: its place did not come back"
+                last >= Duration::from_millis(1600)
+                    && last < Duration::from_millis(1600) + CADENCE_SLACK,
+                "{want}: {last:?}"
             );
-            tokio::time::sleep(Duration::from_millis(20)).await;
+            for (_, frame) in &r.frames {
+                pending.push(frame).unwrap();
+            }
+            let (answer, checked) = pending.finish(&catalog_digest(), now()).unwrap();
+            assert_eq!(answer.status, want);
+            assert!(answer.error.is_some(), "{want}");
+            assert!(checked.is_none());
+        }
+    }
+
+    /// SECURITY: `a_refused_stream_holds_its_places_as_long_as_an_answer`
+    /// over the TLS channel, through a carrier, on the host's clock: the
+    /// places of a refusal and of an answer of 16 chunks, both taken 0.5 s and
+    /// 1.3 s after the carrier began, both free 100 ms after the last chunk
+    /// was read. A failure is a place freed on another clock than the
+    /// stream's (a cleanup's own timer), or a host with no CPU for the
+    /// carrier's first half second.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_refused_stream_holds_its_places_across_a_carrier() {
+        let (_lab, td, carrier, client, _) = stream_lab().await;
+        let admission = &td.state.serving.admission;
+        let empty = serde_json::to_vec(&json!({ "stream": true, "messages": [] })).unwrap();
+        let mut seen = Vec::new();
+        for body in [stream_question(QUESTION), empty] {
+            let (request, _) = client
+                .seal_chat_stream(&body, &test_random(), now())
+                .unwrap();
+            let state = carrier.state.clone();
+            let t = Instant::now();
+            let carried = tokio::spawn(async move {
+                carry_stream(&state, ohttp::MEDIA_TYPE_CHUNKED_REQUEST, request).await
+            });
+            let mut row = Vec::new();
+            for at in [500, 1300] {
+                tokio::time::sleep_until((t + Duration::from_millis(at)).into()).await;
+                row.push((admission.in_flight(), admission.streams_open()));
+            }
+            assert_eq!(carried.await.unwrap().chunks().len(), 16);
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            row.push((admission.in_flight(), admission.streams_open()));
+            seen.push(row);
+        }
+        assert_eq!(seen[0], vec![(1, 1), (1, 1), (0, 0)], "the answer's places");
+        assert_eq!(seen[1], seen[0], "the refusal's places");
+    }
+
+    /// SECURITY: two answers twenty times apart in length, of two subjects,
+    /// streamed: the carrier records the same chunk sizes, and each chunk
+    /// leaves one tick after the one before whatever the text, measured here
+    /// on the real stack (the exact instants are `e2e_stream`'s paused-clock
+    /// tests). The offsets are printed (`--nocapture`). A failure is a size, an
+    /// early chunk, or a time that follows the answer in three pairs in a row.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn two_streamed_answers_of_different_lengths_have_one_shape_on_the_wire() {
+        let (_lab, _td, carrier, client, _) = stream_lab().await;
+        assert!(long_answer().len() / ANSWER.len() >= 20);
+        // CI test-all, 30/10, load 23 on 24 cores: 1 pair in 15 drifted 101 ms
+        // apart, the long one late from its third tick on. Wall-clock: measured again.
+        // A loaded host can also give the short answer's text to several ticks: the
+        // chunks keep their sizes and ticks, and the pair is measured again too.
+        let mut drifts = Vec::new();
+        for _ in 0..3 {
+            match one_pair_on_the_wire(&client, &carrier).await {
+                Ok(()) => break,
+                Err(drift) => drifts.push(drift),
+            }
+        }
+        assert!(drifts.len() < 3, "every pair drifted or split: {drifts:?}");
+        assert_carried_blind(
+            &carrier.seen,
+            &[QUESTION_NEEDLE, ANSWER_NEEDLE, LONG_NEEDLE],
+        );
+    }
+
+    /// SECURITY: a model that panics on a question,
+    /// in its template before its turn or in its generation during it, answers
+    /// as a failed answer does: 200 sealed, an error padded to an answer's size
+    /// inside, when it is decided, as an answer leaves; never a 500 in clear,
+    /// which would tell the carrier that this question broke the model. The TD
+    /// answers the next question.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_panic_of_the_model_leaves_sealed_and_padded_as_an_answer() {
+        let lab = Lab::new().await;
+        let runs = Arc::new(AtomicUsize::new(0));
+        let td = ready_td(&lab, &runs).await;
+        let carrier = Carrier::start(&lab, &td).await;
+        let caller = Caller::of(&carrier);
+        let client = caller.verified(&lab.policy(&lab.honest())).await.unwrap();
+        let floor = floor();
+        let (honest, _) = caller.sealed(&client, QUESTION, now()).await;
+        let (status, reference, _) = caller.send(honest, ohttp::MEDIA_TYPE_REQUEST).await;
+        assert_eq!(status, 200);
+
+        for marker in [PANIC_IN_TEMPLATE, PANIC_IN_GENERATION] {
+            let (request, pending) = caller.sealed(&client, marker, now()).await;
+            let (status, response, took) = caller.send(request, ohttp::MEDIA_TYPE_REQUEST).await;
+            assert_eq!(
+                status,
+                200,
+                "{marker}: {}",
+                String::from_utf8_lossy(&response)
+            );
+            assert!(took < floor, "{marker}: held, left after {took:?}");
+            assert_eq!(
+                response.len(),
+                reference.len(),
+                "{marker}: an answer's size"
+            );
+            let answer = pending.open(&response).expect("sealed for the caller");
+            assert_eq!(answer.status, 500, "{marker}");
+            assert!(
+                crate::padding::is_size(answer.body.len() as u64, crate::padding::MIN_WHOLE_BYTES),
+                "{marker}: padded"
+            );
+        }
+        let (request, pending) = caller.sealed(&client, QUESTION, now()).await;
+        let (status, response, _) = caller.send(request, ohttp::MEDIA_TYPE_REQUEST).await;
+        assert_eq!(status, 200);
+        let (answer, _) = pending
+            .open_verified(&response, &catalog_digest(), now())
+            .unwrap();
+        assert_eq!(answer.status, 200, "the TD answers after the panics");
+        assert_carried_blind(
+            &carrier.seen,
+            &[QUESTION_NEEDLE, ANSWER_NEEDLE, b"scripted panic"],
+        );
+    }
+
+    /// SECURITY: the chat route reads the largest
+    /// request the SDK seals, its 4 MiB bucket, and refuses one byte more as it
+    /// refuses anything else, before trying to open it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn the_chat_route_reads_the_largest_sealed_request_and_no_byte_more() {
+        let lab = Lab::new().await;
+        let runs = Arc::new(AtomicUsize::new(0));
+        let td = ready_td(&lab, &runs).await;
+        let carrier = Carrier::start(&lab, &td).await;
+        let caller = Caller::of(&carrier);
+        let client = caller.verified(&lab.policy(&lab.honest())).await.unwrap();
+        let floor = floor();
+        let counts = &td.state.e2e.counts;
+        let (largest, pending) = client
+            .seal_chat(&question(&"a".repeat(3 << 20)), &test_random(), now())
+            .unwrap();
+        assert_eq!(largest.len(), x0ne_sdk::e2e::MAX_SEALED_REQUEST);
+        let ctype = Some(ohttp::MEDIA_TYPE_REQUEST);
+        let r = call(&td, "POST", "/v2/e2e/chat", ctype, largest.clone()).await;
+        assert_eq!(r.status, 200, "{}", String::from_utf8_lossy(&r.body));
+        assert!(pending.open(&r.body).is_ok());
+        assert_eq!(counts.opened.load(SeqCst), 1);
+
+        let mut over = largest;
+        over.push(0);
+        let t = Instant::now();
+        let r = call(&td, "POST", "/v2/e2e/chat", ctype, over).await;
+        assert_eq!(r.status, 400);
+        assert!(t.elapsed() < floor, "held: {:?}", t.elapsed());
+        assert_eq!(
+            r.body,
+            serde_json::to_vec(&json!({ "error": REFUSED })).unwrap()
+        );
+        assert_eq!(counts.refused_open.load(SeqCst), 0, "not read, not opened");
+    }
+
+    /// The TD's two queued routes give a queue place 30 s to send its body
+    /// (`server::admit`): a carrier that sends a head and no body holds the
+    /// place that long, not for as long as it stays connected. A sealed request
+    /// is then refused as any other, 400 and [`REFUSED`], unopened; a chat in
+    /// clear is told 408 in the error shape. Until 2026-11-10 neither was
+    /// answered and the place stayed taken.
+    ///
+    /// The routes are called without the TLS channel, the clock paused once the
+    /// TD is ready: the wait costs no time.
+    #[tokio::test]
+    async fn a_request_whose_body_does_not_come_gives_the_tds_queue_place_back() {
+        use hyper::service::Service as _;
+        let lab = Lab::new().await;
+        let runs = Arc::new(AtomicUsize::new(0));
+        let td = ready_td(&lab, &runs).await;
+        let admission = &td.state.serving.admission;
+        assert_eq!(admission.in_flight(), 0);
+        tokio::time::pause();
+        let (almost, wait) = (Duration::from_secs(29), Duration::from_secs(30));
+        let ran = runs.load(SeqCst);
+        for (path, ctype) in [
+            ("/v2/e2e/chat", ohttp::MEDIA_TYPE_REQUEST),
+            ("/v2/e2e/chat", ohttp::MEDIA_TYPE_CHUNKED_REQUEST),
+            ("/v1/chat/completions", "application/json"),
+        ] {
+            let svc = hyper_util::service::TowerToHyperService::new(cloud_serve::router(
+                td.state.clone(),
+            ));
+            let req = axum::http::Request::builder()
+                .method("POST")
+                .uri(path)
+                .header(header::CONTENT_TYPE, ctype)
+                .body(axum::body::Body::new(BodyThatNeverComes))
+                .unwrap();
+            let asked = tokio::time::Instant::now();
+            let answered = tokio::spawn(svc.call(req));
+            tokio::time::sleep(almost).await;
+            assert_eq!(admission.in_flight(), 1, "{path} {ctype}: held");
+            let resp = tokio::time::timeout(wait, answered)
+                .await
+                .unwrap_or_else(|_| panic!("{path} {ctype}: no answer {wait:?} past the wait"))
+                .unwrap()
+                .unwrap();
+            let took = asked.elapsed();
+            // A stream's refusal waits its floor; any other leaves at once.
+            let held = if ctype == ohttp::MEDIA_TYPE_CHUNKED_REQUEST {
+                floor()
+            } else {
+                Duration::ZERO
+            };
+            assert!(
+                took >= wait + held && took < wait + held + CADENCE_SLACK,
+                "{path} {ctype}: {took:?}"
+            );
+            let status = resp.status();
+            let body = axum::body::to_bytes(resp.into_body(), 1 << 20)
+                .await
+                .unwrap();
+            if path == "/v2/e2e/chat" {
+                assert_eq!(status, 400, "{ctype}");
+                assert_eq!(
+                    body,
+                    serde_json::to_vec(&json!({ "error": REFUSED })).unwrap()
+                );
+            } else {
+                assert_eq!(status, 408);
+                let said: Value = serde_json::from_slice(&body).unwrap();
+                assert_eq!(said["error"]["type"], crate::openai::error::TYPE, "{said}");
+            }
+            assert_eq!(admission.in_flight(), 0, "{path} {ctype}: given back");
+        }
+        let counts = &td.state.e2e.counts;
+        assert_eq!(counts.refused_open.load(SeqCst), 0, "not read, not opened");
+        assert_eq!(counts.opened.load(SeqCst), 0);
+        assert_eq!(runs.load(SeqCst), ran, "the model did not run");
+    }
+
+    /// SECURITY (c): a carrier that flips a bit of the sealed request, replays
+    /// it, sends it under another type, or one sealed an hour ago, gets one
+    /// answer from the TD: 400, the same body, at once; the
+    /// model never runs. The request it altered still opens afterwards.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn an_altered_replayed_or_stale_sealed_request_gets_one_uniform_refusal() {
+        let lab = Lab::new().await;
+        let runs = Arc::new(AtomicUsize::new(0));
+        let td = ready_td(&lab, &runs).await;
+        let carrier = Carrier::start(&lab, &td).await;
+        let caller = Caller::of(&carrier);
+        let client = caller.verified(&lab.policy(&lab.honest())).await.unwrap();
+        let ran = runs.load(SeqCst);
+        let (request, pending) = caller.sealed(&client, QUESTION, now()).await;
+        let mut bodies = Vec::new();
+
+        carrier.tamper(Tamper::FlipRequest);
+        let (status, body, took) = caller
+            .send(request.clone(), ohttp::MEDIA_TYPE_REQUEST)
+            .await;
+        assert_eq!(status, 400);
+        assert_at_once(took, "flipped");
+        bodies.push(body);
+        carrier.tamper(Tamper::None);
+
+        let (status, response, _) = caller
+            .send(request.clone(), ohttp::MEDIA_TYPE_REQUEST)
+            .await;
+        assert_eq!(status, 200, "the flip used nothing up");
+        assert!(pending
+            .open_verified(&response, &catalog_digest(), now())
+            .is_ok());
+
+        let (status, body, took) = caller
+            .send(request.clone(), ohttp::MEDIA_TYPE_REQUEST)
+            .await;
+        assert_eq!(status, 400, "replayed");
+        assert_at_once(took, "replayed");
+        bodies.push(body);
+
+        let (other, _) = caller.sealed(&client, QUESTION, now()).await;
+        let (status, body, took) = caller.send(other, "application/json").await;
+        assert_eq!(status, 400, "another type");
+        assert_at_once(took, "another type");
+        bodies.push(body);
+
+        let (stale, _) = caller.sealed(&client, QUESTION, now() - 3600).await;
+        let (status, body, took) = caller.send(stale, ohttp::MEDIA_TYPE_REQUEST).await;
+        assert_eq!(status, 400, "stale");
+        assert_at_once(took, "stale");
+        bodies.push(body);
+
+        let (ahead, _) = caller.sealed(&client, QUESTION, now() + 3600).await;
+        let (status, body, took) = caller.send(ahead, ohttp::MEDIA_TYPE_REQUEST).await;
+        assert_eq!(status, 400, "dated an hour ahead");
+        assert_at_once(took, "dated an hour ahead");
+        bodies.push(body);
+
+        let expected = serde_json::to_vec(&json!({ "error": REFUSED })).unwrap();
+        for body in &bodies {
+            assert_eq!(body, &expected, "{}", String::from_utf8_lossy(body));
+        }
+        assert_eq!(runs.load(SeqCst), ran + 1, "only the honest request ran");
+        let e2e = &td.state.e2e.counts;
+        assert_eq!(e2e.refused_open.load(SeqCst), 1);
+        assert_eq!(e2e.refused_replay.load(SeqCst), 3);
+        assert_carried_blind(&carrier.seen, &[QUESTION_NEEDLE, ANSWER_NEEDLE]);
+    }
+
+    /// SECURITY: the host sets the TD's wall clock. It lets a sealed request be
+    /// answered, moves the TD's clock 130 s on, where an honest request answered
+    /// makes the gateway drop the first one's entry, then sets the clock back
+    /// inside the first request's window and replays it. Until 2026-10-30 the
+    /// model answered it a second time: one more size and timing sample for the
+    /// host. Now the route's one refusal, and the model does not run.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_request_replayed_after_the_host_set_the_tds_clock_back_gets_no_answer() {
+        let lab = Lab::new().await;
+        let runs = Arc::new(AtomicUsize::new(0));
+        let td = ready_td(&lab, &runs).await;
+        let carrier = Carrier::start(&lab, &td).await;
+        let caller = Caller::of(&carrier);
+        let client = caller.verified(&lab.policy(&lab.honest())).await.unwrap();
+        let ran = runs.load(SeqCst);
+        let (request, _) = caller.sealed(&client, QUESTION, now()).await;
+        let (status, _, _) = caller
+            .send(request.clone(), ohttp::MEDIA_TYPE_REQUEST)
+            .await;
+        assert_eq!(status, 200);
+
+        td.clock_skew.store(130, SeqCst);
+        let (later, _) = caller.sealed(&client, QUESTION, now() + 130).await;
+        let (status, _, _) = caller.send(later, ohttp::MEDIA_TYPE_REQUEST).await;
+        assert_eq!(status, 200, "a request dated at the TD's new time");
+
+        td.clock_skew.store(10, SeqCst);
+        let (status, body, took) = caller.send(request, ohttp::MEDIA_TYPE_REQUEST).await;
+        assert_eq!(status, 400, "replayed with the TD's clock set back");
+        assert_at_once(took, "replayed with the clock set back");
+        assert_eq!(
+            body,
+            serde_json::to_vec(&json!({ "error": REFUSED })).unwrap()
+        );
+        assert_eq!(runs.load(SeqCst), ran + 2, "the two honest requests only");
+        let e2e = &td.state.e2e.counts;
+        assert_eq!(e2e.refused_replay.load(SeqCst), 1);
+        assert_eq!(e2e.opened.load(SeqCst), 2);
+    }
+
+    /// SECURITY: requests sealed to the TD's key, so
+    /// past the AEAD, that are not a chat request the gateway forwards: each gets
+    /// the route's one refusal, at once, and the model does not
+    /// run. Then an honest request is answered.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn opened_requests_that_are_no_chat_get_the_one_refusal() {
+        use x0ne_sdk::bhttp;
+        use x0ne_sdk::e2e::{chat_request, http_date, padded_len, CHAT_PATH, SENT_AT_HEADER};
+        let lab = Lab::new().await;
+        let runs = Arc::new(AtomicUsize::new(0));
+        let td = ready_td(&lab, &runs).await;
+        let ran = runs.load(SeqCst);
+        let config = ohttp::KeyConfig::parse(&td.state.e2e.key_config()).unwrap();
+        let chat = question(QUESTION);
+        let json = || ("content-type".to_string(), "application/json".to_string());
+        let date = || (SENT_AT_HEADER.to_string(), http_date(now()));
+        let inner = |method: &str, path: &str, headers: Vec<(String, String)>, content: &[u8]| {
+            bhttp::Request {
+                method: method.into(),
+                scheme: "https".into(),
+                authority: String::new(),
+                path: path.into(),
+                headers,
+                content: content.to_vec(),
+            }
+        };
+        let padded = |req: bhttp::Request| req.encode(padded_len(req.encode(0).len()).unwrap());
+        let honest = chat_request(&chat, now()).unwrap();
+        let mut framing = honest.clone();
+        framing[0] = 1;
+        let mut trailer = honest.clone();
+        *trailer.last_mut().unwrap() = 1;
+        let mut noise = vec![0u8; x0ne_sdk::e2e::MIN_PADDED];
+        for (i, b) in noise.iter_mut().enumerate() {
+            *b = (i.wrapping_mul(2_654_435_761) >> 11) as u8 | 0x40;
+        }
+        let hostile: Vec<(&str, Vec<u8>)> = vec![
+            ("not Binary HTTP", noise),
+            ("another framing", framing),
+            ("padding not zero", trailer),
+            (
+                "unpadded",
+                inner("POST", CHAT_PATH, vec![json(), date()], &chat).encode(0),
+            ),
+            (
+                "GET",
+                padded(inner("GET", CHAT_PATH, vec![json(), date()], &chat)),
+            ),
+            (
+                "another path",
+                padded(inner("POST", "/v1/models", vec![json(), date()], &chat)),
+            ),
+            (
+                "text/plain",
+                padded(inner(
+                    "POST",
+                    CHAT_PATH,
+                    vec![("content-type".into(), "text/plain".into()), date()],
+                    &chat,
+                )),
+            ),
+            (
+                "no content-type",
+                padded(inner("POST", CHAT_PATH, vec![date()], &chat)),
+            ),
+            (
+                "stream",
+                padded(inner(
+                    "POST",
+                    CHAT_PATH,
+                    vec![json(), date()],
+                    br#"{"messages":[{"role":"user","content":"hi"}],"stream":true}"#,
+                )),
+            ),
+            (
+                "not JSON",
+                padded(inner("POST", CHAT_PATH, vec![json(), date()], b"Perrache?")),
+            ),
+            (
+                "an array",
+                padded(inner("POST", CHAT_PATH, vec![json(), date()], b"[1]")),
+            ),
+            (
+                "no date",
+                padded(inner("POST", CHAT_PATH, vec![json()], &chat)),
+            ),
+            (
+                "two dates",
+                padded(inner(
+                    "POST",
+                    CHAT_PATH,
+                    vec![json(), date(), date()],
+                    &chat,
+                )),
+            ),
+            (
+                "not an IMF-fixdate",
+                padded(inner(
+                    "POST",
+                    CHAT_PATH,
+                    vec![json(), (SENT_AT_HEADER.into(), "yesterday".into())],
+                    &chat,
+                )),
+            ),
+        ];
+        let expected = serde_json::to_vec(&json!({ "error": REFUSED })).unwrap();
+        for (what, plaintext) in &hostile {
+            let (sealed, _) =
+                ohttp::encapsulate_request(&config, plaintext, &test_random()).unwrap();
+            let t = Instant::now();
+            let r = call(
+                &td,
+                "POST",
+                "/v2/e2e/chat",
+                Some(ohttp::MEDIA_TYPE_REQUEST),
+                sealed,
+            )
+            .await;
+            assert_eq!(r.status, 400, "{what}");
+            assert_eq!(r.body, expected, "{what}");
+            assert_at_once(t.elapsed(), what);
+        }
+        let counts = &td.state.e2e.counts;
+        assert_eq!(counts.refused_open.load(SeqCst), hostile.len() as u64);
+        assert_eq!(counts.opened.load(SeqCst), 0);
+        assert_eq!(runs.load(SeqCst), ran, "the model did not run");
+        let (sealed, _) = ohttp::encapsulate_request(&config, &honest, &test_random()).unwrap();
+        let r = call(
+            &td,
+            "POST",
+            "/v2/e2e/chat",
+            Some(ohttp::MEDIA_TYPE_REQUEST),
+            sealed,
+        )
+        .await;
+        assert_eq!(r.status, 200);
+        assert_eq!(runs.load(SeqCst), ran + 1);
+    }
+
+    /// SECURITY (RFC 9458 §6.5.1): a chunked request is answered once; sent
+    /// again, it gets the one refusal at its cadence and the model does not
+    /// run again. A failure is a second stream for one request.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_replayed_chunked_request_is_refused_and_not_run_again() {
+        let (_lab, td, carrier, client, runs) = stream_lab().await;
+        let (request, _) = client
+            .seal_chat_stream(&stream_question(QUESTION), &test_random(), now())
+            .unwrap();
+        let ran = runs.load(SeqCst);
+        let r = carry_stream(
+            &carrier.state,
+            ohttp::MEDIA_TYPE_CHUNKED_REQUEST,
+            request.clone(),
+        )
+        .await;
+        assert_eq!(r.chunks().len(), 16);
+        let t = Instant::now();
+        let again = call(
+            &td,
+            "POST",
+            "/v2/e2e/chat",
+            Some(ohttp::MEDIA_TYPE_CHUNKED_REQUEST),
+            request,
+        )
+        .await;
+        assert_eq!(again.status, 400);
+        assert_eq!(
+            again.body,
+            serde_json::to_vec(&json!({ "error": REFUSED })).unwrap()
+        );
+        assert_cadence(t.elapsed(), "replayed");
+        assert_eq!(td.state.e2e.counts.refused_replay.load(SeqCst), 1);
+        assert_eq!(runs.load(SeqCst), ran + 1, "the model ran once");
+    }
+
+    /// The two paths do not cross: a chunked request sent as a whole one, or a
+    /// whole one sent as chunked, is the one refusal, unopened as a chat; the
+    /// largest chunked request is read, one byte more is not.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn the_paths_do_not_cross_and_the_chunked_route_reads_no_byte_more() {
+        let (_lab, td, carrier, client, _) = stream_lab().await;
+        let counts = &td.state.e2e.counts;
+        let (chunked, _) = client
+            .seal_chat_stream(&stream_question(QUESTION), &test_random(), now())
+            .unwrap();
+        let (whole, _) = client
+            .seal_chat(&question(QUESTION), &test_random(), now())
+            .unwrap();
+        for (body, ctype) in [
+            (chunked, ohttp::MEDIA_TYPE_REQUEST),
+            (whole, ohttp::MEDIA_TYPE_CHUNKED_REQUEST),
+        ] {
+            let t = Instant::now();
+            let r = call(&td, "POST", "/v2/e2e/chat", Some(ctype), body).await;
+            assert_eq!(r.status, 400, "{ctype}");
+            assert_eq!(
+                r.body,
+                serde_json::to_vec(&json!({ "error": REFUSED })).unwrap()
+            );
+            // The wire names a stream: its floor. A whole request: at once.
+            if ctype == ohttp::MEDIA_TYPE_CHUNKED_REQUEST {
+                assert_cadence(t.elapsed(), ctype);
+            } else {
+                assert_at_once(t.elapsed(), ctype);
+            }
+        }
+        assert_eq!(counts.opened.load(SeqCst), 0);
+
+        let (largest, mut pending) = client
+            .seal_chat_stream(
+                &stream_question(&"a".repeat(3 << 20)),
+                &test_random(),
+                now(),
+            )
+            .unwrap();
+        assert_eq!(largest.len(), x0ne_sdk::e2e::MAX_SEALED_STREAM_REQUEST);
+        let mut over = largest.clone();
+        let r = carry_stream(&carrier.state, ohttp::MEDIA_TYPE_CHUNKED_REQUEST, largest).await;
+        assert_eq!(r.status, 200);
+        for (_, frame) in &r.frames {
+            pending.push(frame).unwrap();
+        }
+        assert!(pending.finish(&catalog_digest(), now()).is_ok());
+        let refused_before = counts.refused_open.load(SeqCst);
+        over.push(0);
+        let r = call(
+            &td,
+            "POST",
+            "/v2/e2e/chat",
+            Some(ohttp::MEDIA_TYPE_CHUNKED_REQUEST),
+            over,
+        )
+        .await;
+        assert_eq!(r.status, 400);
+        assert_eq!(
+            counts.refused_open.load(SeqCst),
+            refused_before,
+            "not read, not opened"
+        );
+    }
+
+    /// SECURITY: a key document's NVML collection runs outside the quote lock
+    /// that session quotes share (review of 2026-10-27, finding 1): a session
+    /// quote asked while a GPU key document waits on a slow NVML (3 s here)
+    /// takes no longer than one asked alone, give or take a second.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_key_documents_nvml_collection_does_not_hold_the_session_quote() {
+        let lab = Lab::new().await;
+        let runs = Arc::new(AtomicUsize::new(0));
+        let mut fake = lab.honest();
+        fake.gpu_delay = Duration::from_secs(3);
+        let td = ready_gpu_td(&lab, fake, &runs).await;
+        let t = Instant::now();
+        let r = call(&td, "GET", "/v2/attestation/session", None, vec![]).await;
+        assert_eq!(r.status, 200, "{}", String::from_utf8_lossy(&r.body));
+        let alone = t.elapsed();
+        let key = format!("/v2/e2e/key?nonce={}", hex(&[0x51; 32]));
+        let (endpoint, tls) = (td.endpoint.clone(), td.carrier_tls.clone());
+        let document = tokio::spawn(async move {
+            let mut send = mtls(&endpoint, &tls).await;
+            request(&mut send, "GET", &key, None, vec![]).await.status
+        });
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let t = Instant::now();
+        let r = call(&td, "GET", "/v2/attestation/session", None, vec![]).await;
+        let behind = t.elapsed();
+        assert_eq!(r.status, 200, "{}", String::from_utf8_lossy(&r.body));
+        assert_eq!(document.await.unwrap(), 200, "the slow document is served");
+        assert!(
+            behind < alone + Duration::from_secs(1),
+            "the session quote waited {behind:?} behind a key document's NVML (alone {alone:?})"
+        );
+    }
+
+    /// A sealed question, whole then streamed, whose carrier closes the
+    /// connection once the model is three steps in: the generation stops there,
+    /// as on the attested route (`service_prop_tests`, item 5), and the TD's
+    /// queue place comes back. A failure is a TD that computes a sealed answer
+    /// to its last token for a caller who left.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_caller_who_hangs_up_on_a_sealed_answer_stops_its_generation() {
+        const STEPS: usize = 300;
+        let lab = Lab::new().await;
+        let steps = Arc::new(AtomicUsize::new(0));
+        let model: Maker = {
+            let steps = steps.clone();
+            Arc::new(move |_| {
+                Ok(Box::new(Plodder {
+                    steps: steps.clone(),
+                }) as Box<dyn LoadedModel>)
+            })
+        };
+        let td = start_td(
+            &lab,
+            Spec {
+                td: lab.honest(),
+                gpu: false,
+                model,
+                max_completion_tokens: STEPS,
+                quote_limits: cloud_serve::QuoteLimits::default(),
+            },
+        )
+        .await;
+        release_and_wait(&td).await;
+        let carrier = Carrier::start(&lab, &td).await;
+        let client = Caller::of(&carrier)
+            .verified(&lab.policy(&lab.honest()))
+            .await
+            .expect("the honest TD's key verifies");
+        let ask = |stream: bool| {
+            serde_json::to_vec(&json!({
+                "stream": stream,
+                "messages": [{ "role": "user", "content": "hi" }],
+                "max_tokens": STEPS,
+            }))
+            .unwrap()
+        };
+        let whole = client
+            .seal_chat(&ask(false), &test_random(), now())
+            .unwrap()
+            .0;
+        let streamed = client
+            .seal_chat_stream(&ask(true), &test_random(), now())
+            .unwrap()
+            .0;
+        for (what, ctype, sealed) in [
+            ("whole", ohttp::MEDIA_TYPE_REQUEST, whole),
+            ("streamed", ohttp::MEDIA_TYPE_CHUNKED_REQUEST, streamed),
+        ] {
+            let before = steps.load(SeqCst);
+            let mut send = mtls(&td.endpoint, &td.carrier_tls).await;
+            let req = axum::http::Request::builder()
+                .method("POST")
+                .uri("/v2/e2e/chat")
+                .header(header::HOST, "td")
+                .header(header::CONTENT_TYPE, ctype)
+                .body(axum::body::Body::from(sealed))
+                .unwrap();
+            send.ready().await.unwrap();
+            // The connection lives as long as this task: aborted, it is closed.
+            let asked = tokio::spawn(async move {
+                let answer = send.send_request(req).await;
+                std::future::pending::<()>().await;
+                drop((answer, send));
+            });
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while steps.load(SeqCst) < before + 3 {
+                assert!(
+                    Instant::now() < deadline,
+                    "{what}: the generation never began"
+                );
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+            asked.abort();
+            let ran = steps_once_still(&steps).await - before;
+            assert!(
+                ran < STEPS / 2,
+                "{what}: {ran} of {STEPS} steps ran for a caller who had left"
+            );
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while td.state.serving.admission.in_flight() != 0 {
+                assert!(
+                    Instant::now() < deadline,
+                    "{what}: its place did not come back"
+                );
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
         }
     }
 }

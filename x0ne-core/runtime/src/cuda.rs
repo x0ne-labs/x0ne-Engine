@@ -201,6 +201,24 @@ pub fn blas() -> Result<&'static Blas> {
         .map_err(|e| Error::Gpu(e.clone()))
 }
 
+/// Takes the symbols of both libraries from `get`, before the first use of either: the CPU
+/// tests run an engine on a driver written in the test. Only with the `fault-hooks` feature.
+///
+/// # Safety
+///
+/// Every address `get` returns is a function of the signature this file declares for that name.
+#[cfg(feature = "fault-hooks")]
+#[doc(hidden)]
+pub unsafe fn install(
+    get: impl Fn(&str) -> std::result::Result<*mut c_void, String>,
+) -> std::result::Result<(), String> {
+    let (driver, blas) = (Driver::resolve(&get)?, Blas::resolve(&get)?);
+    if DRIVER.set(Ok(driver)).is_err() || BLAS.set(Ok(blas)).is_err() {
+        return Err("the driver was already opened".into());
+    }
+    Ok(())
+}
+
 /// Turns a driver status into a Result, with the driver's error name.
 pub fn check(r: CUresult, what: &str) -> Result<()> {
     if r == 0 {

@@ -49,9 +49,13 @@ make coverage-update # raise the baseline to the measure of HEAD
   `PATH` by default, and `SCCACHE_DISK`, `$CI_CACHE/sccache` by default, exist). One log per
   step under `$CI_CACHE/logs/`. The steps run in six lanes at once (`CI_LANES=0`: one
   after the other): `fmt ci-sh features deny gitleaks` (no build), `clippy test test-doc`,
-  `clippy-all doc test-all` (in `target/all`), `build-cloud comment-invariance
+  `clippy-all doc test-all test-proxy` (in `target/all`; `test-proxy` tests `x0ne-proxy`
+  alone, which `test` leaves out, then lints and tests it with its `dev-node` feature), `build-cloud comment-invariance
   release-refusal` (in `target/release`), `test-release` (in `target/test-release`)
-  and `core` (in `target/core`). A workspace of the tree may add steps of its own to
+  and `core` (in `target/core`). The tests held on the host's clock run after the lanes,
+  alone, one at a time: `test-timing`, `test-timing-all`, `test-timing-proxy` and
+  `test-timing-release`, each the command of the step it is named after, which skips
+  them (`ci/host-clock-ran.py`, inventories `ci/host-clock-tests*.txt`). A workspace of the tree may add steps of its own to
   these lanes, and `make` targets: its `ci/steps.sh`, sourced by `ci/inside.sh`, and its
   `ci/make.mk`, included by the `Makefile`. `core`
   (`ci/core-cpu.sh`) is the part of `x0ne-core/` that needs no GPU: its lock held to
@@ -81,8 +85,9 @@ make coverage-update # raise the baseline to the measure of HEAD
   each binary; a difference is red, with the sections that moved. See
   [Stripped binaries](#stripped-binaries). `release-refusal` (`ci/release-refusal.sh`)
   builds `x0ne-infer` with the profile `release` and its default features and runs
-  it on 22 cases, each with the exit code and the stderr text it requires: no
-  argument (87, `refused by a release build`), the CPU asked to serve (90), each
+  it on 24 cases, each with the exit code and the stderr text it requires: a
+  measurements file of TEST provenance, one that names no register, and no argument
+  while the built-in file is of either kind (87), the CPU asked to serve (90), each
   variable `x0ne-infer/src/harden.rs` refuses (73), `--device cuda:1` and `cpu:0`
   (81), `--attest gpu` and `CPU` (82), the lab server's flags (2), a session key or
   a pin in cloud mode (95): see [One recipe](#one-recipe). Then the session batch's
@@ -325,11 +330,16 @@ exit 2 and no output directory. The guard reads the environment only: `RUSTC`,
 configuration file are outside it.
 
 A release build refuses a measurements file with TEST provenance, and a build with
-`debug_assertions` does not (`x0ne-infer/src/measurements.rs`, exit 87). The built-in
-file of this version has TEST provenance, so `ci/release-refusal.sh <x0ne-infer>...`
-runs each binary on 22 cases (an empty directory, an empty environment but the case's
+`debug_assertions` does not (`x0ne-infer/src/measurements.rs`, exit 87).
+`ci/release-refusal.sh <x0ne-infer>...`
+runs each binary on 24 cases (an empty directory, an empty environment but the case's
 variable, stdin `/dev/null`, 30 s each) and requires each case's exit code and text on
-stderr: with no argument, exit 87 and `refused by a release build`; the 21 others are
+stderr: with a measurements file of TEST provenance made by the script, exit 87 and
+`refused by a release build`, with one that names no register, exit 87 and `names no
+register`; without an argument, the refusal the built-in file asks for, read from the
+tree's `measurements/<version>.json`. A file of a release run asks for none: that case is
+then not played, a line says so, and 23 are left. A file that is absent or of another
+shape stops the script (exit 2). The 21 others are
 refusals decided before any evidence, listed at the head of the script (exits 90, 73,
 81, 82, 2 and 95). It runs in `make ci`
 (step `release-refusal`, on `x0ne-infer` built with the profile `release` and its
@@ -338,8 +348,7 @@ default features). No `.deb` and no release archive ships `x0ne-infer` since
 `ci/tests/ci-sh.sh`). Measured on 2026-10-25: the stripped `x0ne-infer` of a
 plain `cargo build --release` exits 87; one built outside these scripts with
 `CARGO_PROFILE_RELEASE_DEBUG_ASSERTIONS=true`, then stripped, printed `allowed because
-this is a debug build`, exited 64, and the script exited 1. The probe needs a TEST
-file: once the built-in file is a signed release one, it needs another.
+this is a debug build`, exited 64, and the script exited 1.
 
 ## Which recipe reproduces which binary
 

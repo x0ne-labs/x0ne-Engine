@@ -575,7 +575,7 @@ fn rows() -> Vec<Row> {
             // In OpenAI's shape, unpadded.
             td: api_error(421, crate::server::MISDIRECTED),
             cloud: td_ok,
-            relay: api_error(403, "is not this endpoint"),
+            relay: api_error(403, crate::local_api::NOT_THIS_HOST),
         },
         // Only the relay asks for a bearer, by design.
         Row {
@@ -1374,197 +1374,12 @@ fn floor() -> Duration {
     crate::stream::TICK * u32::try_from(crate::padding::MIN_TICKS).unwrap()
 }
 
-/// A whole answer the validator refuses, or one naming a model the TD does
-/// not serve, leaves as an answer does: the body of a 200's size,
-/// a head of a 200's length, when it is decided, held to no floor.
-/// `server.rs`'s own test covers the refusals made after the validator
-/// (empty messages, `x0ne.adapter`, the 404) and the 500. A failure is a
-/// refusal the host tells from an answer by its size or time.
+/// A refusal repeats nothing of a name the request chose, on both TD
+/// routers: a name past 16 KiB, quoted whole, made it leave at the next
+/// Padme size. A failure is a refusal larger than a 200, or one quoting a
+/// byte of the name.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_whole_answer_the_validator_refuses_is_padded_as_an_answer() {
-    let addr =
-        crate::server::tests::spawn_serving(Box::new(Scripted::default()), Serving::default())
-            .await;
-    let json = Some("application/json");
-    let ok = post_td(addr, &says("hi").to_string(), json).await;
-    assert_eq!(ok.status, 200);
-    let mut cases = Vec::new();
-    for (extra, status, says_) in [
-        (json!({"logprobs": true}), 400, "logprobs"),
-        (json!({"n": 2}), 400, "n: only 1"),
-        (json!({"tools": weather_tool()}), 400, TOOLS),
-        (json!({"stream": "yes"}), 400, "stream: must be"),
-        (
-            json!({"stream_options": {"include_usage": true}}),
-            400,
-            "only with stream: true",
-        ),
-        (json!({"temperature": 3}), 400, "temperature"),
-        (json!({"messages": 5}), 422, "invalid type"),
-        (
-            json!({"messages": [{"role": "user", "content": [{"type": "text", "text": "hi"}]}]}),
-            422,
-            "expected a string",
-        ),
-        (json!({"model": "gpt-4o"}), 404, "not served here"),
-    ] {
-        let mut body = says("hi");
-        for (k, v) in extra.as_object().unwrap() {
-            body[k] = v.clone();
-        }
-        cases.push((body.to_string(), status, says_));
-    }
-    cases.push(("[]".into(), 422, "the body must be a JSON object"));
-    for (body, status, says_) in cases {
-        let got = post_td(addr, &body, json).await;
-        assert_eq!(got.status, status, "{body}");
-        assert_eq!(
-            got.body.len(),
-            ok.body.len(),
-            "{body}: not padded as an answer"
-        );
-        assert_eq!(got.head, ok.head, "{body}: a head of its own length");
-        assert!(got.pad_header, "{body}: no x0ne-pad");
-        assert!(got.took < floor(), "{body}: held {:?}", got.took);
-        let error: Value = serde_json::from_slice(&got.body).unwrap();
-        assert!(
-            error["error"]["message"]
-                .as_str()
-                .is_some_and(|e| e.contains(says_)),
-            "{body}: {error}"
-        );
-        assert_eq!(error["error"]["type"], crate::openai::error::TYPE, "{body}");
-    }
-}
-
-/// A body axum's JSON extractor rejects never reaches the validator: it
-/// leaves by a status of its own, in OpenAI's shape, padded as a whole
-/// answer's refusal
-/// (its sentence names where the JSON broke). The relay never sends such a
-/// body to its TD. A failure is one the host tells from an answer.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_body_the_extractor_rejects_leaves_the_td_as_a_whole_refusal() {
-    let addr =
-        crate::server::tests::spawn_serving(Box::new(Scripted::default()), Serving::default())
-            .await;
-    let hi = says("hi").to_string();
-    let ok = post_td(addr, &hi, Some("application/json")).await;
-    assert_eq!(ok.status, 200);
-    for (body, content_type, status) in [
-        (r#"{"messages": ["#, Some("application/json"), 400),
-        (hi.as_str(), None, 415),
-        (hi.as_str(), Some("text/plain"), 415),
-    ] {
-        let got = post_td(addr, body, content_type).await;
-        assert_eq!(got.status, status, "{body} {content_type:?}");
-        assert!(
-            got.content_type.starts_with("application/json"),
-            "{content_type:?}: {}",
-            got.content_type
-        );
-        let error: Value = serde_json::from_slice(&got.body).unwrap();
-        assert_eq!(error["error"]["type"], crate::openai::error::TYPE);
-        assert!(got.pad_header, "{content_type:?}: no x0ne-pad");
-        assert_eq!(got.body.len(), ok.body.len(), "{content_type:?}");
-        assert_eq!(
-            got.head, ok.head,
-            "{content_type:?}: a head of its own length"
-        );
-        assert!(got.took < floor(), "{content_type:?}: held {:?}", got.took);
-    }
-}
-
-/// A refusal that names part of the request, a field
-/// the validator does not know in a stream or where the extractor found the
-/// JSON broken, leaves the TD as a whole answer's refusal, on both TD
-/// routers: its status and text kept, padded to a size; so does a body
-/// without a JSON content type. A stream's leaves at the floor; one of a
-/// request that names no stream at once, as a whole answer's error. They
-/// left unpadded, their size the length of the name they quote. A failure
-/// is a refusal whose size follows the request, a stream's off its floor,
-/// or another held to it.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_refusal_naming_part_of_the_request_leaves_as_a_whole_refusal() {
-    let addr =
-        crate::server::tests::spawn_serving(Box::new(Scripted::default()), Serving::default())
-            .await;
-    let cloud = crate::cloud_e2e_tests::contract_up(
-        crate::padding::Tick::PRODUCTION,
-        Scripted::default().maker(),
-        crate::local_api::TD_BUSY_WAIT_AT_MOST,
-    )
-    .await;
-    let json = Some("application/json");
-    let ok = post_td(addr, &says("hi").to_string(), json).await;
-    assert_eq!(ok.status, 200);
-    let mut cases = Vec::new();
-    for n in [4, 400] {
-        let name = "k".repeat(n);
-        let mut streamed = says("hi");
-        streamed["stream"] = json!(true);
-        streamed[name.as_str()] = json!(1);
-        let unknown = format!("{}: not supported", crate::openai::error::quoted(&name));
-        cases.push((streamed.to_string(), json, 400, unknown, n));
-        let broken = format!(r#"{{"{name}": ["#);
-        let parse = "Failed to parse the request body as JSON".to_string();
-        cases.push((broken, json, 400, parse, n));
-    }
-    let typed = "Content-Type: application/json".to_string();
-    cases.push((says("hi").to_string(), None, 415, typed, 0));
-    let mut failed = Vec::new();
-    for (body, content_type, status, says_, n) in cases {
-        let streamed = body.contains(r#""stream":true"#);
-        let td = post_td(addr, &body, content_type).await;
-        let asked = chat(json!({}));
-        let asked = if content_type.is_some() {
-            asked
-        } else {
-            asked.without_content_type()
-        };
-        let t0 = std::time::Instant::now();
-        let routes = Target::Routes(cloud.td.clone());
-        let routed = send(&routes, &asked, body.clone().into_bytes()).await;
-        let routed_took = t0.elapsed();
-        eprintln!(
-            "{status} ({says_:.40}, a name of {n} bytes): TD {} bytes, head {} \
-             (a 200's: {} and {}), x0ne-pad {}, after {:?}; cloud TD {} bytes, after {routed_took:?}",
-            td.body.len(),
-            td.head,
-            ok.body.len(),
-            ok.head,
-            td.pad_header,
-            td.took,
-            routed.body.len()
-        );
-        let error: Value = serde_json::from_slice(&td.body).unwrap();
-        assert_eq!(td.status, status, "{error}");
-        assert_eq!(routed.status, status, "{}", routed.text());
-        assert!(
-            error["error"]["message"]
-                .as_str()
-                .is_some_and(|m| m.contains(&says_)),
-            "{error}"
-        );
-        if td.body.len() != ok.body.len()
-            || td.head != ok.head
-            || !td.pad_header
-            || (td.took >= floor()) != streamed
-            || routed.body.len() != ok.body.len()
-            || !routed.pad_header
-            || (routed_took >= floor()) != streamed
-        {
-            failed.push(format!("{status} {says_:.40} ({n})"));
-        }
-    }
-    assert!(failed.is_empty(), "not as a whole refusal: {failed:?}");
-}
-
-/// A refusal quotes at most 64 bytes of a name the
-/// request chose, cut on a character, on both TD routers: a name past
-/// 16 KiB made it leave at the next Padme size. A failure is a refusal
-/// larger than a 200, or one quoting more of the name.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_name_past_16_kib_is_quoted_cut_and_leaves_at_one_size() {
+async fn a_name_past_16_kib_is_not_repeated_and_leaves_at_one_size() {
     let addr = crate::server::tests::spawn_serving(
         Box::new(Scripted::default()),
         crate::server::tests::short_tick(),
@@ -1579,10 +1394,8 @@ async fn a_name_past_16_kib_is_quoted_cut_and_leaves_at_one_size() {
     let json = Some("application/json");
     let ok = post_td(addr, &says("hi").to_string(), json).await;
     assert_eq!(ok.status, 200);
-    // 20001 bytes; the 64th byte falls inside an é, so 63 are quoted.
+    // 20001 bytes.
     let long = format!("k{}", "é".repeat(10_000));
-    let cut = format!("k{}", "é".repeat(31));
-    let too_much = format!("k{}", "é".repeat(32));
     let named = || {
         let mut named = serde_json::Map::new();
         named.insert(long.clone(), json!(1));
@@ -1624,14 +1437,14 @@ async fn a_name_past_16_kib_is_quoted_cut_and_leaves_at_one_size() {
         ] {
             let error: Value = serde_json::from_str(&said).unwrap();
             let message = error["error"]["message"].as_str().unwrap_or_default();
-            let shown: String = message.chars().filter(|c| *c != 'é').take(60).collect();
+            let shown: String = message.chars().take(60).collect();
             eprintln!(
                 "{on}: {status}, {len} bytes (a 200: {}), message of {} bytes: {shown}",
                 ok.body.len(),
                 message.len()
             );
             assert_eq!(status, 400, "{on}: {shown}");
-            if len != ok.body.len() || message.contains(&too_much) || !message.contains(&cut) {
+            if len != ok.body.len() || message.contains('é') {
                 failed.push(format!("{on}: {len} bytes, {shown}"));
             }
         }
@@ -1642,6 +1455,86 @@ async fn a_name_past_16_kib_is_quoted_cut_and_leaves_at_one_size() {
         failed.len(),
         2 * bodies.len()
     );
+}
+
+/// A model prompted as Ministral 3 is on x0ne Core: what its template refuses
+/// is the server's 400 (`core_backend::core_try_chat_prompt`).
+struct PromptedAsMinistral3;
+
+impl LoadedModel for PromptedAsMinistral3 {
+    fn generate(
+        &self,
+        _: &crate::prompt::Prompt,
+        _: usize,
+    ) -> anyhow::Result<(String, (u32, u32))> {
+        Ok(("t".into(), (1, 1)))
+    }
+    fn try_chat_prompt(
+        &self,
+        messages: &[crate::server::ChatMessage],
+    ) -> anyhow::Result<crate::prompt::Prompt> {
+        crate::arch::Architecture::Ministral3
+            .try_chat_prompt_with(messages, None)
+            .map_err(|why| crate::backend::ChatRefused(why).into())
+    }
+    fn model_digest_hex(&self) -> String {
+        "c0ffee".into()
+    }
+    fn compute_device(&self) -> String {
+        "cpu".into()
+    }
+    fn isolation(&self) -> Isolation {
+        Isolation::NONE_OF_IT
+    }
+}
+
+/// SECURITY: a role of 20 001 bytes that Ministral 3's template refuses is
+/// not repeated in the 400, whole or streamed, which names the roles the
+/// template takes and leaves at the size of a 200. A failure: a refusal
+/// that quotes `messages[].role`, or whose size follows it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_role_past_16_kib_is_not_repeated_and_leaves_at_one_size() {
+    let addr = crate::server::tests::spawn_serving(
+        Box::new(PromptedAsMinistral3),
+        crate::server::tests::short_tick(),
+    )
+    .await;
+    let json = Some("application/json");
+    let ok = post_td(addr, &says("hi").to_string(), json).await;
+    assert_eq!(ok.status, 200);
+    // 20001 bytes.
+    let long = format!("k{}", "é".repeat(10_000));
+    let mut failed = Vec::new();
+    for role in ["client-2741", long.as_str()] {
+        for stream in [false, true] {
+            for (messages, takes) in [
+                (
+                    json!([{"role": "user", "content": "hi"}, {"role": role, "content": "more"}]),
+                    "assistant, system or user",
+                ),
+                (
+                    json!([{"role": role, "content": "more"}, {"role": "user", "content": "hi"}]),
+                    "user, system or assistant",
+                ),
+            ] {
+                let body = json!({"messages": messages, "stream": stream}).to_string();
+                let td = post_td(addr, &body, json).await;
+                let said = String::from_utf8_lossy(&td.body).into_owned();
+                let error: Value = serde_json::from_str(&said).unwrap();
+                let message = error["error"]["message"].as_str().unwrap_or_default();
+                let shown: String = message.chars().take(100).collect();
+                assert_eq!(td.status, 400, "{shown}");
+                if td.body.len() != ok.body.len()
+                    || said.contains('é')
+                    || said.contains("2741")
+                    || !message.contains(takes)
+                {
+                    failed.push(format!("{} bytes, stream {stream}: {shown}", td.body.len()));
+                }
+            }
+        }
+    }
+    assert!(failed.is_empty(), "{} of 8: {failed:#?}", failed.len());
 }
 
 /// The chunks of the TD's stream, by their exact keys, and the size of
@@ -1727,5 +1620,199 @@ async fn the_td_stream_chunks_keep_their_keys_and_their_frame_size() {
             "the padding left in the role frame for a model of {} bytes",
             model.len()
         );
+    }
+}
+
+/// The tests of this module held on the host's clock: `make ci` runs them
+/// alone, one at a time, in steps of their own (`test-timing*`,
+/// ci/inside.sh); the steps that run tests at once skip them: a host whose
+/// CPUs are all taken can fail them with nothing wrong in the code.
+mod host_clock {
+    use super::*;
+
+    /// A whole answer the validator refuses, or one naming a model the TD does
+    /// not serve, leaves as an answer does: the body of a 200's size,
+    /// a head of a 200's length, when it is decided, held to no floor.
+    /// `server.rs`'s own test covers the refusals made after the validator
+    /// (empty messages, `x0ne.adapter`, the 404) and the 500. A failure is a
+    /// refusal the host tells from an answer by its size or time.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_whole_answer_the_validator_refuses_is_padded_as_an_answer() {
+        let addr =
+            crate::server::tests::spawn_serving(Box::new(Scripted::default()), Serving::default())
+                .await;
+        let json = Some("application/json");
+        let ok = post_td(addr, &says("hi").to_string(), json).await;
+        assert_eq!(ok.status, 200);
+        let mut cases = Vec::new();
+        for (extra, status, says_) in [
+            (json!({"logprobs": true}), 400, "logprobs"),
+            (json!({"n": 2}), 400, "n: only 1"),
+            (json!({"tools": weather_tool()}), 400, TOOLS),
+            (json!({"stream": "yes"}), 400, "stream: must be"),
+            (
+                json!({"stream_options": {"include_usage": true}}),
+                400,
+                "only with stream: true",
+            ),
+            (json!({"temperature": 3}), 400, "temperature"),
+            (json!({"messages": 5}), 422, "invalid type"),
+            (
+                json!({"messages": [{"role": "user", "content": [{"type": "text", "text": "hi"}]}]}),
+                422,
+                "expected a string",
+            ),
+            (json!({"model": "gpt-4o"}), 404, "not served here"),
+        ] {
+            let mut body = says("hi");
+            for (k, v) in extra.as_object().unwrap() {
+                body[k] = v.clone();
+            }
+            cases.push((body.to_string(), status, says_));
+        }
+        cases.push(("[]".into(), 422, "the body must be a JSON object"));
+        for (body, status, says_) in cases {
+            let got = post_td(addr, &body, json).await;
+            assert_eq!(got.status, status, "{body}");
+            assert_eq!(
+                got.body.len(),
+                ok.body.len(),
+                "{body}: not padded as an answer"
+            );
+            assert_eq!(got.head, ok.head, "{body}: a head of its own length");
+            assert!(got.pad_header, "{body}: no x0ne-pad");
+            assert!(got.took < floor(), "{body}: held {:?}", got.took);
+            let error: Value = serde_json::from_slice(&got.body).unwrap();
+            assert!(
+                error["error"]["message"]
+                    .as_str()
+                    .is_some_and(|e| e.contains(says_)),
+                "{body}: {error}"
+            );
+            assert_eq!(error["error"]["type"], crate::openai::error::TYPE, "{body}");
+        }
+    }
+
+    /// A body axum's JSON extractor rejects never reaches the validator: it
+    /// leaves by a status of its own, in OpenAI's shape, padded as a whole
+    /// answer's refusal
+    /// (its sentence names where the JSON broke). The relay never sends such a
+    /// body to its TD. A failure is one the host tells from an answer.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_body_the_extractor_rejects_leaves_the_td_as_a_whole_refusal() {
+        let addr =
+            crate::server::tests::spawn_serving(Box::new(Scripted::default()), Serving::default())
+                .await;
+        let hi = says("hi").to_string();
+        let ok = post_td(addr, &hi, Some("application/json")).await;
+        assert_eq!(ok.status, 200);
+        for (body, content_type, status) in [
+            (r#"{"messages": ["#, Some("application/json"), 400),
+            (hi.as_str(), None, 415),
+            (hi.as_str(), Some("text/plain"), 415),
+        ] {
+            let got = post_td(addr, body, content_type).await;
+            assert_eq!(got.status, status, "{body} {content_type:?}");
+            assert!(
+                got.content_type.starts_with("application/json"),
+                "{content_type:?}: {}",
+                got.content_type
+            );
+            let error: Value = serde_json::from_slice(&got.body).unwrap();
+            assert_eq!(error["error"]["type"], crate::openai::error::TYPE);
+            assert!(got.pad_header, "{content_type:?}: no x0ne-pad");
+            assert_eq!(got.body.len(), ok.body.len(), "{content_type:?}");
+            assert_eq!(
+                got.head, ok.head,
+                "{content_type:?}: a head of its own length"
+            );
+            assert!(got.took < floor(), "{content_type:?}: held {:?}", got.took);
+        }
+    }
+
+    /// A refusal that names part of the request, a field
+    /// the validator does not know in a stream or where the extractor found the
+    /// JSON broken, leaves the TD as a whole answer's refusal, on both TD
+    /// routers: its status and text kept, padded to a size; so does a body
+    /// without a JSON content type. A stream's leaves at the floor; one of a
+    /// request that names no stream at once, as a whole answer's error. They
+    /// left unpadded, their size the length of the name they quoted then; the
+    /// unknown field's is no longer repeated. A failure
+    /// is a refusal whose size follows the request, a stream's off its floor,
+    /// or another held to it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_refusal_naming_part_of_the_request_leaves_as_a_whole_refusal() {
+        let addr =
+            crate::server::tests::spawn_serving(Box::new(Scripted::default()), Serving::default())
+                .await;
+        let cloud = crate::cloud_e2e_tests::contract_up(
+            crate::padding::Tick::PRODUCTION,
+            Scripted::default().maker(),
+            crate::local_api::TD_BUSY_WAIT_AT_MOST,
+        )
+        .await;
+        let json = Some("application/json");
+        let ok = post_td(addr, &says("hi").to_string(), json).await;
+        assert_eq!(ok.status, 200);
+        let mut cases = Vec::new();
+        for n in [4, 400] {
+            let name = "k".repeat(n);
+            let mut streamed = says("hi");
+            streamed["stream"] = json!(true);
+            streamed[name.as_str()] = json!(1);
+            let unknown = "the request: a field of it is not supported by this server".to_string();
+            cases.push((streamed.to_string(), json, 400, unknown, n));
+            let broken = format!(r#"{{"{name}": ["#);
+            let parse = "Failed to parse the request body as JSON".to_string();
+            cases.push((broken, json, 400, parse, n));
+        }
+        let typed = "Content-Type: application/json".to_string();
+        cases.push((says("hi").to_string(), None, 415, typed, 0));
+        let mut failed = Vec::new();
+        for (body, content_type, status, says_, n) in cases {
+            let streamed = body.contains(r#""stream":true"#);
+            let td = post_td(addr, &body, content_type).await;
+            let asked = chat(json!({}));
+            let asked = if content_type.is_some() {
+                asked
+            } else {
+                asked.without_content_type()
+            };
+            let t0 = std::time::Instant::now();
+            let routes = Target::Routes(cloud.td.clone());
+            let routed = send(&routes, &asked, body.clone().into_bytes()).await;
+            let routed_took = t0.elapsed();
+            eprintln!(
+                "{status} ({says_:.40}, a name of {n} bytes): TD {} bytes, head {} \
+                 (a 200's: {} and {}), x0ne-pad {}, after {:?}; cloud TD {} bytes, after {routed_took:?}",
+                td.body.len(),
+                td.head,
+                ok.body.len(),
+                ok.head,
+                td.pad_header,
+                td.took,
+                routed.body.len()
+            );
+            let error: Value = serde_json::from_slice(&td.body).unwrap();
+            assert_eq!(td.status, status, "{error}");
+            assert_eq!(routed.status, status, "{}", routed.text());
+            assert!(
+                error["error"]["message"]
+                    .as_str()
+                    .is_some_and(|m| m.contains(&says_)),
+                "{error}"
+            );
+            if td.body.len() != ok.body.len()
+                || td.head != ok.head
+                || !td.pad_header
+                || (td.took >= floor()) != streamed
+                || routed.body.len() != ok.body.len()
+                || !routed.pad_header
+                || (routed_took >= floor()) != streamed
+            {
+                failed.push(format!("{status} {says_:.40} ({n})"));
+            }
+        }
+        assert!(failed.is_empty(), "not as a whole refusal: {failed:?}");
     }
 }

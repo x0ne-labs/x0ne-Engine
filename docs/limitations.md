@@ -94,7 +94,7 @@ documentation that can drift. It does not carry all of the list below. Today:
     re-reads both every hour; a re-check that cannot read `early` keeps the
     last view and says when it was read.
   - `strict`, the client's choice (`x0ne-engine-proxy --tcb-policy strict`,
-    `x0ne-engine cloud up` or `run --tcb-policy strict`;
+    `x0ne cloud up` or `run --tcb-policy strict`;
     `--min-tcb-evaluation N` implies it, and with `--tcb-policy transparent`
     is a usage error, 2). The relay judges the TD on `early`, evaluation 22
     or later, as every verdict did from 2026-10-22 to 2026-10-28: a
@@ -108,7 +108,7 @@ documentation that can drift. It does not carry all of the list below. Today:
   - Neither mode is looser than the build. The relay refuses
     `--min-tcb-evaluation` below 22 and `--max-collateral-age` above 86400
     as a usage error (2), and names the policy it applies (mode, floor, age)
-    in its `config` event and on the verdict's CPU line. `x0ne-engine cloud
+    in its `config` event and on the verdict's CPU line. `x0ne cloud
     up` and `run` take the same options, refuse a looser value before any
     quote, and refuse a relay whose config names a looser policy than asked
     or none (95, nothing created); a config without a mode is a relay from
@@ -183,7 +183,7 @@ documentation that can drift. It does not carry all of the list below. Today:
   served nothing, under the policy of that day, which was `strict`'s. Four
   VMs on one day: no share of GCE hosts follows from them. The relay sees that refusal only as a TD that does not answer,
   until its boot deadline (39 minutes after
-  creation for `qwen3:32b`). `x0ne-engine cloud up` also reads the VM's
+  creation for `qwen3:32b`). `x0ne cloud up` also reads the VM's
   serial console while it waits: a status block that shows a final refusal
   of x0ne-infer after two restarts ends the wait, and the VM is deleted
   (exit 97; the list of final refusals and why is in `docs/cloud.md`, step
@@ -250,7 +250,9 @@ documentation that can drift. It does not carry all of the list below. Today:
 - **The published measurements (`measurements/*.json`) are measured once
   and not signed** — see
   [Pinning an image](pinning.md). The published file is the default pin and a release
-  refuses without one (exit 87). `measurements/0.2.0-beta.7.json`,
+  refuses without one (exit 87). `measurements/0.2.0-beta.10.json` names the
+  RTMR1 and RTMR2 of one GCE boot of x0ne-cvm 0.2.17 (2026-12-23), checked against
+  the reference x0ne's archive key signed for that image. `measurements/0.2.0-beta.7.json`,
   `measurements/0.2.0-beta.8.json` and `measurements/0.2.0-beta.9.json` name the
   RTMR1 and RTMR2 of one GCE boot of x0ne-cvm 0.2.4 (2026-10-25), equal to
   what the same predictor computed for that image, with TEST provenance: a
@@ -485,8 +487,9 @@ of the VM can learn of that client from it:
 
 A request whose prompt and answer do not fit a slot (`class` tokens) is
 refused (413) before the batch hears of it, where one request at a time
-holds the model's whole context. x0ne-sdk still refuses a TD whose session
-config names a batch, so the caller-sealed path does not reach one.
+holds the model's whole context. x0ne-sdk refuses a TD whose session config
+names a batch under the scope `client`. It takes one under `sealed_caller`,
+which is not served in this version.
 
 ### What a local caller can still hold at the relay
 
@@ -627,12 +630,21 @@ What stays:
   after: what counts is when the relay finds the body whole
   (`local_api::tests::streams::a_body_whose_last_bytes_come_after_its_time_is_cut`).
   The local endpoint is its user's own, loopback and behind its bearer.
-- **A first burst that takes seconds.** The relay opens its connections to
-  the TD one at a time, and the TD takes 10 session quotes back to back,
-  then one a second. 16 first requests sent at once to a TD of 16 lanes
-  were all at the TD 5.1 s after the first (lab, T = 5 ms, a
-  synthetic TD whose quotes take no time; a real one adds each quote's
-  own time, the first 10 included).
+- **A burst of new connections past the TD's quote bucket takes seconds.**
+  The relay opens its connections to the TD one at a time, each with its
+  session quote, and the TD takes them from a bucket of as many as it has
+  lanes and two more (10 at least, 34 at most, since 2026-12-19), refilled
+  at one a second.
+  A first burst no wider than the TD's lanes fits: the first questions of
+  16 callers of a session batch of 32 lanes, sent at once, had their 15
+  new connections quoted back to back and their answers' heads 0.10 to
+  0.26 s after the send (lab, at the TD's own tick, a synthetic TD whose
+  quotes take no time; a real one adds each quote's own time, one after
+  the other).
+  Past the bucket each new connection waits for the refill: 16 first
+  requests sent at once to a TD of 16 lanes that kept a bucket of 10, as
+  every TD did until then, were all at the TD 5.1 s after the first (lab,
+  T = 5 ms, the same synthetic TD).
 
 ### The prompt's content changes the GPU's speed
 
@@ -660,6 +672,45 @@ is deduced from that pattern, not measured. That would be the class of
   it moves the end across a tick's edge; deduced, not measured.
 - **Next**: the next H100 run measures the gap with the default clocks and
   with locked clocks, and what locking costs.
+
+gpt-oss, a mixture of experts this release does serve, was measured through
+x0ne Core's engine, on 2026-12-20 on the RTX 5090 and on 2026-12-22 on the
+H100, there with the copy of x0ne Core this release builds and the cuBLAS its
+CVM image ships (13.4.0.1): the time from a prompt's ids to its
+first row of logits, fed in passes of 128 positions, the default. Three prompts
+of one length were compared, 20 passes each: one token repeated, random ids, and
+real text. The time is the median, and the spread the interquartile range:
+
+| Model, GPU | Prompt | One token repeated | Random ids | Real text |
+|---|---|---|---|---|
+| gpt-oss-20b, RTX 5090 | 2,047 ids | 1881.2 ms (14.1) | 1901.2 ms (17.5) | 1927.7 ms (19.4) |
+| gpt-oss-20b, H100 in confidential computing mode | 2,047 ids | 2494.3 ms (0.17) | 2493.8 ms (0.14) | 2493.6 ms (0.20) |
+| gpt-oss-120b, H100 in confidential computing mode | 1,000 ids | 1808.6 ms (0.95) | 1808.3 ms (0.10) | 1808.2 ms (0.20) |
+
+On the RTX 5090 the three prompts are 1.1 to 2.5 % apart, more than the spread:
+whoever reads the time to the first token, for prompts of a known length, can tell
+these three kinds apart over repeated measures. x0ne Core's own gate on this time
+(`go6.blind_time`: medians within 1 %, or within three times the spread) passes there
+by its spread clause alone; the 1 % clause alone would fail. On the H100 the
+repeated token took 0.5 to 0.6 ms more than the two others with the 20b, 0.03 %
+at most but more than the spread, and 0.4 ms more with the 120b, 0.02 %: more
+than the spread of the two others, less than its own. Random ids and real text
+are 0.2 ms apart with the 20b and 0.1 ms with the 120b, within the spread. A
+first run on an H100, on 2026-12-20, found the same 0.5 ms with the 20b and no gap
+with the 120b, under a spread of 11 ms that would have hidden this one.
+
+- **The cause**: each position reads the weights of the experts chosen for
+  it through the GPU's L2 cache, so what is read again follows the routing,
+  which follows the text. Deduced, not measured; the clock's part in it (above)
+  was not separated.
+- **Who reads it**: whoever times a whole answer (above), since gpt-oss is
+  served whole and its answer's time holds the prompt's; and the host, which
+  sees when the GPU's work starts and ends. Deduced, not measured.
+- **Not measured**: whether more than these three kinds of prompt can be
+  told apart; the same prompts fed one position per step
+  (`--gpt-oss-prefill-chunk 1`); the time of a decode step against the
+  experts chosen; the 120b at another length; these
+  prompts through the TD's server.
 
 ### Conversations kept between turns
 
@@ -710,8 +761,8 @@ accepted as such:
   text generated, the text held back for stop sequences, the decoded
   answer, and a stream's text and frames before they are written
   (`x0ne-infer/tests/wipe_on_drop.rs` reads every block freed while they
-  run, the prompt's, the generation loop's, a schema's check of the answer,
-  the sampler's and the stream's).
+  run, the prompt's, the generation loop's, harmony's split of a gpt-oss
+  answer, a schema's check of the answer, the sampler's and the stream's).
   Not the copies made by the code the Engine calls: the tokenizer's (its
   encodings of the prompt, its decoding), serde's (the request as parsed,
   a whole answer's JSON body), the HTTP and TLS stacks', `rand`'s
@@ -730,6 +781,56 @@ accepted as such:
   than an answer without its context, and every turn is computed from token
   0. What this section describes ran on the engine before x0ne Core, which
   only the tests build now ([session-kv-cache.md](session-kv-cache.md)).
+
+### gpt-oss-120b does not pass its quality gate on the H100
+
+x0ne Core holds gpt-oss-120b to a quality gate whose values were written
+before the model's first run through its engine (`go5` in x0ne Core's
+`refs/thresholds.json`): on five prompts, the engine decoding step by step
+is compared with x0ne Core's own f32 reference of the model, each layer's
+output and the logits of the prompt's last four positions. A server feeds
+the prompt in passes of 128 positions by default, which give each position
+the bits one position per step gives (`x0ne-core/PROVENANCE.md`). Run on
+2026-12-20 on one H100 80GB in confidential computing mode (a GCP
+`a3-highgpu-1g` VM, an Intel TDX guest, not x0ne's image), the gate is red
+on two values, each on one prompt:
+
+- on `dev-multiturn`, the largest KL divergence from the reference over
+  the last four positions is 0.391, above the gate's 0.2;
+- on `en-capital`, the engine's top token is the reference's at 89.9 % of
+  the 79 positions, under the gate's 90 %.
+
+Every other value of the gate holds on the five prompts. The 16 greedy
+tokens of each prompt, measured beside the gate and not held to it, are
+the reference's on four prompts; on `dev-multiturn` the engine's part from
+them at the eleventh. An earlier run the same day, with an earlier x0ne
+Core, was over the gate on that prompt's KL too (0.243). The cause is not
+established.
+
+The gate ran again on 2026-12-22, on a VM of the same type, with the copy of
+x0ne Core this release builds, under the cuBLAS x0ne's CVM image ships
+(13.4.0.1) and under the one of the runs above (13.6.0.2): every value it
+prints is the same under both, and those of the last positions and the top-1
+agreement are the ones of 2026-12-20. It is red on the same two values. The
+greedy tokens, run under the image's cuBLAS, part at the same place.
+
+vLLM 0.35.0, serving the same release on a VM of the same type (H100 80GB,
+Intel TDX, confidential computing on) on 2026-12-21, was compared with the
+same reference on the same five prompts through the 20 most likely tokens
+it gives at each position. On `dev-multiturn` its KL over the last four
+positions is at least 0.251, a lower bound those 20 tokens prove: vLLM is
+over the gate of 0.2 on that prompt too, so the excess there is shared with
+vLLM; x0ne Core's is 0.391. On `en-capital` vLLM's top token is the
+reference's at 92.4 % of the positions; x0ne Core's 89.9 % is 71 positions
+of 79, one position under the gate's 90 %.
+
+gpt-oss-120b is served with the gate red, its values unchanged: none was
+moved to let the model pass. Every receipt of the model signs this in one
+line, `model_reservation`: the gate, the two prompts, the values and their
+thresholds. The text of an answer carries nothing of it, and a receipt
+checked with 0.2.0-beta.9 is accepted by its `x0ne-sdk` without a warning and
+refused by its `receipt::verify_signed` ([api.md](api.md#gpt-oss-harmony-its-channels-and-its-reasoning-effort)).
+What ran on that H100 is in [models.md](models.md#gpt-oss-120b-on-an-h100).
 
 ## What is left, in full
 
@@ -792,8 +893,8 @@ and shown in the log it pins, and no image is published yet.
   variables, with the configuration volume of Google's firmware) is pinned
   by the image reference since 2026-10-31 (`rtmr0.policy` `gce-endorsed`,
   the only policy the relay and the SDK admit; a `report` reference is
-  refused, 104), to the events of one boot, not audited; no published
-  reference pins it yet, so none published is admitted until one does; the
+  refused, 104), to the events of one boot, not audited; the reference of
+  x0ne-cvm 0.2.17, published in x0ne proxy's pins, pins it; the
   revocation of NVIDIA's signing chain is judged from the OCSP responses the
   TD staples, and no TD staples them yet, so every verdict says so; a
   revocation of the archive key reaches you only with a new release.
@@ -894,19 +995,17 @@ both modes by the default policy, its guest accepting SMT; with SMT allowed,
 it is refused under both, below AMD-SB-3020 (SNP 0x17 < 0x1b, microcode
 0x15 < 0x1b), and the alias check of AMD-SB-3015 is not complete.
 
-Not built: the guest side. The TD of this version collects Intel TDX
-evidence only, so no SEV-SNP machine has run this code. The GCP lifecycle
+The guest side is a prototype: built and tested on a developer's machine,
+and no SEV-SNP machine has run it. The GCP lifecycle
 refuses an SEV-SNP session (its config event names no GCP image). Sealed
 weights (`--model-key`, refused with an SEV-SNP reference) and the SDK's
 caller-sealed path are TDX only. Azure's paravisor stays refused.
 
 ## Out of scope
 
-Not built in this version, and promised nowhere in this repository: an
-AMD SEV-SNP guest (the client side is above), more than one GPU, NVSwitch
-and Blackwell attestation, an
+Not in this version: an AMD SEV-SNP guest that has run on hardware (the
+prototype is above), more than one GPU, NVSwitch and Blackwell attestation, an
 attested transport outside cloud mode (the plain HTTP server, see the
 threat model), a client-held key broker outside cloud mode (v0 reads an
-environment variable), a guest image rebuilt by a third party and
-measurements with release provenance. The last two are open in the threat
-model. The others are not planned here.
+environment variable) and a guest image rebuilt by a third party. The last
+one is open in the threat model. `FEATURES.md` says what is planned.

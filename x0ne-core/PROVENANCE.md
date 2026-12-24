@@ -86,9 +86,85 @@ their buffers through `sizes::host_vec` and return a `Result`, a table the
 host cannot hold refused; `Heads::check_packed` counts the row of
 [q; k; v] with checked arithmetic, and the blind batch's per-row K/V
 write checks it too (`ops::kv_rows_args`); 2026-12-18: comments
-alone are reworded in six files, no code changes).
-The copy is named by its
-content, not by a commit: the fingerprint below, whose first 12 digits
+alone are reworded in six files, no code changes; 2026-12-19: x0ne Core's
+gpt-oss engine, `GptOssEngine` (`runtime/src/gpt_oss_engine.rs`), its
+reader (`runtime/src/gpt_oss.rs`) and its 15 kernels
+(`kernels/cuda/gpt_oss.cu`). The reader takes the `config.json` and the
+tensor set of openai/gpt-oss-20b and -120b as published, the experts in
+MXFP4 and every other tensor in bf16, and refuses what the engine does not
+implement, a config without that quantization included; the weights are
+planned and uploaded as the checkpoint holds them, each MXFP4 block checked
+before any write (`runtime/src/weights.rs`). A layer is an attention at
+`head_dim` 64 with sinks, over a sliding window kept in a ring or over the
+whole context by split-K as the config says of it, then a router with its
+bias, the chosen experts' products on the MXFP4 blocks, a clamped SwiGLU and
+their weighted sum. Every position is one decode step launched from the
+host, a prompt fed position by position: no prefill pass, no graph. With
+x0ne Core's next version, the same day, the engine has a session a decode
+loop can drive (`GptOssEngine::session`, `GptOssSession`): the prompt fed
+position by position, then one token at a time at its caller's choice, the
+last position's logits row read back, `finish` zeroing; `GptOssCursor`
+refuses on the host, before any launch, an empty prompt, one past the
+context, a token outside the vocabulary, a step at the end of the context,
+after a failed step or after `finish`, and its refusals name no token.
+Every client region of the arena and the staging memory is zeroed once the
+stream has drained, on `finish`, on a session's drop and when a panic
+unwinds through a session, `forward` or `greedy`; such a panic, like a
+zeroing that fails, poisons the engine (`Error::Gpu`), and a session zeroes
+first and opens only if that succeeded. The engine's own check of that
+zeroing, `client_data_is_zero`, reads every client region from the arena's
+own list (`Arena::client_regions_not_zero`, `runtime/src/arena.rs`), no
+longer a hand list of eight. `x0ne-infer` serves gpt-oss through that
+session, one answer at a time (`x0ne-infer/src/core_backend/gpt_oss.rs`):
+it loads the engine with its reader, opens a session per answer, picks each
+token and finishes it. Of the files that were here before,
+`ops.rs`, `weights.rs`, `kernels/src/lib.rs` and `kernels/cuda/x0ne_kernels.h`
+gain its entry points and its kernels' names, `x0ne_kernels.cu` includes
+`gpt_oss.cu`, `config.rs` opens four of its helpers to the crate, and
+`lib.rs` names the two modules. `gpu.rs` resolves the 15 kernels with the
+others when any engine loads, so that a load of Qwen3 or Ministral 3 also
+asks the cubin for them. One
+line of the other engines' code moves: the shape check of Ministral 3's K/V
+write (`rope_kv_write` in `ops.rs`) hands its second half to a function the
+`head_dim` 64 write shares, the same checks in the same order; with
+that version, `arena.rs` gains the list of client regions that are not zero,
+and a test hook compiled only with `fault-hooks`).
+2026-12-20: x0ne Core's gpt-oss engine prefills a prompt in passes of rows,
+each row with the bits its decode gives at its position: the split-K
+attention with sinks takes the queries of a call (row r at the position of
+the first plus r, the same slices merged in the same order), every other
+kernel of a layer takes the rows on its grid, the prompt is copied once
+before the first pass and each pass reads its first position from a table
+written at load, and the LM head runs on the last row alone
+(`GptOssOptions::chunk`, 1 by default: one position per step). The
+experts' MXFP4 products read each E2M1 value from an exact table, with the
+same bits; q/k/v, o and the router go through Core's own GEMV at one expert
+(`x0ne_moe_gemv_f32`, one slot per row), whose order per row does not depend
+on the rows of a call, and cuBLAS keeps the LM head: the decode's bits
+changed once there. The engine's `check` refuses, each by its name, the
+composite sizes a pass would hand the kernels past their u32 or a grid's
+axis: a sliding ring of window + chunk - 1 rows, a pass's split-K blocks and
+expert slots, and a context past `GO_MAX_CTX` (2^32 - 256, so that the
+attention's last tile of keys stays within u32), which the attention's
+entry points in `ops.rs` refuse too. With it come x0ne Core's MXFP4 expert
+products on tensor cores (`x0ne_moe_mma_mxfp4_f32`, `Kernels::moe_mma_mxfp4`),
+which nothing serving calls, and Mistral Large 3's kernels and readers, its
+latent attention and its NVFP4 products (`kernels/cuda/mla.cu`, `mla_mma.cu`,
+`mla_prefill.cu`, `nvfp4.cu`; `MistralLarge3Config` in `config.rs`,
+`open_dir_consolidated` in `st.rs`), copied so that `x0ne_kernels.cu`, which
+includes them, and the runtime stay x0ne Core's: Engine serves none of them.
+`x0ne-infer` feeds gpt-oss's prompts in passes of `--gpt-oss-prefill-chunk`
+positions, 128 unless the server is started with another length.
+2026-12-22: the loader and the drop of the same engine, no kernel. The loader
+reads each tensor once and writes the bytes it checked; it refuses a name
+given twice in the index, a source whose list lies, a checkpoint past 1,024
+layers, a YaRN range of no width, an arena whose size overflows, by its name
+and before any plan, and a plan or a slice over another's. Client regions and
+staging are zeroed at load, before the refusal of an engine a failed step left
+poisoned, and twice in the drop before an arena is kept rather than freed. Its
+tests' gates refuse a NaN on either side.
+The copy is named by its content, not by a commit: the
+fingerprint below, whose first 12 digits
 `x0ne-infer` prints when it loads a model (`core: copy ...`). Nothing in them is changed here: a change is made in
 x0ne Core, then copied. x0ne Core's repository is not public: the fingerprint
 below is the reference for this copy, and `crates/<path>` names a path there
@@ -96,7 +172,7 @@ that a reader cannot check.
 
 Copied (`crates/<path>` there, `<path>` here). Run from `crates/` there or
 from this directory here, `sha256sum <these files, in this order> | sha256sum`
-prints `e35ef86e581fe11d61157d3b9c2b24f5cf93e76156b8871cf6034f6193138da8`.
+prints `7b33bc0e19fa9d953032573e33a41333d6084b2c9de26355213aef258726b85b`.
 
 - `kernels/Cargo.toml`
 - `kernels/build.rs`
@@ -106,7 +182,12 @@ prints `e35ef86e581fe11d61157d3b9c2b24f5cf93e76156b8871cf6034f6193138da8`.
 - `kernels/cuda/batch.cu`
 - `kernels/cuda/common.cuh`
 - `kernels/cuda/embedding.cu`
+- `kernels/cuda/gpt_oss.cu`
+- `kernels/cuda/mla.cu`
+- `kernels/cuda/mla_mma.cu`
+- `kernels/cuda/mla_prefill.cu`
 - `kernels/cuda/moe.cu`
+- `kernels/cuda/nvfp4.cu`
 - `kernels/cuda/probe.cu`
 - `kernels/cuda/rmsnorm.cu`
 - `kernels/cuda/rope.cu`
@@ -123,6 +204,8 @@ prints `e35ef86e581fe11d61157d3b9c2b24f5cf93e76156b8871cf6034f6193138da8`.
 - `runtime/src/cuda.rs`
 - `runtime/src/engine.rs`
 - `runtime/src/error.rs`
+- `runtime/src/gpt_oss.rs`
+- `runtime/src/gpt_oss_engine.rs`
 - `runtime/src/gpu.rs`
 - `runtime/src/lib.rs`
 - `runtime/src/metrics.rs`
@@ -142,8 +225,27 @@ inherit from. Its values are x0ne Core's (`version`, `edition`,
 are under AGPL-3.0-only, as the rest of the server (`LICENSING.md`,
 2026-11-02); and its members are these two crates and `oracle/`.
 
-Written here too: `oracle/` (`x0ne-core-oracle`), a CPU reference of every
-kernel and of the forward pass, and the tests of this copy against it. It is
+Written here too: `oracle/` (`x0ne-core-oracle`), a CPU reference of the
+kernels and of the forward pass of the engine of one answer at a time
+(`runtime/src/engine.rs`), and the tests of this copy against it. It is not a
+reference of every kernel of the copy. It holds none of the gpt-oss kernels
+(`kernels/cuda/gpt_oss.cu`), of MXFP4, of the gpt-oss engine or of its
+reader, and none of its tests launches a gpt-oss kernel, loads that engine
+or calls that reader. Of gpt-oss, step `core` of `make ci` runs the
+unit tests `ops.rs` carries on the shapes of its entry points, without a
+device, and `make core-gpu` those of the kernels crate, which ask each
+cubin for every kernel's name and hold the parameters declared for it to
+the header. The tests of this tree that load the engine are `x0ne-infer`'s
+GPU tests of gpt-oss-20b (`x0ne-infer/src/gpt_oss_core_tests.rs`), run
+alone with the model, by neither `make ci` nor `make core-gpu`: Engine's
+greedy ids held to the engine's own greedy and to the first 16 ids
+transformers generated for each of five prompts, every client region of
+the arena read back zero after each answer. x0ne Core tests the rest
+against its own oracle and its own references, which are not copied: here
+the gpt-oss files are held to their fingerprint and to those tests alone.
+The oracle holds none of the kernels of the two batches either
+(`kernels/cuda/batch.cu`, `session.cu`): its GPU tests call no entry point
+of theirs. It is
 not x0ne Core's oracle and shares no file with it: it was written from the
 kernels' and the runtime's source, and restates x0ne Core's tolerances
 (`oracle/tests/common/mod.rs`). No shipped crate depends on it. Its
@@ -166,4 +268,5 @@ the frozen references (`refs/`), the runtime's integration tests
 through `runtime/src/engine.rs`, `batch.rs` and `session.rs` and what they
 use; `refs.rs`, `roofline.rs` and
 the `x0ne-core-roofline` binary are copied so that `runtime/src/lib.rs` stays
-x0ne Core's, and serving uses none of them.
+x0ne Core's, and serving uses none of them. gpt-oss is served through
+`gpt_oss_engine.rs` and its reader `gpt_oss.rs`.

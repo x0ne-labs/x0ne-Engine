@@ -39,6 +39,7 @@ pub const NVCC_RELEASE: &str = env!("X0NE_CORE_NVCC_RELEASE");
 /// Every kernel symbol the cubins must export.
 pub const KERNEL_NAMES: &[&str] = &[
     "x0ne_probe_iota_u32",
+    "x0ne_copy_u4",
     "x0ne_embedding_bf16",
     "x0ne_add_rmsnorm_bf16",
     "x0ne_qk_norm_rope_kv_write_bf16",
@@ -83,6 +84,37 @@ pub const KERNEL_NAMES: &[&str] = &[
     "x0ne_session_last_row_bf16",
     "x0ne_session_out_u32",
     "x0ne_rope_kv_write_bf16",
+    "x0ne_attention_sinks_decode_hd64_bf16",
+    "x0ne_attention_sinks_prefill_hd64_bf16",
+    "x0ne_mxfp4_dequant_bf16",
+    "x0ne_moe_gemv_mxfp4_bf16",
+    "x0ne_moe_gemv_mxfp4_f32",
+    "x0ne_gemm_mxfp4_f32",
+    "x0ne_swiglu_clamped_bf16",
+    "x0ne_bias_add_bf16",
+    "x0ne_bias_add_f32",
+    "x0ne_rope_kv_write_hd64_bf16",
+    "x0ne_attention_sinks_split_hd64_bf16",
+    "x0ne_attention_sinks_merge_hd64_bf16",
+    "x0ne_rope_kv_write_ring_hd64_bf16",
+    "x0ne_attention_sinks_ring_decode_hd64_bf16",
+    "x0ne_attention_sinks_ring_prefill_hd64_bf16",
+    "x0ne_mla_absorb_q_f32",
+    "x0ne_mla_decode_split_f32",
+    "x0ne_mla_merge_v_bf16",
+    "x0ne_nvfp4_dequant_f32",
+    "x0ne_nvfp4_gemv_f32",
+    "x0ne_nvfp4_gemv_bf16",
+    "x0ne_nvfp4_gemm_f32",
+    "x0ne_nvfp4_gemm_bf16",
+    "x0ne_mla_prefill_absorb_q_f32",
+    "x0ne_mla_prefill_split_f32",
+    "x0ne_mla_prefill_merge_v_bf16",
+    "x0ne_mla_mma_absorb_q",
+    "x0ne_mla_mma_split_f32",
+    "x0ne_mla_mma_merge_v_bf16",
+    "x0ne_mla_mma_prefill_split_f32",
+    "x0ne_moe_mma_mxfp4_f32",
 ];
 
 /// C type of a kernel parameter in `cuda/x0ne_kernels.h`: a device pointer, `uint32_t` or
@@ -125,12 +157,14 @@ const SESSION_DECODE: &[Param] = &[
 
 /// Parameters of the MoE expert GEMVs: w, ids, x, y, then rows, cols, experts, x_group, x_stride.
 const MOE_GEMV: &[Param] = &[Ptr, Ptr, Ptr, Ptr, U32, U32, U32, U32, U32];
+const MOE_GEMV_MXFP4: &[Param] = &[Ptr, Ptr, Ptr, Ptr, Ptr, Ptr, U32, U32, U32, U32, U32];
 
 /// The parameters of every kernel of `KERNEL_NAMES`, in that order, as `cuda/x0ne_kernels.h`
 /// declares them. The runtime compares them with the cubin when it loads it, and every
 /// launch's arguments with them.
 pub const KERNEL_PARAMS: &[(&str, &[Param])] = &[
     ("x0ne_probe_iota_u32", &[Ptr, U32]),
+    ("x0ne_copy_u4", &[Ptr, Ptr, U32]),
     ("x0ne_embedding_bf16", &[Ptr, Ptr, Ptr, U32, U32]),
     ("x0ne_add_rmsnorm_bf16", &[Ptr, Ptr, Ptr, Ptr, U32, F32]),
     (
@@ -229,7 +263,107 @@ pub const KERNEL_PARAMS: &[(&str, &[Param])] = &[
             Ptr, Ptr, Ptr, Ptr, Ptr, Ptr, Ptr, U32, U32, U32, U32, U32, F32,
         ],
     ),
+    (
+        "x0ne_attention_sinks_decode_hd64_bf16",
+        &[Ptr, Ptr, Ptr, Ptr, Ptr, Ptr, U32, U32, U32, U32, F32],
+    ),
+    (
+        "x0ne_attention_sinks_prefill_hd64_bf16",
+        &[Ptr, Ptr, Ptr, Ptr, Ptr, Ptr, U32, U32, U32, U32, U32, F32],
+    ),
+    ("x0ne_mxfp4_dequant_bf16", &[Ptr, Ptr, Ptr, U32]),
+    ("x0ne_moe_gemv_mxfp4_bf16", MOE_GEMV_MXFP4),
+    ("x0ne_moe_gemv_mxfp4_f32", MOE_GEMV_MXFP4),
+    (
+        "x0ne_gemm_mxfp4_f32",
+        &[Ptr, Ptr, Ptr, Ptr, Ptr, Ptr, U32, U32, U32, U32],
+    ),
+    ("x0ne_swiglu_clamped_bf16", &[Ptr, Ptr, U32, F32, F32]),
+    ("x0ne_bias_add_bf16", &[Ptr, Ptr, Ptr, U32]),
+    ("x0ne_bias_add_f32", &[Ptr, Ptr, U32]),
+    (
+        "x0ne_rope_kv_write_hd64_bf16",
+        &[
+            Ptr, Ptr, Ptr, Ptr, Ptr, Ptr, Ptr, U32, U32, U32, U32, U32, F32,
+        ],
+    ),
+    (
+        "x0ne_attention_sinks_split_hd64_bf16",
+        &[Ptr, Ptr, Ptr, Ptr, Ptr, U32, U32, U32, U32, U32, U32, F32],
+    ),
+    (
+        "x0ne_attention_sinks_merge_hd64_bf16",
+        &[Ptr, Ptr, Ptr, Ptr, U32, U32, U32, U32, U32],
+    ),
+    (
+        "x0ne_rope_kv_write_ring_hd64_bf16",
+        &[
+            Ptr, Ptr, Ptr, Ptr, Ptr, Ptr, Ptr, U32, U32, U32, U32, U32, F32,
+        ],
+    ),
+    (
+        "x0ne_attention_sinks_ring_decode_hd64_bf16",
+        &[Ptr, Ptr, Ptr, Ptr, Ptr, Ptr, U32, U32, U32, U32, F32],
+    ),
+    (
+        "x0ne_attention_sinks_ring_prefill_hd64_bf16",
+        &[Ptr, Ptr, Ptr, Ptr, Ptr, Ptr, U32, U32, U32, U32, U32, F32],
+    ),
+    (
+        "x0ne_mla_absorb_q_f32",
+        &[Ptr, Ptr, Ptr, U32, U32, U32, U32, U32],
+    ),
+    (
+        "x0ne_mla_decode_split_f32",
+        &[Ptr, Ptr, Ptr, Ptr, Ptr, U32, U32, U32, U32, U32, U32, F32],
+    ),
+    (
+        "x0ne_mla_merge_v_bf16",
+        &[Ptr, Ptr, Ptr, Ptr, U32, U32, U32, U32, U32, U32],
+    ),
+    ("x0ne_nvfp4_dequant_f32", &[Ptr, Ptr, Ptr, Ptr, U32, U32]),
+    ("x0ne_nvfp4_gemv_f32", NVFP4_GEMV),
+    ("x0ne_nvfp4_gemv_bf16", NVFP4_GEMV),
+    ("x0ne_nvfp4_gemm_f32", NVFP4_GEMM),
+    ("x0ne_nvfp4_gemm_bf16", NVFP4_GEMM),
+    (
+        "x0ne_mla_prefill_absorb_q_f32",
+        &[Ptr, Ptr, Ptr, U32, U32, U32, U32, U32, U32],
+    ),
+    (
+        "x0ne_mla_prefill_split_f32",
+        &[
+            Ptr, Ptr, Ptr, Ptr, Ptr, U32, U32, U32, U32, U32, U32, U32, F32,
+        ],
+    ),
+    (
+        "x0ne_mla_prefill_merge_v_bf16",
+        &[Ptr, Ptr, Ptr, Ptr, U32, U32, U32, U32, U32, U32, U32],
+    ),
+    (
+        "x0ne_mla_mma_absorb_q",
+        &[Ptr, Ptr, Ptr, U32, U32, U32, U32, U32],
+    ),
+    (
+        "x0ne_mla_mma_split_f32",
+        &[Ptr, Ptr, Ptr, Ptr, U32, U32, U32, U32, U32, F32],
+    ),
+    (
+        "x0ne_mla_mma_merge_v_bf16",
+        &[Ptr, Ptr, Ptr, Ptr, U32, U32, U32, U32, U32, U32],
+    ),
+    (
+        "x0ne_mla_mma_prefill_split_f32",
+        &[Ptr, Ptr, Ptr, Ptr, U32, U32, U32, U32, U32, F32],
+    ),
+    // blocks, scales, bias, ids, x, y, then rows, cols, experts, x_group, n.
+    ("x0ne_moe_mma_mxfp4_f32", MOE_GEMV_MXFP4),
 ];
+
+/// packed, scales, global, ids, x, y, rows, cols, experts, x_group, x_stride.
+const NVFP4_GEMV: &[Param] = &[Ptr, Ptr, Ptr, Ptr, Ptr, Ptr, U32, U32, U32, U32, U32];
+/// packed, scales, global, expert, x, y, n, rows, cols, experts.
+const NVFP4_GEMM: &[Param] = &[Ptr, Ptr, Ptr, Ptr, Ptr, Ptr, U32, U32, U32, U32];
 
 /// The declared parameters of kernel `name`.
 pub fn params_of(name: &str) -> Option<&'static [Param]> {
@@ -237,6 +371,28 @@ pub fn params_of(name: &str) -> Option<&'static [Param]> {
         .iter()
         .find(|(n, _)| *n == name)
         .map(|&(_, p)| p)
+}
+
+/// Bytes of dynamic shared memory of the tensor-core MLA prefill's split kernel
+/// (cuda/mla_mma.cu, MLM_PF_SMEM): the A rows of 16 heads, a tile of 32 keys, the weights of the
+/// tile, the largest score per warp and head, the residual sums handed over, at the largest
+/// widths (kv_lora 512, rope 64). Above the 48 KiB a block takes without asking.
+pub const MLM_PF_SMEM: u32 = 16 * (3 * 512 + 64 + 8) * 2
+    + 32 * (512 + 64 + 8) * 2
+    + 2 * 16 * 40 * 2
+    + 4 * 16 * 4
+    + 4 * 32 * 4 * 4;
+
+/// Kernels that take dynamic shared memory, and its bytes: `Gpu::new` raises each one's limit
+/// to it and every launch passes it.
+pub const KERNEL_DYNAMIC_SMEM: &[(&str, u32)] = &[("x0ne_mla_mma_prefill_split_f32", MLM_PF_SMEM)];
+
+/// Bytes of dynamic shared memory `name` takes at launch, 0 for a kernel of static shared memory only.
+pub fn dynamic_smem_of(name: &str) -> u32 {
+    KERNEL_DYNAMIC_SMEM
+        .iter()
+        .find(|(n, _)| *n == name)
+        .map_or(0, |&(_, b)| b)
 }
 
 /// Head size every attention and RoPE kernel is compiled for (`X0NE_HEAD_DIM`).
@@ -250,6 +406,11 @@ pub const SPLIT_STATE: usize = HEAD_DIM + 4;
 
 /// Threads per block of the split-K kernel and of its merge.
 pub const SPLIT_BLOCK: u32 = 128;
+
+/// The largest context the gpt-oss attention kernels take (cuda/gpt_oss.cu): their key counts
+/// are u32, and the end of the last tile of 128 keys (ctx + 127) and the one-pass kernel's next
+/// stride of 256 keys (up to ctx + 255) stay within it.
+pub const GO_MAX_CTX: usize = u32::MAX as usize - 255;
 
 /// Largest expert count of the MoE routing kernel (`X0NE_MOE_MAX_EXPERTS`); top-k is at most 32.
 pub const MOE_MAX_EXPERTS: usize = 1024;

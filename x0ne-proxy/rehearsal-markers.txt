@@ -1,0 +1,8 @@
+# Words that mark a rehearsal's log or key, and names kept for tests (RFC 2606, RFC 6761). One a
+# line, case aside: in an admitted reference's log origin (src/release.rs, kind), in the log origin
+# and archive key user IDs a build pins (a release build refuses them).
+rehearsal
+.example
+.invalid
+.test
+.localhost

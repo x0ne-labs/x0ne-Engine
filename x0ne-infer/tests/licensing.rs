@@ -3,8 +3,8 @@
 //!
 //! The server crates are under AGPL-3.0-only, with an additional permission
 //! (section 7) for NVIDIA's libraries, both in the root `LICENSE`. What an
-//! application builds in (`x0ne-sdk`, `x0ne-confidential`, `x0ne-ohttp`) is
-//! under Apache-2.0, each crate with its own `LICENSE`. x0ne-infer's files
+//! application builds in (`x0ne-sdk`, `x0ne-confidential`, `x0ne-ohttp`) and
+//! the caller's proxy (`x0ne-proxy`) are under Apache-2.0, each crate with its own `LICENSE`. x0ne-infer's files
 //! that `x0ne-sdk` compiles by `#[path]` are Apache-2.0 too, each saying so
 //! on its first line.
 //!
@@ -20,9 +20,9 @@ use std::path::{Component, Path, PathBuf};
 const AGPL: &str = "AGPL-3.0-only";
 const APACHE: &str = "Apache-2.0";
 
-/// The crates an application builds in: Apache-2.0. Every other crate is
-/// under AGPL-3.0-only (decision of 2026-11-02).
-const APACHE_CRATES: &[&str] = &["x0ne-confidential", "x0ne-ohttp", "x0ne-sdk"];
+/// The crates an application builds in, and the caller's proxy (decision of 2026-12-10):
+/// Apache-2.0. Every other crate is under AGPL-3.0-only (decision of 2026-11-02).
+const APACHE_CRATES: &[&str] = &["x0ne-confidential", "x0ne-ohttp", "x0ne-proxy", "x0ne-sdk"];
 
 /// The GNU AGPL version 3 as the FSF publishes it, the root `LICENSE`'s
 /// first bytes: Debian's `/usr/share/common-licenses/AGPL-3.0` (base-files),

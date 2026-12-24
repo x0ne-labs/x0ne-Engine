@@ -36,7 +36,7 @@ version it is built as:
 ```json
 {
   "format": 1,
-  "version": "0.2.0-beta.9",
+  "version": "0.2.0-beta.10",
   "algorithm": "sha384",
   "image": { "name": "…", "built": "YYYY-MM-DD", "source": "…" },
   "provenance": { "reference_signed_by": "…", "release": true },
@@ -54,20 +54,20 @@ signature by the release key (planned, not built): a file carrying one is
 refused by this version rather than taken as signed. A file of another
 version, another format, an unknown register or a malformed value is refused
 (exit 87) in every build. With `registers` empty, a **release** build refuses
-to serve and a release client refuses to verify (exit 87, the message says
-how to pin); a debug build warns and goes on, and
-the verdict says that nothing is pinned.
+to serve (exit 87, the message says how to pin); a debug build warns and
+goes on, and the verdict says that nothing is pinned.
 
-Both sides pin it, and either can override:
+Outside cloud mode the server pins this file, and can override it. In cloud
+mode the client pins the signed image reference:
 
 ```bash
 # Server: the published file, or another file for this version, or explicit
 # registers (overrides the file). Protects an honest operator.
 x0ne-infer …
-x0ne-infer --measurements /path/to/0.2.0-beta.9.json …
+x0ne-infer --measurements /path/to/0.2.0-beta.10.json …
 x0ne-infer --expect-measurement rtmr1=<96 hex> --expect-measurement rtmr2=<96 hex> …
 
-# Client: `x0ne-engine cloud` pins the image by its signed reference instead
+# Client: `x0ne cloud` pins the image by its signed reference instead
 # (docs/cloud.md). This is the pin an operator cannot switch off: the quote
 # is verified on your machine, to the Intel root you pin.
 ```
@@ -87,13 +87,15 @@ prints the file for the binary's version with `rtmr1` and `rtmr2` read from
 the quote (name other registers after the path to pin them too), and reads
 it back before printing. Commit it with the release that built the image.
 
-After a run of `x0ne-engine cloud`, the same file and the test fixtures of
+After a run of `x0ne cloud`, the same file and the test fixtures of
 that boot come from the attestation document the relay serves (save
-`GET /x0ne/v1/attestation` during the run) and the image's v2 reference:
+`GET /x0ne/v1/attestation` during the run) and the image's v2 reference. Put
+your own values in place of each `<…>`:
 
 ```sh
 make run-fixtures RUN_ATTESTATION=attestation.json RUN_REFERENCE=x0ne-cvm-<V>.json \
-  RUN_DATE=<YYYY-MM-DD> RUN_IMAGE="<image name>"   # RUN_WRITE=1 copies into the tree
+  RUN_DATE=<YYYY-MM-DD> RUN_IMAGE="<image name>" \
+  RUN_FIRMWARE=<sha384>.fd RUN_ENDORSEMENT=<mrtd>.binarypb   # RUN_WRITE=1 copies into the tree
 ```
 
 It writes `measurements/<version>.json`, the log cut 256 bytes into its 0xFF
@@ -104,9 +106,16 @@ clock), the log replays to the quote, the reference passes that log, and
 the release archive key signed the reference (`<reference>.sig`); then it
 compares them with the tree. `RUN_TEST_KEY=1` accepts a reference the
 release key did not sign: the first note says TEST and the measurements file
-gets `"release": false`. On the document of 2026-10-17 and the v2 reference
-of its image it gave back the four committed files byte for byte (measured
-2026-10-17, before these checks). `RUN_WRITE=1`
+gets `"release": false`. A reference that pins RTMR0 (`gce-endorsed`, below)
+needs both `RUN_FIRMWARE`, Google's firmware binary of the run, and
+`RUN_ENDORSEMENT`, its launch endorsement, saved from Google's bucket: the
+tool opens no network. It verifies the endorsement to the pinned Google root
+on the day of the run, computes the MRTD from the binary it signs, holds
+both to the quote and the binary to the one the relay's report names, then
+RTMR0 to the reference. One of them absent, or given with a reference that
+reports RTMR0, is refused (2026-12-23). On the document of 2026-10-17 and
+the v2 reference of its image it gave back the four committed files byte for
+byte (measured 2026-10-17, before these checks). `RUN_WRITE=1`
 replaces no file of the tree, the measurements of a run or the fixtures of
 a `RUN_DATE` already taken, without `RUN_OVERWRITE=1`: it refuses and writes
 nothing. A measurements file naming no image and no register is filled.
@@ -126,7 +135,10 @@ RUN_OVERWRITE=1`; they equal the prediction shipped with that image's build
 (compared 2026-10-25). Until then it held those of the 2026-10-18 run's
 quote, x0ne-cvm 0.2.3 (disk tar `9537364d…`), equal to the prediction
 shipped with that build (`measurements-predicted.json`, same predictor;
-compared 2026-10-18). Neither file is signed. Image reproducibility was
+compared 2026-10-18). `measurements/0.2.0-beta.10.json` holds those of the
+2026-12-23 run's quote, x0ne-cvm 0.2.17 (disk tar `2966a355…`). It is the first
+of these files with release provenance (`"release": true`): x0ne's archive key
+signed the reference of that run. None of these files is signed. Image reproducibility was
 measured on one machine, in two environments. On 2026-10-17, two x0ne-OS builds of 0.2
 (`make test-cvm`, the second with the first's package cache and the same
 `x0ne-infer` .deb) gave the same dm-verity root hash, UKI and disk tar. On
@@ -163,11 +175,11 @@ carries the file of 0.2.3 (measured 2026-10-25); `make run-fixtures
 RUN_OVERWRITE=1` wrote the file that names 0.2.4 in a later commit. Built
 before that commit, `x0ne-infer` outside cloud mode pins 0.2.4 only with `--measurements
 x0ne-cvm-0.2.4.measurements-predicted.json`, a file of this version with no
-`provenance`; `x0ne-engine cloud` pins the image by its reference instead.
+`provenance`; `x0ne cloud` pins the image by its reference instead.
 
 **Transparency log of image references (pinned since 2026-12-06).** Since
 2026-10-22 the relay takes an image reference only with a C2SP
-`tlog-proof@v1` next to it, showing the reference's own bytes in the
+`tlog-proof@v1`, read next to it unless `--tlog-proof` names another file, showing the reference's SHA-256 in the
 transparency log its build pins, in a checkpoint signed by that log and
 cosigned by a quorum of pinned witnesses, and consistent with the last
 checkpoint that machine verified; otherwise it exits 100 (`docs/cloud.md`,
@@ -190,7 +202,9 @@ and a local instance serving it over HTTP, plus a log written by Tessera
 (Rekor v2's log library). On the GCE run of 2026-10-25, a relay built
 `--release` with debug assertions and `test-archive-key` checked the 0.2.4
 reference against the TEST log on disk next to it (index 0 of a log of size
-1). No public log has been read.
+1). The run of 2026-12-07 checked a proof of
+x0ne's own log, `x0ne.co/tlog/engine`. No public log has been read over the
+network in a recorded run.
 
 ### RTMR0 and Google's firmware
 
@@ -277,9 +291,9 @@ What remains:
 - the reference decides which events are pinned. The client's own
   reference sets them, never the TD.
 
-**No published reference uses `gce-endorsed` yet**: the x0ne-cvm 0.2.x
-references published so far are `report`, which the relay and the SDK
-refuse since 2026-10-31 (104). The first `gce-endorsed` reference, x0ne-cvm
+**The reference in x0ne proxy's pins, x0ne-cvm 0.2.17's, uses
+`gce-endorsed`.** The references of x0ne-cvm 0.2 to 0.2.4 are `report`, which
+the relay and the SDK refuse since 2026-10-31 (104). The first `gce-endorsed` reference, x0ne-cvm
 0.2.8's, is signed by the TEST key and not published; under it the relay
 and the SDK pinned RTMR0 on a GCE TD on 2026-10-31
 (`docs/hardware-runs.md`). The fixture

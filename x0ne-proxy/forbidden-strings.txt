@@ -1,0 +1,11 @@
+# Byte strings that only the gateway's code holds. None may be in the x0ne-proxy binary:
+# tests/no_gateway_code.rs scans the test build; a release build is to be scanned the same way.
+# One per line, matched without regard to case. `x0ne-service/reference/v1` is the wire's
+# domain separator and is the proxy's too: the crate is matched by its symbol name.
+stripe
+x0ne_service
+gateway/src/
+googleapis.com
+billing
+server.secret
+usage.jsonl

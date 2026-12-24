@@ -479,6 +479,10 @@ fn a_document_closed_on_its_last_budgeted_token_is_not_said_cut() {
 
 // ── 2. A message never becomes a control token ──────────────────────────────
 
+/// Every family whose template is written here. Not gpt-oss: its prompt is
+/// harmony's, which needs the day and the effort the server signs, and its
+/// chats are refused until then (`Architecture::try_chat_prompt_with`);
+/// harmony's prompt is held to its golden ids (`tests/harmony_tokens.rs`).
 const ARCHITECTURES: [Architecture; 5] = [
     Architecture::Qwen3,
     Architecture::Qwen3Moe,
@@ -593,6 +597,7 @@ fn expected_pieces(arch: Architecture, messages: &[ChatMessage]) -> Vec<Piece> {
             out.push(control("<|im_start|>"));
             out.push(text("assistant\n"));
         }
+        Architecture::GptOss => unreachable!("gpt_oss is not in ARCHITECTURES"),
         Architecture::Ministral3 => {
             out.push(control("<s>"));
             let mut i = 0;

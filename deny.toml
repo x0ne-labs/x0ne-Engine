@@ -38,7 +38,7 @@ allow = [
 confidence-threshold = 0.8
 # x0ne's server crates are AGPL-3.0-only (LICENSING.md, 2026-11-02). Excepted
 # by name: the list above stays the one every other crate is held to, and
-# x0ne-sdk, x0ne-confidential and x0ne-ohttp stay held to it (Apache-2.0).
+# x0ne-sdk, x0ne-confidential, x0ne-ohttp and x0ne-proxy stay held to it (Apache-2.0).
 exceptions = [
   { allow = ["AGPL-3.0-only"], crate = "x0ne-infer" },
   { allow = ["AGPL-3.0-only"], crate = "x0ne-engine-cloud" },

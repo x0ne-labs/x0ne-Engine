@@ -1,10 +1,9 @@
 <h1 align="center"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/logo-dark.svg"><img src="docs/assets/logo-light.svg" alt="x0ne Confidential Engine" width="520"></picture></h1>
-<p align="center"><strong>Confidential AI inference. Beta.</strong></p>
+<p align="center"><strong>Check the server before you send it a prompt.</strong></p>
 <p align="center">
   <a href="https://github.com/x0ne-labs/x0ne-Engine/actions/workflows/ci.yml"><img src="https://github.com/x0ne-labs/x0ne-Engine/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
   <a href="LICENSING.md"><img src="https://img.shields.io/badge/license-AGPL--3.0%20%7C%20Apache--2.0-blue" alt="License: AGPL-3.0 (server), Apache-2.0 (SDK)"></a>
   <a href="rust-toolchain.toml"><img src="https://img.shields.io/badge/rust-1.98%2B-orange?logo=rust&amp;logoColor=white" alt="Rust 1.98+"></a>
-  <a href="docs/api.md"><img src="https://img.shields.io/badge/API-OpenAI--compatible-555" alt="OpenAI-compatible API"></a>
   <a href="docs/limitations.md#what-is-left-in-full"><img src="https://img.shields.io/badge/status-beta-yellow" alt="Status: beta"></a>
 </p>
 <p align="center">
@@ -12,16 +11,34 @@
   <a href="docs/README.md">Documentation</a> · <a href="SECURITY.md">Security</a> · <a href="CHANGELOG.md">Changelog</a>
 </p>
 
-
-x0ne Engine runs an open model in a confidential virtual machine, in your own Google Cloud project:
-Intel TDX with one NVIDIA H100, on x0ne Core, x0ne's own engine in Rust and CUDA. Your machine checks
-a hardware proof of what runs in the VM before the session key or any question leaves it.
+x0ne Engine is an LLM inference server in Rust, with an OpenAI-compatible API and its own GPU
+engine, x0ne Core. It runs in an Intel TDX virtual machine with one NVIDIA H100, in your own Google
+Cloud project. Your machine checks a hardware proof of what runs there before the session key or any
+question leaves it.
 
 > [!IMPORTANT]
-> **Beta.** x0ne Engine is not end-to-end confidential yet, and the cloud
-> path does not start from this source tree: no image is published.
+> **Beta.** x0ne Engine is not end-to-end confidential yet, and `x0ne cloud`
+> cannot start a session yet: no VM image is published.
+>
+> What you can use today: the proof check below, without a GPU, and x0ne's
+> hosted models from your OpenAI client, through
+> [x0ne proxy](x0ne-proxy/README.md), a preview. It checks the server, then
+> encrypts each question on your machine.
+>
 > [What is left](docs/limitations.md#what-is-left-in-full) lists what is missing,
 > in order.
+
+## Check a real proof, no GPU needed
+
+```sh
+git clone --depth 1 https://github.com/x0ne-labs/x0ne-Engine && cd x0ne-Engine
+cargo test -p x0ne-sdk --test real_quote_2026_10_18
+```
+
+This repository holds the Intel TDX quote of one of our runs on an H100. The test verifies it, then
+cuts, alters or swaps parts of the evidence and expects a refusal each time. It ends with
+`28 passed; 0 failed; 1 ignored`: the ignored one needs a firmware file from Google. You need Git,
+Rust and a C compiler. This checks our verifier on a recorded proof, not a running server.
 
 ## Install
 
@@ -34,7 +51,7 @@ it in `~/.local/lib/x0ne`, the commands in `~/.local/bin` (elsewhere: the Debian
 ```sh
 (
   set -eu
-  tag=v0.2.0-beta.9
+  tag=v0.2.0-beta.10
   url=https://github.com/x0ne-labs/x0ne-Engine/releases/download/$tag
   dir=$(mktemp -d /tmp/x0ne.XXXXXXXXXX)
   cd "$dir"
@@ -60,41 +77,24 @@ it in `~/.local/lib/x0ne`, the commands in `~/.local/bin` (elsewhere: the Debian
 
 The key is the maintainer's, `SHA256:+8onkVcMPL3D/8vOL/xn5TrHLGWNYOKWbWIMwM+BPtE`, the one
 `install.sh` pins for the client. The block needs curl, and `ssh-keygen` from OpenSSH 8.1 or
-later; it stops at the first check that fails, and nothing it downloaded runs before. Each
-download is over https only, by a curl that reads no configuration file (`-q`), in 120 seconds
-at most, and of less than 64 KiB for the list and for its signature, 1 MiB for the script. A
-download whose curl or `head` ends in error stops the block too, with a status that is not 0,
-whatever bytes had come: curl's exit status is read apart from them (`rc`). So does a file that
-reaches its size (`wc -c`): it may have been cut there.
+later; it stops at the first check that fails, and nothing it downloaded runs before.
 
-Or in one line, without that check. This command trusts GitHub's HTTPS and not the release
-key: the script it runs is whatever that address serves, and whoever can replace the release's
-files there has their script run as you.
-
-```sh
-f=$(mktemp /tmp/x0ne-install.XXXXXXXXXX) && chmod 0600 "$f" && rc=$({ { curl -q --proto '=https' --proto-redir '=https' --tlsv1.2 -fsSL --max-filesize 1048576 --max-time 120 https://github.com/x0ne-labs/x0ne-Engine/releases/download/v0.2.0-beta.9/install.sh; echo "$?" >&3; } | head -c 1048576 > "$f"; } 3>&1) && [ "$rc" = 0 ] && [ "$(wc -c < "$f")" -lt 1048576 ] && l=$(head -n 1 "$f") && [ "$l" = '#!/bin/sh' ] && sh "$f"
-```
-
-It saves the installer in a new file of its own under `/tmp` (never in the current directory),
-with a curl that reads no configuration file (`-q`), held to 120 seconds and, through `head -c`,
-to 1 MiB whatever curl's version. curl's exit status reaches the command apart from the bytes
-it downloads (on a descriptor of its own, into `rc`): nothing a server sends can pass for it.
-The file is run from there only when curl and each `head` ended well (the one that reads its
-first line too), when it is smaller than that size and when its first line is a script's. Otherwise the command stops with a status
-that is not 0, and nothing has run: when curl is missing, when the download fails, is cut
-short or reaches that size, when the file cannot be written, or when what came is no script.
+[docs/install.md](docs/install.md) also has a one-line command without that check: it trusts
+GitHub's HTTPS and not the release key, so whoever can replace the release's files there has their
+script run as you. It says too how to uninstall, and what happens when another program's `x0ne` is
+already in `~/.local/bin`.
 
 Other platforms [build from source](docs/running.md#built-from-source).
 
 ## Quick start
 
 ```sh
-x0ne-engine pull qwen3:0.6b       # download, and check the SHA-256 of every file
-x0ne-engine list                  # the installed models
-x0ne-engine verify qwen3:0.6b     # hash the installed files again
+x0ne pull qwen3:0.6b       # download, and check the SHA-256 of every file
+x0ne list                  # the installed models
+x0ne verify qwen3:0.6b     # hash the installed files again
 ```
 
-`x0ne-engine cloud run <model>` creates the VM, checks its proof and opens a chat; ending the chat
+`x0ne cloud run <model>` creates the VM, checks its proof and opens a chat; ending the chat
 deletes the VM. No session starts from this source tree yet: [docs/cloud.md](docs/cloud.md) says why.
 
 ## What a session proves
@@ -115,5 +115,5 @@ prove that code free of flaws ([what it proves](docs/verification.md),
 Report a vulnerability privately, as [SECURITY.md](SECURITY.md) explains; we answer within 72 hours.
 
 The server is under AGPL-3.0-only, with an additional permission for NVIDIA's CUDA and driver
-libraries ([LICENSE](LICENSE)); `x0ne-sdk`, `x0ne-confidential` and `x0ne-ohttp` are under Apache-2.0
-([LICENSING.md](LICENSING.md)). For a commercial license of the server, write to contact@x0ne.co.
+libraries ([LICENSE](LICENSE)); `x0ne-sdk`, `x0ne-confidential`, `x0ne-ohttp` and `x0ne-proxy` are
+under Apache-2.0 ([LICENSING.md](LICENSING.md)). For a commercial license of the server, write to contact@x0ne.co.

@@ -21,16 +21,21 @@ pull request, squash-merged.
 
 ## Pull requests and commits
 
-- `main` accepts no direct push. A pull request merges when CI is green and
-  the branch is up to date; history stays linear; no force-push.
+- A change reaches `main` by a pull request, never by a direct push. It is
+  merged when CI is green and the branch is up to date; history stays linear;
+  no force-push.
+- These are rules the maintainer follows. GitHub enforces none of the checks:
+  no status check is required on `main` (2026-12-23), so a red or missing one
+  does not stop a merge by itself. Look at the checks of a commit rather than
+  take its being on `main` for their verdict.
 - Squash-merge only. The pull request title becomes the commit on `main` and
   follows [Conventional Commits](https://www.conventionalcommits.org/en/v1.0.0/):
   `fix(receipt): reject a nonce of the wrong length`. Commits inside the
   branch are free.
-- Required checks: every job of `ci.yml` (`fmt`, `clippy`, `test`, `doc`,
+- "CI is green" means every job of `ci.yml` (`fmt`, `clippy`, `test`, `doc`,
   `msrv`, `stable`, `image`, `ci-scripts`), of `security.yml` (`deny`,
   `gitleaks`, `dependency-review`, `workflow-lint`) and of `codeql.yml`
-  (`codeql`), as each workflow's header says. No job runs `cargo audit`.
+  (`codeql`). No job runs `cargo audit`.
 - Ordinary commits are not signed. The first public commit and every release
   tag are signed by the maintainer (SSH key); check with `git tag -v vX.Y.Z`.
   The same key signs each release's `SHA256SUMS` (step 7 below).
@@ -46,14 +51,17 @@ workspace; tag `vX.Y.Z` equals it. Pre-releases: `-alpha.N`, `-beta.N`, `-rc.N`.
    Set `VERSION="X.Y.Z"` in `install.sh`, `Version: X.Y.Z` (Debian form:
    `0.2.0-beta.7` gives `0.2.0~beta.7`) in `ci/deb/x0ne-engine.ctl`, and the
    tag in the three blocks of [install.md](install.md), in its one-line command, and in the
-   README's two commands (the block that verifies the installer, and the one-line command): the release
+   README's block that verifies the installer: the release
    workflow refuses a tag that `install.sh` or the control file does not name, and
    `ci/tests/installer.sh` a command or a block that names another.
 2. Move `## [Unreleased]` to `## [X.Y.Z] - YYYY-MM-DD` in `CHANGELOG.md`
    ([Keep a Changelog](https://keepachangelog.com/en/1.1.0/)); update `CITATION.cff` if present.
    Add `measurements/X.Y.Z.json` ([pinning.md](pinning.md)): the build
    embeds it and fails without it; `x0ne-infer/tests/measurements/fixture.json`
-   names the version too.
+   names the version too. A version can be prepared before its VM image is measured:
+   the file then names no image and no register (`"image": null, "registers": {}`), and
+   the release workflow refuses the tag (`ci/release-values.py`) until the file holds the
+   values of a release run and `x0ne-proxy/pins/` the image's pins.
 3. Pull request `chore: release vX.Y.Z`; squash-merge on green CI.
 4. On the updated `main`: `git tag -s vX.Y.Z -m vX.Y.Z && git tag -v vX.Y.Z`.
 5. `git push origin refs/tags/vX.Y.Z`; the release workflow builds, checksums

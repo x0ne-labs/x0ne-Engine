@@ -7,8 +7,8 @@ are the highest-value contribution this project can receive.
 
 ## Supported versions
 
-Security fixes go to the latest release only, 0.2.0-beta.9. 0.2.0-beta.7
-and 0.2.0-beta.8, the versions published before it, get none.
+Security fixes go to the latest release only, 0.2.0-beta.10. 0.2.0-beta.7,
+0.2.0-beta.8 and 0.2.0-beta.9, the versions published before it, get none.
 
 ## Reporting
 
@@ -22,26 +22,30 @@ ships.
 ## Known advisories
 
 `cargo audit` is the first command many readers run, so here is what it said
-and why. Last recorded run: 2026-12-18 (cargo-audit 0.22.2, 1659 advisories,
-388 crates; RustSec database at its commit f609dda of 2026-12-18, cloned
-that day, no fetch and no network during the run), on the root's lock and
-with nothing ignored (`.cargo/audit.toml` ignores nothing): no
-vulnerability, one warning (`paste`, below). The same run on x0ne Core's
-lock (46 crates): no vulnerability, no warning; on the fuzz targets' lock
-(`fuzz/Cargo.lock`, 336 crates): no vulnerability, one warning (`paste`).
-Without the network the run could not read the crates.io index, so it says
-nothing about yanked crates. `cargo deny check` (cargo-deny 0.20.2, online:
-it read the crates.io index and fetched the database, at the same commit
-f609dda; policy in `deny.toml`: advisories, licenses, bans, sources, with
-the one ignore described below, `paste`) passed the same day on the root's
-workspace, run as the `Security` workflow runs it
-(`cargo deny --locked --workspace check`): advisories, bans, licenses and
-sources ok, 17 duplicate-version warnings, no yanked crate. The run before
-this one was of 2026-12-05 (cargo-audit 0.22.2, 1617 advisories, 382
-crates; database at its commit 7720381 of 2026-12-05, no network during the
-run), on the root's lock and with nothing ignored: no vulnerability, one
-warning (`paste`); `cargo deny check`, online, passed that day on the
-root's workspace. The one before that was of 2026-11-26 (cargo-audit
+and why. Last recorded run: 2026-12-24 (cargo-audit 0.22.2, 1689 advisories,
+389 crates; RustSec database at its commit 16b8ab8 of 2026-12-23, no
+network during the run), on the root's lock and with nothing ignored
+(`.cargo/audit.toml` ignores nothing): no vulnerability, one warning
+(`paste`, below). The same run on x0ne Core's lock (46 crates): no
+vulnerability, no warning; on the fuzz targets' lock (`fuzz/Cargo.lock`,
+336 crates): no vulnerability, one warning (`paste`). Without the network
+the run could not read the crates.io index, so it says nothing about yanked
+crates. `cargo deny check` (cargo-deny 0.20.2, offline against the vendored
+crates, the database at the same commit; policy in `deny.toml`: advisories,
+licenses, bans, sources, with the one ignore described below, `paste`)
+passed the same day on the root's workspace
+(`cargo deny --offline --locked --workspace check`): advisories, bans,
+licenses and sources ok, 17 duplicate-version warnings. The run before this
+one was of 2026-12-18 (cargo-audit 0.22.2, 1659 advisories, 388 crates;
+database at its commit f609dda of 2026-12-18, no network during the run), on
+the root's lock and with nothing ignored: no vulnerability, one warning
+(`paste`); `cargo deny check`, online, passed that day on the root's
+workspace, with no yanked crate. The one before that was of 2026-12-05
+(cargo-audit 0.22.2, 1617 advisories, 382 crates; database at its commit
+7720381 of 2026-12-05, no network during the run), on the root's lock and
+with nothing ignored: no vulnerability, one warning (`paste`); `cargo deny
+check`, online, passed that day on the root's workspace. The one before was
+of 2026-11-26 (cargo-audit
 0.22.2, 1568 advisories, 381 crates; database at its commit c9f6c91 of
 2026-11-26, no network during the run), on the root's lock and with
 nothing ignored: no vulnerability, one warning (`paste`); `cargo deny
@@ -99,6 +103,36 @@ Yanked crates are refused (`deny.toml`, `yanked = "deny"`): `yoke-derive`
 0.8.3, yanked on crates.io on 2026-09-15, sat in `Cargo.lock` until
 2026-10-05, when the lock moved to 0.8.4; `crypto-bigint` 0.7.6, found
 yanked on 2026-11-03, left it that day for 0.7.10.
+
+**DSA-6688-1 and DSA-6716-1 — Linux kernel: missing from the confidential VM
+images up to 0.2.15, applied in 0.2.17.** Image 0.2.15 runs Debian's linux
+6.12.118-1, image 0.2.17 runs 6.12.122-1. Debian's two updates of 2026-12-07
+and 2026-12-16 fix 1279 CVEs, the second one in 6.12.122-1. Sorted by the file each one fixes,
+against image 0.2.15's kernel configuration and its modules, with about ninety
+records read in full, eleven can be reached in that VM: nine by the machine's
+host, two by any client that opens a TCP connection. The most serious is
+CVE-2026-139100: network packets shaped by the host can make the VM's kernel
+write outside a buffer, before anything is decrypted. It stops the VM at least;
+running code that way is neither shown nor ruled out. The two a client can
+reach (CVE-2026-143240, CVE-2026-143347) take CPU time or skew a count. None of
+the eleven is known to hand the VM's memory to the host. All this is read from
+the code and the records: nothing was tried. A node on an image up to 0.2.15
+has these flaws for as long as it runs.
+
+**CVE-2026-65152 — NVIDIA's Linux kernel driver: present in the confidential
+VM images up to 0.2.15, fixed in 0.2.17.** NVIDIA's
+security bulletin 5950 of 2026-12-07 (CVSS 3.1: 8.8,
+https://github.com/NVIDIA/product-security/tree/main/2026/5950): a local,
+unprivileged attacker with access to the GPU's device interfaces could modify
+read-only memory shared with the host, up to code execution and escalation
+of privileges. On the R595 branch every driver before 595.112.13 has it. This
+repository holds no driver; the VM image that x0ne serves from does, 595.91.07
+in image 0.2.15, 595.112.13 in image 0.2.17. In that VM the program that serves requests and opens the GPU
+is `x0ne-infer`, and no request makes it run a client's code: an attacker would
+first have to take control of `x0ne-infer`, then could use this flaw to
+leave its sandbox for the VM's kernel. That is read from the image's units
+and this code; no exploit was tried. A node on an image up to 0.2.15 has
+the flaw for as long as it runs.
 
 **CVE-2026-85670 — `tokenizers`, process abort while loading a crafted
 `tokenizer.json`: present; no client request supplies the file.** Published on
@@ -259,9 +293,10 @@ reasoning about whether it still applies.
 
 ## What the SBOMs list
 
-Each release carries CycloneDX files (`*.cdx.json`), and each of its four
-binaries carries the dependency list `cargo auditable` embeds (`cargo audit
-bin <file>` reads it). Both lists come from `cargo metadata`, which unifies
+Each release carries CycloneDX files (`*.cdx.json`). Its binaries `x0ne`,
+`x0ne-engine`, `x0ne-engine-cloud` and `x0ne-engine-proxy` also embed their
+dependency list, by `cargo auditable` (`cargo audit bin <file>` reads it).
+`x0ne-proxy` does not: read `x0ne-proxy.cdx.json`. Both lists come from `cargo metadata`, which unifies
 features as Cargo's first resolver did ([RFC 2957](https://rust-lang.github.io/rfcs/2957-cargo-features2.html)):
 a feature that a dev-dependency of the workspace turns on counts as on,
 among them `candle-reference` and `test-archive-key`, which `x0ne-infer`'s
@@ -306,8 +341,9 @@ not an inventory.
   known gap, not a bypass.
 - The `x0ne-infer` binary has no development bypass: no feature, variable
   or flag makes it serve without a verified enclave (outside a TEE it refuses
-  before it binds, whatever the features: exit 87 in a release build whose
-  measurements file has nothing to pin, as this version's, else 64). A
+  before it binds: exit 87 in a release build whose measurements file has
+  nothing to pin, else 64, or 80 in a build that links no engine; a test build
+  with `step-keys` serves nowhere, 88). A
   report that `x0ne-infer`, built with any features, can be made to serve
   unattested is critical.
 - Security-relevant lines in the code are marked `SECURITY:`. Security tests

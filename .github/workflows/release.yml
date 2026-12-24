@@ -13,10 +13,15 @@ name: Release
 #   x0ne-engine-x86_64-unknown-linux-gnu.tar.gz        x0ne-engine-x86_64-unknown-linux-gnu-debug.tar.gz
 #   x0ne-engine_amd64.deb   install.sh   SHA256SUMS   *.cdx.json
 #   SHA256SUMS.sig (uploaded by the maintainer)
+#   x0ne-proxy-x86_64-unknown-linux-musl.tar.gz        x0ne-proxy-x86_64-unknown-linux-musl-debug.tar.gz
+#   x0ne-proxy.cdx.json
 # The archive holds one directory, x0ne-engine-<target>/: x0ne, x0ne-engine,
 # x0ne-engine-cloud, x0ne-engine-proxy, LICENSE, LICENSING.md, NOTICE and
 # THIRD_PARTY_LICENSES.html. The .deb name carries no version: GitHub rewrites
 # the "~" of a Debian version (0.2.0~beta.7) in asset names.
+# x0ne-proxy, the verifier a caller runs on their own machine, is a static
+# binary for x86_64-unknown-linux-musl in an archive of its own, with its
+# README, its pins and its licenses (scripts/proxy-release.sh).
 on:
   push:
     tags: ["v*"]
@@ -76,6 +81,9 @@ jobs:
         run: |
           script=$(sed -n 's/^VERSION="\(.*\)"$/\1/p' install.sh)
           if [ "v${script}" != "${TAG}" ]; then echo "::error::tag ${TAG} but install.sh installs ${script}"; exit 1; fi
+      # A version is prepared before its VM image is measured: without the image's values, no release.
+      - name: The tree holds the values of its VM image
+        run: python3 -I ci/release-values.py
 
   build:
     name: build (${{ matrix.attempt }})
@@ -145,6 +153,19 @@ jobs:
           (cd pkg/bin && sha256sum x0ne x0ne-engine x0ne-engine-cloud x0ne-engine-proxy) > pkg/verify/bin/SHA256SUMS.engine
           bash ci/deb-verify.sh pkg/verify
           ls -l dist
+      # x0ne-proxy: two clean builds here, in two directories, held to the same
+      # bytes, then packed (scripts/proxy-release.sh; the image that compiles it
+      # is pinned by digest in the script). `reproducible` compares its files
+      # between the two runners with the rest; SHA256SUMS lists its archives
+      # and its SBOM.
+      - name: x0ne-proxy
+        env:
+          CONTAINER: docker
+        run: |
+          set -euo pipefail
+          bash scripts/proxy-release.sh "$RUNNER_TEMP/x0ne-proxy"
+          cp "$RUNNER_TEMP"/x0ne-proxy/x0ne-proxy* dist/
+          ls -l dist
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: dist-${{ matrix.attempt }}
@@ -175,6 +196,12 @@ jobs:
           cmp "dist-first/x0ne-engine-${TARGET}-debug.tar.gz" "dist-second/x0ne-engine-${TARGET}-debug.tar.gz"
           cmp dist-first/x0ne-engine_amd64.deb dist-second/x0ne-engine_amd64.deb
           cat dist-first/binaries.sha256
+          # x0ne-proxy: its SBOM is compared too, it carries the commit's time and a hash.
+          diff dist-first/x0ne-proxy.sha256 dist-second/x0ne-proxy.sha256
+          cmp "dist-first/x0ne-proxy-x86_64-unknown-linux-musl.tar.gz" "dist-second/x0ne-proxy-x86_64-unknown-linux-musl.tar.gz"
+          cmp "dist-first/x0ne-proxy-x86_64-unknown-linux-musl-debug.tar.gz" "dist-second/x0ne-proxy-x86_64-unknown-linux-musl-debug.tar.gz"
+          cmp dist-first/x0ne-proxy.cdx.json dist-second/x0ne-proxy.cdx.json
+          cat dist-first/x0ne-proxy.sha256
 
   # The assets as users get them, before the draft: install.sh installs the
   # archive (served on 127.0.0.1 as the release, ci/tests/installer.sh) and runs
@@ -249,7 +276,7 @@ jobs:
           TAG: ${{ github.ref_name }}
         run: |
           set -euo pipefail
-          rm dist/binaries.sha256
+          rm dist/binaries.sha256 dist/x0ne-proxy.sha256
           # The installer of the tagged commit is an asset too: checksummed and attested.
           cp install.sh dist/install.sh
           # First line "# x0ne-Engine <tag>": install.sh refuses a signed list of another release.

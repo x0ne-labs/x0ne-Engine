@@ -5,6 +5,322 @@ the first non-beta tag will freeze the receipt protocol below.
 
 ## Unreleased
 
+## 0.2.0-beta.10 — 2026-12-24
+
+In short, before the detail below:
+
+- Update if you run the relay of `x0ne cloud`, or build a program with
+  `x0ne-sdk`: this version has a security fix that 0.2.0-beta.9 and the
+  versions before it do not have.
+- New: x0ne proxy, a preview. It is an OpenAI-compatible API on your own
+  machine, for x0ne's hosted models: it checks the server, encrypts each
+  question, and checks each answer before you see it. The build we tried has
+  served one request on real hardware so far (2026-12-23).
+- New models: `gpt-oss:20b` and `gpt-oss:120b`. Both return whole answers,
+  one at a time, and the question and the answer share 2048 tokens.
+  `gpt-oss:120b` fails two of its quality checks, and each of its receipts
+  says so.
+- The installer stops when another program's `x0ne` is in its way, unless you
+  pass `--replace-x0ne`.
+- Still missing: x0ne Engine is not end-to-end confidential yet, and
+  `x0ne cloud` cannot start a session yet, since no VM image is published:
+  [what is left](https://github.com/x0ne-labs/x0ne-Engine/blob/main/docs/limitations.md#what-is-left-in-full).
+- Install, or check the files by hand:
+  [docs/install.md](https://github.com/x0ne-labs/x0ne-Engine/blob/main/docs/install.md).
+
+### Security
+
+- A security fix in the relay (`x0ne cloud`) and in `x0ne-sdk`, 2026-12-22.
+  0.2.0-beta.9 and the versions before it do not have it: update the relay,
+  and build again what builds in the SDK.
+- `SECURITY.md` sums up the known flaws of the Linux kernel and of NVIDIA's
+  kernel driver in the VM images up to x0ne-cvm 0.2.15, and names the main
+  ones. This is read from the code and the records: nothing was tried
+  (2026-12-22 and 2026-12-23). x0ne-cvm 0.2.17 runs the versions that fix
+  the flaws `SECURITY.md` names: linux 6.12.122-1 and NVIDIA's driver
+  595.112.13.
+
+### Added
+
+- x0ne proxy, `x0ne-proxy/`, a preview, is released with x0ne Engine from this
+  version on: the OpenAI-compatible API that runs on the caller's machine,
+  verifies the node with `x0ne-sdk`, seals each question and checks each
+  answer. It is a crate of this workspace, under Apache-2.0, built on the
+  `x0ne-sdk` next to it rather than a copy. Its chat page is served only with
+  `--chat`; the page's "send again" sends a call that got no answer again
+  under the same `Idempotency-Key`, so it is billed once at most. The release
+  holds an archive for `x86_64-unknown-linux-musl` (one static binary, its
+  README, its pins and its licenses), a debug archive and an SBOM, listed in
+  the release's `SHA256SUMS` with x0ne Engine's files. The release workflow
+  builds it with `scripts/proxy-release.sh`: twice, in two directories,
+  refused unless the two binaries are the same bytes. `make ci` runs its tests
+  without and with `dev-node` (step `test-proxy`). `x0ne-proxy/README.md`,
+  "What it does not do", lists its limits.
+- gpt-oss, served by x0ne Core one answer at a time, in harmony
+  (2026-12-19 and 2026-12-20). Engine reads the family `gpt_oss`
+  (`x0ne-infer/src/arch.rs`): the decoder view of its config, the experts
+  in MXFP4 alone, YaRN without the rounding of its correction range
+  (`truncate` false), sliding and full layers as `layer_types` says,
+  harmony's four markers as its control markers and its three tokens of end
+  (`x0ne-infer/src/harmony.rs`). The catalog pins `gpt-oss:20b`:
+  openai/gpt-oss-20b at 6cee5e81, six served files and its LICENSE, served
+  digest 3d675142eb55; and `gpt-oss:120b`: openai/gpt-oss-120b at
+  b5c939de, 18 served files and its LICENSE, served digest b5f2242d4341,
+  its tokenizer.json the 20b's byte for byte; each file's size and sha256
+  measured. `--backend core` serves the family one answer at a time,
+  whole answers: Engine's decode loop drives x0ne Core's gpt-oss session
+  (`x0ne-infer/src/core_backend/gpt_oss.rs`), within 2048 tokens of
+  context, the prompt and the completion together
+  (`core_backend::GPT_OSS_CONTEXT`): a prompt of 2048 tokens or more is a
+  413, and a completion stops where the two fill 2048, whatever context the
+  engine's adapter prepared for (`harmony::generate`); the signer refuses
+  channels past it. The bound was set when x0ne Core fed a prompt one
+  position per step, and kept with the passes below. Both batches refuse the family, by name. The TD's server writes
+  harmony's prompt, with the reasoning effort asked and the UTC day of the
+  signed start, and splits the answer by channel into `reasoning_content`
+  and `content`, each committed in the receipt (`docs/api.md`). Candle
+  builds none. Cloud mode takes both entries, their digests pinned
+  (`registry::catalog::Entry::cloud_refusal`); the relay refuses a session
+  batch for the family with 96 before its config, so before any VM, as it
+  asks every session now of the engine its config names (`relay.rs`,
+  `engine_takes`). gpt-oss-20b was served on a local RTX 5090, from the
+  catalog's files to an answer through the TD's server (2026-12-20, then
+  within 8192 tokens of context: `x0ne-infer/src/gpt_oss_core_tests.rs`).
+  No run of either model in x0ne's own VM image is recorded here. gpt-oss-120b, whose weights do not fit
+  that card, ran on one H100 on 2026-12-20, in a VM that is not x0ne's
+  image, from files a test kit fetched; x0ne Core's quality gate of it is
+  red there on two values (`docs/limitations.md`).
+
+- `--gpt-oss-prefill-chunk <n>`: x0ne Core feeds a gpt-oss prompt in passes
+  of n positions, 1 to the 2048 tokens served, the same for every request,
+  each position with the bits one position per step gives; 128 unless typed
+  (`core_backend::GPT_OSS_PREFILL_CHUNK`). Out of range
+  or not a number, the server stops at start-up (exit 2). `/v2/ready` and the relay's
+  status report it as `prefill_chunk`. The copy of x0ne Core under
+  `x0ne-core/` follows: its gpt-oss engine prefills by passes of rows, each
+  row the decode's bits (`x0ne-core/PROVENANCE.md`).
+
+- Each gpt-oss entry of the catalog lists its release's `USAGE_POLICY`,
+  OpenAI's usage policy for the model, beside its `LICENSE` (2026-12-21):
+  downloaded with the model, outside the served digest, read by nothing
+  (`registry::catalog::Entry::served_files`).
+
+- gpt-oss is held to the catalog at every start (2026-12-22): the loader
+  refuses a served digest the catalog does not pin for the family, before
+  its weights are loaded, `--model-dir` included; weights sealed by their
+  owner are refused by name with exit 96, at the relay before any VM and in
+  the TD. The relay refuses its caller-sealed stream before anything leaves,
+  and `/v2/ready` says `"streaming": false`. The signer refuses one text
+  under a digest of gpt-oss: its receipt commits to each channel. It takes the
+  channels only as Engine's own decode loop gave them (`harmony::Answer`,
+  which nothing else builds), under the token counts of that loop, so that an
+  answer that stopped short or was refused cannot be signed, nor one counted
+  otherwise, and it signs no reasoning effort beside a text, whatever
+  the model, nor beside channels under a digest that is not gpt-oss's, nor
+  one the committed prompt does not name. A server refuses, before the model
+  runs, a model under one of gpt-oss's digests that does not speak harmony,
+  one that speaks it under another digest or under a name that is not its
+  files', and one that batches the requests
+  of several clients. The split wipes the ids of each run it decodes, as the decode
+  loop wipes its own.
+- `model_reservation`, a signed field of the receipts of `gpt-oss:120b`
+  alone (2026-12-22): the reservation its catalog entry states, the quality
+  gate it is served with red, on which prompts, the values against their
+  thresholds. A receipt of the model without it is not signed; every other
+  model's signed bytes are unchanged. The `x0ne-sdk` of 0.2.0-beta.9 accepts
+  such a receipt without a warning, its `receipt::verify_signed` refuses it
+  (`docs/api.md`).
+
+- `x0ne code` finds the `x0ne-code` of `~/.local/bin` (2026-12-23), where
+  x0ne Harness installs it, when `x0ne` was installed by `install.sh` and
+  its own directory, `~/.local/lib/x0ne/<version>`, has none. The place is
+  read from the file `x0ne` runs from, not from `$HOME` or `$PATH`, for
+  `x0ne-code` alone and under the checks of the first one: a regular file,
+  an ELF program for this processor, that group and others cannot write, in
+  a directory they cannot write. `x0ne` of the Debian package looks in its
+  own directory only: run `x0ne-code` by its name there.
+
+### Changed
+
+- The README opens on a command that needs no install and no GPU, the check of
+  a recorded proof, then gives the block that verifies the installer
+  (2026-12-23). The one-line command, which trusts GitHub's HTTPS and not the
+  release key, is in `docs/install.md` alone. `docs/BRANCHING.md` no longer
+  says that `main` requires checks: GitHub requires none today.
+- **install.sh leaves other programs in place by default** (2026-12-23). A file
+  or a link named `x0ne`, `x0ne-engine` or `x0ne-engine-proxy` in
+  `~/.local/bin` was replaced, whatever had put it there: x0ne Harness 0.2.0
+  installs a command `x0ne` in that directory. The install now replaces a link
+  that one of its own installs made, of 0.2.0-beta.8 and 0.2.0-beta.9
+  included, without a question. Anything else there is refused before anything
+  is written, and named; `--replace-x0ne` replaces another's `x0ne`, and no
+  other name. The files that 0.2.0-beta.7 copied there are refused alike, to
+  remove by hand (`docs/install.md`).
+
+- The cloud TD sizes its quote buckets on the lanes of its config's batch
+  (2026-12-19). Its limits were sized on a chat queue of 8 that the cloud
+  TD no longer keeps (2026-11-23, below): at each of its two gates, the
+  session quotes' and the key documents', 8 requests waiting behind the
+  quote in flight and 10 quotes back to back, then one a second, whatever
+  the batch. The relay opens a connection to the TD for each request in
+  flight, each attested by a session quote of its own, so the first wave of
+  a batch wider than that bucket waited: of 16 first requests sent at once
+  to a TD of a session batch of 32 lanes, the TD turned 4 session quotes
+  away (5 in one pass of six on the RTX 5090), the late requests reached
+  it one a second and missed the steps of the first ones (RTX 5090 on
+  2026-12-18, H100 on 2026-12-19, `bench_tests::gpu::served_waves`). A TD
+  whose batch has more than 8 lanes or slots now holds two quotes more than
+  its lanes in the bucket of each gate, 34 at most: the relay gives a TD 32
+  lanes at most, a session batch has no more, and a blind batch's slots
+  count for no more. Each gate keeps a line of its own. 8 session quotes
+  wait, whatever the lanes: the relay asks one at a time, and the TD's own
+  quotes (the document's refresh, the model owner's recipient quote) wait
+  in that line, behind 8 at most as before. As many key documents wait as
+  the TD has lanes, 32 at most: the callers behind the lanes ask theirs at
+  once. A TD without a batch, or of 8 lanes at most, keeps 8 and 10 at both
+  gates. The refill of one quote a second, the one quote of a connection
+  and the wait of 10 s do not move. What it costs: a client that passed
+  mutual TLS finds 34 quotes in each gate's bucket where it found 10,
+  still taken one at a time, and a bucket refills while they run: over any
+  t seconds a gate takes at most its bucket and t quotes more (34 + t at
+  32 lanes, t rounded down), one a second once the bucket is spent, as
+  before.
+  From full buckets, quotes of 75 ms one after the other are 36 at one gate
+  before one is turned away, 2.7 s of quoting, where they were 10 (0.75 s),
+  and 39 + 39 at both gates in turn, 5.85 s, where they were 11 + 11
+  (1.65 s); quotes of 39 ms are 35 (1.365 s) where they were 10 (0.39 s),
+  and 36 + 36 (2.808 s) where they were 10 + 10 (0.78 s) (x0ne's
+  measurements on GCP TDX: a raw quote in 39 to 41 ms on 2026-12-18, a
+  session quote in 66 to 75 ms on 2026-10-27;
+  `cloud_serve::tests::the_quotes_a_gate_takes_back_to_back_at_its_refill_of_a_second`,
+  on a clock the test sets). Both gates take their quotes under one lock,
+  which new sessions, key documents and the model owner's recipient quote
+  wait for, and the document's refresh waits behind the session gate's
+  line; a key document's NRAS call is made once its place in the line is
+  given back (`x0ne-infer/THREAT_MODEL.md`). The
+  limits come from the config's batch alone: no flag and no variable moves
+  them, and a state is built on none past that ceiling
+  (`GateLimits::for_lanes`, `CloudState::new`;
+  `tests/cloud_source_sweep.rs`). In the lab, the first questions of 16
+  callers of a session batch of 32 lanes, sent at once: 15 session quotes,
+  none turned away, every answer's head within a second, the 16 in one
+  step of the batch (`cloud_e2e_tests::served_load`); and each gate of a TD
+  of 32 lanes driven to its first 503, after 8 session quotes waiting and
+  after 32 key documents waiting (`cloud_e2e_tests`).
+- An error repeats no field name the caller made up, on any model
+  (2026-12-22): it names the object the field was in and what that object
+  takes, where it quoted up to 64 bytes of the name; a body that is not JSON
+  is refused with the line and column alone, and one of the wrong shape
+  without the value found. OpenAI's own fields are still
+  named (`logprobs: not supported by this server ...`), as are the words of
+  `response_format` where they do not belong, and the status codes
+  do not move. A `response_format` schema's error gives the path of the
+  subschema in JSON Schema's words and positions (`schema.properties[0].items`),
+  no property name; a role that Ministral 3's template refuses and a `Host`
+  the relay does not answer to get fixed sentences. Every keyword of JSON
+  Schema draft-07, 2019-09 and 2020-12 that the mask does not hold is refused
+  by its name, as before the change above (`contentEncoding`, `$dynamicRef`
+  and ten others had lost theirs).
+- A server repeats no formatted diagnostic of a model that failed and no
+  panic's payload, however it is entered (2026-12-23). The 500 of a failed
+  generation, the `detail` of `/v2/ready` for a model that did not load and
+  the lines the two batches write in the log when they stop give a sentence
+  fixed in the program, a text its author vouches for (`backend::Disclosed`)
+  or the GPU error of the x0ne Core that serves; of any other error they say
+  that its message is withheld. The 400 given for a conversation or a schema
+  that the model does not take (`backend::ChatRefused`,
+  `backend::JsonSchemaUnsupported`) still has the words of the model's code,
+  for the caller alone: those of this repository are fixed sentences.
+  `/attestation` answers that the quote's task failed, where a
+  source that panicked had its payload in the answer. Every public function
+  of `server`, `cloud_serve`, `local_api` and `e2e_gateway` that serves a
+  request withholds the payload of a panic before anything else, where
+  `server::isolate_panics` alone did: a program that serves a model of its
+  own through the library is held to what `x0ne-infer` does at its start.
+- The copy of x0ne Core gains its gpt-oss engine (2026-12-19;
+  fingerprint 7b33bc0e19fa since 2026-12-22, `x0ne-core/PROVENANCE.md`):
+  three new files, its kernels (`kernels/cuda/gpt_oss.cu`), its
+  reader of the config and of the checkpoint's tensor set
+  (`runtime/src/gpt_oss.rs`, the experts in MXFP4) and its engine
+  (`runtime/src/gpt_oss_engine.rs`), which has a session a decode loop can
+  drive and zeroes and checks every client region of its arena; eight files
+  that gain its entry points, and `runtime/src/arena.rs`, which lists the
+  client regions that are not zero. `x0ne-infer` serves gpt-oss through
+  that session (above). The code of the engines that served before does
+  not change, two things aside: the shape check of Ministral 3's K/V write
+  hands its second half to a function the gpt-oss write shares, with the
+  same checks in the same order, and every engine's load asks the cubin for
+  the 15 gpt-oss kernels too, so the kernel set `x0ne-infer` prints at load
+  changes with the copy. The CPU reference written here (`x0ne-core/oracle`)
+  holds none of the gpt-oss kernels, and none of the two batches':
+  `x0ne-core/PROVENANCE.md`, `docs/models.md` and the header of
+  `scripts/core-gpu.sh` said "every kernel" and now say which. `x0ne-infer`
+  prints the new fingerprint when it loads a model.
+- The copy of x0ne Core takes its bounds of two gpt-oss sizes (2026-12-22):
+  a cache row's width and an MXFP4 tensor's bytes past 32 bits are an error
+  before any launch. No kernel changes, and no model of the catalog comes
+  near either size.
+- The release workflow refuses a tag whose tree does not hold the values of
+  its VM image: the measurements file of the version and x0ne proxy's pins of
+  the same image (`ci/release-values.py`).
+- The evidence of a GPU is sent to NVIDIA's NRAS for claims 4.0
+  (2026-12-23), by the TD (`x0ne-infer/src/nras_client.rs`) and by x0ne-sdk
+  (`x0ne-sdk/src/attest.rs`), which each asked for 3.0. The image x0ne-cvm
+  0.2.16, driver 595.112.13, stopped at start on an H100 that day with code
+  65. The same day NRAS judged one evidence of an H100 with that driver
+  twice: in 3.0 a negative token with error 4024, in 4.0 a positive one.
+  Both requests now name one constant, `nras::CLAIMS_VERSION`, and
+  `tests/cloud_source_sweep.rs` holds every source to it. An x0ne-sdk
+  already distributed still asks for 3.0: it gets no positive verdict on a
+  TD with that driver when it asks NRAS itself.
+- The check of NRAS's answer (`x0ne-infer/src/nras.rs`: the TD's, the
+  relay's and x0ne-sdk's) requires more of each per-GPU token (2026-12-23):
+  that it name the claims version asked for
+  (`x-nvidia-gpu-claims-version`, "4.0"), and that three claims nothing here
+  read be true: the GPU's certificate chain matches the firmware it
+  reports (`x-nvidia-gpu-attestation-report-cert-chain-fwid-match`), and the
+  driver and VBIOS reference manifests are of the versions it runs
+  (`x-nvidia-gpu-driver-rim-version-match`,
+  `x-nvidia-gpu-vbios-rim-version-match`). A token in 3.0 names no version:
+  a relay or an x0ne-sdk with this check no longer accepts the GPU of a TD
+  whose image asks for 3.0, x0ne-cvm 0.2.16 and before. Every claim required
+  before still is.
+- x0ne proxy holds a node to that check: a node whose image is before
+  x0ne-cvm 0.2.17 carries claims 3.0, and the proxy refuses it before the
+  question is sealed. The refusal has a sentence of its own,
+  which says that the node runs an older image or that the proxy is out of
+  date (2026-12-23, `x0ne-proxy/tests/nvidia_claims.rs`).
+- x0ne proxy's pins are those of image x0ne-cvm 0.2.17
+  (`x0ne-proxy/pins/x0ne-cvm-0.2.17/`), as x0ne's chat page served them on
+  2026-12-23, for `gpt-oss:120b`, `ministral3:14b`, `qwen3:14b`, `qwen3:32b`
+  and `qwen3:8b`. The pins of 0.2.14 and 0.2.15 are test data
+  (`x0ne-proxy/tests/pins/`), and the release's archive does not hold them.
+- Three refusals of x0ne proxy say what to do, before the detail and its
+  code (2026-12-23): the node does not verify against the pinned image; the
+  pins' log proof is too old while the proxy runs, and when it starts. What
+  is refused is the same.
+- x0ne proxy with `--log-memory-dir` takes a new image in two starts, for
+  the models whose checkpoints it keeps at one size (2026-12-24). The log has grown past the checkpoint it kept, and it refuses
+  to start without the log's consistency proof. `proxy-pins.py` takes that
+  proof (`--consistency`, with `--log-memory-dir`) and writes `pins-once.toml`
+  beside `pins.toml`: one start on the first, which refuses every question,
+  then the second. `x0ne-proxy/README.md`, "The pins", gives the commands;
+  `x0ne-proxy/tests/release_pins.rs` holds them on the pins of 0.2.15 and
+  0.2.17 and the log's own proof. The release archive holds `proxy-pins.py`:
+  nothing else of the repository is needed to pin another image.
+- `make run-fixtures` takes the run of an image whose reference pins RTMR0
+  (`gce-endorsed`, the only policy the relay takes since 2026-10-31): with
+  `RUN_FIRMWARE` and `RUN_ENDORSEMENT`, Google's firmware binary and its
+  endorsement as files, it makes the relay's own checks of both before
+  RTMR0, and refuses without them (2026-12-23).
+- `measurements/0.2.0-beta.10.json` names the RTMR1 and RTMR2 of x0ne-cvm 0.2.17
+  (disk tar `2966a355…`), written by `make run-fixtures` from its run of
+  2026-12-23. It is the first with release provenance: a release build of
+  `x0ne-infer` pins it by default instead of refusing to start (87).
+- When NRAS puts an error in a token, the failure's message ends with its
+  code, `(NRAS error 4024)`: four digits and none of the text beside it. No
+  verdict depends on the code (2026-12-23).
+
 ## 0.2.0-beta.9 — 2026-12-18
 
 ### Security

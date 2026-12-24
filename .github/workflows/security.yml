@@ -1,7 +1,7 @@
 name: Security
 
-# Supply-chain gates. Every job name is a required status check of `main`
-# (dependency-review reports "skipped" outside pull requests, which passes).
+# Supply-chain gates, green before a merge (docs/BRANCHING.md); GitHub requires none of them.
+# dependency-review reports "skipped" outside pull requests, which passes.
 on:
   push:
     branches: [main]

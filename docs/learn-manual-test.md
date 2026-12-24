@@ -69,7 +69,7 @@ Not in CI: about 30 GB of RAM per side, and the weights. Never run the two
 sides at once on a 14B.
 
 ```sh
-x0ne-engine pull ministral3:14b    # or ministral3:8b; every file checked against the catalog
+x0ne pull ministral3:14b    # every file checked against the catalog
 # transformers side: the release's small files (config.json, tokenizer.json,
 # tokenizer_config.json, chat_template.jinja) in $TMPL, offline
 python -I x0ne-infer/scripts/ministral3-real-reference.py $MODEL $TMPL ref-bf16.safetensors \

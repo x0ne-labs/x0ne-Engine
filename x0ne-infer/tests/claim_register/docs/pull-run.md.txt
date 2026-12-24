@@ -9,7 +9,7 @@ Refused at parse time, with the entry's name and the reason:
 Refused at parse time, with the entry's name and the reason: - a revision that is not 40 lowercase hex (a branch or tag can move);
 
 -- none key key+log: x0ne-infer/src/registry/catalog.rs refuses a path with a /; no pin changes it: the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
-Refused at parse time, with the entry's name and the reason: - a file outside the allow-list: config.json, tokenizer.json, model.safetensors, model-N-of-M.safetensors with model.safetensors.index.json, LICENSE, NOTICE. Pickle checkpoints (.bin, .pt, .pth, .pkl, .ckpt) and Python are named as such in the error. Anything with a / is refused, so no path leaves the model directory;
+Refused at parse time, with the entry's name and the reason: - a file outside the allow-list: config.json, tokenizer.json, model.safetensors, model-N-of-M.safetensors with model.safetensors.index.json, LICENSE, NOTICE, USAGE_POLICY. Pickle checkpoints (.bin, .pt, .pth, .pkl, .ckpt) and Python are named as such in the error. Anything with a / is refused, so no path leaves the model directory;
 
 -- none key key+log: x0ne-infer/src/registry/catalog.rs refuses at parse a bad sha256 or size; no pin changes it: the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
 Refused at parse time, with the entry's name and the reason: - a sha256 that is not 64 lowercase hex, a size of 0 or above 256 GiB;

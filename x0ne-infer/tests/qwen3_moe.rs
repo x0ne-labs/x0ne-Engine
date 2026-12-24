@@ -22,6 +22,20 @@ mod config;
 mod error;
 // `config.rs` names it `crate::Error`, as in Core's runtime.
 use error::Error;
+// `config.rs` checks a Mistral Large 3 checkpoint through Core's `st::TensorSource`: the two items it names, declared
+// as `x0ne-core/runtime/src/st.rs` declares them, without the rest of that file.
+#[allow(dead_code)]
+mod st {
+    pub struct TensorView<'a> {
+        pub dtype: safetensors::Dtype,
+        pub shape: Vec<usize>,
+        pub data: &'a [u8],
+    }
+    pub trait TensorSource {
+        fn names(&self) -> Vec<String>;
+        fn tensor(&self, name: &str) -> crate::error::Result<TensorView<'_>>;
+    }
+}
 
 const CONFIG: &[u8] = include_bytes!("arch/qwen3_moe/config.json");
 const CONFIG_SHA256: &str = "2850ddb3bf7aecad20b611e2d44f3077fc8193f4827c93beddd4c02ad63c2297";
@@ -52,7 +66,10 @@ fn qwen3_moe_config_detected_and_parsed() {
         serde_json::to_value(Architecture::Qwen3Moe).unwrap(),
         "qwen3_moe"
     );
-    assert_eq!(SUPPORTED, "qwen3, qwen3_moe, olmo2, olmo3, ministral3");
+    assert_eq!(
+        SUPPORTED,
+        "qwen3, qwen3_moe, olmo2, olmo3, ministral3, gpt_oss"
+    );
     for alone in [
         r#"{"model_type":"qwen3_moe"}"#,
         r#"{"architectures":["Qwen3MoeForCausalLM"]}"#,
@@ -149,7 +166,7 @@ fn core_config_accepts_qwen3_moe() {
         .to_string();
     assert_eq!(
         err,
-        "--backend core serves Qwen3 dense, Qwen3-MoE and Ministral 3 only, not olmo2"
+        "--backend core serves Qwen3 dense, Qwen3-MoE, Ministral 3 and gpt-oss only, not olmo2"
     );
 }
 

@@ -10,10 +10,10 @@ nvidia-ml-py (NVIDIA, BSD-3-Clause).
   the GNU Affero General Public License, version 3 only (AGPL-3.0-only), with
   an additional permission for NVIDIA's libraries. Both are in
   [LICENSE](LICENSE).
-- What an application builds in is under the Apache License, Version 2.0
-  (Apache-2.0): the crates `x0ne-sdk`, `x0ne-confidential` and `x0ne-ohttp`,
-  each with its own `LICENSE`, and the files of x0ne-infer that `x0ne-sdk`
-  compiles.
+- What an application builds in, and what runs on the caller's machine, is
+  under the Apache License, Version 2.0 (Apache-2.0): the crates `x0ne-sdk`,
+  `x0ne-confidential`, `x0ne-ohttp` and `x0ne-proxy`, each with its own
+  `LICENSE`, and the files of x0ne-infer that `x0ne-sdk` compiles.
 
 `x0ne-infer/tests/licensing.rs` holds this file to the manifests and to the
 license files: the crate table below, each crate's `license` field, the
@@ -24,13 +24,14 @@ Apache-2.0 crate depends on an AGPL-3.0-only crate.
 
 | Crate | Directory | License | What it is |
 |---|---|---|---|
-| `x0ne-infer` | `x0ne-infer` | AGPL-3.0-only | the inference server, the `x0ne-engine` command and its relay |
-| `x0ne-engine-cloud` | `x0ne-engine-cloud` | AGPL-3.0-only | the cloud lifecycle behind `x0ne-engine cloud` |
+| `x0ne-infer` | `x0ne-infer` | AGPL-3.0-only | the inference server, the `x0ne-engine` program and its relay |
+| `x0ne-engine-cloud` | `x0ne-engine-cloud` | AGPL-3.0-only | the cloud lifecycle behind `x0ne cloud` |
 | `x0ne-cli` | `x0ne-cli` | AGPL-3.0-only | the `x0ne` command, which replaces itself with `x0ne-engine`, `x0ne-run` or `x0ne-code` from its own directory |
 | `x0ne-core-kernels` | `x0ne-core/kernels` | AGPL-3.0-only | x0ne Core's CUDA kernels |
 | `x0ne-core-runtime` | `x0ne-core/runtime` | AGPL-3.0-only | x0ne Core's runtime, the backend `core` of x0ne-infer |
 | `x0ne-core-oracle` | `x0ne-core/oracle` | AGPL-3.0-only | a CPU reference of x0ne Core's kernels and the tests of this copy; no binary ships it |
 | `x0ne-sdk` | `x0ne-sdk` | Apache-2.0 | the caller's side: checks the proof, seals requests |
+| `x0ne-proxy` | `x0ne-proxy` | Apache-2.0 | x0ne proxy, on the caller's machine: an OpenAI-compatible API over the sealed path, built on `x0ne-sdk` |
 | `x0ne-confidential` | `x0ne-confidential` | Apache-2.0 | the attestation vocabulary the crates share |
 | `x0ne-ohttp` | `x0ne-ohttp` | Apache-2.0 | a prototype of Oblivious HTTP that no x0ne binary uses |
 
@@ -104,8 +105,8 @@ a network without offering them the source of its changes (section 13 of the
 AGPL), or that ships the server inside a product under other terms. Write to
 contact@x0ne.co.
 
-`x0ne-sdk`, `x0ne-confidential` and `x0ne-ohttp` need no commercial license:
-they are under Apache-2.0.
+`x0ne-sdk`, `x0ne-confidential`, `x0ne-ohttp` and `x0ne-proxy` need no
+commercial license: they are under Apache-2.0.
 
 ## Contributions
 

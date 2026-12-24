@@ -4,8 +4,8 @@ Copyright 2025-2026 x0ne
 The server, and every file LICENSING.md does not list under Apache-2.0, is
 licensed under the GNU Affero General Public License, version 3 only, with
 an additional permission for NVIDIA's libraries: both are in LICENSE. The
-crates x0ne-sdk, x0ne-confidential and x0ne-ohttp, and the files of
-x0ne-infer that x0ne-sdk compiles, are licensed under the Apache License,
+crates x0ne-sdk, x0ne-confidential, x0ne-ohttp and x0ne-proxy, and the files
+of x0ne-infer that x0ne-sdk compiles, are licensed under the Apache License,
 Version 2.0: a copy is in the LICENSE file of each of these crates.
 
 This product includes work from the following third parties.

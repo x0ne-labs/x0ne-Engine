@@ -1,10 +1,10 @@
-# `x0ne-engine cloud`: one confidential GPU VM per session
+# `x0ne cloud`: one confidential GPU VM per session
 
-`x0ne-engine cloud up` rents one Google Cloud VM for one session:
+`x0ne cloud up` rents one Google Cloud VM for one session:
 `a3-highgpu-1g` spot, which is one H100 80GB with Intel TDX. The attested relay
 checks the VM's hardware proof **on your machine**. Only after that does it serve
 an OpenAI-compatible API on `127.0.0.1`. Ctrl-C ends the session and deletes the
-VM. `x0ne-engine cloud run <model>` is the same session with a chat in the
+VM. `x0ne cloud run <model>` is the same session with a chat in the
 terminal (see [`run`](#run-a-chat-on-the-session)).
 
 **What is protected, and measured.** The relay releases the session key and
@@ -55,9 +55,10 @@ the proof, releases the session key to the verified VM, and serves the local
 API. They talk over the relay's stdin and stdout in JSON lines (protocol 1, see
 [The relay protocol, lifecycle side](#the-relay-protocol-lifecycle-side)).
 
-`x0ne-engine cloud …` runs `x0ne-engine-cloud` from the directory of
-`x0ne-engine`, or else from `/usr/libexec/x0ne-engine/`. The relay is looked up
-the same way. **`$PATH` is never searched** for either binary. The file found
+`x0ne cloud …` replaces itself with `x0ne-engine`, from the directory `x0ne` is
+installed in. `x0ne-engine` runs `x0ne-engine-cloud` from its own directory, or
+else from `/usr/libexec/x0ne-engine/`. The relay is looked up
+the same way. **`$PATH` is never searched** for any of them. The file found
 must be executable and must not be writable by group or others.
 
 ## Building
@@ -86,27 +87,27 @@ workflow does. The release profile keeps symbols and line tables:
 ## Usage
 
 ```
-x0ne-engine cloud quote                quote only; creates nothing
-x0ne-engine cloud up                   quote, "yes", create the VM, check its hardware
+x0ne cloud quote                       quote only; creates nothing
+x0ne cloud up                          quote, "yes", create the VM, check its hardware
                                        proof here, then serve an OpenAI API on the
                                        loopback; Ctrl-C stops and deletes the VM
-x0ne-engine cloud run <family:tag>     the same for one model, then a chat in this
+x0ne cloud run <family:tag>            the same for one model, then a chat in this
                                        terminal; /exit, Ctrl-D or Ctrl-C ends the
                                        session and deletes the VM
-x0ne-engine cloud chat                 chat with the session serving on this machine
+x0ne cloud chat                        chat with the session serving on this machine
                                        (another terminal); leaving does not end it
-x0ne-engine cloud status [--limits]    the local session (no token needed)
-x0ne-engine cloud down                 stop the session and delete its VM (another
+x0ne cloud status [--limits]           the local session (no token needed)
+x0ne cloud down                        stop the session and delete its VM (another
                                        terminal, or after a crash)
-x0ne-engine cloud sweep                list x0ne-engine leftovers in the project,
+x0ne cloud sweep                       list x0ne-engine leftovers in the project,
                                        delete them after "yes"
-x0ne-engine cloud image import <disk.tar.gz>
+x0ne cloud image import <disk.tar.gz>
                                        once per project: import the CVM image
-x0ne-engine cloud image delete <x0ne-cvm-…>
+x0ne cloud image delete <x0ne-cvm-…>
                                        delete an image `image import` made, after
                                        "yes"; refused while a VM boots from it
-x0ne-engine cloud setup gcp            how to install gcloud on x0ne OS
-x0ne-engine cloud login gcp            gcloud auth login --no-launch-browser
+x0ne cloud setup gcp                   how to install gcloud on x0ne OS
+x0ne cloud login gcp                   gcloud auth login --no-launch-browser
 ```
 
 | option | default |
@@ -143,14 +144,15 @@ is not signed by that key, and the relay refuses it (99). No such release
 tree is published yet (Status, above): the `image import`, `up` and `run`
 lines below need files that cannot be obtained today, and they are given as
 what a first session will take. A release relay refuses a reference for an
-image before 0.2.10 (89). Keep the `.sig` and the `.tlog-proof` next to the
-reference, then, for 0.2.10:
+image before 0.2.10 (89), and this version refuses the GPU verdict of a TD
+whose image is before 0.2.17. Keep the `.sig` and the `.tlog-proof` next to the
+reference, then, for 0.2.17:
 
 ```sh
-x0ne-engine cloud image import x0ne-cvm-0.2.10.tar.gz --reference x0ne-cvm-0.2.10.json   # once per project
-x0ne-engine cloud quote
-x0ne-engine cloud up --reference x0ne-cvm-0.2.10.json            # then use http://127.0.0.1:8478/v1
-x0ne-engine cloud run qwen3:0.6b --reference x0ne-cvm-0.2.10.json  # or: the same, with a chat here
+x0ne cloud image import x0ne-cvm-0.2.17.tar.gz --reference x0ne-cvm-0.2.17.json   # once per project
+x0ne cloud quote --reference x0ne-cvm-0.2.17.json
+x0ne cloud up --reference x0ne-cvm-0.2.17.json            # then use http://127.0.0.1:8478/v1
+x0ne cloud run qwen3:0.6b --reference x0ne-cvm-0.2.17.json  # or: the same, with a chat here
 ```
 
 To drop `--reference`, install those three files (the reference, its `.sig`
@@ -343,7 +345,7 @@ After "yes":
     `model.context_tokens`. It serves until one of these: Ctrl-C,
     Ctrl-\ (SIGQUIT), SIGTERM, SIGHUP or another signal that would end the
     process (SIGUSR1, SIGALRM, SIGPWR, the real-time signals...),
-    `x0ne-engine cloud down`, the end of the session (`--max-run`, or 5 min
+    `x0ne cloud down`, the end of the session (`--max-run`, or 5 min
     before a token `up` cannot renew expires), the relay ending, or the
     VM disappearing (spot preemption, checked every 30 s; less often while
     Google does not answer, the pause doubling up to 8 min, and `up` says
@@ -459,7 +461,7 @@ project's access is shared more widely than you meant.
 
 ## `run`: a chat on the session
 
-`x0ne-engine cloud run <family:tag>` is `up` with that model, followed by a
+`x0ne cloud run <family:tag>` is `up` with that model, followed by a
 chat in the terminal at step `[5/5]`.
 
 - **Before the quote**, the model is checked against the catalog compiled
@@ -467,11 +469,10 @@ chat in the terminal at step `[5/5]`.
   is absent, or present without a pinned served-model digest ("no served
   digest pinned yet"), is refused (exit 2): nothing is asked, nothing is
   created. The message lists the models the catalog pins with a served
-  digest: `qwen3:0.6b`, `qwen3:1.7b`, `qwen3:8b`, `qwen3:14b`, `qwen3:32b`
-  and `ministral3:14b` in this version, Qwen3 and Ministral 3
-  ([docs/models.md](models.md)). On hardware,
-  this Engine on x0ne Core has served `qwen3:8b` only, in one TEST run on
-  2026-11-04 ([hardware-runs.md](hardware-runs.md)).
+  digest: `qwen3:0.6b`, `qwen3:1.7b`, `qwen3:8b`, `qwen3:14b`, `qwen3:32b`,
+  `ministral3:14b`, `gpt-oss:20b` and `gpt-oss:120b` in this version
+  ([docs/models.md](models.md)). Every run of this Engine on x0ne Core listed
+  in [hardware-runs.md](hardware-runs.md) used `qwen3:8b`.
 - **In the TD**, `x0ne-infer --cloud-config` pulls the model and checks every
   file against the catalog, shards included. It maps, read-only, the weight
   files the catalog lists (never a directory listing): `model.safetensors`, or
@@ -519,7 +520,7 @@ chat in the terminal at step `[5/5]`.
   timed by this, a stream included. It bounds how long a connection is
   held, not how many connections a client opens.
 - **The local API stays open** to other clients for the whole session:
-  `curl`, or `x0ne-engine cloud chat` from another terminal, which finds the
+  `curl`, or `x0ne cloud chat` from another terminal, which finds the
   address and the key in the session state and becomes the relay's chat
   (exec). Leaving that second chat does not end the session. It exits 0 when
   you leave, 3 when the relay stopped the session on an answer (a failed
@@ -541,8 +542,8 @@ One value names a generative model, whatever its layout: the sha256 of a
 `sha256sum` manifest of the files it is served from, sorted by name, after a
 first line `x0ne-model-digest/2`. The files are `config.json`,
 `tokenizer.json` and the weights: `model.safetensors`, or
-`model.safetensors.index.json` and every shard. `LICENSE` and `NOTICE` are
-left out; the engine never reads them. In a directory holding exactly those
+`model.safetensors.index.json` and every shard. `LICENSE`, `NOTICE` and
+`USAGE_POLICY` are left out; the engine never reads them. In a directory holding exactly those
 files, with coreutils:
 
 ```sh
@@ -565,7 +566,7 @@ cannot: the VM then stays until `--max-run`, or until `down`.
 | what happens | exit | what is left |
 |---|---|---|
 | Ctrl-C, Ctrl-\ (SIGQUIT), SIGTERM, SIGHUP, another catchable ending signal, or `down` while serving | 0 | nothing |
-| `up` killed: SIGKILL, signal 33, SIGABRT, SIGTRAP, SIGSYS, a fault | none (killed; the shell says 128 + n) | **the VM**, until `--max-run`: `x0ne-engine cloud down` deletes it now |
+| `up` killed: SIGKILL, signal 33, SIGABRT, SIGTRAP, SIGSYS, a fault | none (killed; the shell says 128 + n) | **the VM**, until `--max-run`: `x0ne cloud down` deletes it now |
 | `/exit`, `/bye`, Ctrl-D or Ctrl-C in `run`'s chat | 0 | nothing |
 | `run`'s chat cannot start, read its input or write its output | 96 | nothing |
 | `run`'s chat ends on an answer whose receipt failed, or on a stream that broke the protocol or that the session's stop ended | the relay's refusal, 65; 96 when none comes within 10 s of the chat's end | nothing |
@@ -599,8 +600,8 @@ Rules that hold on every path:
   a fault), the relay gets SIGTERM (a parent-death signal). Whatever happens
   to this machine, even a power loss, the VM still deletes itself at the end
   of `--max-run`.
-  `x0ne-engine cloud status` shows that the `up` process is gone.
-  `x0ne-engine cloud down` deletes the VM by name, which needs a token.
+  `x0ne cloud status` shows that the `up` process is gone.
+  `x0ne cloud down` deletes the VM by name, which needs a token.
   `chat` takes the `up` as alive only when it holds the lock and its control
   socket answers with the state's pid and session id. `status`, `down` and
   `sweep` ask the socket for the session id only, under the lock: no
@@ -625,7 +626,7 @@ Rules that hold on every path:
 | `--auth` | where the token comes from |
 |---|---|
 | `paste` (default) | typed or pasted on the terminal with echo off; `gcloud auth print-access-token` prints one on any machine you trust |
-| `stdin` | standard input, which must be a pipe (`gcloud auth print-access-token \| x0ne-engine cloud …`), read to the end and trimmed |
+| `stdin` | standard input, which must be a pipe (`gcloud auth print-access-token \| x0ne cloud …`), read to the end and trimmed |
 | `gcloud` | `gcloud auth print-access-token`, run from `/usr/bin/gcloud` or `/usr/lib/google-cloud-sdk/bin/gcloud` only, never from `$PATH`; asked again every 5 minutes, so a session can outlive one token |
 
 - **It never goes into the environment, argv, a file or a log.** It is held in
@@ -742,7 +743,7 @@ Once per project, it imports the confidential VM image: a `.tar.gz` holding
 
 ## `image delete`
 
-`x0ne-engine cloud image delete <x0ne-cvm-…>` deletes one image of the
+`x0ne cloud image delete <x0ne-cvm-…>` deletes one image of the
 project, so the cycle `image import`, `up` or `run`, `down`, `sweep` needs no
 gcloud to end. The image's storage is billed until then (see
 [The cost guard](#the-cost-guard)). The steps:
@@ -1269,7 +1270,7 @@ a release `cloud_probe` carry the feature too and keep `RELEASE` (`make ci`, ste
 `test-release`, with `--release`, the profile that ships). When the key
 that signed the reference has a user ID that says TEST, the verdict's image
 line says "TEST key, not for release". `x0ne-engine-proxy pins` says
-`"test": true` for such a build, and `x0ne-engine cloud up` refuses its relay
+`"test": true` for such a build, and `x0ne cloud up` refuses its relay
 (exit 95, before the token).
 
 ## Upgrade
@@ -1451,7 +1452,7 @@ no network:
 
 ## What it does not protect
 
-`x0ne-engine cloud status --limits` prints this list, followed by the relay's
+`x0ne cloud status --limits` prints this list, followed by the relay's
 own:
 
 - this machine: malware in your session can read the local key and your
@@ -1492,7 +1493,7 @@ and the application speaks plain HTTP to the relay.
 
 | Segment | In plaintext there | Who can read it there | Source |
 |---|---|---|---|
-| the application you type into (`x0ne-engine cloud chat`, Open WebUI, a script) and its machine | the question, the answer, and the history if the application keeps one | you, the machine's administrator, software running as you | `remote_verify::LIMITATIONS`, first line |
+| the application you type into (`x0ne cloud chat`, Open WebUI, a script) and its machine | the question, the answer, and the history if the application keeps one | you, the machine's administrator, software running as you | `remote_verify::LIMITATIONS`, first line |
 | the local API, `http://127.0.0.1:8478/v1` | requests and responses, plain HTTP on the loopback | a process holding the Bearer (`$XDG_RUNTIME_DIR/x0ne-engine/local.key`, mode 0600), which software running as you can read; root | THREAT_MODEL, row "Local software on the user's machine": not a boundary against the same user's processes |
 | the relay, `x0ne-engine-proxy` | the question, the answer, the client key | root and the kernel of your machine (the relay is not dumpable, which keeps `ptrace` and `/proc/<pid>/mem` from other processes of your user) | THREAT_MODEL, same row |
 | the network from your machine to the TD | not the text: TLS 1.3, mutual, each connection's exporter quoted by the TD (binding v3). In clear: the TD's address, when connections open, each request's size, each whole answer's size and, since 2026-12-04, the time it took, which follows the prompt's length and the answer's ([limitations.md](limitations.md#a-whole-answers-time-is-not-padded)), a stream's start and end, so its duration, and its frame size class, which follows the model name | anyone on the path, the cloud provider | THREAT_MODEL, rows "Holder of the TD's TLS private key" and "Host reading a stream's record sizes and timing"; [api.md](api.md), "What the API honours, and what it refuses" |
@@ -1524,15 +1525,19 @@ also streamed sealed through the relay) and 2026-11-04 (on x0ne Core), under the
 ([hardware-runs.md](hardware-runs.md)); the
 archive key and the log are pinned (the status at the top of this page) and
 no image is published for a release build to admit, here as in the relay;
-`x0ne-engine cloud chat` and the plain `/v1` routes do not use it.
+`x0ne cloud chat` and the plain `/v1` routes do not use it.
 The claim above stands until [what is left](sdk-e2e.md#what-is-left-in-order)
 is done.
 
-x0ne runs no server on this path. The lifecycle, the relay and the TD reach
-Google Cloud, Intel PCS, NVIDIA NRAS, Google's endorsement bucket and, from
-the TD, Hugging Face: the hosts the code names, none of them x0ne's. x0ne's
-part is the software and the archive key that signs image references;
-whoever holds its signing subkey can sign any image
+No question or answer passes through a server of x0ne on this path. The
+lifecycle, the relay and the TD reach Google Cloud, Intel PCS, NVIDIA NRAS,
+Google's endorsement bucket and, from the TD, Hugging Face. One read
+reaches a server x0ne runs: the relay reads the log's public files at
+`inference.x0ne.co` when the proof next to the reference is more than seven
+days old, or when the log has another size than this machine last verified.
+That server then sees your address. If it does not answer, the relay refuses
+(100) and `x0ne cloud up` exits 95. x0ne's part is that log, the software and the archive key that
+signs image references; whoever holds its signing subkey can sign any image
 (`remote_verify::LIMITATIONS`).
 
 Outside cloud mode, `x0ne-infer --model-dir` speaks plain

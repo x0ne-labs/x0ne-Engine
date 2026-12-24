@@ -492,6 +492,19 @@ if [ "$RC" = 0 ] && grep -q -- ' a3-highgpu-1g --test-key$' "$T/podman.log" \
   && grep -q -- "-v $T/ref.json.sig:/in/reference.json.sig:ro" "$T/podman.log"; then pass "run-fixtures passes --test-key with RUN_TEST_KEY=1 and mounts the .sig"
 else fail "run-fixtures passes --test-key with RUN_TEST_KEY=1 and mounts the .sig" "exit $RC, $(cat "$T/podman.log")"; fi
 rm -f "$T/ref.json.sig"
+EXTRA="$RF" ci run-fixtures
+if ! grep -qE -- '--firmware|--endorsement|/in/firmware|/in/endorsement' "$T/podman.log"; then pass "run-fixtures passes no firmware it was not given"
+else fail "run-fixtures passes no firmware it was not given" "$(cat "$T/podman.log")"; fi
+echo fd > "$T/fw.fd"; echo pb > "$T/en.binarypb"
+EXTRA="$RF RUN_FIRMWARE=$T/fw.fd RUN_ENDORSEMENT=$T/en.binarypb" ci run-fixtures
+if [ "$RC" = 0 ] && grep -q -- "-v $T/fw.fd:/in/firmware.fd:ro" "$T/podman.log" && grep -q -- "-v $T/en.binarypb:/in/endorsement.binarypb:ro" "$T/podman.log" \
+  && grep -q -- '--firmware /in/firmware.fd --endorsement /in/endorsement.binarypb' "$T/podman.log"; then pass "run-fixtures passes Google's firmware and its endorsement, read-only"
+else fail "run-fixtures passes Google's firmware and its endorsement, read-only" "exit $RC, $(cat "$T/podman.log")"; fi
+for x in RUN_FIRMWARE RUN_ENDORSEMENT; do
+  EXTRA="$RF $x=$T/absent" ci run-fixtures
+  if [ "$RC" = 2 ] && grep -q "$x" <<<"$OUT" && ! ran_podman_run; then pass "run-fixtures stops on an absent $x"
+  else fail "run-fixtures stops on an absent $x" "exit $RC, $(tail -n 2 <<<"$OUT" | tr '\n' ' ')"; fi
+done
 EXTRA="$RF FAKE_RF_RC=1" ci run-fixtures
 if [ "$RC" = 1 ] && [ ! -e "$REPO/measurements/fake.json" ]; then pass "run-fixtures leaves the tree alone without RUN_WRITE"
 else fail "run-fixtures leaves the tree alone without RUN_WRITE" "exit $RC"; fi
@@ -543,6 +556,23 @@ git -C "$REPO" switch -q -c topic; hook; git -C "$REPO" switch -q main
 if [ ! -s "$T/systemd-run.log" ]; then pass "post-merge leaves a branch outside x0ne.ci.branches alone"
 else fail "post-merge leaves a branch outside x0ne.ci.branches alone" "[$(cat "$T/systemd-run.log")]"; fi
 
+# ---- proxy-tests: x0ne-proxy is tested alone by both CIs. In a build of the workspace its release
+# pins are refused (x0ne-infer turns on x0ne-sdk's TEST anchors): a workspace test that takes it
+# is red on GitHub alone, or here alone.
+# proxy_alone <file>: the lines that test the workspace (doctests apart) with x0ne-proxy in it, and
+# a line when the file does not run ci/proxy-tests.sh.
+proxy_alone() {
+  grep -nE 'cargo test .*--workspace' "$1" | grep -vE '^[0-9]+: *#|--exclude x0ne-proxy|--workspace --doc( |$)' || true
+  grep -qE '^[^#]*bash (/src/)?ci/proxy-tests\.sh' "$1" || echo "$1: ci/proxy-tests.sh not run"
+}
+for f in .github/workflows/ci.yml ci/inside.sh; do
+  out=$(proxy_alone "$SRC/$f")
+  if [ -z "$out" ]; then pass "$f tests x0ne-proxy alone"; else fail "$f tests x0ne-proxy alone" "$out"; fi
+  sed 's/ --exclude x0ne-proxy//' "$SRC/$f" > "$T/proxy-in"; sed 's/^\([^#]*\)ci\/proxy-tests\.sh/\1ci\/other.sh/' "$SRC/$f" > "$T/proxy-out"
+  if [ -n "$(proxy_alone "$T/proxy-in")" ] && [ -n "$(proxy_alone "$T/proxy-out")" ]; then pass "$f: x0ne-proxy back in the workspace tests, or its script gone, is seen"
+  else fail "$f: x0ne-proxy back in the workspace tests, or its script gone, is seen" "not seen"; fi
+done
+
 # ---- clippy-pedantic: the lint list of the GitHub clippy job, which ci/inside.sh lints with.
 CP=$SRC/ci/clippy-pedantic.sh
 YML=$SRC/.github/workflows/ci.yml
@@ -573,6 +603,22 @@ pedantic_refuses "a flag with no lint" '      PEDANTIC: >-\n        -W clippy::p
 pedantic_refuses "a lint name with a shell character" '      PEDANTIC: >-\n        -W clippy::pedantic\n        -A clippy::x;id'
 rc=0; bash "$CP" "$T/no-such.yml" > /dev/null 2>&1 || rc=$?
 if [ "$rc" = 2 ]; then pass "clippy-pedantic refuses a missing file"; else fail "clippy-pedantic refuses a missing file" "exit $rc"; fi
+
+# ---- workflow-yaml: a plain value that YAML reads as a mapping stops every job of the workflow on GitHub.
+WY=$T/wy.yml
+# wy <case> <lines refused, by number> <yaml, printf %b>
+wy() {
+  printf '%b\n' "$3" > "$WY"
+  local o; o=$(python3 -I "$SRC/ci/workflow-yaml.py" "$WY" | cut -d: -f2 | tr '\n' ' ') || true
+  if [ "$o" = "$2" ]; then pass "workflow-yaml: $1"; else fail "workflow-yaml: $1" "lines [$o], not [$2]"; fi
+}
+wy "a plain value that ends in a colon, one that holds ': '" "2 3 " 'steps:\n  - run: cargo test -- --skip ::a::\n  - run: cargo test -- ::a:: --test-threads=1\n  - run: x a::b'
+wy "the same words in a block or in quotes are taken" "" 'steps:\n  - run: |\n      cargo test -- --skip ::a::\n      echo b: c\n  - run: "x ::a::"\n  - name: >-\n      y: z\n  - env: {A: b}'
+wy "the line after a block is read again" "4 " 'steps:\n  - run: |\n      a: b\n    name: c: d'
+wy "a comment is no value, a tab is no indentation" "3 " 'on: push # when: always\n# a: b: c\n\tjobs: x'
+GOT=$(python3 -I "$SRC/ci/workflow-yaml.py" "$SRC"/.github/workflows/*.yml) || true
+if [ -z "$GOT" ]; then pass "workflow-yaml: every workflow of the tree"
+else fail "workflow-yaml: every workflow of the tree" "$(tr '\n' '|' <<< "$GOT")"; fi
 
 # has <name> <text> <line>: the text has the exact line; hasnt: the text does not hold the string.
 has() { if grep -qxF -- "$3" <<< "$2"; then pass "$1"; else fail "$1" "no line '$3' in: $(tr '\n' '|' <<< "$2")"; fi; }
@@ -635,10 +681,11 @@ else fail "core-gpu" "$(grep FAIL "$T/core-gpu.log" | cut -c1-300 | tr '\n' ' ')
 if bash "$SRC/ci/tests/bench.sh" > "$T/bench.log" 2>&1; then pass "bench: $(tail -n 1 "$T/bench.log")"
 else fail "bench" "$(grep FAIL "$T/bench.log" | cut -c1-300 | tr '\n' ' ')"; fi
 
-# ---- strip-release, deb-verify, deb-pack, release-guards, release-notes: the strip of the shipped binaries, the
-# check of the .deb, the .deb of a GitHub release, the build environment and the release refusal
-# of x0ne-infer, the release notes under GitHub's cap (their own cases).
-for t in strip-release deb-verify deb-pack release-guards release-notes; do
+# ---- strip-release, deb-verify, deb-pack, release-guards, release-values, release-notes, proxy-release: the
+# strip of the shipped binaries, the check of the .deb, the .deb of a GitHub release, the build environment and
+# the release refusal of x0ne-infer, the values of the VM image a release needs, the release notes under
+# GitHub's cap, the release files of x0ne-proxy (their own cases).
+for t in strip-release deb-verify deb-pack release-guards release-values release-notes proxy-release; do
   if bash "$SRC/ci/tests/$t.sh" > "$T/$t.log" 2>&1; then pass "$t: $(tail -n 1 "$T/$t.log")"
   else fail "$t" "$(grep FAIL "$T/$t.log" | tr '\n' ' ')"; fi
 done

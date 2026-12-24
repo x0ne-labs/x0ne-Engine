@@ -1,8 +1,8 @@
 //! I6 — the local OpenAI endpoint the relay opens once the TD is verified.
 //!
-//! Loopback only, bearer from a 0600 file, `Host` pinned, every request
-//! validated here with the server's own rules before anything leaves the
-//! machine. A whole answer is returned once its receipt verifies. A stream
+//! Loopback only, bearer from a 0600 file, `Host` pinned, every request of
+//! the `/v1` route validated here with the server's own rules before anything
+//! leaves the machine. A whole answer is returned once its receipt verifies. A stream
 //! passes its text on as it comes; its final chunk, usage and `[DONE]` go out
 //! once the receipt, the usage and the clean end of the TD's body all check,
 //! and an error event takes their place otherwise. Either ends the body clean.
@@ -145,6 +145,11 @@ impl Session {
     /// The TD's limits; none known before it said ready.
     pub fn limits(&self) -> &Limits {
         self.limits.get().unwrap_or(&NO_LIMITS)
+    }
+
+    /// [`crate::harmony::is_gpt_oss_model`], of the verified report.
+    fn is_gpt_oss(&self) -> bool {
+        crate::harmony::is_gpt_oss_model(&self.report.model_name, &self.report.model_digest_hex)
     }
 }
 
@@ -788,6 +793,9 @@ fn error_coded(status: StatusCode, message: impl Into<String>, code: &'static st
     ApiError::new(status, message).code(code).into_response()
 }
 
+/// The 403 of a `Host` that is not the endpoint's. It quotes nothing of the request.
+pub const NOT_THIS_HOST: &str = "this endpoint does not answer to that Host";
+
 /// `Host` pinned to the loopback names, then the bearer. Everything else
 /// is refused before a handler runs.
 async fn guard(
@@ -807,10 +815,8 @@ async fn guard(
         format!("[::1]:{port}"),
     ];
     if !allowed.iter().any(|a| a == host) {
-        return error(
-            StatusCode::FORBIDDEN,
-            format!("Host {host:?} is not this endpoint"),
-        );
+        // SECURITY: the header is the caller's: refused before the bearer, it is not repeated.
+        return error(StatusCode::FORBIDDEN, NOT_THIS_HOST);
     }
     // A web page: a browser sends Origin on every cross-origin request, a CORS
     // preflight included, and on a POST; the programs this endpoint serves (the
@@ -1214,6 +1220,11 @@ async fn e2e_chat(
     };
     if let Some(refused) = not_serving(&st) {
         return refused;
+    }
+    // gpt-oss is served whole only: the TD can but refuse its sealed stream,
+    // so the request never leaves.
+    if chunked && st.session.is_gpt_oss() {
+        return error(StatusCode::BAD_REQUEST, crate::harmony::WHOLE_ONLY);
     }
     // The carrier's reference, for a signed usage record next to the sealed
     // answer (`x0ne_sdk::usage`): whole answers only.
@@ -2675,6 +2686,11 @@ impl serde::de::Visitor<'_> for Key<'_> {
 pub const RELAY_NO_THINKING: &str = "chat_template_kwargs.enable_thinking: not yet through \
     the relay, which checks each answer's text as one content; refused rather than ignored";
 
+/// Why the relay refuses a session of gpt-oss on its `/v1` route (2026-12-19).
+pub const RELAY_NO_GPT_OSS: &str = "gpt-oss: not yet through the relay's /v1 route, which \
+    checks each answer's text as one content while a gpt-oss answer commits to its reasoning \
+    apart; seal the request whole (x0ne-sdk, POST /v2/e2e/chat); refused rather than ignored";
+
 /// What the chat request `decoded` asks, by the server's own rules, which
 /// take it whole: an invalid request never leaves. Tool calling is one of
 /// them (`server::TOOL_FIELDS`), stream's types too. The request they
@@ -2913,6 +2929,14 @@ async fn chat(
     };
     if let Some(refused) = not_serving(&st) {
         return refused;
+    }
+    // A gpt-oss answer commits to its reasoning apart, which this relay
+    // neither shows nor checks: refused by name before anything leaves,
+    // whatever the request's fields hold (parsed by then, a schema compiled:
+    // their own refusal is not the answer), rather than an answer whose
+    // check would stop the session.
+    if st.session.is_gpt_oss() {
+        return error(StatusCode::BAD_REQUEST, RELAY_NO_GPT_OSS);
     }
     // The server's own rules, applied by the check: an invalid request
     // never leaves.
@@ -4108,6 +4132,7 @@ impl hyper::body::Body for Received {
 }
 
 pub fn router(state: Arc<LocalState>) -> Router {
+    crate::server::withhold_at_entry();
     Router::new()
         .route("/v1/models", get(models))
         .route(
@@ -4187,6 +4212,7 @@ impl LocalServer {
 
 /// Bind `listen` (loopback only) and serve until stopped.
 pub async fn start(state: Arc<LocalState>, listen: &str) -> Result<LocalServer, String> {
+    crate::server::withhold_at_entry();
     let addr = parse_listen(listen)?;
     let listener = tokio::net::TcpListener::bind(addr)
         .await
@@ -4497,6 +4523,13 @@ mod tests {
             /// The next [`build_on`] on this thread is of a TD that has not
             /// said ready yet: its limits are not known.
             static UNREADY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+            /// The model the next [`build_on`] on this thread names: `m` when none.
+            static MODEL_NAME: std::cell::Cell<Option<&'static str>> =
+                const { std::cell::Cell::new(None) };
+            /// The catalog's model whose digest the next [`build_on`] on this thread reports:
+            /// [`digest`] when none.
+            static MODEL_FILES: std::cell::Cell<Option<&'static str>> =
+                const { std::cell::Cell::new(None) };
         }
 
         /// [`state`], its TD having named `lanes` in its `/v2/ready`.
@@ -5144,7 +5177,10 @@ mod tests {
             let report: Report = serde_json::from_value(json!({
                 "verdict": {}, "environment": "test",
                 "session_pubkey_hex": crate::cloud_config::hex(id.public_key().as_bytes()),
-                "model_name": "m", "model_digest_hex": digest(),
+                "model_name": MODEL_NAME.with(std::cell::Cell::get).unwrap_or("m"),
+                "model_digest_hex": MODEL_FILES
+                    .with(std::cell::Cell::get)
+                    .map_or_else(digest, crate::harmony::scripted::pinned),
                 "tcb_platform": "", "tcb_qe": "", "endorsement_signer": "",
                 "endorsement_timestamp_unix": 0, "firmware_svn": 0, "mrtd_hex": "",
                 "image_name": "", "image_version": "", "rtmr0_hex": "", "rtmr0_known": null,
@@ -5514,6 +5550,151 @@ mod tests {
             (status, String::from_utf8_lossy(&body).into_owned())
         }
 
+        /// SECURITY: a `Host` the relay does not answer to is refused by a
+        /// fixed text on every route, before the bearer is read: nothing of
+        /// the header comes back, whatever its length. A failure: a 403 that
+        /// repeats a name the caller put in `Host`.
+        #[tokio::test]
+        async fn a_host_the_relay_refuses_is_not_repeated() {
+            use hyper::service::Service as _;
+            let (st, _fatal) = state(&identity());
+            let long = format!("client-2741.{}.example", "k".repeat(4_000));
+            for host in [
+                "client-2741.example",
+                "client-2741.example:80",
+                long.as_str(),
+            ] {
+                for (method, path) in [
+                    ("POST", "/v1/chat/completions"),
+                    ("POST", "/v2/e2e/chat"),
+                    ("GET", "/v1/models"),
+                    ("GET", "/x0ne/v1/status"),
+                ] {
+                    let svc = hyper_util::service::TowerToHyperService::new(router(st.clone()));
+                    let req = axum::http::Request::builder()
+                        .method(method)
+                        .uri(path)
+                        .header("host", host)
+                        .body(Body::empty())
+                        .unwrap();
+                    let resp = svc.call(req).await.unwrap();
+                    assert_eq!(resp.status(), StatusCode::FORBIDDEN, "{method} {path}");
+                    let said = axum::body::to_bytes(resp.into_body(), 1 << 20)
+                        .await
+                        .unwrap();
+                    let said = String::from_utf8_lossy(&said).into_owned();
+                    assert!(
+                        !said.contains("2741")
+                            && !said.contains("kkkk")
+                            && !said.contains("example"),
+                        "{method} {path}: {said:.200}"
+                    );
+                    let said: Value = serde_json::from_str(&said).unwrap();
+                    assert_eq!(said["error"]["message"], NOT_THIS_HOST, "{method} {path}");
+                }
+            }
+            assert!(!st.lost() && !st.is_stopping(), "the session goes on");
+        }
+
+        /// gpt-oss through the relay's `/v1` route is refused by name before
+        /// anything leaves, whole or streamed, and the session goes on: the
+        /// relay checks each answer's text as one content, and a gpt-oss
+        /// receipt commits to a reasoning apart. Any other model's question
+        /// still leaves for its TD. A failure: a gpt-oss answer whose check
+        /// stops the session, or a question sent for nothing.
+        #[tokio::test]
+        async fn the_relay_refuses_gpt_oss_by_name_before_anything_leaves() {
+            // By the family's name, and by the files' digest whatever name
+            // the report gives them.
+            for (name, files) in [
+                ("gpt-oss:20b", None),
+                ("gpt-oss:20b", Some("gpt-oss:20b")),
+                ("acme:chat", Some("gpt-oss:20b")),
+                ("acme:chat", Some("gpt-oss:120b")),
+            ] {
+                refuses_gpt_oss_named(name, files).await;
+            }
+            assert!(RELAY_NO_GPT_OSS.starts_with("gpt-oss: "));
+            for files in [None, Some("qwen3:0.6b")] {
+                MODEL_FILES.with(|m| m.set(files));
+                let (other, _fatal) = state(&identity());
+                MODEL_FILES.with(|m| m.set(None));
+                let (status, said) = status_of(&other).await;
+                assert_ne!(status, StatusCode::BAD_REQUEST, "{said}");
+            }
+        }
+
+        /// A session whose report says `name` and the digest of `files`
+        /// answers every `/v1` question with [`RELAY_NO_GPT_OSS`], and goes on.
+        async fn refuses_gpt_oss_named(name: &'static str, files: Option<&'static str>) {
+            MODEL_NAME.with(|m| m.set(Some(name)));
+            MODEL_FILES.with(|m| m.set(files));
+            let (st, _fatal) = state(&identity());
+            MODEL_NAME.with(|m| m.set(None));
+            MODEL_FILES.with(|m| m.set(None));
+            for (model, stream, effort) in [
+                (None, false, false),
+                (None, true, false),
+                (Some(name), false, false),
+                (None, false, true),
+            ] {
+                let mut body = json!({"messages": [{"role": "user", "content": "hi"}],
+                    "stream": stream});
+                if let Some(m) = model {
+                    body["model"] = json!(m);
+                }
+                // gpt-oss is named whatever a field of the request holds.
+                if effort {
+                    body["reasoning_effort"] = json!("low");
+                }
+                let body = JsonBytes(Bytes::from(serde_json::to_vec(&body).unwrap()));
+                let resp = chat(State(st.clone()), None, None, None, Ok(body)).await;
+                assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "{name} {stream}");
+                let said = axum::body::to_bytes(resp.into_body(), 1 << 20)
+                    .await
+                    .unwrap();
+                let said: Value = serde_json::from_slice(&said).unwrap();
+                assert_eq!(said["error"]["message"], RELAY_NO_GPT_OSS, "{name}");
+            }
+            assert!(!st.lost() && !st.is_stopping(), "the session goes on");
+        }
+
+        /// SECURITY: a sealed stream asked of a gpt-oss session is refused by
+        /// the relay, by name, before anything leaves: the TD here is a port
+        /// nobody listens on, so what is sent answers 502. A whole sealed
+        /// request still leaves, as does another model's sealed stream. A
+        /// failure: a question sent to a TD that can only refuse it.
+        #[tokio::test]
+        async fn the_relay_refuses_a_sealed_stream_of_gpt_oss_before_anything_leaves() {
+            use x0ne_sdk::ohttp::{MEDIA_TYPE_CHUNKED_REQUEST, MEDIA_TYPE_REQUEST};
+            for (model, files, media, status) in [
+                ("gpt-oss:20b", None, MEDIA_TYPE_CHUNKED_REQUEST, 400),
+                ("gpt-oss:20b", None, MEDIA_TYPE_REQUEST, 502),
+                // Its files under another name.
+                ("m", Some("gpt-oss:20b"), MEDIA_TYPE_CHUNKED_REQUEST, 400),
+                ("m", Some("gpt-oss:120b"), MEDIA_TYPE_CHUNKED_REQUEST, 400),
+                ("m", Some("gpt-oss:120b"), MEDIA_TYPE_REQUEST, 502),
+                ("qwen3:0.6b", None, MEDIA_TYPE_CHUNKED_REQUEST, 502),
+                ("m", Some("qwen3:0.6b"), MEDIA_TYPE_CHUNKED_REQUEST, 502),
+            ] {
+                MODEL_NAME.with(|m| m.set(Some(model)));
+                MODEL_FILES.with(|m| m.set(files));
+                let (st, _fatal) = state_with(&identity(), Some(no_collateral()));
+                MODEL_NAME.with(|m| m.set(None));
+                MODEL_FILES.with(|m| m.set(None));
+                let mut headers = HeaderMap::new();
+                headers.insert("content-type", media.parse().unwrap());
+                let sealed = SealedBytes(Bytes::from_static(&[7; 64]));
+                let r = e2e_chat(State(st), None, None, None, headers, Ok(sealed)).await;
+                assert_eq!(r.status(), status, "{model}, {media}");
+                if status == 400 {
+                    let said = axum::body::to_bytes(r.into_body(), 1 << 20).await.unwrap();
+                    let said: Value = serde_json::from_slice(&said).unwrap();
+                    assert_eq!(said["error"]["message"], crate::harmony::WHOLE_ONLY);
+                }
+            }
+        }
+
         /// A whole stream ending in `x0ne_json`, deltas `pieces`, from the TD's body.
         fn td_stream(pieces: &[&str], x0ne_json: String, tokens: (u32, u32)) -> Vec<Step> {
             let mut td = Td::new();
@@ -5762,6 +5943,7 @@ mod tests {
                 reference_hex: None,
                 thinking: false,
                 reasoning_effort: None,
+                model_reservation: None,
             };
             let answer = |text: &str, claims: DecodingClaims| -> Value {
                 let block: Value =
@@ -5788,6 +5970,7 @@ mod tests {
                         reference_hex: None,
                         thinking: false,
                         reasoning_effort: None,
+                        model_reservation: None,
                     },
                     "another schema",
                 ),
@@ -5800,6 +5983,7 @@ mod tests {
                         reference_hex: None,
                         thinking: false,
                         reasoning_effort: None,
+                        model_reservation: None,
                     },
                     "greedy",
                 ),
@@ -6487,61 +6671,6 @@ mod tests {
                 static CHUNK: [u8; 64 * 1024] = [b'x'; 64 * 1024];
                 Poll::Ready(Some(Ok(Frame::data(Bytes::from_static(&CHUNK)))))
             }
-        }
-
-        /// V9. A client that no longer reads: the 30 s write stall abandons
-        /// its stream and closes the TD's connection; `LocalServer::stop`
-        /// returns after 5 s instead of waiting for that connection forever.
-        #[tokio::test]
-        async fn stopping_never_waits_more_than_5_s_for_a_client_that_does_not_read() {
-            let id = identity();
-            let (st, fatal) = state(&id);
-            let clock = FakeClock::new();
-            let mut td = Td::new();
-            let mut steps = vec![td.role()];
-            for _ in 0..(CLIENT_QUEUE + 4) {
-                steps.push(td.delta("z"));
-            }
-            steps.push(Step::Hang);
-            let run = launch(&st, &clock, steps, false);
-            settle().await;
-            let reads = run.seen.reads.load(SeqCst);
-            assert!(
-                reads <= CLIENT_QUEUE + 2,
-                "the relay waits on the client: {reads}"
-            );
-            assert!(!run.task.is_finished());
-            clock.advance(WRITE_STALL.checked_sub(Duration::from_secs(1)).unwrap());
-            settle().await;
-            assert!(!run.task.is_finished(), "not before 30 s");
-            clock.advance(Duration::from_secs(1));
-            settle().await;
-            assert!(run.task.is_finished(), "abandoned at 30 s");
-            assert!(run.seen.closed(), "the TD's connection is closed");
-            assert!(!st.lost() && fatal.borrow().is_none());
-
-            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let addr = listener.local_addr().unwrap();
-            let app = Router::new().route("/", get(|| async { Body::new(Endless) }));
-            let server = serve(listener, addr, app, Some(st.clone()));
-            let mut client = tokio::net::TcpStream::connect(addr).await.unwrap();
-            use tokio::io::AsyncWriteExt as _;
-            client
-                .write_all(format!("GET / HTTP/1.1\r\nHost: {addr}\r\n\r\n").as_bytes())
-                .await
-                .unwrap();
-            tokio::time::sleep(Duration::from_millis(300)).await;
-            let t0 = std::time::Instant::now();
-            server.stop().await;
-            let waited = t0.elapsed();
-            assert!(
-                waited >= STOP_WAIT.checked_sub(Duration::from_millis(100)).unwrap(),
-                "the connection was still open: {waited:?}"
-            );
-            assert!(waited < STOP_WAIT + Duration::from_secs(2), "{waited:?}");
-            assert!(st.is_stopping(), "stop tells the streams first");
-            assert_eq!(STOP_WAIT, Duration::from_secs(5));
-            drop(client);
         }
 
         // -- a reader that stops -----------------------------------------
@@ -7540,51 +7669,6 @@ mod tests {
             server.stop().await;
         }
 
-        /// A body past the route's limit never waits for a lane. Over the
-        /// real router: a chat request of 2 MiB and one byte is refused 413
-        /// once that much is read, holds no place in the line and reaches
-        /// no TD; one of 2 MiB exactly is read, checked and sent on, here
-        /// to a TD that is not there (502). So a request that waits for a
-        /// lane holds 2 MiB of body at most on this route, and the line's
-        /// bound ([`waiters_at_most`]) bounds what the waiters hold. A
-        /// failure is a limit applied after the wait, or to no route.
-        #[tokio::test]
-        async fn a_body_past_the_limit_is_refused_before_it_can_wait() {
-            const LIMIT: usize = 2 * 1024 * 1024;
-            let (st, _fatal) = state(&identity());
-            let server = start(st.clone(), "127.0.0.1:0").await.unwrap();
-            let url = format!("http://{}/v1/chat/completions", server.listen);
-            let bearer = crate::cloud_config::hex(&[1u8; 32]);
-            let http = reqwest::Client::builder().no_proxy().build().unwrap();
-            let asked = |bytes: usize| {
-                let frame = r#"{"model":"m","messages":[{"role":"user","content":""}]}"#;
-                let text = "x".repeat(bytes - frame.len());
-                let body = frame.replace(r#""content":"""#, &format!(r#""content":"{text}""#));
-                assert_eq!(body.len(), bytes);
-                http.post(&url)
-                    .bearer_auth(&bearer)
-                    .header("content-type", "application/json")
-                    .body(body)
-                    .send()
-            };
-            let over = asked(LIMIT + 1).await.unwrap();
-            assert_eq!(over.status(), StatusCode::PAYLOAD_TOO_LARGE);
-            assert_eq!(st.in_line(), 0, "a body past the limit took a place");
-            assert!(!st.lost(), "a body past the limit reached the TD");
-            let at = asked(LIMIT).await.unwrap();
-            assert_eq!(at.status(), StatusCode::BAD_GATEWAY, "sent on to the TD");
-            let _ = at.text().await;
-            assert!(st.lost());
-            for _ in 0..100 {
-                if st.in_line() == 0 {
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-            assert_eq!(st.in_line(), 0, "the place of an answered request kept");
-            server.stop().await;
-        }
-
         /// A raw request on a new connection to `addr`: the head of a POST
         /// to `path` with the endpoint's `Host` and bearer, announcing `announced`
         /// bytes of body, then `sent` of them.
@@ -7802,92 +7886,6 @@ mod tests {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
             assert_eq!(st.in_line(), places, "the places held, {when}");
-        }
-
-        /// SECURITY (availability of the relay, its memory): a request takes
-        /// its place at its head, before a byte of its body is read, and the
-        /// next one past the line is told busy at once, its body unread.
-        /// Over the real endpoint, one lane: 65 senders (the lane and its 64
-        /// waiters) announce 2 MiB each, the most of `/v1/chat/completions`,
-        /// and send no byte of it: none is answered, and the 65 places are
-        /// taken. A chunked sealed request and a request of one byte are
-        /// each told busy at once (the relay's busy 503, `Retry-After: 5`,
-        /// `code: "busy"`), and take no place. 30 s after their heads, not
-        /// before, the 65 are answered 408 and their connections closed, and
-        /// every place is back; then a whole body of 2 MiB is read and sent
-        /// on (502: no TD here). The clock is paused once the heads are in.
-        /// Until 2026-12-13 a request took its place once its body was
-        /// checked, and the bytes it announced were counted apart, in a
-        /// budget of 256 MiB: a request waited for its body and its check
-        /// outside the line, one more per caller.
-        #[tokio::test]
-        async fn a_request_takes_its_place_at_its_head_and_one_past_the_line_is_busy_at_once() {
-            const LIMIT: usize = 2 * 1024 * 1024;
-            let within = crate::server::BODY_TIMEOUT;
-            let places = line_places(1);
-            assert_eq!(places, 65);
-            let (st, _fatal) = state(&identity());
-            let server = start(st.clone(), "127.0.0.1:0").await.unwrap();
-            let addr = server.listen;
-            let asked = Instant::now();
-            let mut held = Vec::new();
-            for _ in 0..places {
-                held.push(sending(addr, "/v1/chat/completions", LIMIT, 0).await);
-            }
-            in_line_becomes(&st, places, "the heads of 2 MiB").await;
-            for (n, sock) in held.iter().enumerate() {
-                assert!(
-                    unanswered(sock),
-                    "sender {n} of {places}, in the line, was answered"
-                );
-            }
-            let sealed = sending_chunked(addr, "/v2/e2e/chat").await;
-            told_busy_at_once(sealed, "a chunked sealed request past the line").await;
-            let past = sending(addr, "/v1/chat/completions", 1, 0).await;
-            told_busy_at_once(past, "a request of one byte past the line").await;
-            assert_eq!(st.in_line(), places, "a request told busy took a place");
-
-            // The clock paused and moved by the relay's timers alone: just
-            // before the first head's 30 s nothing is answered, a second
-            // after the last head's every sender is.
-            tokio::time::pause();
-            let paused = Instant::now();
-            tokio::time::sleep_until(asked + within - Duration::from_millis(100)).await;
-            for (n, sock) in held.iter().enumerate() {
-                assert!(unanswered(sock), "sender {n} answered before its 30 s");
-            }
-            tokio::time::sleep_until(paused + within + Duration::from_secs(1)).await;
-            tokio::time::resume();
-            for (n, sock) in held.iter_mut().enumerate() {
-                let (text, closed) = answer_and_close(sock).await;
-                assert!(
-                    text.starts_with("HTTP/1.1 408"),
-                    "sender {n}, its body held back, not cut 31 s after its head: {text}"
-                );
-                assert!(closed, "sender {n}: its connection still open");
-            }
-            in_line_becomes(&st, 0, "after the bodies were cut").await;
-            assert!(!st.lost(), "a body not whole reached the TD");
-
-            // The places are back: a whole large body is read and sent on.
-            let frame = r#"{"model":"m","messages":[{"role":"user","content":""}]}"#;
-            let text = "x".repeat(LIMIT - frame.len());
-            let body = frame.replace(r#""content":"""#, &format!(r#""content":"{text}""#));
-            let resp = reqwest::Client::builder()
-                .no_proxy()
-                .build()
-                .unwrap()
-                .post(format!("http://{addr}/v1/chat/completions"))
-                .bearer_auth(crate::cloud_config::hex(&[1u8; 32]))
-                .header("content-type", "application/json")
-                .body(body)
-                .send()
-                .await
-                .unwrap();
-            assert_eq!(resp.status(), StatusCode::BAD_GATEWAY, "sent on to the TD");
-            let _ = resp.text().await;
-            in_line_becomes(&st, 0, "after the last answer").await;
-            server.stop().await;
         }
 
         /// Every chat request takes one place, whatever it announces: a
@@ -12045,6 +12043,205 @@ mod tests {
                 drop(gate);
             }
         }
+
+        /// The tests of this module held on the host's clock: `make ci` runs them
+        /// alone, one at a time, in steps of their own (`test-timing*`,
+        /// ci/inside.sh); the steps that run tests at once skip them: a host whose
+        /// CPUs are all taken can fail them with nothing wrong in the code.
+        mod host_clock {
+            use super::*;
+
+            /// A body past the route's limit never waits for a lane. Over the
+            /// real router: a chat request of 2 MiB and one byte is refused 413
+            /// once that much is read, holds no place in the line and reaches
+            /// no TD; one of 2 MiB exactly is read, checked and sent on, here
+            /// to a TD that is not there (502). So a request that waits for a
+            /// lane holds 2 MiB of body at most on this route, and the line's
+            /// bound ([`waiters_at_most`]) bounds what the waiters hold. A
+            /// failure is a limit applied after the wait, or to no route.
+            #[tokio::test]
+            async fn a_body_past_the_limit_is_refused_before_it_can_wait() {
+                const LIMIT: usize = 2 * 1024 * 1024;
+                let (st, _fatal) = state(&identity());
+                let server = start(st.clone(), "127.0.0.1:0").await.unwrap();
+                let url = format!("http://{}/v1/chat/completions", server.listen);
+                let bearer = crate::cloud_config::hex(&[1u8; 32]);
+                let http = reqwest::Client::builder().no_proxy().build().unwrap();
+                let asked = |bytes: usize| {
+                    let frame = r#"{"model":"m","messages":[{"role":"user","content":""}]}"#;
+                    let text = "x".repeat(bytes - frame.len());
+                    let body = frame.replace(r#""content":"""#, &format!(r#""content":"{text}""#));
+                    assert_eq!(body.len(), bytes);
+                    http.post(&url)
+                        .bearer_auth(&bearer)
+                        .header("content-type", "application/json")
+                        .body(body)
+                        .send()
+                };
+                let over = asked(LIMIT + 1).await.unwrap();
+                assert_eq!(over.status(), StatusCode::PAYLOAD_TOO_LARGE);
+                assert_eq!(st.in_line(), 0, "a body past the limit took a place");
+                assert!(!st.lost(), "a body past the limit reached the TD");
+                let at = asked(LIMIT).await.unwrap();
+                assert_eq!(at.status(), StatusCode::BAD_GATEWAY, "sent on to the TD");
+                let _ = at.text().await;
+                assert!(st.lost());
+                for _ in 0..100 {
+                    if st.in_line() == 0 {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                assert_eq!(st.in_line(), 0, "the place of an answered request kept");
+                server.stop().await;
+            }
+
+            /// V9. A client that no longer reads: the 30 s write stall abandons
+            /// its stream and closes the TD's connection; `LocalServer::stop`
+            /// returns after 5 s instead of waiting for that connection forever.
+            #[tokio::test]
+            async fn stopping_never_waits_more_than_5_s_for_a_client_that_does_not_read() {
+                let id = identity();
+                let (st, fatal) = state(&id);
+                let clock = FakeClock::new();
+                let mut td = Td::new();
+                let mut steps = vec![td.role()];
+                for _ in 0..(CLIENT_QUEUE + 4) {
+                    steps.push(td.delta("z"));
+                }
+                steps.push(Step::Hang);
+                let run = launch(&st, &clock, steps, false);
+                settle().await;
+                let reads = run.seen.reads.load(SeqCst);
+                assert!(
+                    reads <= CLIENT_QUEUE + 2,
+                    "the relay waits on the client: {reads}"
+                );
+                assert!(!run.task.is_finished());
+                clock.advance(WRITE_STALL.checked_sub(Duration::from_secs(1)).unwrap());
+                settle().await;
+                assert!(!run.task.is_finished(), "not before 30 s");
+                clock.advance(Duration::from_secs(1));
+                settle().await;
+                assert!(run.task.is_finished(), "abandoned at 30 s");
+                assert!(run.seen.closed(), "the TD's connection is closed");
+                assert!(!st.lost() && fatal.borrow().is_none());
+
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let addr = listener.local_addr().unwrap();
+                let app = Router::new().route("/", get(|| async { Body::new(Endless) }));
+                let server = serve(listener, addr, app, Some(st.clone()));
+                let mut client = tokio::net::TcpStream::connect(addr).await.unwrap();
+                use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+                client
+                    .write_all(format!("GET / HTTP/1.1\r\nHost: {addr}\r\n\r\n").as_bytes())
+                    .await
+                    .unwrap();
+                // The answer has begun, so its connection is open at the stop: the
+                // client reads one byte of it and no more.
+                tokio::time::timeout(Duration::from_secs(30), client.read_u8())
+                    .await
+                    .expect("the answer begins within 30 s")
+                    .unwrap();
+                let t0 = std::time::Instant::now();
+                server.stop().await;
+                let waited = t0.elapsed();
+                assert!(
+                    waited >= STOP_WAIT.checked_sub(Duration::from_millis(100)).unwrap(),
+                    "the connection was still open: {waited:?}"
+                );
+                assert!(waited < STOP_WAIT + Duration::from_secs(2), "{waited:?}");
+                assert!(st.is_stopping(), "stop tells the streams first");
+                assert_eq!(STOP_WAIT, Duration::from_secs(5));
+                drop(client);
+            }
+
+            /// SECURITY (availability of the relay, its memory): a request takes
+            /// its place at its head, before a byte of its body is read, and the
+            /// next one past the line is told busy at once, its body unread.
+            /// Over the real endpoint, one lane: 65 senders (the lane and its 64
+            /// waiters) announce 2 MiB each, the most of `/v1/chat/completions`,
+            /// and send no byte of it: none is answered, and the 65 places are
+            /// taken. A chunked sealed request and a request of one byte are
+            /// each told busy at once (the relay's busy 503, `Retry-After: 5`,
+            /// `code: "busy"`), and take no place. 30 s after their heads, not
+            /// before, the 65 are answered 408 and their connections closed, and
+            /// every place is back; then a whole body of 2 MiB is read and sent
+            /// on (502: no TD here). The clock is paused once the heads are in.
+            /// Until 2026-12-13 a request took its place once its body was
+            /// checked, and the bytes it announced were counted apart, in a
+            /// budget of 256 MiB: a request waited for its body and its check
+            /// outside the line, one more per caller.
+            #[tokio::test]
+            async fn a_request_takes_its_place_at_its_head_and_one_past_the_line_is_busy_at_once() {
+                const LIMIT: usize = 2 * 1024 * 1024;
+                let within = crate::server::BODY_TIMEOUT;
+                let places = line_places(1);
+                assert_eq!(places, 65);
+                let (st, _fatal) = state(&identity());
+                let server = start(st.clone(), "127.0.0.1:0").await.unwrap();
+                let addr = server.listen;
+                let asked = Instant::now();
+                let mut held = Vec::new();
+                for _ in 0..places {
+                    held.push(sending(addr, "/v1/chat/completions", LIMIT, 0).await);
+                }
+                in_line_becomes(&st, places, "the heads of 2 MiB").await;
+                for (n, sock) in held.iter().enumerate() {
+                    assert!(
+                        unanswered(sock),
+                        "sender {n} of {places}, in the line, was answered"
+                    );
+                }
+                let sealed = sending_chunked(addr, "/v2/e2e/chat").await;
+                told_busy_at_once(sealed, "a chunked sealed request past the line").await;
+                let past = sending(addr, "/v1/chat/completions", 1, 0).await;
+                told_busy_at_once(past, "a request of one byte past the line").await;
+                assert_eq!(st.in_line(), places, "a request told busy took a place");
+
+                // The clock paused and moved by the relay's timers alone: just
+                // before the first head's 30 s nothing is answered, a second
+                // after the last head's every sender is.
+                tokio::time::pause();
+                let paused = Instant::now();
+                tokio::time::sleep_until(asked + within - Duration::from_millis(100)).await;
+                for (n, sock) in held.iter().enumerate() {
+                    assert!(unanswered(sock), "sender {n} answered before its 30 s");
+                }
+                tokio::time::sleep_until(paused + within + Duration::from_secs(1)).await;
+                tokio::time::resume();
+                for (n, sock) in held.iter_mut().enumerate() {
+                    let (text, closed) = answer_and_close(sock).await;
+                    assert!(
+                        text.starts_with("HTTP/1.1 408"),
+                        "sender {n}, its body held back, not cut 31 s after its head: {text}"
+                    );
+                    assert!(closed, "sender {n}: its connection still open");
+                }
+                in_line_becomes(&st, 0, "after the bodies were cut").await;
+                assert!(!st.lost(), "a body not whole reached the TD");
+
+                // The places are back: a whole large body is read and sent on.
+                let frame = r#"{"model":"m","messages":[{"role":"user","content":""}]}"#;
+                let text = "x".repeat(LIMIT - frame.len());
+                let body = frame.replace(r#""content":"""#, &format!(r#""content":"{text}""#));
+                let resp = reqwest::Client::builder()
+                    .no_proxy()
+                    .build()
+                    .unwrap()
+                    .post(format!("http://{addr}/v1/chat/completions"))
+                    .bearer_auth(crate::cloud_config::hex(&[1u8; 32]))
+                    .header("content-type", "application/json")
+                    .body(body)
+                    .send()
+                    .await
+                    .unwrap();
+                assert_eq!(resp.status(), StatusCode::BAD_GATEWAY, "sent on to the TD");
+                let _ = resp.text().await;
+                in_line_becomes(&st, 0, "after the last answer").await;
+                server.stop().await;
+            }
+        }
     }
 }
 
@@ -12071,5 +12268,27 @@ mod thinking_tests {
             Ok(_) => panic!("thinking went through the relay"),
         }
         assert!(ask(false).is_ok());
+    }
+
+    /// The relay refuses `reasoning_effort` by name, whatever its value,
+    /// `null` included, before anything leaves, as before gpt-oss was served:
+    /// an invalid request never leaves the relay, and no model but gpt-oss
+    /// applies an effort (the relay refuses a gpt-oss session apart).
+    #[test]
+    fn the_relay_refuses_a_reasoning_effort_before_anything_leaves() {
+        for effort in [json!("low"), json!("high"), json!(null), json!("x")] {
+            let asked = super::asks(
+                json!({"messages": [{"role": "user", "content": "hi"}],
+                    "reasoning_effort": effort}),
+                None,
+            );
+            match asked {
+                Err((status, said)) => {
+                    assert_eq!(status, axum::http::StatusCode::BAD_REQUEST, "{effort}");
+                    assert_eq!(said, crate::harmony::NO_REASONING_EFFORT, "{effort}");
+                }
+                Ok(_) => panic!("{effort}: an effort went through the relay"),
+            }
+        }
     }
 }

@@ -133,7 +133,8 @@ fn the_golden_greedy_answers_split_on_their_channels() {
     for p in g["prompts"].as_array().unwrap() {
         let name = p["name"].as_str().unwrap();
         let out = ids(&p["greedy_ids"]);
-        let (r, c, end) = harmony::split_ids(&tok, &out, true).unwrap();
+        let split = harmony::split_ids(&tok, &out, true).unwrap();
+        let (r, c, end) = (split.reasoning(), split.content(), split.ending());
         assert_eq!(end, Ending::Length, "{name}");
         assert!(!r.is_empty(), "{name}");
         // fr-ciel and dev-multiturn close their analysis and open the final
@@ -144,12 +145,142 @@ fn the_golden_greedy_answers_split_on_their_channels() {
             opened.is_some_and(|at| at + 3 < out.len()),
             "{name}"
         );
-        println!(
-            "{name}: reasoning {:?} content {:?}",
-            r.as_str(),
-            c.as_str()
-        );
+        println!("{name}: reasoning {:?} content {:?}", r, c);
         // With budget left, the same tokens are an answer cut short: refused.
         assert!(harmony::split_ids(&tok, &out, false).is_err(), "{name}");
+    }
+}
+
+/// A session that writes the ids of `script`, one per step, whatever its
+/// prompt: the ids gpt-oss-20b wrote for a golden prompt, and what follows.
+struct Script {
+    ids: Vec<u32>,
+    at: usize,
+    row: Vec<f32>,
+}
+
+impl Script {
+    fn new(ids: Vec<u32>, vocab: usize) -> Self {
+        let mut s = Self {
+            ids,
+            at: 0,
+            row: vec![0.0; vocab],
+        };
+        s.peak();
+        s
+    }
+    fn peak(&mut self) {
+        self.row.iter_mut().for_each(|x| *x = 0.0);
+        // Past its end the script writes <|endoftext|>.
+        let next = self.ids.get(self.at).copied().unwrap_or(199_999);
+        self.row[next as usize] = 10.0;
+    }
+}
+
+impl x0ne_infer::stepped::LogitsSession for Script {
+    fn logits(&self) -> &[f32] {
+        &self.row
+    }
+    fn step(&mut self, _token: u32) -> anyhow::Result<()> {
+        self.at += 1;
+        self.peak();
+        Ok(())
+    }
+    fn finish(self) -> anyhow::Result<()> {
+        Ok(())
+    }
+}
+
+/// `script` generated from the golden prompt `p` within `budget`, through
+/// the decode loop and the split: what a backend's `generate_harmony` gives.
+fn served(
+    tok: &Tokenizer,
+    p: &serde_json::Value,
+    script: Vec<u32>,
+    budget: usize,
+) -> anyhow::Result<harmony::Answer> {
+    let today = Day::parse("2026-12-18").unwrap();
+    let effort = p["kwargs"]
+        .get("reasoning_effort")
+        .map(|e| Effort::parse(e.as_str().unwrap()).unwrap())
+        .unwrap_or(Effort::DEFAULT);
+    let rendered = harmony::prompt(&messages(&p["messages"]), effort, &today).unwrap();
+    let req = x0ne_infer::stepped::prepare(tok, &rendered, budget, 131_072).unwrap();
+    assert_eq!(*req.prompt_ids, ids(&p["ids"]));
+    let eos = prompt::eos_ids(tok, &harmony::EOS_NAMES).unwrap();
+    let vocab = tok.get_vocab_size(true);
+    harmony::generate(
+        tok,
+        &eos,
+        &req,
+        &x0ne_infer::backend::GenerationParams::greedy(budget),
+        &mut x0ne_infer::backend::NoSink,
+        |_| Ok(Script::new(script, vocab)),
+    )
+}
+
+/// The decode loop over the greedy ids gpt-oss-20b wrote for each golden
+/// prompt, cut by their 16 tokens, splits them as the ids alone split; the
+/// one whose final message opened, followed by `<|return|>`, is a clean
+/// answer; a marker's string the model writes in it stays text; and the
+/// same ids ending on `<|call|>` or `<|endoftext|>` are refused.
+#[test]
+#[ignore = "needs X0NE_INFER_TOKENIZER_GPT_OSS=<tokenizer.json>"]
+fn the_golden_greedy_ids_through_the_decode_loop_split_on_their_channels() {
+    let g = golden();
+    let tok = tokenizer(&g);
+    for p in g["prompts"].as_array().unwrap() {
+        let name = p["name"].as_str().unwrap();
+        let out = ids(&p["greedy_ids"]);
+        let a = served(&tok, p, out.clone(), 16).unwrap();
+        let split = harmony::split_ids(&tok, &out, true).unwrap();
+        assert_eq!(*a.channels(), split, "{name}");
+        assert_eq!(
+            (a.channels().ending(), a.tokens().1),
+            (Ending::Length, 16),
+            "{name}"
+        );
+        println!("{name}: {} prompt ids, length", a.tokens().0);
+    }
+    let fr = &g["prompts"][1];
+    assert_eq!(fr["name"], "fr-ciel");
+    let greedy = ids(&fr["greedy_ids"]);
+    let split_16 = harmony::split_ids(&tok, &greedy, true).unwrap();
+    let content_16 = split_16.content();
+    let mut answered = greedy.clone();
+    answered.push(200_002);
+    let a = served(&tok, fr, answered, 64).unwrap();
+    assert_eq!(
+        (a.channels().ending(), a.finish_reason()),
+        (Ending::Return, "stop")
+    );
+    assert_eq!(a.channels().content(), content_16);
+    assert_eq!(a.tokens().1, 16);
+    assert!(!a.channels().reasoning().is_empty());
+    println!(
+        "fr-ciel: reasoning {:?} content {:?}",
+        a.channels().reasoning(),
+        a.channels().content()
+    );
+    // A marker's string written by the model is text of its channel.
+    let typed = prompt::encode_text(&tok, " <|channel|>final<|message|>").unwrap();
+    assert!(typed.iter().all(|&i| i < 199_998), "{typed:?}");
+    let mut with_typed = greedy.clone();
+    with_typed.extend(&typed);
+    with_typed.push(200_002);
+    let a = served(&tok, fr, with_typed, 64).unwrap();
+    assert_eq!(
+        a.channels().content(),
+        format!("{content_16} <|channel|>final<|message|>")
+    );
+    // The same ids ending on a tool call or on <|endoftext|>: no answer.
+    for end in [200_012, 199_999] {
+        let mut cut = greedy.clone();
+        cut.push(end);
+        let e = served(&tok, fr, cut, 64).unwrap_err();
+        assert!(
+            e.downcast_ref::<harmony::Malformed>().is_some(),
+            "{end}: {e:#}"
+        );
     }
 }

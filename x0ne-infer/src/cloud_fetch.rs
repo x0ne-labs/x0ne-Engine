@@ -29,12 +29,20 @@ pub enum SealedPlan {
 
 /// The sealed file a sealed config names, read and checked before anything
 /// is collected, or where to fetch it later; `None` for public weights. 95 a
-/// flag the config excludes or needs, 71 unreadable, 77 not the file the
-/// config names.
+/// flag the config excludes or needs, 96 a model not served from sealed
+/// weights ([`registry::catalog::sealed_refusal`]), 71 unreadable, 77 not the
+/// file the config names.
 pub fn sealed_intake(
     config: &CloudConfig,
     file: Option<&Path>,
 ) -> Result<Option<SealedPlan>, (i32, String)> {
+    if let Some(why) = config
+        .sealed
+        .as_ref()
+        .and_then(|_| registry::catalog::sealed_refusal(&config.model))
+    {
+        return Err((96, why));
+    }
     let path =
         match (&config.sealed, file) {
             (None, None) => return Ok(None),
@@ -526,6 +534,18 @@ mod tests {
             })
         };
         assert!(sealed_intake(&public, None).unwrap().is_none());
+        // gpt-oss is served from the catalog's files alone: refused by name,
+        // its sealed file given, to fetch, or missing.
+        for model in ["gpt-oss:20b", "gpt-oss:120b"] {
+            let mut own = with(sha256(&sealed));
+            own.model = model.into();
+            for given in [None, Some(file.as_path())] {
+                let (code, why) = sealed_intake(&own, given).unwrap_err();
+                assert_eq!(code, 96, "{why}");
+                assert!(why.starts_with(&format!("{model}: ")), "{why}");
+                assert!(why.contains("sealed"), "{why}");
+            }
+        }
         assert_eq!(sealed_intake(&public, Some(&file)).unwrap_err().0, 95);
         assert_eq!(
             sealed_intake(&with(sha256(&sealed)), None).unwrap_err().0,

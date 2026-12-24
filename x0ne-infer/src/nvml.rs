@@ -111,8 +111,10 @@ impl NvmlLib {
     /// dlopen `libnvidia-ml.so.1` and resolve all six symbols, eagerly.
     pub fn open() -> anyhow::Result<Self> {
         // SAFETY: loading the vendor's own management library by its
-        // canonical soname; no init routine runs beyond the loader's.
-        let lib = unsafe { libloading::Library::new("libnvidia-ml.so.1") }
+        // canonical soname; no init routine runs beyond the loader's. Ended
+        // here: a binary packs its strings, and a digit of the next one would
+        // read as part of the soname to whoever lists the names it opens.
+        let lib = unsafe { libloading::Library::new("libnvidia-ml.so.1\0") }
             .map_err(|e| anyhow::anyhow!("libnvidia-ml.so.1: {e}"))?;
         macro_rules! sym {
             ($name:literal, $ty:ty) => {

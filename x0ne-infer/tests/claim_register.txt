@@ -146,3 +146,5 @@
 ++ claim_register/x0ne-engine-cloud/src/proxy_link.rs.txt
 ++ claim_register/x0ne-engine-cloud/src/td_console.rs.txt
 ++ claim_register/x0ne-engine-cloud/src/quote.rs.txt
+++ claim_register/x0ne-proxy/README.md.txt
+++ claim_register/x0ne-proxy/SECURITY.md.txt

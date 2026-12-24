@@ -394,6 +394,7 @@ mod tests {
             chunk: None,
             tokens: 0,
             empties: 0,
+            releases: 0,
         };
         for _ in 0..5 {
             timed.prepare(&input).unwrap();

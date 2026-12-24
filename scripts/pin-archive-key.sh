@@ -631,8 +631,8 @@ swap('docs/verification.md', <<'OLD', <<'NEW');
 87); it stays TEST provenance until the signing ceremony, before which no
 release archive key is pinned. The file of 0.2.0-beta.6 names no register.
 OLD
-87); it stays TEST provenance: no measurements file has release
-provenance. The file of 0.2.0-beta.6 names no register.
+87); it stays TEST provenance: no measurements file before 0.2.0-beta.10's has
+release provenance. The file of 0.2.0-beta.6 names no register.
 NEW
 swap('docs/sdk-e2e.md', <<'OLD', <<'NEW');
    Until x0ne's archive key and log are pinned (the signing ceremony) and an
@@ -657,10 +657,10 @@ release build without `test-anchor` admits no image reference, here as in the re
 NEW
 swap('x0ne-infer/THREAT_MODEL.md',
     'no published measurements file has release provenance, no release archive key is pinned, the release workflow',
-    'no published measurements file has release provenance, the release workflow');
+    "no published measurements file before 0.2.0-beta.10's has release provenance, the release workflow");
 swap('x0ne-infer/THREAT_MODEL.md',
     'can sign any image, and no release key or release measurements exist yet;',
-    'can sign any image, and no release measurements exist yet;');
+    'can sign any image, and release measurements exist since 0.2.0-beta.10 only;');
 # The headnote of the feature list, in the script that writes it and in
 # what it wrote.
 swap($_, 'no VM image is published, no release key is pinned and no external audit has been ',
@@ -673,7 +673,7 @@ listed('up from an earlier build; a relay that pins the release archive key wait
 listed('This source tree pins no release archive key: its release relay refuses every reference (99); only the TEST key is pinned, in debug builds with test-archive-key and in SDK builds with test-anchor.',
     "This source tree pins the x0ne archive key since $date (docs/cloud.md, The image reference). It pins no transparency log, so its release relay still refuses every reference (100). Debug builds with test-archive-key and SDK builds with test-anchor pin the TEST key.");
 listed('Provenance test-archive-key, release false, until the signing ceremony; cloud mode',
-    'Provenance test-archive-key, release false: no measurements file has release provenance; cloud mode');
+    "Provenance test-archive-key, release false: no measurements file before 0.2.0-beta.10's has release provenance; cloud mode");
 listed('A release key, a signed distribution, a published image',
     'Signed binaries and a published image');
 listed("Planned: the archive key's signing ceremony, then signed binaries and a published VM image you can pin.",

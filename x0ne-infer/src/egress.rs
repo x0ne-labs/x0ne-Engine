@@ -1601,60 +1601,6 @@ mod tests {
         assert!(said.contains("1 passed"), "the child ran no test:\n{said}");
     }
 
-    /// Callers that pipeline requests and stop reading hold every place, and
-    /// hyper times no answer: the connection deadline frees them. 16 such
-    /// callers, each answer 2 MiB (more than a socket's buffer, so its write
-    /// stalls), then a 17th that reads is served within the deadline plus
-    /// 2 s of its coming, and a stalled caller finds its connection closed
-    /// short of its answers.
-    #[tokio::test]
-    async fn egress_frees_a_place_held_by_a_caller_that_stops_reading() {
-        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
-        const ANSWER: usize = 2 * 1024 * 1024;
-        let (base, _log) = fake_upstream(|_: &Seen| vec![b'k'; ANSWER].into_response());
-        let life = Duration::from_secs(1);
-        let (_dir, path) = egress_limited(
-            router(upstream_at(&base), None).unwrap(),
-            Limits { life, ..LIMITS },
-        );
-        let mut stalled = Vec::new();
-        for _ in 0..MAX_CONNECTIONS {
-            let mut caller = tokio::net::UnixStream::connect(&path).await.unwrap();
-            caller
-                .write_all(
-                    "GET /nras/jwks HTTP/1.1\r\nHost: x0ne-egress\r\n\r\n"
-                        .repeat(2)
-                        .as_bytes(),
-                )
-                .await
-                .unwrap();
-            stalled.push(caller);
-        }
-        tokio::time::sleep(Duration::from_millis(500)).await;
-        let came = std::time::Instant::now();
-        let (mut reader, _conn) = connection(&path).await;
-        let served =
-            tokio::time::timeout(life + Duration::from_secs(2), jwks_on(&mut reader)).await;
-        assert_eq!(
-            served.ok(),
-            Some(StatusCode::OK),
-            "the 17th caller still waits {:?} after it came, with a connection deadline of {life:?}",
-            came.elapsed()
-        );
-        let mut got = Vec::new();
-        let closed =
-            tokio::time::timeout(Duration::from_secs(5), stalled[0].read_to_end(&mut got)).await;
-        assert!(
-            closed.is_ok(),
-            "a stalled caller's connection is still open"
-        );
-        assert!(
-            got.len() < 2 * ANSWER,
-            "{} bytes: both answers went out",
-            got.len()
-        );
-    }
-
     /// With a key held, a kept header value or a body that carries the key
     /// leaves without it: on the attest call, where NRAS could echo the
     /// `Authorization` header, as on any other route, a success included.
@@ -1856,5 +1802,68 @@ mod tests {
             headers["tcb-info-issuer-chain"].as_bytes(),
             chain(b"(key not printed)")
         );
+    }
+
+    /// The tests of this module held on the host's clock: `make ci` runs them
+    /// alone, one at a time, in steps of their own (`test-timing*`,
+    /// ci/inside.sh); the steps that run tests at once skip them: a host whose
+    /// CPUs are all taken can fail them with nothing wrong in the code.
+    mod host_clock {
+        use super::*;
+
+        /// Callers that pipeline requests and stop reading hold every place, and
+        /// hyper times no answer: the connection deadline frees them. 16 such
+        /// callers, each answer 2 MiB (more than a socket's buffer, so its write
+        /// stalls), then a 17th that reads is served within the deadline plus
+        /// 2 s of its coming, and a stalled caller finds its connection closed
+        /// short of its answers.
+        #[tokio::test]
+        async fn egress_frees_a_place_held_by_a_caller_that_stops_reading() {
+            use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+            const ANSWER: usize = 2 * 1024 * 1024;
+            let (base, _log) = fake_upstream(|_: &Seen| vec![b'k'; ANSWER].into_response());
+            let life = Duration::from_secs(1);
+            let (_dir, path) = egress_limited(
+                router(upstream_at(&base), None).unwrap(),
+                Limits { life, ..LIMITS },
+            );
+            let mut stalled = Vec::new();
+            for _ in 0..MAX_CONNECTIONS {
+                let mut caller = tokio::net::UnixStream::connect(&path).await.unwrap();
+                caller
+                    .write_all(
+                        "GET /nras/jwks HTTP/1.1\r\nHost: x0ne-egress\r\n\r\n"
+                            .repeat(2)
+                            .as_bytes(),
+                    )
+                    .await
+                    .unwrap();
+                stalled.push(caller);
+            }
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            let came = std::time::Instant::now();
+            let (mut reader, _conn) = connection(&path).await;
+            let served =
+                tokio::time::timeout(life + Duration::from_secs(2), jwks_on(&mut reader)).await;
+            assert_eq!(
+                served.ok(),
+                Some(StatusCode::OK),
+                "the 17th caller still waits {:?} after it came, with a connection deadline of {life:?}",
+                came.elapsed()
+            );
+            let mut got = Vec::new();
+            let closed =
+                tokio::time::timeout(Duration::from_secs(5), stalled[0].read_to_end(&mut got))
+                    .await;
+            assert!(
+                closed.is_ok(),
+                "a stalled caller's connection is still open"
+            );
+            assert!(
+                got.len() < 2 * ANSWER,
+                "{} bytes: both answers went out",
+                got.len()
+            );
+        }
     }
 }

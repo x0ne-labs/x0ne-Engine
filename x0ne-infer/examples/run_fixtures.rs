@@ -3,15 +3,19 @@
 //!
 //!   run_fixtures --attestation FILE --reference FILE --date YYYY-MM-DD
 //!                --image NAME [--machine a3-highgpu-1g] --out DIR [--check REPO]
-//!                [--test-key]
+//!                [--firmware FILE --endorsement FILE] [--test-key]
 //!
 //! Writes each file under DIR at its path in the repository. `--check REPO`
 //! compares each with REPO's: exit 1 if one differs or is absent, 3 if the
 //! run is refused (nothing written), 2 on a usage or I/O error. The quote is
 //! verified to Intel's root at this machine's clock; `<reference>.sig` is read
 //! if present. `--test-key` accepts a reference the release key did not sign.
+//! `--firmware` and `--endorsement` are Google's firmware binary of the run and
+//! its launch endorsement, from Google's bucket: both for a reference that pins
+//! RTMR0 (`gce-endorsed`), refused with one that does not. No network here.
 
 use std::path::{Path, PathBuf};
+use x0ne_infer::gce_endorsement::ROOT_1_DER;
 use x0ne_infer::pcs::TrustAnchor;
 use x0ne_infer::run_fixtures::{build, Inputs};
 
@@ -23,6 +27,7 @@ fn run() -> i32 {
     let mut args = std::env::args().skip(1);
     let (mut attestation, mut reference, mut date, mut image, mut out, mut check) =
         (None, None, None, None, None, None);
+    let (mut firmware, mut endorsement) = (None, None);
     let mut machine = "a3-highgpu-1g".to_string();
     let mut test_key = false;
     while let Some(a) = args.next() {
@@ -38,6 +43,8 @@ fn run() -> i32 {
             "--image" => &mut image,
             "--out" => &mut out,
             "--check" => &mut check,
+            "--firmware" => &mut firmware,
+            "--endorsement" => &mut endorsement,
             "--machine" => {
                 machine = v.unwrap_or_default();
                 continue;
@@ -54,7 +61,8 @@ fn run() -> i32 {
     else {
         eprintln!(
             "usage: run_fixtures --attestation FILE --reference FILE --date YYYY-MM-DD \
-             --image NAME [--machine TYPE] --out DIR [--check REPO] [--test-key]"
+             --image NAME [--machine TYPE] --out DIR [--check REPO] \
+             [--firmware FILE --endorsement FILE] [--test-key]"
         );
         return 2;
     };
@@ -69,6 +77,8 @@ fn run() -> i32 {
     let intel = TrustAnchor::intel_production();
     let built = read(&attestation).and_then(|a| {
         let r = read(&reference)?;
+        let given = |p: &Option<String>| p.as_deref().map(read).transpose();
+        let (firmware, endorsement) = (given(&firmware)?, given(&endorsement)?);
         build(&Inputs {
             attestation: &a,
             reference: &r,
@@ -77,6 +87,9 @@ fn run() -> i32 {
             image: &image,
             machine: &machine,
             tdx: &intel,
+            firmware: firmware.as_deref(),
+            endorsement: endorsement.as_deref(),
+            gce_root_der: ROOT_1_DER,
             now_unix,
             test_key,
         })

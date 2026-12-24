@@ -62,7 +62,7 @@ lie. The runs up to 2026-11-01 served their model on the engine before x0ne
 Core, which this version replaces, and `ministral3:14b`, served from
 2026-10-28 to 2026-11-01 on that engine, left the catalog on 2026-11-04
 ([CHANGELOG](../CHANGELOG.md)); it is in the catalog again since
-2026-12-12, on x0ne Core, where no run on hardware has served it
+2026-12-12, on x0ne Core, where no run listed here has served it
 ([models](models.md#ministral-3-14b)). Each item below is the account
 of a run as its operator observed it. An item names the files of the run
 that are in this repository; nothing else of a run is published, so what an
@@ -152,8 +152,8 @@ item says without naming a file rests on this account alone:
   RTMR2 matched the reference, RTMR3 empty; one GPU in CC mode; model digest
   `b430888f…`), estimated cost 0.37 USD. The relay was built `--release` with debug
   assertions and `test-archive-key`: it pinned the TEST archive key, which
-  signed that reference, and the TEST transparency log, which held the
-  reference at index 0 of a log of size 1. RTMR1 and RTMR2 equal what x0ne
+  signed that reference, and the TEST transparency log, which recorded
+  its SHA-256 at index 0 of a log of size 1. RTMR1 and RTMR2 equal what x0ne
   OS `cvm/predict_measurements.py` computed for that image.
   Observed in the run: two requests (2 and 32 tokens,
   1.24 and 1.22 s), each with a receipt the relay verified that names
@@ -213,8 +213,8 @@ item says without naming a file rests on this account alone:
   ([benchmarks.md](benchmarks.md#method)). Estimated cost 0.50 USD. The
   relay was built `--release` with
   debug assertions and `test-archive-key`: it pinned the TEST archive key,
-  which signed that reference, and the TEST transparency log, which held it
-  at index 0 of a log of size 1. RTMR1 and RTMR2 equal what x0ne OS (not public yet)
+  which signed that reference, and the TEST transparency log, which recorded
+  its SHA-256 at index 0 of a log of size 1. RTMR1 and RTMR2 equal what x0ne OS (not public yet)
   `cvm/predict_measurements.py` computed for that image. RTMR0 was reported,
   not pinned; the OCSP of NVIDIA's chain was not checked. No file
   of this run is in this repository, and its RTMR1/RTMR2 are not in
@@ -286,7 +286,7 @@ item says without naming a file rests on this account alone:
   TD drew, signed. Estimated cost 0.61 USD. The relay was built `--release`
   with debug assertions and `test-archive-key`: it pinned the TEST archive
   key, which signed that reference, and the TEST transparency log, which
-  held it at index 0 of a log of size 1. RTMR0 was reported, not pinned;
+  recorded its SHA-256 at index 0 of a log of size 1. RTMR0 was reported, not pinned;
   the OCSP of NVIDIA's chain was not checked. One sealed question, answered
   whole: no sealed answer was streamed. No file of this run is in this
   repository.
@@ -303,7 +303,7 @@ item says without naming a file rests on this account alone:
   pinned (07:18 to 07:26 UTC): client, relay, TD and x0ne-sdk built from
   the 0.2.0-beta.7 sources of that day, image x0ne-cvm 0.2.8 built by x0ne
   OS from them (disk tar `0b057316…`), its reference `gce-endorsed`, signed
-  that day by the TEST archive key and held at index 0 of the TEST log of
+  that day by the TEST archive key, its SHA-256 recorded at index 0 of the TEST log of
   size 1, `ministral3:14b`: verdict VERIFIED under `transparent` (platform
   and QE UpToDate on Intel's standard collateral of evaluation 20, fetched
   live; the VERIFIED line named the platform's level of 2026-02-11
@@ -361,7 +361,7 @@ item says without naming a file rests on this account alone:
   Estimated cost 0.99 USD. The relay was built `--release`
   with debug assertions and `test-archive-key`: it pinned the TEST archive
   key, which signed that reference, and the TEST transparency log, which
-  held it at index 0 of a log of size 1. The OCSP of NVIDIA's chain was
+  recorded its SHA-256 at index 0 of a log of size 1. The OCSP of NVIDIA's chain was
   not checked. One sealed question, answered whole.
   No file of this run is in this
   repository.
@@ -381,7 +381,7 @@ item says without naming a file rests on this account alone:
   0.2.0-beta.7 sources of the evening of 2026-10-31, the tree that carries
   the relay's sealed stream; the TD as on 2026-10-31, image x0ne-cvm 0.2.8
   imported again (disk tar `0b057316…`, 0.86 GiB), its reference
-  `gce-endorsed` signed by the TEST archive key and held at index 0 of the
+  `gce-endorsed` signed by the TEST archive key, its SHA-256 recorded at index 0 of the
   TEST log of size 1, `ministral3:14b`: verdict VERIFIED under
   `transparent` on the same TCB line as 2026-10-31 (platform and QE
   UpToDate on Intel's standard collateral of evaluation 20, fetched live;
@@ -477,7 +477,7 @@ item says without naming a file rests on this account alone:
   15:20 to 15:31 UTC): a TEST measurement, VERIFIED with the TEST archive key
   and the TEST transparency log, not a release measurement. The image x0ne-cvm
   0.2.9 above, imported again (disk tar `1ebd1348…`), its reference signed by
-  the TEST archive key and held at index 0 of the TEST log of size 1; the
+  the TEST archive key, its SHA-256 recorded at index 0 of the TEST log of size 1; the
   `x0ne-engine` front and the relay built from earlier sources of the same day
   with those TEST pins; `up` built from the sources of 2026-10-31, before `up`
   refused a relay that pins the TEST keys (2026-11-03): the `up` of this tree
@@ -532,14 +532,23 @@ item says without naming a file rests on this account alone:
   0.2.0-beta.7 sources of 2026-12-06; the relay's `pins` printed the x0ne
   archive key, primary `4ABAB3DA15976EB6054D030B2467A45BD3127429`, the
   transparency log `x0ne.co/tlog/engine` and `"test":false`. The image
-  x0ne-cvm 0.2.13, not published, its reference signed by that key and held
-  in that log; `qwen3:8b`: verdict VERIFIED under the transparent TCB
+  x0ne-cvm 0.2.13, not published, its reference signed by that key, the
+  reference's SHA-256 recorded in that log; `qwen3:8b`: verdict VERIFIED under the transparent TCB
   policy, `up`'s default, then the session served and a bench ran through
   the relay to its end (exit 0); its figures are not published. The relay
   kept the checkpoint it verified: `x0ne.co/tlog/engine` at size 1, signed
   by the log and cosigned by its two witnesses, `x0ne.co/witness/a` and
   `x0ne.co/witness/b`. Estimated cost 1.10 USD; the VM deleted, the image
   kept in the project. No file of this run is in this repository.
+- 2026-12-23, GCP `a3-highgpu-1g` spot, TDX and an H100 in CC mode, a boot to
+  keep its evidence: image x0ne-cvm 0.2.17 (disk tar `2966a355…`), its reference
+  signed by the x0ne archive key and its SHA-256 recorded in
+  `x0ne.co/tlog/engine`, `qwen3:8b`: verdict VERIFIED under the transparent TCB policy, RTMR1 and
+  RTMR2 as the reference pins them and RTMR0 pinned to Google's endorsed
+  firmware; no question was answered. Kept here: its event log and TD report
+  (`x0ne-infer/tests/ccel/*2026-12-23*`), its reference
+  (`x0ne-infer/tests/reference/x0ne-cvm-0.2.17.json`) and its RTMR1/RTMR2
+  (`measurements/0.2.0-beta.10.json`). Estimated cost 0.23 USD; the VM deleted.
 - The DCAP and collateral verifiers against a genuine TD Quote v4 and
   in x0ne-sdk's build too, offline, on the quote of the 2026-10-18 run
   (`x0ne-sdk/tests/real_quote_2026_10_18.rs`). That quote binds the relay's

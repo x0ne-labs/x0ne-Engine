@@ -92,7 +92,7 @@ async fn the_nras_answers_are_capped_as_they_arrive() {
         nonce: "0".repeat(64),
         evidence_list: Vec::new(),
         arch: "HOPPER".into(),
-        claims_version: "3.0".into(),
+        claims_version: x0ne_infer::nras::CLAIMS_VERSION.into(),
     };
     use x0ne_infer::nras_http as nras;
     let direct = nras::Egress::Direct;

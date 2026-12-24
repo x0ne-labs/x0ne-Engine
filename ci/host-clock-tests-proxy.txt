@@ -1,0 +1,17 @@
+# The tests of x0ne-proxy held on the host's clock, one full libtest name a line, as
+# ci/host-clock-tests.txt lists the others. ci/proxy-tests.sh skips them in its runs of tests at once
+# (--together) and runs them alone, one at a time (--alone). Those only a build with dev-node has are
+# in ci/host-clock-tests-proxy-dev.txt.
+proxy::tests::host_clock::a_secret_file_replaced_between_its_check_and_its_read_never_gives_another_files_words
+proxy::tests::host_clock::the_proxys_log_memory_is_read_and_kept_off_the_worker
+release::tests::host_clock::a_refused_keep_gives_its_refusal_back_before_its_removal
+connection::host_clock::the_connection_is_kept_with_nothing_of_a_client_and_only_for_a_while_after_a_request
+lead::host_clock::in_steady_use_the_key_is_verified_ahead_of_its_end_and_no_request_waits_for_it
+lead::host_clock::through_the_proxy_the_request_in_the_lead_does_not_wait_for_the_verification_ahead
+start::host_clock::as_it_starts_the_proxy_verifies_the_key_and_the_first_question_finds_it
+start::host_clock::a_question_during_the_verification_at_the_start_waits_for_it_and_asks_nothing
+start::host_clock::without_a_question_the_key_is_verified_again_ahead_of_its_end
+start::host_clock::a_verification_ahead_that_is_not_served_is_asked_once_and_a_request_begins_its_own
+start::host_clock::a_verification_at_the_start_that_never_answers_is_dropped_within_its_bound
+start::host_clock::a_model_whose_node_does_not_answer_holds_up_no_other_models_key
+start::host_clock::the_first_question_does_not_wait_for_a_key_verified_as_the_proxy_started

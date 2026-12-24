@@ -1,0 +1,4 @@
+# The tests of x0ne-proxy held on the host's clock that only a build with its feature dev-node has:
+# ci/host-clock-tests-proxy.txt lists the others.
+documents::host_clock::the_key_document_and_the_collateral_are_fetched_at_once_and_judged_together
+documents::host_clock::a_refusal_of_either_document_refuses_the_key_at_once_and_nothing_is_sealed

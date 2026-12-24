@@ -5,7 +5,7 @@
 > pins the x0ne archive key, primary `4ABAB3DA15976EB6054D030B2467A45BD3127429`, since 2026-12-02,
 > and the transparency log `x0ne.co/tlog/engine` since 2026-12-06. No `x0ne-cvm` image is
 > published, and
-> [`x0ne-engine cloud`](cloud.md#building) needs one built with
+> [`x0ne cloud`](cloud.md#building) needs one built with
 > [x0ne OS](https://x0ne.co/x0ne-os/). The runs on real hardware before
 > 2026-12-07 used a relay from before the reference signature check
 > (2026-10-14, 2026-10-17) or one that pinned the TEST archive key (from
@@ -16,7 +16,7 @@
 
 <p align="center"><img src="assets/how-it-works.svg" alt="Your application calls the relay on your machine; the relay checks the VM's proof, then talks to it over TLS 1.3 bound to that proof; the VM runs on Intel TDX with an NVIDIA H100 in confidential computing mode." width="100%"></p>
 
-1. `x0ne-engine cloud up` creates a confidential VM in your project, from a
+1. `x0ne cloud up` creates a confidential VM in your project, from a
    signed image reference.
 2. The relay fetches the VM's proof and checks it on your machine. No question
    and no session key are sent before the verdict is VERIFIED.
@@ -27,7 +27,7 @@
 
 ## How a session is proved
 
-`x0ne-engine cloud` ([`docs/cloud.md`](cloud.md)) rents a
+`x0ne cloud` ([`docs/cloud.md`](cloud.md)) rents a
 confidential GPU VM, starts `x0ne-infer --cloud-config` inside it and runs
 `x0ne-engine-proxy` on your machine; it is tested against a fake Compute
 Engine and ran once against Google Cloud, on 2026-10-17 ([hardware runs](hardware-runs.md);
@@ -35,9 +35,9 @@ the 2026-10-14 run used `scripts/e2e-cloud.sh` and `gcloud`). One model and a ch
 with the same quote, "yes" and deletion at the end:
 
 ```sh
-x0ne-engine cloud run qwen3:0.6b     # served in cloud mode
-x0ne-engine cloud run qwen3:8b --max-run 30m   # sharded, served on its pinned digest
-x0ne-engine cloud run qwen3:32b --max-run 45m  # 17 shards, 61.0 GiB
+x0ne cloud run qwen3:0.6b     # served in cloud mode
+x0ne cloud run qwen3:8b --max-run 30m   # sharded, served on its pinned digest
+x0ne cloud run qwen3:32b --max-run 45m  # 17 shards, 61.0 GiB
 ```
 
 A cloud session serves a catalog model whose served-model digest the catalog
@@ -319,10 +319,17 @@ off at both ends (a resumption would skip the certificate checks), so every
 connection is quoted. The TD takes one quote at a time; behind it, 8
 session requests wait at most 10 s and the next get 503; each connection
 gets one session quote (then 429), and a global bucket allows 10 quotes at
-once, refilled at one per second (429 with `Retry-After`). These limits
-guard the quoting hardware, not the model: they are fixed
-(`QuoteLimits::default()`) and no longer follow `--max-queue`, which the
-cloud TD refuses (since 2026-11-23). A failed quote answers a fixed
+once, refilled at one per second (429 with `Retry-After`). A TD whose
+config names a batch of more than 8 lanes or slots sizes that bucket on
+them (since 2026-12-19): two quotes more than its lanes at once, 34 at most
+(32 lanes, or more slots); the 8 that wait and the refill of one per second
+do not move. Key documents (`GET /v2/e2e/key`) pass a gate of their own: a
+bucket of the same size, and as many waiting as the TD has lanes, 8 at
+least and 32 at most ([sdk-e2e.md](sdk-e2e.md)). These limits guard the
+quoting hardware, not the model: the TD takes them from its config's batch
+alone (`GateLimits::for_lanes`), no flag moves them, and they no longer
+follow `--max-queue`, which the cloud TD refuses (since 2026-11-23). A
+failed quote answers a fixed
 message, the cause stays in the TD's log. The relay opens one connection
 per local request in flight when none is free, so a burst of local requests
 can meet these limits: a request the TD turns away this way waits in the

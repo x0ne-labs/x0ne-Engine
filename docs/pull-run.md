@@ -1,13 +1,13 @@
-# `x0ne-engine`: pull, list, rm
+# `x0ne`: pull, list, rm
 
-`x0ne-engine pull` fetches an open model from the x0ne catalog, verifies every
+`x0ne pull` fetches an open model from the x0ne catalog, verifies every
 byte and installs it in a local cache. In cloud mode the TD runs the same
 catalog and the same checks before it serves a model (`registry::pull_served`,
 [cloud.md](cloud.md)).
 
 ```sh
-x0ne-engine pull qwen3:0.6b         # download, verify, install; prints the model directory
-x0ne-engine verify qwen3:0.6b       # re-hash the installed files
+x0ne pull qwen3:0.6b         # download, verify, install; prints the model directory
+x0ne verify qwen3:0.6b       # re-hash the installed files
 ```
 
 ## Commands
@@ -24,10 +24,10 @@ x0ne-engine verify qwen3:0.6b       # re-hash the installed files
 Names are `family:tag` (`qwen3:0.6b`). There is no implicit `latest`: `qwen3`
 alone is refused with the list of tags.
 
-Build it with:
+`x0ne` hands these commands to `x0ne-engine`. Build the two with:
 
 ```sh
-cargo build --release -p x0ne-infer --bin x0ne-engine
+cargo build --release -p x0ne-infer --bin x0ne-engine -p x0ne-cli --bin x0ne
 ```
 
 ## A session, through `x0ne`
@@ -35,7 +35,7 @@ cargo build --release -p x0ne-infer --bin x0ne-engine
 `x0ne`, in a release built from this tree, replaces itself with `x0ne-engine`,
 installed next to it, and passes it the same command line (`x0ne-cli`).
 The releases up to the tag v0.2.0-beta.7 (2026-11-07) have no `x0ne`: with
-them, type `x0ne-engine` where this section types `x0ne`. v0.2.0-beta.8 and
+them, type `x0ne-engine` where this page types `x0ne`. v0.2.0-beta.8 and
 a build of this tree have it.
 
 ```console
@@ -74,7 +74,11 @@ build of 2026-12-12, which added the last one.
 `x0ne ls` is `x0ne list`. `x0ne run` and `x0ne code` start two other
 programs, `x0ne-run` and `x0ne-code`, which are not in this repository nor in
 its releases: without them `x0ne` says which one is not installed and exits
-127 (`x0ne --help` lists its commands and exit codes).
+127 (`x0ne --help` lists its commands and exit codes). `x0ne` runs the
+programs of the directory it is installed in, never one found through
+`$PATH`. `x0ne-code` has one other place: installed by `install.sh`, `x0ne`
+also looks for it in `~/.local/bin`, where x0ne Harness puts it from its
+version 0.2.1.
 
 ## The catalog
 
@@ -88,7 +92,7 @@ schema = 1
 name = "qwen3:0.6b"
 repo = "Qwen/Qwen3-0.6B"
 revision = "c1899de289a04d12100db370d81485cdf75e47ca"   # a commit, never a branch
-architecture = "qwen3"                                   # qwen3 or ministral3 (registry::catalog::ARCHITECTURES)
+architecture = "qwen3"                                   # qwen3, ministral3 or gpt_oss (registry::catalog::ARCHITECTURES)
 license = "Apache-2.0"
 openness = "open-weights"        # optional; tested against src/openness.rs
 measured = "2026-10-10"          # optional; when the digests were taken
@@ -103,7 +107,7 @@ Refused at parse time, with the entry's name and the reason:
 - a revision that is not 40 lowercase hex (a branch or tag can move);
 - a file outside the allow-list: `config.json`, `tokenizer.json`,
   `model.safetensors`, `model-N-of-M.safetensors` with
-  `model.safetensors.index.json`, `LICENSE`, `NOTICE`. Pickle checkpoints
+  `model.safetensors.index.json`, `LICENSE`, `NOTICE`, `USAGE_POLICY`. Pickle checkpoints
   (`.bin`, `.pt`, `.pth`, `.pkl`, `.ckpt`) and Python are named as such in the
   error. Anything with a `/` is refused, so no path leaves the model directory;
 - a sha256 that is not 64 lowercase hex, a size of 0 or above 256 GiB;

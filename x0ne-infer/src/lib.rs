@@ -86,6 +86,10 @@ pub mod conversation;
 pub mod core_backend;
 /// The blind batch: requests served together in steps of one public shape.
 pub mod core_batch;
+/// How long a thread of the tests waited for a CPU: what a timing test takes
+/// out of the host's clock.
+#[cfg(test)]
+mod cpu_waits;
 /// Token ids to streamed text, stop sequences held back: every backend's.
 pub mod decode_stream;
 /// The decoder behind the OLMo families (candle), for the tests.
@@ -115,6 +119,9 @@ pub mod gce_endorsement;
 /// Properties of generation: schemas, prompts, stops, streams and sampling.
 #[cfg(test)]
 mod generation_prop_tests;
+/// `gpt-oss:20b` through x0ne Core, end to end on a GPU.
+#[cfg(all(test, feature = "cuda"))]
+mod gpt_oss_core_tests;
 /// The TD process: not dumpable, no core file; keys out of swap and dumps.
 pub mod harden;
 /// gpt-oss's harmony format: its prompt, the split of its answer.
@@ -251,6 +258,10 @@ pub mod tdvf;
 /// the relay and its chat follow `NO_COLOR`, `CLICOLOR_FORCE`, `CLICOLOR` and `TERM` as it does.
 #[path = "../../x0ne-engine-cloud/src/color.rs"]
 pub mod term_color;
+/// Whether the tests held on the host's clock run alone, in every build of
+/// `make ci` and of the GitHub workflow that skips them: their guard.
+#[cfg(test)]
+mod timing_partition;
 /// Transparency-log formats and proofs (C2SP checkpoints, notes, tiles, tlog-proof).
 pub mod tlog;
 /// Running that log: keys, appends, witness requests, cosignatures, proofs (`x0ne-engine-tlog`).

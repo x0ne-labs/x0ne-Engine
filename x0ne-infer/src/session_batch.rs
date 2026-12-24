@@ -746,8 +746,8 @@ impl Book {
     /// held, is told [`Out::OutOfService`] (invariant 9: its
     /// caller may send it to another node). The model is out of service
     /// before any of them hears of it. `why` goes to the TD's log alone: a
-    /// fixed text, a lane's index, or the engine's error, which names no
-    /// value of a request.
+    /// fixed text, a lane's index, or the engine's error as far as
+    /// [`crate::backend::disclosed`] says it.
     fn stop(&mut self, why: Option<&str>) {
         self.stopped.store(true, Ordering::SeqCst);
         if let Some(why) = why {
@@ -992,7 +992,8 @@ impl Book {
                 // the model is out of service.
                 drop(lane.place.take());
                 let _ = lane.out.send(Out::Stopped);
-                return Err(format!("an open the engine allowed failed: {e:#}"));
+                let why = crate::backend::disclosed(&e);
+                return Err(format!("an open the engine allowed failed: {why}"));
             }
             // Out of the line, into its lane: its place is another's now.
             drop(lane.place.take());
@@ -1085,7 +1086,10 @@ fn lanes_then_scrub(
     let scrubbed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| engine.scrub_all()));
     match scrubbed {
         Ok(Ok(())) => {}
-        Ok(Err(e)) => eprintln!("x0ne-infer: the session engine's lanes were not cleared: {e:#}"),
+        Ok(Err(e)) => {
+            let why = crate::backend::disclosed(&e);
+            eprintln!("x0ne-infer: the session engine's lanes were not cleared: {why}");
+        }
         Err(_) => eprintln!("x0ne-infer: the session engine panicked clearing its lanes"),
     }
     // The count of its launches closes the history of a recording thread,
@@ -1292,7 +1296,7 @@ fn run_lanes(
             book.widths[held.min(LANES_AT_MOST)] += 1;
         }
         let failed = match stepped {
-            Err(e) => Some(format!("a step failed: {e:#}")),
+            Err(e) => Some(format!("a step failed: {}", crate::backend::disclosed(&e))),
             Ok(()) if words.len() != n => {
                 Some("a step returned a word count not of its lanes".into())
             }
@@ -1411,7 +1415,7 @@ fn dispatch(
 struct LaneSession {
     id: u64,
     mode: Mode,
-    to: Sender<In>,
+    to: ToThread,
     from: Receiver<Out>,
     row: wiped::Buf<f32>,
     /// A device lane's first word, from the step of its last chunk.
@@ -1426,10 +1430,14 @@ struct LaneSession {
     /// The model's count of its sessions alive, one less when this drops.
     #[cfg(test)]
     alive: std::sync::Arc<std::sync::atomic::AtomicUsize>,
-    /// The model's count of the releases its sessions have sent.
-    #[cfg(test)]
-    told: std::sync::Arc<std::sync::atomic::AtomicUsize>,
 }
+
+/// A session's sender to the step thread: the channel's own. In a test
+/// build, [`CountedSender`].
+#[cfg(not(test))]
+type ToThread = Sender<In>;
+#[cfg(test)]
+type ToThread = CountedSender;
 
 impl LaneSession {
     /// Takes a place in the line (refused busy at once, [`LineFull`], when
@@ -1470,6 +1478,13 @@ impl LaneSession {
         let id = model.ids.fetch_add(1, Ordering::Relaxed);
         let taken = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let gone = Gone::default();
+        // For the tests: who is told each wait of this request.
+        #[cfg(test)]
+        let noted = model
+            .look_waits
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
         // The place goes with the join: the thread's from here on, in its
         // channel then in its line. A join the thread never takes (it has
         // stopped) comes back in the error and is dropped, its place with it.
@@ -1491,7 +1506,13 @@ impl LaneSession {
         let mut session = Self {
             id,
             mode,
+            #[cfg(not(test))]
             to: model.to.clone(),
+            #[cfg(test)]
+            to: CountedSender {
+                to: model.to.clone(),
+                releases: model.releases.clone(),
+            },
             from,
             row: wiped::Buf::default(),
             first: None,
@@ -1503,8 +1524,6 @@ impl LaneSession {
                 model.sessions.fetch_add(1, Ordering::SeqCst);
                 model.sessions.clone()
             },
-            #[cfg(test)]
-            told: model.releases.clone(),
         };
         // In the thread's line until it says the request is opened.
         let mut in_line = true;
@@ -1516,6 +1535,10 @@ impl LaneSession {
                 }
                 _ => CALLER_LOOK_EVERY,
             };
+            #[cfg(test)]
+            if let Some(note) = &noted {
+                note(look);
+            }
             let got = match session.from.recv_timeout(look) {
                 Ok(got) => got,
                 // The thread ended holding it: in the line, nothing of it
@@ -1606,8 +1629,6 @@ impl LaneSession {
     fn departs(&self) {
         self.gone.publish();
         let _ = self.to.send(In::Release { id: self.id });
-        #[cfg(test)]
-        self.told.fetch_add(1, Ordering::SeqCst);
     }
 
     /// Sends the release and waits until the thread tells it: `Ok` once the
@@ -1711,6 +1732,57 @@ impl Drop for LaneSession {
         }
         #[cfg(test)]
         self.alive.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// For the tests: a session's sender to the step thread. It sends each
+/// message as the channel's own sender does; right after it has sent a
+/// release (taken or not), it counts it, and holds the session there when a
+/// test asked ([`Releases`]), whatever the session does before or after.
+#[cfg(test)]
+struct CountedSender {
+    to: Sender<In>,
+    releases: std::sync::Arc<Releases>,
+}
+
+#[cfg(test)]
+impl CountedSender {
+    fn send(&self, m: In) -> Result<(), std::sync::mpsc::SendError<In>> {
+        let release = matches!(m, In::Release { .. });
+        let sent = self.to.send(m);
+        if release {
+            self.releases.sent();
+        }
+        sent
+    }
+}
+
+/// For the tests: the releases a model's sessions have sent, each counted
+/// as it is sent, and a test's hold of the next one.
+#[cfg(test)]
+#[derive(Default)]
+struct Releases {
+    sent: std::sync::atomic::AtomicUsize,
+    /// Set by a test: the next session to send its release says so (`.0`)
+    /// and waits to be let go (`.1`), before anything else it does.
+    hold: std::sync::Mutex<Option<(Sender<()>, Receiver<()>)>>,
+}
+
+#[cfg(test)]
+impl Releases {
+    /// A session's sender has just sent its release ([`CountedSender`]):
+    /// counted, and the session held there when a test asked for it.
+    fn sent(&self) {
+        self.sent.fetch_add(1, Ordering::SeqCst);
+        let hold = self
+            .hold
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        if let Some((at, go)) = hold {
+            let _ = at.send(());
+            let _ = go.recv();
+        }
     }
 }
 
@@ -1822,6 +1894,11 @@ impl TokenSink for Handed<'_> {
     }
 }
 
+/// What a test is told of a request's waits between its looks
+/// ([`SessionBatchModel::notes_the_look_waits_of_the_next_request`]).
+#[cfg(test)]
+type LookWaits = Box<dyn Fn(Duration) + Send>;
+
 /// The caller's side of [`Handed`]: each call the generation asks, made on
 /// `sink` here, on the caller's own thread, until the generation's thread
 /// has ended or waits for no answer any more.
@@ -1899,9 +1976,10 @@ pub struct SessionBatchModel {
     /// what the thread sent it. For the tests.
     #[cfg(test)]
     sessions: std::sync::Arc<std::sync::atomic::AtomicUsize>,
-    /// Releases its sessions have sent so far: for the tests.
+    /// Releases its sessions have sent so far, and a test's hold of the
+    /// next one: for the tests.
     #[cfg(test)]
-    releases: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    releases: std::sync::Arc<Releases>,
     /// Prepared prompts alive ([`Ready`]): for the tests.
     #[cfg(test)]
     prompts: std::sync::Arc<std::sync::atomic::AtomicUsize>,
@@ -1909,6 +1987,11 @@ pub struct SessionBatchModel {
     /// the tests.
     #[cfg(test)]
     answer_panics_at: std::sync::atomic::AtomicUsize,
+    /// Who is told the waits of the next request that joins, between its
+    /// looks ([`Self::notes_the_look_waits_of_the_next_request`]): for the
+    /// tests.
+    #[cfg(test)]
+    look_waits: std::sync::Mutex<Option<LookWaits>>,
     ids: AtomicU64,
     /// Its step thread records each launch ([`Self::over_recording`]): each
     /// answer names its request to its caller's thread
@@ -2051,6 +2134,8 @@ impl SessionBatchModel {
             prompts: std::sync::Arc::default(),
             #[cfg(test)]
             answer_panics_at: std::sync::atomic::AtomicUsize::new(0),
+            #[cfg(test)]
+            look_waits: std::sync::Mutex::new(None),
             ids: AtomicU64::new(0),
             #[cfg(any(test, feature = "step-keys"))]
             records: false,
@@ -2077,6 +2162,18 @@ impl SessionBatchModel {
         from.recv().ok()
     }
 
+    /// [`Self::inspect`], `then` run once the inspection is asked and
+    /// before its answer is waited for: for a test that holds the step
+    /// thread in a step, which reads the inspection once `then` has let
+    /// that step go, and not after the one that follows.
+    #[cfg(test)]
+    pub(crate) fn inspect_after(&self, then: impl FnOnce()) -> Option<Inspected> {
+        let (to, from) = std::sync::mpsc::channel();
+        self.to.send(In::Inspect(to)).ok()?;
+        then();
+        from.recv().ok()
+    }
+
     /// How many of its requests' sessions are alive: a session holds the
     /// outputs its request has not taken yet, and drops them with itself.
     #[cfg(test)]
@@ -2088,7 +2185,7 @@ impl SessionBatchModel {
     /// thread so far, each after its departure was published.
     #[cfg(test)]
     pub(crate) fn releases_sent(&self) -> usize {
-        self.releases.load(Ordering::SeqCst)
+        self.releases.sent.load(Ordering::SeqCst)
     }
 
     /// How many of its requests' prepared prompts are alive: the ids of a
@@ -2109,6 +2206,19 @@ impl SessionBatchModel {
     #[cfg(test)]
     pub(crate) fn host_only(&self) {
         self.host_only.store(true, Ordering::SeqCst);
+    }
+
+    /// The next request that joins tells `note`, before each wait it makes
+    /// for its first token, how long it asks its channel to wait
+    /// (`LaneSession::open`): what the request asks of its host between two
+    /// looks at its caller, apart from how late its host then makes the
+    /// look.
+    #[cfg(test)]
+    pub(crate) fn notes_the_look_waits_of_the_next_request(
+        &self,
+        note: impl Fn(Duration) + Send + 'static,
+    ) {
+        *self.look_waits.lock().unwrap_or_else(|e| e.into_inner()) = Some(Box::new(note));
     }
 
     /// One request, as [`LoadedModel::generate_turn_as`] serves it, and the
@@ -2276,7 +2386,7 @@ impl SessionBatchModel {
         if stalled.load(Ordering::SeqCst) {
             return Err(ReaderStalled.into());
         }
-        ran
+        ran.map(|(completion, written)| (completion, written.ids))
     }
 }
 
@@ -2403,4 +2513,4 @@ impl LoadedModel for SessionBatchModel {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

@@ -7,7 +7,7 @@ unset TMPDIR CDPATH TAR_OPTIONS GZIP POSIXLY_CORRECT
 # the commands x0ne, x0ne-engine and x0ne-engine-proxy, links to them, in
 # ~/.local/bin. There only: elsewhere, the Debian package (docs/install.md).
 #
-#   sh install.sh [--version VERSION | --uninstall | --help]
+#   sh install.sh [--version VERSION] [--replace-x0ne] | --uninstall | --help
 #
 # This file is a release asset, listed in the release's signed SHA256SUMS: the
 # README gives the commands that verify it against the release key before it
@@ -29,12 +29,15 @@ unset TMPDIR CDPATH TAR_OPTIONS GZIP POSIXLY_CORRECT
 # under the group bits too), which is said in one line, and read again. No
 # member of a group is counted and no ACL read. No other account can then
 # change what these paths name between a check and a use. What is missing
-# under HOME is made, 0755, and checked before anything is made in it. One
-# install or uninstall at a time: once HOME and ~/.local passed, and before
-# anything under ~/.local is looked at, each takes
-# ~/.local/.x0ne-install.lock, a directory that mkdir makes or fails at, and
-# removes it when it ends, by a signal too (HUP, INT, QUIT, PIPE, TERM),
-# short of being killed; none of them is taken while the lock, the work
+# under HOME is made, 0755, and checked before anything is made in it. What
+# is at the names of the three commands in ~/.local/bin is replaced only when
+# it is a link that an install of this script makes; anything else there, x0ne
+# Harness 0.2.0's x0ne included, is refused before anything is written:
+# --replace-x0ne replaces it, for the name x0ne alone, and nothing is asked.
+# One install or uninstall at a time: once HOME and ~/.local passed, each
+# takes ~/.local/.x0ne-install.lock, a directory that mkdir makes or fails
+# at, and removes it when it ends, by a signal too (HUP, INT, QUIT, PIPE,
+# TERM), short of being killed; none of them is taken while the lock, the work
 # directory or a link is made and noted, nor during the clean-up. No
 # pattern is expanded (set -f): what ~/.local/lib/x0ne holds is listed by
 # ls, once, and a listing that fails stops the run. The
@@ -49,7 +52,8 @@ unset TMPDIR CDPATH TAR_OPTIONS GZIP POSIXLY_CORRECT
 # directory and the eight regular files the release workflow packs, each
 # once, and nothing else. Every program whose output decides a check has its
 # status checked: none is lost in a pipeline. The new x0ne --version runs
-# before anything is replaced. Then a receipt, the SHA-256 and the name of
+# before anything is replaced, and the names of the commands are read again,
+# as they were once the lock was held. Then a receipt, the SHA-256 and the name of
 # each of the eight files and the text of the three links, and each of the
 # eight files, get their names in ~/.local/lib/x0ne/<tag>/ by a hard link
 # made there, renamed in that directory: never by a copy (no hard link
@@ -65,12 +69,12 @@ unset TMPDIR CDPATH TAR_OPTIONS GZIP POSIXLY_CORRECT
 # text is one, each only once the program it leads to is gone (a command
 # whose program stays, stays with it, and is named), then the receipt and
 # that directory if it holds nothing else (rmdir), and nothing else: what
-# no receipt lists is kept, and named, a
-# command too. An install made by 0.2.0-beta.8 (~/.local/lib/x0ne/bin) left
+# no receipt lists is kept, and named, a command too. An install made by 0.2.0-beta.8 (~/.local/lib/x0ne/bin) left
 # no receipt: the SHA-256 of its four binaries and the text of its three
-# links are written below, and it is removed by them, the same way. All of it is examined before anything is removed; what it set out
-# to remove and could not is said, and it exits 1. The clean-up at the end removes
-# what this run made, by name, and moves nothing; what it cannot remove,
+# links are written below, and it is removed by them, the same way. All of
+# it is examined before anything is removed; what it set out to remove and
+# could not is said, and it exits 1. The clean-up at the end removes what
+# this run made, by name, and moves nothing; what it cannot remove,
 # the lock too, is named, and makes a run that had not failed fail.
 
 # -f: this script expands no pattern (what a directory holds is listed by ls,
@@ -80,7 +84,7 @@ set -euf
 REPO="x0ne-labs/x0ne-Engine"
 # The release this file ships with; the release workflow refuses a tag that differs.
 # GitHub's releases/latest skips pre-releases, and Engine releases are 0.2.0-beta.N.
-VERSION="0.2.0-beta.9"
+VERSION="0.2.0-beta.10"
 RELEASES_URL="${X0NE_ENGINE_RELEASES_URL:-https://github.com/${REPO}/releases}"
 TOP="x0ne-engine-x86_64-unknown-linux-gnu"
 ASSET="${TOP}.tar.gz"
@@ -122,6 +126,8 @@ GRACE_SECONDS=10
 SIGNER="dev@x0ne.co"
 NAMESPACE="x0ne-engine-release"
 ALLOWED_SIGNER='dev@x0ne.co namespaces="x0ne-engine-release" ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAICYdHwVN3y1azWxmVmm7sMQOI/BJGN2YI7qpGiQ0+4/Y'
+# What an install says of an x0ne in ~/.local/bin that no install of Engine's put there.
+OTHER_X0NE="x0ne Harness 0.2.0 installs a command of that name; from 0.2.1 its command is x0ne-code."
 NOTHING="Nothing was installed."
 ELSEWHERE="install elsewhere, with the Debian package (docs/install.md)"
 NL='
@@ -139,6 +145,8 @@ x0ne Engine installer
 
   sh install.sh                     install or update x0ne-engine (release ${VERSION})
   sh install.sh --version VERSION   install that release instead
+  sh install.sh --replace-x0ne      replace another program's x0ne in ~/.local/bin,
+                                    which an install refuses to do otherwise
   sh install.sh --uninstall         remove what this script installed, every version
   sh install.sh --help              this help
 
@@ -534,15 +542,17 @@ mine() {
 # missing; for an uninstall, nothing below a missing one is used, and with no
 # ~/.local there is nothing to remove (missing: what ls itself says is not
 # there, never what it could not examine). The lock is taken in ~/.local once
-# that directory passed, before anything under it is looked at: what
+# that directory passed, before anything under it is held or made: what
 # precedes it is the making of ~/.local, or its chmod go-w, which stay. LIB_OK
 # and BIN_OK say that LIB and BIN were there and passed. Then what LIB holds
 # is listed, once, by ls, whose failure stops the run before anything is
 # removed or asked for (HELD, a name a line, as it is: GNU ls would quote
 # it on the word of a QUOTING_STYLE exported); BIN may be neither LIB nor a
 # directory that LIB holds (by a mount; a link there is not followed), each
-# compared by its own name, whatever it holds; and RELS is given the names
-# of releases among those lines (tag_ok), for uninstall.
+# compared by its own name, whatever it holds (apart); and RELS is given the
+# names of releases among those lines (tag_ok), for uninstall. An install
+# looks at BIN and at the names of its commands (apart, names) before any of
+# it too: what it refuses there leaves HOME as it was.
 home_dirs() {
     case ${HOME:-} in
         /*) ;;
@@ -567,22 +577,18 @@ home_dirs() {
     H=${H%/}
     LIB=$H/.local/lib/x0ne
     BIN=$H/.local/bin
-    LIB_OK='' BIN_OK='' HELD='' RELS='' same=''
+    LIB_OK='' BIN_OK='' HELD='' RELS=''
+    if [ "$1" = install ] && plain "$H/.local" && plain "$BIN"; then
+        ! plain "$LIB" || apart
+        names
+    fi
     here "$H/.local" "$1" || return 0
     lock "$H/.local/.x0ne-install.lock"
     if here "$H/.local/lib" "$1" && here "$LIB" "$1"; then LIB_OK=1; fi
     if here "$BIN" "$1"; then BIN_OK=1; fi
     [ -z "$LIB_OK" ] || HELD=$(QUOTING_STYLE=literal LC_ALL=C ls -A -- "$LIB" 2>&1) ||
         die "${LIB} cannot be listed (${HELD:-ls failed}): what it holds is not known. ${NOTHING}"
-    # find gives each name whole, whatever it holds (a line feed too), to the
-    # sh that compares it; its status says that it saw them all. BIN reaches
-    # that sh through the environment: as an argument, find would put the name
-    # in it wherever it holds {}. From /, in a subshell: GNU find fails where
-    # it cannot come back to the directory it started in.
-    # shellcheck disable=SC2016 # read by the sh that find runs
-    [ -z "$LIB_OK" ] || same=$(cd / && BIN_AT=$BIN find "$LIB" -maxdepth 1 ! -type l -exec sh -c '[ "$1" -ef "$BIN_AT" ]' sh {} \; -print 2>&1) ||
-        die "${LIB} cannot be searched (${same:-find failed}): what it holds is not known. ${NOTHING}"
-    [ -z "$same" ] || die "${BIN} is ${same}, one directory (by a mount): the commands would be written among what it holds. ${NOTHING}"
+    [ -z "$LIB_OK" ] || apart
     # Split at line feeds alone, in the shell: nothing is read, so no read fails.
     IFS=$NL
     for n in $HELD; do ! tag_ok "$n" || RELS="${RELS} ${n}"; done
@@ -600,6 +606,62 @@ here() {
     check "$1" own
 }
 
+# apart: BIN is neither LIB nor a directory that LIB holds, or the refusal.
+# find gives each name whole, whatever it holds (a line feed too), to the sh
+# that compares it; its status says that it saw them all. BIN reaches that sh
+# through the environment: as an argument, find would put the name in it
+# wherever it holds {}. From /, in a subshell: GNU find fails where it cannot
+# come back to the directory it started in.
+apart() {
+    # shellcheck disable=SC2016 # read by the sh that find runs
+    same=$(cd / && BIN_AT=$BIN find "$LIB" -maxdepth 1 ! -type l -exec sh -c '[ "$1" -ef "$BIN_AT" ]' sh {} \; -print 2>&1) ||
+        die "${LIB} cannot be searched (${same:-find failed}): what it holds is not known. ${NOTHING}"
+    [ -z "$same" ] || die "${BIN} is ${same}, one directory (by a mount): the commands would be written among what it holds. ${NOTHING}"
+}
+
+# plain <dir>: true when <dir> is a directory (not a link) that you can
+# search: what it holds can be read before it is held as the install's own.
+plain() {
+    dir_info "$1" || return 1
+    case $di_mode in d*) [ -x "$1" ] ;; *) return 1 ;; esac
+}
+
+# link_of <name>: to, the text of the link BIN/<name>, read whole (a final
+# line feed kept). True when it is one this script makes for that command,
+# ../lib/x0ne/<d>/<name>, d the name of a release (tag_ok) or bin
+# (0.2.0-beta.8); else false, d empty.
+link_of() {
+    to=$(readlink -- "${BIN}/$1" && echo .) || die "the link ${BIN}/$1 cannot be read (readlink). ${NOTHING}"
+    to=${to%"${NL}."}
+    d=${to#../lib/x0ne/}
+    d=${d%/"$1"}
+    { [ "$to" = "../lib/x0ne/${d}/$1" ] && { tag_ok "$d" || [ "$d" = bin ]; }; } || d=''
+    [ -n "$d" ]
+}
+
+# names: for an install, what is at the name of each command in BIN. Nothing,
+# or a link this script makes (link_of), whether the release it leads to is
+# still there or not: that name is the install's. Anything else is another's,
+# and the refusal, with nothing written: a directory always; an x0ne unless
+# --replace-x0ne was given (OTHER then says that it is replaced); another
+# command, for you to remove. A file under one of these two may be the copy
+# that 0.2.0-beta.7 put there: nothing here tells it from another's.
+names() {
+    OTHER=
+    for n in $LINKS; do
+        f=${BIN}/${n} was=
+        there "$f" || continue
+        case $di_mode in
+            d*) die "${f} is a directory, where the command ${n} goes: remove it, then run this script again. ${NOTHING}" ;;
+            l*) ! link_of "$n" || continue ;;
+            -*) was=" (or v0.2.0-beta.7 did, which put a copy there, not a link)" ;;
+        esac
+        [ "$n" = x0ne ] || die "${f} is there and x0ne Engine did not install it${was}. ${NOTHING} Remove it, then run this script again."
+        [ -n "$REPLACE" ] || die "${f} is there and x0ne Engine did not install it. ${OTHER_X0NE} ${NOTHING} To replace it, run this script again with --replace-x0ne."
+        OTHER=", in place of what x0ne Engine did not install"
+    done
+}
+
 # ── Install, uninstall ───────────────────────────────────────────────────────
 
 WORK=
@@ -607,6 +669,8 @@ LINK_NEW=
 STICKY=
 LOCK=
 FAILED=
+REPLACE=
+OTHER=
 # rm_release <dir>: for the clean-up, what this run extracted or wrote in
 # <dir>, the eight files and the receipt, each removed by its name (rm, never
 # -r), then <dir> if nothing else is in it (rmdir). A name that rm could not
@@ -728,9 +792,10 @@ old_layout() {
 # (runs), before any link moves. Then each command's link made beside its
 # name, ../lib/x0ne/TAG/<name>, seen to lead to that program, a regular file
 # that can run (under a mount that follows no link it does not: refused),
-# and renamed onto its name, replacing whatever file or link is there. LINK_NEW names the link not renamed yet, of a file or of
-# a command, once ln made it, and only then, no signal taken between the
-# two. What ln or mv says of a failure is given, and what to do: no file
+# and renamed onto its name, which names just found to be the install's to
+# replace. LINK_NEW names the link not renamed yet, of a file or of a
+# command, once ln made it, and only then, no signal taken between the two.
+# What ln or mv says of a failure is given, and what to do: no file
 # that works is said to be in the way.
 put_in_place() {
     v=${LIB}/${TAG} R=''
@@ -764,7 +829,8 @@ put_in_place() {
         mv -fT -- "$LINK_NEW" "${BIN}/${n}" ||
             die "installed in ${v}, but ${BIN}/${n} could not be made its link (mv's error is above): resolve it, then run this script again."
         LINK_NEW=
-        say "Linked ${BIN}/${n} -> ../lib/x0ne/${TAG}/${n}"
+        [ "$n" = x0ne ] || OTHER=
+        say "Linked ${BIN}/${n} -> ../lib/x0ne/${TAG}/${n}${OTHER}"
     done
     old_layout
     say ""
@@ -838,13 +904,7 @@ uninstall() {
         f=${BIN}/${n}
         { [ -n "$BIN_OK" ] && there "$f"; } || continue
         case $di_mode in l*) ;; *) say "Kept ${f}: it is no link, and the commands of this script are links." && continue ;; esac
-        to=$(readlink -- "$f" && echo .) || die "the link ${f} cannot be read (readlink). ${NOTHING}"
-        to=${to%"${NL}."}
-        d=${to#../lib/x0ne/}
-        d=${d%/"$n"}
-        { [ "$to" = "../lib/x0ne/${d}/${n}" ] && { tag_ok "$d" || [ "$d" = bin ]; }; } || d=''
-        [ -n "$d" ] || say "Kept ${f}: its link is not one this script makes (../lib/x0ne/<version>/${n})."
-        [ -n "$d" ] || continue
+        if ! link_of "$n"; then say "Kept ${f}: its link is not one this script makes (../lib/x0ne/<version>/${n})."; continue; fi
         if ! { receipt "$d" && listed "$to"; }; then say "Kept ${f}: no receipt of this script in ${LIB}/${d} lists it."; continue; fi
         case " ${stay} " in *" ${d}/${n} "*) say "Kept ${f}: ${LIB}/${d}/${n}, which it leads to, is kept." ;; *) cmds="${cmds} c:${d}/${n}" ;; esac
     done
@@ -876,6 +936,7 @@ main() {
                 exit 0
                 ;;
             --uninstall) action=uninstall ;;
+            --replace-x0ne) REPLACE=1 ;;
             --version)
                 [ $# -ge 2 ] || die "--version needs a value (e.g. ${VERSION})"
                 X0NE_ENGINE_VERSION=$2 asked=1
@@ -889,16 +950,16 @@ main() {
         esac
         shift
     done
-    [ "$action" != uninstall ] || [ -z "$asked" ] ||
-        die "--uninstall removes every version this script installed, and takes none (--version). Nothing was removed."
-    need id ls chmod mkdir rm rmdir find
+    [ "$action" != uninstall ] || [ -z "${asked}${REPLACE}" ] ||
+        die "--uninstall removes every version this script installed, and takes neither --version nor --replace-x0ne. Nothing was removed."
+    need id ls chmod mkdir rm rmdir find readlink
     ME=$(id -u)
     # The clean-up, on every way out, with the status the script ends with;
     # lock traps the signals that lead to it.
     trap 'cleanup "$?"' EXIT
     if [ "$action" = uninstall ]; then
         NOTHING="Nothing was removed."
-        need readlink cat sha256sum
+        need cat sha256sum
         home_dirs uninstall
         uninstall
         exit 0
@@ -918,12 +979,9 @@ main() {
         *) die "this ssh-keygen cannot verify signatures (no 'ssh-keygen -Y verify'): install OpenSSH 8.1 or later, then run this script again. ${NOTHING}" ;;
     esac
     # Before any request: the directories, checked and made, the lock taken,
-    # and no directory where a command goes.
+    # and the names of the commands, read again under it.
     home_dirs install
-    for n in $LINKS; do
-        [ -L "${BIN}/${n}" ] || [ ! -d "${BIN}/${n}" ] ||
-            die "${BIN}/${n} is a directory, where the command ${n} goes: remove it, then run this script again. ${NOTHING}"
-    done
+    names
     # What the install writes in its work directory is the user's alone (0600,
     # 0700). WORK names that directory, for the downloads and for the clean-up,
     # only once mkdir made it and it is seen private: one that is not is
@@ -944,6 +1002,9 @@ main() {
     download_archive
     verify_checksum
     unpack
+    # Another installer does not take this lock: read once more, after the
+    # downloads, while no version is put in place yet.
+    names
     put_in_place
 }
 

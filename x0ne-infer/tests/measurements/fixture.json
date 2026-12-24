@@ -1,6 +1,6 @@
 {
   "format": 1,
-  "version": "0.2.0-beta.9",
+  "version": "0.2.0-beta.10",
   "algorithm": "sha384",
   "image": {
     "name": "test fixture quote (pcs::tests::fixture_for_composite)",

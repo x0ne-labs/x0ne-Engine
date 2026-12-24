@@ -21,7 +21,7 @@ cloud TD judges its GPUs the same way. Tested against a simulated NVML; what
 a real H100 answers to these two calls is read on the next run on one.
 
 ```sh
-cargo build --release -p x0ne-infer --features nvml
+cargo build --release -p x0ne-infer --features "cuda nvml"  # needs the CUDA toolkit
 X0NE_INFER_KEY_HEX=<hex> target/release/x0ne-infer \
   --model-dir /path/to/model --listen 127.0.0.1:8477
 ```
@@ -49,10 +49,12 @@ CVE-2024-28224).
 variable or flag makes it serve outside a verified enclave, and no build
 feature changes that: on a machine with no TEE it refuses before it binds
 anything. A release build exits 87 first when its measurements file names
-no register or has TEST provenance (`"release": false`, as this version's
-file has; [Pinning an image](pinning.md)); pinned (with `--expect-measurement`, or
+no register or has TEST provenance (`"release": false`;
+[Pinning an image](pinning.md)); pinned (with `--expect-measurement`, or
 `--measurements` of a release run), or in a debug build, it exits 64 (no
-evidence). Contributors work against the library tests, which need no hardware
+evidence); a build that links no engine, as a plain `cargo build` without the
+`cuda` feature, exits 80 before that, and a test build with `step-keys`
+serves nowhere (88). Contributors work against the library tests, which need no hardware
 (`cargo test -p x0ne-infer`); `--help` and `--version` answer anywhere.
 
 No apt repository is published: `make deb` builds the client package
@@ -70,7 +72,7 @@ at a time, about ten minutes of billed VM. It predates x0ne Core and has not
 been run with it: by default it builds without `cuda` and starts the server
 with `--device cpu`, which this version refuses (exit 90). No other recipe
 in this repository brings up a confidential machine outside
-`x0ne-engine cloud`. It downloaded a public model in the clear and generated
+`x0ne cloud`. It downloaded a public model in the clear and generated
 a random key on the VM, so it did not exercise sealed weights. Its phases,
 kept as the record of that run:
 
@@ -90,7 +92,7 @@ The VM is Ubuntu, not an `x0ne-cvm` image, so the measurements a release
 `--expect-measurement`. `measure` reads them from a fresh quote of the VM
 (configfs-tsm, then `x0ne-infer measurements`) and prints the `export` line.
 **That is trust on first use, for this development recipe only**: the values
-are what the VM reports, not a reference you checked, and `x0ne-engine cloud
+are what the VM reports, not a reference you checked, and `x0ne cloud
 up` never pins this way (it pins a signed release reference). When the server
 stops before its attestation is served, `run` exits with the server's own
 exit code and prints `infer.log`; it no longer waits two minutes to report 65.
@@ -140,15 +142,14 @@ What to expect:
   about 19 GiB of `target/` with Cargo's defaults (2026-11-07, in the
   `debian:trixie-slim` container above), 15.6 GiB in the CI image
   (2026-11-04, Debian 12, which sets `CARGO_INCREMENTAL=0`).
-- `x0ne-infer` refuses to start outside a verified TEE and exits 87: this
-  version's measurements file has TEST provenance, which a release build
-  refuses first ([Running](#running)).
-- `x0ne-engine catalog` lists the six models the catalog pins: five
+- `x0ne-infer` refuses to start and exits 80: built this way it has no GPU
+  engine (no `cuda` feature), and it never falls back to the CPU
+  ([Running](#running)).
+- `x0ne-engine catalog` lists the eight models the catalog pins: five
   Qwen3, `qwen3:0.6b`, `qwen3:1.7b`, `qwen3:8b`, `qwen3:14b` and
-  `qwen3:32b`, and `ministral3:14b` ([models](models.md#ministral-3-14b)).
-  On hardware, this Engine on x0ne Core has served `qwen3:8b`
-  only, in one TEST run on 2026-11-04
-  ([hardware runs](hardware-runs.md)).
+  `qwen3:32b`, then `ministral3:14b`, `gpt-oss:20b` and `gpt-oss:120b`
+  ([models](models.md)). Every run of this Engine on x0ne Core listed in
+  [hardware runs](hardware-runs.md) used `qwen3:8b`.
 - `x0ne-engine cloud …` needs one more binary next to `x0ne-engine`,
   `x0ne-engine-cloud`, which the release archive and the `.deb` carry. From
   source: `cargo build --locked --release -p x0ne-engine-cloud --bin

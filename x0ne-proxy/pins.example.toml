@@ -1,0 +1,22 @@
+# What you pin, per model. x0ne-proxy trusts nothing else about a node.
+# Paths are relative to this file. An example of every field: pins/ holds the pins of a
+# published image, and proxy-pins.py (beside this file in the release archive, in
+# x0ne-proxy/scripts/ in the repository) writes them from a published pins.json (README.md,
+# "The pins"). The reference is verified under the release key and the
+# log compiled in, whoever wrote these files; the digest and the choice of the image are yours.
+
+# How long, at most, a verified node key is reused, in seconds (300 when absent, 0 to
+# verify the node for every request; --key-max-age-secs comes before it):
+# key_max_age_secs = 300
+
+[models."qwen3:8b"]
+# The model's digest (64 hex digits), from x0ne Engine's catalogue.
+digest_hex = "0000000000000000000000000000000000000000000000000000000000000000"
+# The signed image reference of the node's image, its signature and its log proof.
+reference_file = "reference.json"
+signature_file = "reference.json.sig"
+tlog_proof_file = "reference.json.tlog-proof"
+machine_type = "a3-highgpu-1g"
+# For one start only, when the transparency log grew past the proxy's memory of it: left here,
+# it refuses every question after that start (README.md, "The pins"):
+# consistency_file = "reference.json.consistency"

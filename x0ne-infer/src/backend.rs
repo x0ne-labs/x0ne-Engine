@@ -323,6 +323,39 @@ pub struct Cancelled;
 #[error("decoder is not prefix-stable")]
 pub struct NotPrefixStable;
 
+/// A failure its author words for whoever reads the answer or `/v2/ready`:
+/// the text holds nothing of a request and no key.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("{0}")]
+pub struct Disclosed(pub String);
+
+/// What a server says of a failure whose message is not known to be fixed.
+pub const WITHHELD: &str = "its message is withheld, it may quote a request or a key";
+
+/// What a server may say of a model's failure `e`, in an answer and in
+/// `/v2/ready`: a sentence fixed in the program (`anyhow!` of a literal or of
+/// a constant), a [`Disclosed`], [`NotPrefixStable`], what harmony's split
+/// refuses ([`crate::harmony::Malformed`], a fixed sentence), the GPU driver's
+/// text as x0ne Core gives it. Of any other, [`WITHHELD`].
+///
+/// SECURITY: an adapter's free diagnostic may quote the prompt it was given
+/// or the key it opened the weights with; a formatted message is never shown.
+pub fn disclosed(e: &anyhow::Error) -> String {
+    if let Some(said) = e.downcast_ref::<Disclosed>() {
+        return said.0.clone();
+    }
+    if let Some(fixed) = e.downcast_ref::<&'static str>() {
+        return (*fixed).to_string();
+    }
+    if let Some(fixed) = e.downcast_ref::<NotPrefixStable>() {
+        return fixed.to_string();
+    }
+    if let Some(fixed) = e.downcast_ref::<crate::harmony::Malformed>() {
+        return fixed.to_string();
+    }
+    crate::core_backend::driver_text(e).unwrap_or_else(|| WITHHELD.into())
+}
+
 /// A sink nobody reads: a whole answer through the streaming loop.
 pub struct NoSink;
 
@@ -478,6 +511,35 @@ pub trait LoadedModel: Send + Sync {
     ) -> anyhow::Result<Prompt> {
         let _ = messages;
         Err(ChatRefused(NO_THINKING.into()).into())
+    }
+    /// Whether the model is prompted in harmony and answers by channel:
+    /// gpt-oss's format ([`crate::harmony`]). The servers then write its
+    /// prompt themselves ([`crate::harmony::prompt`]: the effort the request
+    /// asks, which the receipt signs, and the UTC day of the answer's signed
+    /// start), never through [`Self::try_chat_prompt`] nor
+    /// [`Self::try_thinking_prompt`], and ask its answer of
+    /// [`Self::generate_harmony`] alone: whole, never streamed, without a
+    /// schema, stop sequences or a conversation, each refused by name before
+    /// the model runs. [`Self::generate`] is still asked of it, on a plain
+    /// text (a cloud TD's warm-up, whose text nobody reads), and must answer.
+    /// False by default.
+    fn speaks_harmony(&self) -> bool {
+        false
+    }
+    /// The answer to the harmony `prompt`, split by channel. A backend that
+    /// steps its model hands its session to [`crate::harmony::generate`],
+    /// which runs [`crate::stepped`]'s loop and splits the ids it wrote, the
+    /// end token that stopped it included. `sink` is a whole answer's
+    /// caller: it takes no text, and says whether anyone still waits. This
+    /// default refuses: a model that does not speak harmony has no channels.
+    fn generate_harmony(
+        &self,
+        prompt: &Prompt,
+        params: &GenerationParams,
+        sink: &mut dyn TokenSink,
+    ) -> anyhow::Result<crate::harmony::Answer> {
+        let _ = (prompt, params, sink);
+        anyhow::bail!("this model is not prompted in harmony")
     }
     /// A digest of the weights as loaded — goes into every receipt.
     fn model_digest_hex(&self) -> String;
@@ -797,6 +859,46 @@ pub fn enforce_expected_digest_before_load(
 
 #[cfg(test)]
 mod digest_tests {
+    use super::{disclosed, Disclosed, NotPrefixStable, WITHHELD};
+
+    /// SECURITY: a server says of a failure what its author fixed or vouched
+    /// for, and nothing of a formatted message, wherever it sits in the chain.
+    /// A failure: an adapter's diagnostic shows a prompt or a key.
+    #[test]
+    fn a_failure_is_said_only_as_far_as_its_text_is_known() {
+        const CANARY: &str = "CANARY-0f3a";
+        const FIXED: &str = "the batch engine stopped";
+        for (e, said) in [
+            (anyhow::anyhow!("empty prompt"), "empty prompt"),
+            (anyhow::anyhow!(FIXED), FIXED),
+            (
+                Disclosed("out of memory at 12 GiB".into()).into(),
+                "out of memory at 12 GiB",
+            ),
+            (NotPrefixStable.into(), "decoder is not prefix-stable"),
+            (
+                crate::harmony::Malformed("a tool call").into(),
+                "harmony: a tool call; refused rather than guessed",
+            ),
+            (anyhow::anyhow!("refused {CANARY}"), WITHHELD),
+            (anyhow::anyhow!(CANARY.to_string()), WITHHELD),
+            (std::io::Error::other(CANARY).into(), WITHHELD),
+            (
+                anyhow::anyhow!("ids {CANARY}").context(format!("step of {CANARY}")),
+                WITHHELD,
+            ),
+            (
+                anyhow::anyhow!("ids {CANARY}").context("a step failed"),
+                "a step failed",
+            ),
+            (
+                anyhow::anyhow!("a step failed").context(CANARY.to_string()),
+                "a step failed",
+            ),
+        ] {
+            assert_eq!(disclosed(&e), said, "{e:#}");
+        }
+    }
     /// A failure means an oversized prompt reaches the GPU again, or a long
     /// generation runs off the end of the context half-way through an answer.
     #[test]

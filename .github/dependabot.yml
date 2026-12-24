@@ -1,5 +1,5 @@
 # Weekly update proposals, one grouped PR per ecosystem. Each PR goes through
-# the same required checks as any other. A release must be 7 days old before
+# the same checks as any other. A release must be 7 days old before
 # it is proposed: a hijacked release is usually yanked within that window.
 version: 2
 updates:

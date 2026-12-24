@@ -24,7 +24,7 @@ and what is left before the claim can move.
 
 ## Why
 
-Today the attested channel is the local relay's (`x0ne-engine cloud`): mutual
+Today the attested channel is the local relay's (`x0ne cloud`): mutual
 TLS 1.3 from the relay to the TD, a TDX quote bound to the TLS exporter
 (binding v3), eight checks before any question or key is sent. A browser,
 a Python script or a phone has no such relay and cannot read a TLS
@@ -164,7 +164,8 @@ caller                                 carrier(s)                          TD
   pinned intermediates, issuer, `exp`, `iat` and `nbf` (since 2026-10-27)
   against the caller's clock,
   `eat_nonce` equal to the document's `gpu_nonce`, the overall verdict true,
-  per GPU `measres` success, `dbgstat` disabled, secure boot and the
+  per GPU the claims version asked for (4.0, since 2026-12-23), `measres`
+  success, `dbgstat` disabled, secure boot and the
   certificate and OCSP claims, the overall token's `submods` naming each
   per-GPU token by its digest, one token per bound GPU, and each `ueid` one
   of the serials of the leaf certificates the quote bound, read locally from
@@ -633,12 +634,19 @@ above left open, each the stricter of two and each reversible:
   key GPU verdict unavailable", the detail in the TD's log. Each key
   document of a GPU session costs one NRAS call, made by the TD for an
   unauthenticated caller of its route: the bucket below bounds them as it
-  bounds quotes.
+  bounds quotes, a bucket of 10, or of 34 at most on a TD whose batch has
+  more than 8 lanes or slots, refilled at one a second, also while quotes
+  run: over any t seconds, at most the bucket and t more (34 + t, t rounded
+  down); 36 one after the other from a full bucket of 34, at 75 ms a quote.
 - **One quote per key document**, under the session quote's limits but not
   its bucket: one quote per TLS connection, a count that a session quote and
-  a key document share; a bucket of the same size as the session's
-  (10, one more per second) for key documents alone, so a flood
-  of them does not close `/v1` to new sessions; one quote in flight.
+  a key document share; a bucket of the same size as the session's for key
+  documents alone (10, one more per second; on a TD whose batch has more
+  than 8 lanes or slots, two more than its lanes, 34 at most, since
+  2026-12-19), so a flood of them does not close `/v1` to new sessions; one
+  quote in flight, and behind it a line of their own too: 8 key documents
+  wait, or as many as the TD has lanes, 32 at most (the callers behind the
+  lanes ask theirs at once), where 8 session quotes wait whatever the lanes.
   `report_data` is the binding above: the caller's nonce enters it hashed,
   never as chosen bytes.
 - **The event log** in the key document is the attestation document's
@@ -847,7 +855,7 @@ on the same route (`e2e_gateway::answer_stream`, `e2e_stream.rs`).
   2026-11-23 at the TD for a whole request after a model taken and a
   chunked one after both places taken; through the relay, which sends them
   again, the same bytes are served:
-  `cloud_e2e_tests::a_full_set_of_open_streams_is_busy_on_the_sealed_route_too`).
+  `cloud_e2e_tests::host_clock::a_full_set_of_open_streams_is_busy_on_the_sealed_route_too`).
   Until then a chunked request that found both places taken got that 503
   inside 16 sealed chunks, which held the model 16 ticks and which neither
   the relay nor a gateway could read. A failure once admitted (a prompt past the
@@ -969,7 +977,7 @@ on the same route (`e2e_gateway::answer_stream`, `e2e_stream.rs`).
   its caller, the relay ("Through the relay"). Until then the TD queued it, and of two short streams asked
   together the second's answer took 32 chunks (3.2 s) instead of 16
   (1.6 s), measured on 2026-10-30. Measured on 2026-11-23
-  (`e2e_td_tests::a_sealed_stream_ends_on_its_own_time_whoever_else_asks`,
+  (`e2e_td_tests::host_clock::a_sealed_stream_ends_on_its_own_time_whoever_else_asks`,
   scripted model, T = 100 ms): a stream asked alone and the same stream
   with another sent 0, 50 or 100 ms after it took the model had the same
   head, end (within half a tick) and 16 chunks, the other a busy 503
@@ -1098,7 +1106,7 @@ reference and the record. Not run on TDX hardware.
 
 ## Through the relay
 
-Since 2026-10-28 the relay (`x0ne-engine cloud`) carries the sealed path for
+Since 2026-10-28 the relay (`x0ne cloud`) carries the sealed path for
 a TDX session on its local endpoint (`local_api.rs`): `GET /v2/e2e/key`,
 `POST /v2/e2e/chat` and `GET /v2/e2e/collateral`, behind the endpoint's
 bearer, loopback only. It forwards the key document and the sealed messages
@@ -1162,7 +1170,7 @@ until 2026-11-24 it took eleven of each and got a 503 without the busy
 code after about 1.3 s); against a lab TD that closes the connection
 after each busy answer, once it has read the body, the same request is
 sent at most five times in the first 2 s and served
-(`cloud_e2e_tests::a_large_request_to_a_td_that_closes_on_busy_is_sent_again_slower_and_served`).
+(`cloud_e2e_tests::host_clock::a_large_request_to_a_td_that_closes_on_busy_is_sent_again_slower_and_served`).
 Unit-tested: the waits between the sends of a 64 KiB request are 100 ms
 each and those of a 1 MiB one 100, 200, 400, 800, 1000 and 1000 ms
 (`local_api::tests::streams::a_busy_request_waits_more_between_sends_the_larger_its_body`);
@@ -1171,32 +1179,32 @@ with the clock paused, no send starts at or past the end of its wait
 and a quote refusal is waited out for its `Retry-After`, or 1 s, never
 less than 100 ms (`remote_verify::tests::a_quote_refusal_is_waited_as_long_as_it_says_and_never_in_a_loop`),
 within that wait and not past it
-(`cloud_e2e_tests::a_td_that_refuses_every_session_quote_fails_a_caller_at_the_end_of_its_wait`),
+(`cloud_e2e_tests::host_clock::a_td_that_refuses_every_session_quote_fails_a_caller_at_the_end_of_its_wait`),
 or ended by a connection given back
-(`cloud_e2e_tests::a_connection_given_back_ends_the_wait_of_a_refused_quote`);
+(`cloud_e2e_tests::host_clock::a_connection_given_back_ends_the_wait_of_a_refused_quote`);
 a send whose connection is not ready in time ends the wait, no send
 after it
 (`local_api::tests::streams::a_send_too_late_to_be_handed_over_ends_the_wait`);
 over an in-memory pipe, a connection given a deadline already reached
 gives up on the whole, referenced and chunked sealed sends, no byte
 reaching the TD's end of the pipe
-(`remote_verify::tests::nothing_is_handed_to_a_connection_once_the_deadline_has_passed`).
+(`remote_verify::tests::host_clock::nothing_is_handed_to_a_connection_once_the_deadline_has_passed`).
 In the lab at T = 5 ms, the sealed wait shortened to 500 ms, a whole
 sealed request whose body comes in two halves 800 ms apart gets the busy
 503 once its body is in and never reaches the TD
-(`cloud_e2e_tests::a_sealed_request_whose_body_comes_slower_than_its_wait_is_told_busy_never_sent`).
+(`cloud_e2e_tests::host_clock::a_sealed_request_whose_body_comes_slower_than_its_wait_is_told_busy_never_sent`).
 Also tested in the lab:
 a whole request sent while the model is taken and a chunked one sent while
 both stream places are taken are served once the TD is free, and their
 answers open, the chunked one's receipt checked
-(`cloud_e2e_tests::a_full_set_of_open_streams_is_busy_on_the_sealed_route_too`);
+(`cloud_e2e_tests::host_clock::a_full_set_of_open_streams_is_busy_on_the_sealed_route_too`);
 a 503 without the busy code is carried after one attempt, whole and
 chunked (`cloud_e2e_tests::only_busy_is_retried`); at T = 5 ms, the waits
 shortened to 500 ms for a sealed request and 3 s for the others, a whole
 sealed request still in line behind a held stream gets the busy 503 some
 500 ms after it was asked and never reaches the TD, while the same bytes
 sent once the TD's clock has moved a window on get the 400
-(`cloud_e2e_tests::a_sealed_request_still_in_line_at_its_wait_is_told_busy_never_stale`).
+(`cloud_e2e_tests::host_clock::a_sealed_request_still_in_line_at_its_wait_is_told_busy_never_stale`).
 
 ```
 application + x0ne-sdk ──HTTP, loopback, bearer──▶ relay ──mutual TLS 1.3──▶ TD
