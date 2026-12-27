@@ -11,10 +11,10 @@
   <a href="docs/README.md">Documentation</a> · <a href="SECURITY.md">Security</a> · <a href="CHANGELOG.md">Changelog</a>
 </p>
 
-x0ne Engine is an LLM inference server in Rust, with an OpenAI-compatible API and its own GPU
-engine, x0ne Core. It runs in an Intel TDX virtual machine with one NVIDIA H100, in your own Google
-Cloud project. Your machine checks a hardware proof of what runs there before the session key or any
-question leaves it.
+x0ne Engine is an open-source LLM inference server for confidential computing, written in Rust, with
+an OpenAI-compatible API and its own GPU engine, x0ne Core. It runs in an Intel TDX virtual machine
+with one NVIDIA H100, in your own Google Cloud project. Your machine checks a hardware proof of what
+runs there before the session key or any question leaves it.
 
 > [!IMPORTANT]
 > **Beta.** x0ne Engine is not end-to-end confidential yet, and `x0ne cloud`

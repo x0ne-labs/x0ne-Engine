@@ -142,18 +142,18 @@ huggingface/tokenizers#2094). `BpeBuilder::build` sizes a scratch buffer
 to the longest vocabulary key, then writes each merge's concatenation into
 it: a merge longer than every key panics while the file loads, before any
 text is encoded. The lock holds `tokenizers` 0.23.2, which the OSV record gave
-on 2026-12-18 as the last affected version. Reproduced on 2026-12-18: a `tokenizer.json`
+on 2026-12-26 as the last affected version. Reproduced on 2026-12-26: a `tokenizer.json`
 with the vocabulary `a`, `b` and the merge `a b` panics in
 `Tokenizer::from_bytes` ("range end index 2 out of range for slice of
-length 1", `model.rs:267`). On 2026-12-18 no 0.23 release fixed it, and the
+length 1", `model.rs:267`). On 2026-12-26 no 0.23 release fixed it, and the
 upstream issue had been closed on 2026-10-31 without a fix. `tokenizers`
 1.0.0 (2026-12-15) is a rewrite on new crates (`tk-encode`, `tk-serialize`)
 whose BPE builder has no such buffer, with a new API; this tree does not
-move to it here. On 2026-12-18 the RustSec database had no entry for it, so
+move to it here. On 2026-12-26 the RustSec database had no entry for it, so
 neither `cargo audit` nor `cargo deny` reported it, and OSV's crates.io
 query for `tokenizers` 0.23.2 returned none.
 
-Who can hand this tree a `tokenizer.json`: no client request, as of 2026-12-18.
+Who can hand this tree a `tokenizer.json`: no client request, as of 2026-12-26.
 No request field is parsed as a tokenizer file: outside the tests,
 `Tokenizer::from_bytes` is called only where a model loads, in
 `core_backend.rs` and `candle_backend.rs` for the server and in local
