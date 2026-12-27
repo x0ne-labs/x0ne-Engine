@@ -163,6 +163,20 @@ impl AskedConversation {
     /// between sessions, at most the prompt less one token reused, 0 on turn
     /// 1, and the commitment opens to the handle sent and the one received.
     pub fn check_signed(&self, signed: &Value, x0ne: &Value) -> Result<(), String> {
+        self.check_signed_under(signed, x0ne, false)
+    }
+
+    /// [`Self::check_signed`] for a session whose verified config names the
+    /// scope `across_callers` (`across`), accepted by its caller: the receipt
+    /// signs a batch across clients exactly when the config names one, and
+    /// then both `requests_batched_across_clients` and
+    /// `requests_batched_within_client`.
+    pub fn check_signed_under(
+        &self,
+        signed: &Value,
+        x0ne: &Value,
+        across: bool,
+    ) -> Result<(), String> {
         // Absent, a flag claims nothing; a turn of a conversation must sign it true.
         let flag = |name: &str| match signed.get("isolation").and_then(|i| i.get(name)) {
             None => Ok(false),
@@ -170,8 +184,22 @@ impl AskedConversation {
             Some(_) => Err(format!("isolation.{name}: not a boolean")),
         };
         // SECURITY: an answer computed in a step beside another client's
-        // request is never verified, whatever else the receipt says.
-        if flag("requests_batched_across_clients")? {
+        // request is never verified under a config that names no such batch,
+        // whatever else the receipt says; under one that does, the receipt
+        // signs both flags of it.
+        if across {
+            for name in [
+                "requests_batched_across_clients",
+                "requests_batched_within_client",
+            ] {
+                if !flag(name)? {
+                    return Err(format!(
+                        "isolation: the session config names a batch across callers and \
+                         the receipt does not sign {name}"
+                    ));
+                }
+            }
+        } else if flag("requests_batched_across_clients")? {
             return Err("isolation: the receipt signs requests batched across clients".into());
         }
         if flag("prefix_cache_shared_between_sessions")? {
@@ -526,6 +554,46 @@ mod tests {
         let (mut s, x) = turn(true, Some(&honest), 10, Some(&issued));
         s["context"]["shared_with"] = json!("everyone");
         assert!(cont.check_signed(&s, &x).unwrap_err().contains("context"));
+    }
+
+    /// SECURITY: under a config of the scope `across_callers`, the receipt must
+    /// sign both flags of that batch, each one named when it is missing or
+    /// false; under any other, it must not sign the one across clients.
+    #[test]
+    fn a_receipt_and_its_config_agree_on_a_batch_across_clients() {
+        const FLAGS: [&str; 2] = [
+            "requests_batched_across_clients",
+            "requests_batched_within_client",
+        ];
+        let ask = AskedConversation::None;
+        let said = [Some(true), Some(false), None];
+        for (clients, client) in said.iter().flat_map(|a| said.map(|b| (*a, b))) {
+            let mut signed = json!({});
+            for (name, value) in FLAGS.iter().zip([clients, client]) {
+                if let Some(value) = value {
+                    signed["isolation"][name] = json!(value);
+                }
+            }
+            let under = |across| ask.check_signed_under(&signed, &json!({}), across);
+            let missing = FLAGS
+                .iter()
+                .zip([clients, client])
+                .find(|(_, value)| *value != Some(true));
+            match (under(true), missing) {
+                (Ok(()), None) => {}
+                (Err(e), Some((name, _))) => assert!(e.contains(name), "{signed}: {e}"),
+                (got, _) => panic!("{signed}: {got:?}"),
+            }
+            assert_eq!(under(false).is_ok(), clients != Some(true), "{signed}");
+        }
+        for name in FLAGS {
+            let mut signed = json!({"isolation": {FLAGS[0]: true, FLAGS[1]: true}});
+            signed["isolation"][name] = json!("yes");
+            let e = ask
+                .check_signed_under(&signed, &json!({}), true)
+                .unwrap_err();
+            assert!(e.contains(name) && e.contains("not a boolean"), "{e}");
+        }
     }
 
     /// SECURITY: a receipt that signs requests batched across clients is

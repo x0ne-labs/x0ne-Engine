@@ -1,0 +1,6 @@
+== x0ne-sdk/src/tool_calls.rs
+-- none key key+log: x0ne-sdk/src/tool_calls.rs, and x0ne-sdk/src/receipt.rs: the TD signs the output commitment of the text; no pin changes it: the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+The tool calls of an answer, read in the text the model wrote once its receipt is checked: the TD signs that text, not the calls. A whole call of a tool offered is a call; all the rest is text, passed on in its place as it was written ([CallReader]).
+
+-- none key key+log: the code of x0ne-sdk/src/tool_calls.rs it documents; the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+Why the arguments of a call are refused. A fixed sentence: an error may reach a log.

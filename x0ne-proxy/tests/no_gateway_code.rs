@@ -6,9 +6,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 /// Every direct dependency of the crate. One more is a decision, taken here.
-const DEPENDENCIES: [&str; 11] = [
+const DEPENDENCIES: [&str; 13] = [
     "axum",
     "bytes",
+    "futures-core",
     "getrandom",
     "reqwest",
     "serde",
@@ -18,6 +19,7 @@ const DEPENDENCIES: [&str; 11] = [
     "tokio",
     "toml",
     "x0ne-sdk",
+    "zeroize",
 ];
 
 fn manifest_dir() -> &'static Path {

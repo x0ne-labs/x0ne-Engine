@@ -155,9 +155,9 @@ n=$(last x0ne-unit-test-nodes-fresh | grep -c '^mknod .* ok$')
 n=$(last x0ne-unit-test-nodes-denied | grep -c '^mknod .* refused: ')
 [ "$n" = 4 ] && judge mknod-refused-without-DeviceAllow ok || judge "mknod-refused-without-DeviceAllow ($n of 4)" FAILED
 # The unit grants mknod only (DeviceAllow=... m): it must never open the GPU, with or without it.
-last x0ne-unit-test-nodes-fresh | grep -q '^nvidiactl refused$' \
+said=$(last x0ne-unit-test-nodes-fresh) && grep -q '^nvidiactl refused$' <<<"$said" \
   && judge nodes-open-refused-under-DeviceAllow-m ok || judge nodes-open-refused-under-DeviceAllow-m FAILED
-last x0ne-unit-test-nodes-denied | grep -q '^nvidiactl refused$' \
+said=$(last x0ne-unit-test-nodes-denied) && grep -q '^nvidiactl refused$' <<<"$said" \
   && judge nodes-open-refused-without-DeviceAllow ok || judge nodes-open-refused-without-DeviceAllow FAILED
 
 if systemctl start x0ne-gpu-ready.service; then echo "x0ne-gpu-ready: ok"; else echo "x0ne-gpu-ready: FAILED (reported, not judged: no CC ready state on this GPU)"; fi

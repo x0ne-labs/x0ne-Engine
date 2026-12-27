@@ -142,18 +142,18 @@ huggingface/tokenizers#2094). `BpeBuilder::build` sizes a scratch buffer
 to the longest vocabulary key, then writes each merge's concatenation into
 it: a merge longer than every key panics while the file loads, before any
 text is encoded. The lock holds `tokenizers` 0.23.2, which the OSV record gave
-on 2026-12-18 as the last affected version. Reproduced on 2026-12-18: a `tokenizer.json`
+on 2026-12-26 as the last affected version. Reproduced on 2026-12-26: a `tokenizer.json`
 with the vocabulary `a`, `b` and the merge `a b` panics in
 `Tokenizer::from_bytes` ("range end index 2 out of range for slice of
-length 1", `model.rs:267`). On 2026-12-18 no 0.23 release fixed it, and the
+length 1", `model.rs:267`). On 2026-12-26 no 0.23 release fixed it, and the
 upstream issue had been closed on 2026-10-31 without a fix. `tokenizers`
 1.0.0 (2026-12-15) is a rewrite on new crates (`tk-encode`, `tk-serialize`)
 whose BPE builder has no such buffer, with a new API; this tree does not
-move to it here. On 2026-12-18 the RustSec database had no entry for it, so
+move to it here. On 2026-12-26 the RustSec database had no entry for it, so
 neither `cargo audit` nor `cargo deny` reported it, and OSV's crates.io
 query for `tokenizers` 0.23.2 returned none.
 
-Who can hand this tree a `tokenizer.json`: no client request, as of 2026-12-18.
+Who can hand this tree a `tokenizer.json`: no client request, as of 2026-12-26.
 No request field is parsed as a tokenizer file: outside the tests,
 `Tokenizer::from_bytes` is called only where a model loads, in
 `core_backend.rs` and `candle_backend.rs` for the server and in local
@@ -164,20 +164,22 @@ catalog entry, then the served digest, which covers `tokenizer.json`, to the
 entry's pin (77), and hands the backend the bytes it hashed. For sealed
 weights, `cloud_fetch::pull_base` checks each base file against the catalog
 as it is pulled, then the TD reads `config.json` and `tokenizer.json` again
-from its model store (`main.rs`) and parses them. Only Ministral 3's
-`tokenizer.json` is compared first, on Core, to the release's SHA-256
-(`core_tokenizer_check`); for any other model a write to that store between
-the pull and the read reaches the parser. Local mode
+from its model store (`main.rs`) and parses them. Only the
+`tokenizer.json` of Ministral 3 is compared first, on Core, to its release's
+SHA-256 (`core_tokenizer_check`); for any other model a write to that store
+between the pull and the read reaches the parser. Sealed weights of gpt-oss
+are refused (96). Local mode
 reads `tokenizer.json` once, hashes those bytes against its catalog entry and
 parses the same bytes. The server's
 catalog is compiled into the binary (`registry/catalog.rs`, `EMBEDDED`): the
 pins ship in the binary, not beside the files. `x0ne-infer --model-dir`
 reads the operator's own files: without `--expected-model-digest` the operator
-pins no digest of the model, and only Core's check of Ministral 3's
-`tokenizer.json` applies; with it, plaintext weights are compared to it before any backend
+pins no digest of the model, and only Core's check of the `tokenizer.json`
+of Ministral 3 and of gpt-oss applies (gpt-oss is served, with that option or
+without, only under a digest the catalog pins); with it, plaintext weights are compared to it before any backend
 parses them (77), sealed ones only on the model loaded. There, a crafted file
 stops the operator's process at start. The sealed branch's second read above
-is the other read whose bytes, Ministral 3's tokenizer aside, meet no pin
+is the other read whose bytes, the tokenizer of Ministral 3 aside, meet no pin
 before they are parsed. A pinned file that panicked under the
 locked `tokenizers` would stop every load of that model, on every TD alike,
 not one client's request; the fuzz targets leave tokenizer files out for

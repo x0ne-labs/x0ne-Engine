@@ -1,9 +1,10 @@
 # What you pin, per model. x0ne-proxy trusts nothing else about a node.
-# Paths are relative to this file. An example of every field: pins/ holds the pins of a
-# published image, and proxy-pins.py (beside this file in the release archive, in
-# x0ne-proxy/scripts/ in the repository) writes them from a published pins.json (README.md,
-# "The pins"). The reference is verified under the release key and the
-# log compiled in, whoever wrote these files; the digest and the choice of the image are yours.
+# Paths are relative to this file. This example shows every field. pins/ holds the pins of
+# x0ne-cvm 0.2.17: its recipe is public, the VM image is not. proxy-pins.py writes such files
+# from a published pins.json (README.md, "The pins"); it is beside this file in the release
+# archive, in x0ne-proxy/scripts/ in the repository. The reference is verified under the
+# release key and the log compiled in, whoever wrote these files; the digest and the choice of
+# the image are yours.
 
 # How long, at most, a verified node key is reused, in seconds (300 when absent, 0 to
 # verify the node for every request; --key-max-age-secs comes before it):
@@ -17,6 +18,6 @@ reference_file = "reference.json"
 signature_file = "reference.json.sig"
 tlog_proof_file = "reference.json.tlog-proof"
 machine_type = "a3-highgpu-1g"
-# For one start only, when the transparency log grew past the proxy's memory of it: left here,
-# it refuses every question after that start (README.md, "The pins"):
+# When the transparency log grew past the proxy's memory of it (README.md, "The pins"). It is
+# used for that growth alone:
 # consistency_file = "reference.json.consistency"

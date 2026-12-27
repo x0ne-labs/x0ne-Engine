@@ -38,7 +38,7 @@ pub use gpt_oss::{GPT_OSS_CONTEXT, GPT_OSS_PREFILL_CHUNK, GPT_OSS_TOKENIZER_SHA2
 
 /// The fingerprint `x0ne-core/PROVENANCE.md` gives the copy of Core's files.
 pub const CORE_COPY_SHA256: &str =
-    "7b33bc0e19fa9d953032573e33a41333d6084b2c9de26355213aef258726b85b";
+    "cdfdb656feab3c630c7818807837aef4bdf01e0f8c941802728c140733aefdf4";
 
 /// `config.json` for Core's strict reader, read first by Engine's parser. A
 /// Qwen3 dense or Qwen3-MoE config: `rope_theta` nested under
@@ -209,6 +209,13 @@ pub enum CoreEngine {
     Session {
         shape: crate::session_batch::SessionShape,
     },
+    /// The same engine and steps, whose lanes may hold sealed requests of
+    /// different callers (the scope `across_callers`).
+    SessionAcross {
+        shape: crate::session_batch::SessionShape,
+        /// Its model's ([`CoreEngine::timed`]): without it nothing loads.
+        turn: Option<crate::session_batch::TurnTime>,
+    },
 }
 
 impl CoreEngine {
@@ -218,6 +225,12 @@ impl CoreEngine {
     /// another's engine.
     pub fn of(batch: Option<&crate::cloud_config::ScopedBatch>) -> Self {
         let n = |v: u32| usize::try_from(v).unwrap_or(usize::MAX);
+        let session = |s: &crate::cloud_config::SessionBatch| crate::session_batch::SessionShape {
+            lanes: n(s.lanes),
+            max_ctx: n(s.max_ctx),
+            pages: n(s.pages),
+            chunk: n(s.chunk),
+        };
         match batch {
             None => Self::One,
             Some(crate::cloud_config::ScopedBatch::Client(b)) => Self::Batch {
@@ -226,15 +239,24 @@ impl CoreEngine {
                     u64::from(b.host_window_ms),
                 )),
             },
-            Some(crate::cloud_config::ScopedBatch::SealedCaller(s)) => Self::Session {
-                shape: crate::session_batch::SessionShape {
-                    lanes: n(s.lanes),
-                    max_ctx: n(s.max_ctx),
-                    pages: n(s.pages),
-                    chunk: n(s.chunk),
-                },
-            },
+            Some(crate::cloud_config::ScopedBatch::SealedCaller(s)) => {
+                Self::Session { shape: session(s) }
+            }
+            Some(crate::cloud_config::ScopedBatch::AcrossCallers(s)) => {
+                let shape = session(s);
+                Self::SessionAcross { shape, turn: None }
+            }
         }
+    }
+
+    /// The same engine, with the time of its turns across callers:
+    /// that of `config`'s model.
+    #[must_use]
+    pub fn timed(mut self, config: &crate::cloud_config::CloudConfig) -> Self {
+        if let Self::SessionAcross { turn, .. } = &mut self {
+            *turn = config.across_callers_model().map(|m| m.turn);
+        }
+        self
     }
 
     /// The turns that run at once, one per slot; none for one at a time.
@@ -242,7 +264,7 @@ impl CoreEngine {
         match self {
             Self::One => None,
             Self::Batch { shape, .. } => Some(shape.slots),
-            Self::Session { shape } => Some(shape.lanes),
+            Self::Session { shape } | Self::SessionAcross { shape, .. } => Some(shape.lanes),
         }
     }
 
@@ -253,8 +275,8 @@ impl CoreEngine {
     pub fn linked(&self) -> Result<(), String> {
         match self {
             Self::One => Ok(()),
-            Self::Batch { .. } | Self::Session { .. } if cfg!(feature = "cuda") => Ok(()),
-            Self::Batch { .. } | Self::Session { .. } => Err(
+            _ if cfg!(feature = "cuda") => Ok(()),
+            _ => Err(
                 "the cloud config names a batch, and this build links no engine that steps one"
                     .into(),
             ),
@@ -289,7 +311,7 @@ impl CoreEngine {
                 }
             }
             Self::Batch { .. } => "the blind batch",
-            Self::Session { .. } => "the session batch",
+            Self::Session { .. } | Self::SessionAcross { .. } => "the session batch",
         };
         match arch {
             Architecture::Qwen3 => Ok(()),
@@ -310,17 +332,27 @@ impl CoreEngine {
     /// declares the requests of one client batched together and nothing
     /// more ([`crate::backend::Isolation::WITHIN_ONE_CLIENT`]), one at a time
     /// declares no batch; a model that batches across clients is refused by
-    /// both.
+    /// all but the scope that names it, which takes no other.
     pub fn serves(&self, isolation: crate::backend::Isolation) -> Result<(), String> {
+        if let Self::SessionAcross { .. } = self {
+            return if isolation == crate::backend::Isolation::ACROSS_CLIENTS {
+                Ok(())
+            } else {
+                Err(
+                    "the config names a batch across callers, and the model declares another"
+                        .into(),
+                )
+            };
+        }
         if isolation.requests_batched_across_clients {
             return Err("the model batches requests across clients: never served".into());
         }
         match (self, isolation.requests_batched_within_client) {
-            (Self::One, false) | (Self::Batch { .. } | Self::Session { .. }, true) => Ok(()),
             (Self::One, true) => {
                 Err("the model batches requests, and the config names no batch".into())
             }
-            (Self::Batch { .. } | Self::Session { .. }, false) => {
+            (Self::One, false) | (_, true) => Ok(()),
+            (_, false) => {
                 Err("the config names a batch, and the model serves one request at a time".into())
             }
         }
@@ -728,6 +760,15 @@ mod linked {
                 )?),
                 CoreEngine::Session { shape } => {
                     Box::new(load_session(&self.artifacts, weights, &self.device, shape)?)
+                }
+                CoreEngine::SessionAcross { shape, turn } => {
+                    let turn = turn.ok_or_else(|| {
+                        anyhow::anyhow!("a batch across callers, and no turn time of its model")
+                    })?;
+                    Box::new(
+                        load_session(&self.artifacts, weights, &self.device, shape)?
+                            .across_callers(turn)?,
+                    )
                 }
             };
             Ok(model)
@@ -1263,7 +1304,9 @@ mod linked {
         match engine {
             CoreEngine::One => {}
             CoreEngine::Batch { shape, .. } => shape.check()?,
-            CoreEngine::Session { shape } => shape.check()?,
+            CoreEngine::Session { shape } | CoreEngine::SessionAcross { shape, .. } => {
+                shape.check()?;
+            }
         }
         Ok(Box::new(CoreBackend {
             artifacts,

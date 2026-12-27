@@ -74,6 +74,22 @@ fn sha256_hex(b: &[u8]) -> String {
         .collect()
 }
 
+/// The second the run's relay verified its TD, as its document says it, once `date` is that
+/// second's day (UTC).
+fn attested_on(date: &str, doc: &serde_json::Value) -> Result<u64, String> {
+    let day = crate::tcb::date_unix(&format!("{date}T00:00:00Z"))
+        .ok_or_else(|| format!("date {date:?}: no such day"))?;
+    let at = doc["document"]["server"]["attested_at_unix"]
+        .as_u64()
+        .ok_or("no document.server.attested_at_unix: the document does not say its day")?;
+    if at.checked_sub(day).is_none_or(|second| second >= 86_400) {
+        return Err(format!(
+            "date {date:?}: the run's relay verified its TD at Unix second {at}, another day (UTC)"
+        ));
+    }
+    Ok(at)
+}
+
 /// The run's log against its reference, RTMR0 included. `gce-endorsed`: the
 /// relay's own checks (`remote_verify.rs`, steps 5 and 6) on the binary and
 /// the endorsement given, each verified first. Any other policy: the lab's
@@ -84,6 +100,7 @@ fn check_image(
     r: &reference::Reference,
     claims: &x0ne_confidential::tdx_quote::TdxQuoteClaims,
     events: &[ccel::Event],
+    attested_at: u64,
 ) -> Result<(reference::ImageReport, Option<String>), String> {
     let against = |e: String| format!("reference against this run: {e}");
     if r.rtmr0.policy != reference::RTMR0_GCE_ENDORSED {
@@ -113,10 +130,8 @@ fn check_image(
             r.mrtd.root_spki_sha256
         ));
     }
-    // The signer's certificate is judged on the day of the run, as the relay judged it.
-    let day = crate::tcb::date_unix(&format!("{}T00:00:00Z", i.date))
-        .ok_or_else(|| format!("date {:?}: no such day", i.date))?;
-    let endorsement = crate::gce_endorsement::verify(blob, i.gce_root_der, day)
+    // The signer's certificate is judged at the second the run's relay verified its TD.
+    let endorsement = crate::gce_endorsement::verify(blob, i.gce_root_der, attested_at)
         .map_err(|e| format!("Google endorsement: {e}"))?;
     reference::check_mrtd(r, i.machine, &endorsement, &claims.mr_td)
         .map_err(|e| format!("MRTD: {e}"))?;
@@ -175,6 +190,7 @@ pub fn build(i: &Inputs) -> Result<Fixtures, String> {
             sha256_hex(i.reference)
         ));
     }
+    let attested_at = attested_on(i.date, &doc)?;
     let quote = b64(&doc, "quote_b64")?;
     if quote.len() < TD_REPORT.end || quote[..2] != [4, 0] {
         return Err("document.tdx.quote_b64 is not a v4 TDX quote".into());
@@ -194,7 +210,7 @@ pub fn build(i: &Inputs) -> Result<Fixtures, String> {
         ));
     }
     let r = reference::parse(i.reference).map_err(|e| format!("reference: {e}"))?;
-    let (report, firmware_note) = check_image(i, &doc, &r, &claims, &events)?;
+    let (report, firmware_note) = check_image(i, &doc, &r, &claims, &events, attested_at)?;
     // A relay pinning the TEST key says VERIFIED too (remote_verify.rs).
     let release = crate::archive_key::RELEASE
         .as_ref()
@@ -298,14 +314,26 @@ mod tests {
     /// `document.server.attested_at_unix` of that document.
     const NOW: u64 = 1_792_346_090;
 
-    /// A document as far as the fixtures read it: the quote, the log padded
-    /// to 256 KiB with 0xFF as GCE serves it, the relay's report.
+    /// [`document_at`], of the run of 2026-10-18.
     fn document(quote: &[u8], log: &[u8], report: serde_json::Value) -> Vec<u8> {
+        document_at(NOW, quote, log, report)
+    }
+
+    /// The day before: the run of 2026-10-17.
+    const ON_1017: u64 = NOW - 86_400;
+
+    /// A document as far as the fixtures read it: the quote, the log padded
+    /// to 256 KiB with 0xFF as GCE serves it, the second its relay verified
+    /// them and the relay's report.
+    fn document_at(at: u64, quote: &[u8], log: &[u8], report: serde_json::Value) -> Vec<u8> {
         let mut ccel = log.to_vec();
         ccel.resize(262_144, 0xFF);
         let e = base64::engine::general_purpose::STANDARD;
         serde_json::to_vec(&serde_json::json!({
-            "document": { "tdx": { "quote_b64": e.encode(quote), "ccel_b64": e.encode(&ccel) } },
+            "document": {
+                "tdx": { "quote_b64": e.encode(quote), "ccel_b64": e.encode(&ccel) },
+                "server": { "attested_at_unix": at }
+            },
             "report": report
         }))
         .unwrap()
@@ -397,7 +425,7 @@ mod tests {
     #[test]
     fn the_2026_10_17_document_gives_back_the_committed_fixtures() {
         let (quote, root) = quote_1017();
-        let doc = document(&quote, LOG, report("Verified", REFERENCE));
+        let doc = document_at(ON_1017, &quote, LOG, report("Verified", REFERENCE));
         let f = build(&inputs(&doc, REFERENCE, &root)).expect("the real run");
         // The committed file predates `provenance`: a TEST-key run adds it.
         let want = MEASUREMENTS
@@ -736,8 +764,41 @@ mod tests {
         assert!(e.contains("below the reference's minimum"), "{e}");
     }
 
-    /// The endorsement is judged on the day of the run: a date that is no day
-    /// of the calendar is refused.
+    /// The day is the relay's, read in its document: another one given to the tool would
+    /// name the fixtures after it and judge Google's certificate on it. A document that says
+    /// no second is refused too.
+    #[test]
+    fn a_date_that_is_not_the_day_of_the_relays_verification_is_refused() {
+        for date in ["2026-10-17", "2026-10-19"] {
+            let e = pinned().build_with(|i| i.date = date).unwrap_err();
+            assert!(
+                e.contains(date) && e.contains("another day") && e.contains(&NOW.to_string()),
+                "{e}"
+            );
+        }
+        let intel = TrustAnchor::intel_production();
+        let doc = document(QUOTE_1018, LOG_1018, report("Verified", REFERENCE_023));
+        let mut doc: serde_json::Value = serde_json::from_slice(&doc).unwrap();
+        doc["document"]["server"] = serde_json::json!({});
+        let doc = serde_json::to_vec(&doc).unwrap();
+        let e = build(&run_1018(&doc, &intel)).unwrap_err();
+        assert!(e.contains("attested_at_unix"), "{e}");
+    }
+
+    /// The first and the last second of the day are the day's.
+    #[test]
+    fn the_day_of_a_run_is_whole() {
+        let midnight = NOW - NOW % 86_400;
+        let of = |at: u64| {
+            let doc = serde_json::json!({ "document": { "server": { "attested_at_unix": at } } });
+            attested_on("2026-10-18", &doc)
+        };
+        assert_eq!(of(midnight), Ok(midnight));
+        assert_eq!(of(midnight + 86_399), Ok(midnight + 86_399));
+        assert!(of(midnight - 1).is_err() && of(midnight + 86_400).is_err());
+    }
+
+    /// A date that is no day of the calendar is refused.
     #[test]
     fn a_run_on_a_day_that_does_not_exist_is_refused() {
         let e = pinned().build_with(|i| i.date = "2026-02-30").unwrap_err();
@@ -816,11 +877,11 @@ mod tests {
     #[test]
     fn nothing_is_written_for_a_run_the_fixtures_do_not_explain() {
         let (quote, root) = quote_1017();
-        let good = document(&quote, LOG, report("Verified", REFERENCE));
+        let good = document_at(ON_1017, &quote, LOG, report("Verified", REFERENCE));
         let refused =
             |doc: &[u8], reference: &[u8]| build(&inputs(doc, reference, &root)).unwrap_err();
         assert!(refused(
-            &document(&quote, LOG, report("Refused", REFERENCE)),
+            &document_at(ON_1017, &quote, LOG, report("Refused", REFERENCE)),
             REFERENCE
         )
         .contains("not VERIFIED"));
@@ -836,7 +897,7 @@ mod tests {
         let at = log.windows(48).position(|w| w == gpt).unwrap();
         log[at] ^= 1;
         assert!(refused(
-            &document(&quote, &log, report("Verified", REFERENCE)),
+            &document_at(ON_1017, &quote, &log, report("Verified", REFERENCE)),
             REFERENCE
         )
         .contains("differs from the quote"));
@@ -844,10 +905,11 @@ mod tests {
         let other = String::from_utf8(REFERENCE.to_vec())
             .unwrap()
             .replacen("27a2435a", "27a2435b", 1);
-        let doc = document(&quote, LOG, report("Verified", other.as_bytes()));
+        let doc = document_at(ON_1017, &quote, LOG, report("Verified", other.as_bytes()));
         assert!(refused(&doc, other.as_bytes()).starts_with("reference against this run"));
         // A log cut inside its events: the padding is not all 0xFF.
-        let cut = document(
+        let cut = document_at(
+            ON_1017,
             &quote,
             &LOG[..LOG.len() - 300],
             report("Verified", REFERENCE),

@@ -99,7 +99,7 @@ check "the verdict carries a tree hash, the image and each step's seconds and ex
   'jq -e "(.tree | test(\"^[0-9a-f]{16}$\")) and .image == \"fake-image\" and (.steps | all(has(\"seconds\") and has(\"exit\")))" "$V" >/dev/null'
 check "no container of a skipped step was started" '! grep -q "x0ne-core-gpu-\(tests\|reference\|memcheck\|perf\)-" "$FAKE_LOG"'
 check "the default device flag is dropped for the steps that still run" \
-  'grep "x0ne-core-gpu-build-" "$FAKE_LOG" | grep -vq -- "--device"' "$(cat "$FAKE_LOG")"
+  'builds=$(grep "x0ne-core-gpu-build-" "$FAKE_LOG") && grep -vq -- "--device" <<<"$builds"' "$(cat "$FAKE_LOG")"
 check "the last line says skipped, not passed" 'grep -q "core-gpu: skipped .*skipped, not passed: test: no GPU" <<<"$OUT"'
 gate
 check "SECURITY: the gate refuses a run whose GPU steps were skipped, and names them" \
@@ -176,7 +176,7 @@ gpu FAKE_GPU=1 CORE_GPU_QWEN3_8B= CORE_GPU_STEPS="build test"
 check "without Qwen3-8B the test step is skipped, not ok, and names the tests it did not run" \
   '[ "$RC" = 3 ] && [ "$(st test)" = "skipped|partial: CORE_GPU_QWEN3_8B is not set, not run: core_passes_the_suite_8b generate_is_cores_greedy the_device_path_is_the_host_path" ]' "$(st test)"
 check "the tests that need Qwen3-0.6B alone ran, the others were skipped by name" \
-  'grep "x0ne-core-gpu-tests-" "$FAKE_LOG" | grep -q -- "core_backend:: --include-ignored --test-threads=1 --nocapture --skip core_passes_the_suite_8b --skip generate_is_cores_greedy --skip the_device_path_is_the_host_path$"' "$(cat "$FAKE_LOG")"
+  'grep -q -- "core_backend:: --include-ignored --test-threads=1 --nocapture --skip core_passes_the_suite_8b --skip generate_is_cores_greedy --skip the_device_path_is_the_host_path$" <<<"$(grep "x0ne-core-gpu-tests-" "$FAKE_LOG")"' "$(cat "$FAKE_LOG")"
 gate
 check "SECURITY: the gate refuses a partial test step" '[ "$GRC" = 1 ] && grep -q "test skipped: partial" <<<"$GOUT"' "$GOUT"
 gpu FAKE_GPU=1 CORE_GPU_QWEN3_8B= CORE_GPU_STEPS="build test" FAKE_FAIL=tests

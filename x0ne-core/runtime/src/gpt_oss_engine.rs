@@ -1,5 +1,9 @@
-//! gpt-oss on GPU 0, launched from the host (no graph). A decode step runs one position:
-//! embedding, the layers, final norm, LM head, argmax. A prompt is fed position by position at
+//! gpt-oss on GPU 0. A decode step runs one position: embedding, the layers, final norm, LM
+//! head, argmax. Its launches are captured once, at load, into a CUDA graph that each step
+//! replays: the token and the position are read on the device, so the graph holds addresses and
+//! sizes, no client value. `DecodeMode::Eager` launches the same calls one by one from the host,
+//! the witness of the graph; so does a traced step, which reads the device between the layers.
+//! The prefill's passes are always launched from the host. A prompt is fed position by position at
 //! `GptOssOptions::chunk` 1, or prefilled in passes of `chunk` rows: every kernel takes the rows on
 //! its grid and computes each row with the decode's operations in their order, so each row has
 //! the decode's bits at its position, and the LM head runs on the last row alone. `forward` stays
@@ -32,9 +36,10 @@
 //! on the same buffers, so the same bits.
 
 use crate::arena::{Arena, Building, Class, Frozen, Region, Slice};
+use crate::engine::DecodeMode;
 use crate::error::{format_err, Error, Result};
 use crate::gpt_oss::{GptOssConfig, LayerType, SWIGLU_ALPHA};
-use crate::gpu::{DeviceBacking, Gpu, Out};
+use crate::gpu::{DeviceBacking, Gpu, Graph, Out};
 use crate::launch;
 use crate::ops::{as_bytes, as_bytes_mut, CUBLAS_WORKSPACE};
 use crate::st::{Safetensors, TensorSource, DEFAULT_FILE_CAP};
@@ -197,11 +202,11 @@ impl GptOssPlan {
             None => format!("sliding layers' K/V on {} rows (no ring)", o.max_ctx),
         };
         let feed = if o.chunk == 1 {
-            "one position per step launched from the host (no prefill pass, no graph)".to_string()
+            "one position per step, one CUDA graph captured at load (no prefill pass)".to_string()
         } else {
             format!(
-                "prompts prefilled in passes of {} rows, the decode one position per step, \
-                 launched from the host (no graph)",
+                "prompts prefilled in passes of {} rows launched from the host, the decode one \
+                 position per step, one CUDA graph captured at load",
                 o.chunk
             )
         };
@@ -609,6 +614,9 @@ pub struct GptOssEngine {
     c: GptOssConfig,
     o: GptOssOptions,
     p: GptOssPlan,
+    /// One decode step (`step_launches`), captured at load. Dropped before the arena it runs on.
+    graph: Option<Graph>,
+    mode: DecodeMode,
     arena: Arena<Frozen<DeviceBacking>>,
     gpu: Gpu,
     factor: f32,
@@ -726,6 +734,8 @@ impl GptOssEngine {
             c,
             o,
             p,
+            graph: None,
+            mode: DecodeMode::Graph,
             arena,
             gpu,
             factor,
@@ -737,9 +747,9 @@ impl GptOssEngine {
             #[cfg(feature = "fault-hooks")]
             panic_skips: AtomicU64::new(0),
         };
-        // The staging memory too, and the engine is not poisoned: a first request that is
-        // refused finds zeros.
-        e.scrub()?;
+        // Ends with the zeroing of the staging memory too, and the engine is not poisoned: a
+        // first request that is refused finds zeros.
+        e.capture_step()?;
         Ok(e)
     }
 
@@ -869,6 +879,42 @@ impl GptOssEngine {
         &self.gpu
     }
 
+    pub fn decode_mode(&self) -> DecodeMode {
+        self.mode
+    }
+
+    /// How the next steps are issued: the graph captured at load (the default), or the same
+    /// launches one by one from the host, its witness.
+    pub fn set_decode_mode(&mut self, mode: DecodeMode) -> Result<()> {
+        if mode == DecodeMode::Graph && self.graph.is_none() {
+            return Err(Error::Gpu("gpt-oss engine: no decode graph".into()));
+        }
+        self.mode = mode;
+        Ok(())
+    }
+
+    /// Nodes of the decode graph.
+    pub fn graph_nodes(&self) -> usize {
+        self.graph.as_ref().map_or(0, Graph::nodes)
+    }
+
+    /// One step launched from the host on token 0 at position 0 (cuBLAS and the driver load
+    /// their code lazily, which a capture must not see), then the capture of the same launches,
+    /// then the zeroing of what the step wrote. The engine stays poisoned if any of it fails.
+    fn capture_step(&mut self) -> Result<()> {
+        self.graph = None;
+        self.poisoned = true;
+        let b = self.p.bufs.clone();
+        self.arena.write(b.token, 0, &0u32.to_le_bytes())?;
+        self.arena.write(b.pos, 0, &0u32.to_le_bytes())?;
+        self.step_launches(None)?;
+        self.gpu.sync()?;
+        let graph = self.gpu.capture(|| self.step_launches(None))?;
+        self.scrub()?;
+        self.graph = Some(graph);
+        Ok(())
+    }
+
     /// Zeroes every client byte: the host row, then, once the stream has drained, each client
     /// region of the arena (its own list), then the staging memory of the copies between the
     /// host and the arena. Every zeroing is attempted whatever the others did; the first failure is the
@@ -954,8 +1000,21 @@ impl GptOssEngine {
         let b = self.p.bufs.clone();
         self.arena.write(b.token, 0, &token.to_le_bytes())?;
         self.arena.write(b.pos, 0, &(pos as u32).to_le_bytes())?;
-        let (tokens, pos0) = (self.arena.ptr(b.token)?, self.arena.ptr(b.pos)?);
-        self.rows(tokens, pos0, 1, trace)?;
+        match &self.graph {
+            // SAFETY: captured from `step_launches` on this engine's arena, frozen at load and
+            // dropped after the graph (field order).
+            Some(g) if self.mode == DecodeMode::Graph && trace.is_none() => unsafe {
+                self.gpu.launch_graph(g)
+            },
+            _ => self.step_launches(trace),
+        }
+    }
+
+    /// The launches of one decode step on the device's `token` at the device's `pos`. Without a
+    /// trace: no copy and no synchronization, what a capture requires.
+    fn step_launches(&self, trace: Option<Trace>) -> Result<()> {
+        let b = &self.p.bufs;
+        self.rows(self.arena.ptr(b.token)?, self.arena.ptr(b.pos)?, 1, trace)?;
         self.head(0)
     }
 

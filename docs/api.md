@@ -5,7 +5,8 @@
 `POST /v1/chat/completions` reads `model` (the id
 `GET /v1/models` lists, or none; any other gets a 404 `model_not_found`
 that quotes nothing of it, and every answer names the id served), `messages` (each
-message is `role` and `content`, a string; the content is text: a special
+message is `role` and `content`, a string, which an assistant's message that
+holds `tool_calls` may leave out; the content is text: a special
 token's string typed in it, such as `<|im_end|>`, is tokenized as text and
 never as that token, since 2026-10-26, `docs/models.md`), `max_completion_tokens` or its
 deprecated alias `max_tokens` (two different values: 400; neither: 256
@@ -53,8 +54,9 @@ one second). An error or a refusal of a whole answer leaves the same way:
 the same length whatever the status (an `x0ne-pad` header makes up the
 reason phrase). So the time of a whole answer follows its prompt's length
 and its own, and the time of an error tells where it happened
-([limitations.md](limitations.md#a-whole-answers-time-is-not-padded)). One
-answer runs at a time, in the model's turn. A stream's turn ends at a Padme
+([limitations.md](limitations.md#a-whole-answers-time-is-not-padded)).
+Without a batch, one answer runs at a time, in the model's turn; with one, up
+to one per lane. A stream's turn ends at a Padme
 size of ticks after it began, at least 10, counted when the generation
 ends, an error's included, and its place comes back only then, not when
 the model frees up. A whole answer's turn ends at the instant the answer
@@ -705,12 +707,14 @@ the TD writes it, and bounds it by the cadence's bytes, 30 s between frames
 and 15 min in all; a cut breaks the body short of its end and is counted
 under its code in `/x0ne/v1/status` (`sealed_streams`); a request over the
 largest of its kind gets 413 and `sealed_request_too_large` before the TD.
-Tool calling (`tools`,
+Tools are read for the
+Qwen3 models alone ([below](#tool-calls)). With any other model, `tools`,
 `tool_choice`, `functions`, `function_call`, `parallel_tool_calls`, a `tool`
-message or `tool_calls`) gets a 400 saying it is not supported yet. Any other
+message or `tool_calls` gets a 400 saying it is not supported yet. Any other
 field (`logprobs`, penalties, `user`…) gets a 400 that names it. A message
 whose `content` is an array of parts, not a string, gets a 422
-(`api_contract_tests.rs`, "content in parts"). An ignored
+(`api_contract_tests.rs`, "content in parts"), or a 400 when the request also
+holds a field of tools and the model reads them. An ignored
 parameter is an answer to a question the caller did not ask. The receipt
 commits to the text returned, and names the sampling, its seed and the
 digest of a `json_schema` ([below](#response_format-json-held-to-a-schema)).
@@ -842,8 +846,8 @@ knowledge cutoff, the current date and the reasoning effort. The date is the UTC
 the answer's start, the receipt's signed `started_at_unix`: a client rebuilds the prompt
 from its messages, that day and the signed effort, and opens `prompt_commitment_hex` on it.
 x0ne Core runs gpt-oss one answer at a time, Engine's decode loop driving its gpt-oss
-session (`core_backend::gpt_oss`), within 2048 tokens of context, the prompt and the
-completion together (`core_backend::GPT_OSS_CONTEXT`): a prompt of 2048 tokens or more is
+session (`core_backend::gpt_oss`), within 8192 tokens of context, the prompt and the
+completion together (`core_backend::GPT_OSS_CONTEXT`): a prompt of 8192 tokens or more is
 a 413. The server's side is tested on a scripted model that writes ids
 (`harmony::scripted`, and gpt-oss-20b's greedy ids in `tests/harmony_tokens.rs`), and was
 run with gpt-oss-20b on a local RTX 5090 on 2026-12-20, from the catalog's files to an
@@ -871,7 +875,7 @@ receipt always commits to both, `reasoning_commitment_hex` on `reasoning_content
 (`"low"`, `"medium"` or `"high"`); `x0ne-sdk` checks both commitments. A receipt that would
 sign an effort without a reasoning commitment, a harmony answer without its effort, or an
 effort beside one text, whatever the digest of its model, is not built, nor one that would
-sign channels under a digest the catalog does not pin for gpt-oss or past the 2048 tokens
+sign channels under a digest the catalog does not pin for gpt-oss or past the 8192 tokens
 it is served in, or an effort other than
 the one the committed prompt names (`harmony::effort_of`). The field is absent
 on every other model, whose signed bytes are unchanged. The signer takes gpt-oss's channels
@@ -929,6 +933,57 @@ not speak harmony, and one that speaks harmony under another digest, under a nam
 neither the catalog's for its files nor their digest, or that batches its
 requests, of one client or of several. Every request to it gets a 500 that says why, before
 the model runs, and the cloud TD refuses such a model at load.
+
+### Tool calls
+
+Since 2026-12-24 the five Qwen3 models of the catalog (`qwen3:0.6b`, `1.7b`,
+`8b`, `14b` and `32b`) read OpenAI's `tools`: on the TD, through the relay and
+through x0ne-proxy. The server runs no tool. It tells the model which tools
+your program has, the model writes the calls it wants, and your program runs
+them or not. Tested on a simulated TD with scripted answers
+(`server/tests/tools_served.rs`). The reader of the calls is also tested on
+answers that Qwen3-8B wrote, drawn with transformers and not with this engine
+(`x0ne-sdk/tests/qwen3_answers.json`). This engine has not run tools with a
+model's weights yet.
+
+What a request may hold:
+
+- `tools`, up to 128. Each is a `function` with a `name` of its own (1 to 128
+  ASCII letters, digits, `_` or `-`). It may have a `description` and
+  `parameters`, a JSON schema at most 64 levels deep. 64 KiB for one tool at
+  most.
+- `tool_choice`: `auto`, the default, or `none`, and then the model is told of
+  no tool.
+- `parallel_tool_calls`: `true` or `null`. The model may write several calls.
+- In `messages`, an assistant's `tool_calls`, each followed by the `tool`
+  message that holds its result.
+
+Refused with a 400 that names the field: `tool_choice: "required"` or a named
+function, `parallel_tool_calls: false`, `strict: true`, the older `functions`
+and `function_call`, a call without its result, tools offered together with a
+`json_schema`, and tools offered or past calls together with Qwen3's thinking
+mode.
+
+Through the relay and x0ne-proxy, an answer with calls has OpenAI's
+`tool_calls` and `finish_reason: "tool_calls"`, or `"length"` when it was cut:
+a call may then be missing. The `arguments` are the text the model wrote. It is
+a JSON object, and nothing holds it to the tool's schema: check it before you
+run anything. What is not a whole call of a tool you offered stays in
+`content`, as the model wrote it. Qwen3-8B loses calls this way when the code it
+writes holds an apostrophe
+([limitations.md](limitations.md#qwen3-8b-often-breaks-an-apostrophe-in-code)).
+
+The TD signs the text the model wrote, calls included. The relay and x0ne-proxy
+read the calls in that text once its receipt verified. In a stream of the
+relay, the text passes on as it comes and the calls come at its end, after the
+receipt. An answer with calls also carries the signed text whole, in
+`x0ne.signed_text` (the relay) or `x0ne_proxy.signed_text` (x0ne-proxy): the
+receipt's output commitment opens to that text, not to `content`. A program
+that asks the TD itself gets the text with its `<tool_call>` tags, and reads it
+with `x0ne_sdk::tool_calls::read_answer`.
+
+What a tool's result can do to the model is in
+[limitations.md](limitations.md#a-tools-result-can-steer-the-model).
 
 ### `response_format`: JSON held to a schema
 
@@ -1027,8 +1082,9 @@ a step with none. Each receipt of such a TD signs
 session"); a receipt of a TD that serves one request at a time leaves the
 field out, and its signed bytes are those it had before the field.
 `isolation.requests_batched_across_clients` stays `false`: the relay and
-x0ne-sdk refuse an answer whose receipt signs it `true`, as a decoding that
-does not match the request (the relay stops the session, 65). The TD's
+x0ne-sdk refuse an answer of such a TD whose receipt signs it `true`, as a
+decoding that does not match the request (the relay stops the session, 65).
+The TD's
 `/v2/ready` names its `lanes` (the batch's slots, 1 for one at a time); the
 relay sends that many requests at once, 32 at most (a TD that names more
 gets 32, and the relay says so once as it starts serving), one at a time
@@ -1043,18 +1099,19 @@ the TD was ready went one at a time;
 learn from a batch is in
 [limitations.md](limitations.md#a-batch-tells-the-host-how-many-of-the-clients-requests-run).
 
-The scope `"sealed_caller"` (not served in this version)
+The scope `"sealed_caller"` (off by default)
 names x0ne Core's session batch and its shape (`lanes`, `max_ctx`,
-`chunk`, `pages`): a step would hold the caller-sealed requests of one
+`chunk`, `pages`): a step holds the caller-sealed requests of one
 batch secret, 32 bytes a client session of x0ne-sdk draws and seals inside
 each of its requests (`x0ne.batch_secret`), which the TD turns into a key
 under a key of its boot; a `/v1` request, and a sealed request with no
 valid secret, is a key of its own. It names no account: callers who share
-a secret share steps. x0ne-sdk takes it and no other batch. The relay
+a secret share steps. x0ne-sdk and x0ne-proxy take it, and no other batch
+unless told to; x0ne-proxy draws one secret for each boot of a TD. The relay
 writes it when it is asked (`x0ne-engine-proxy --session-batch
 LANES,MAX_CTX,CHUNK[,PAGES]`), for a Qwen3 dense model only: for any other
-it stops with 96 before the config, so before any VM; no caller in this
-version asks. The cloud TD serves it on TLS connections whose write delay
+it stops with 96 before the config, so before any VM. The CLI does not ask for
+it. The cloud TD serves it on TLS connections whose write delay
 is the batch's reader bound, 30 s: a connection that takes no byte of an
 answer waiting on it for that long is closed, and the answer dropped with
 it. A step that fails stops the batch: the requests in it get an error,
@@ -1068,6 +1125,26 @@ it reads in clear: it sends that TD nothing more, and gives the same 503,
 in clear, with `Retry-After`, to every request it has not handed over,
 one that waits at the relay for a turn or a connection and one that comes
 after (2026-12-18).
+
+The scope `"across_callers"` (for Qwen3 32B only in this version)
+names the same batch, of 4 lanes, with at most 8,192 positions a lane, read in
+chunks of 512 tokens at most, and no weights sealed by their owner. A step may hold the
+caller-sealed requests of different batch secrets, so of different callers.
+The relay writes it when it is asked (`--session-batch` with
+`--across-callers`), and refuses, before any VM, a model that is not listed for
+it. `x0ne.batch_secret` is required: a request without it, `/v1`
+included, gets a 400. One secret holds a quarter of the lanes at most, waiting
+and served together: at 4 lanes, one request at a time. One more gets a 503
+with the code `busy`, sealed as its answer: the relay cannot read it and does
+not send the request again, and x0ne-proxy does not either. A secret is not an
+account. Each receipt of such a TD signs
+`isolation.requests_batched_across_clients: true` and
+`isolation.requests_batched_within_client: true`. x0ne-sdk takes such a TD
+only under a policy that says so (`Policy::across_callers`, `across_callers`
+in the C ABI's policy), x0ne-proxy only with `--accept-across-callers`; each
+then refuses an answer whose receipt does not sign both. What one caller can
+learn of another is in
+[limitations.md](limitations.md#a-step-may-hold-several-callers-requests).
 
 ### `x0ne.conversation`: a conversation's keys and values kept between turns
 
@@ -1156,13 +1233,16 @@ host still learns from the timing of such turns is in
 
 ### Open WebUI
 
-Open WebUI needs its Function Calling parameter set to Legacy (Settings >
+With a model that reads no tools (any but Qwen3), Open WebUI needs its Function
+Calling parameter set to Legacy (Settings >
 General > Advanced Parameters, saved as `function_calling: "legacy"`). In its
 default mode, Native, it adds its built-in tools to a plain chat as `tools`,
 and that chat gets the 400 above: no chat is answered. Tool definitions are
 refused rather than ignored, because a model that never saw them would answer
 another request than the one the client sent. In Legacy mode Open WebUI sends
-no `tools`, and its chats are answered. Tested with Open WebUI 0.12.3 against
+no `tools`, and its chats are answered (but for the `gpt-oss` models, which the
+relay's `/v1` refuses whatever the mode). With Qwen3 the tools of Native mode are
+read; that has not been tried with Open WebUI. Legacy mode was tested with Open WebUI 0.12.3 against
 the relay of `x0ne cloud` and a simulated TD (loopback, 2026-10-22).
 The setting is per user: Open WebUI 0.12.3 reads it from the parameters of
 the user's chats (`backend/open_webui/main.py`), and the test set it through

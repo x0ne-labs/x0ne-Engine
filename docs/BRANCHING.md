@@ -1,8 +1,8 @@
 # Branches, commits and releases
 
 **Model: GitHub Flow.** `main` is the only long-lived branch and is always
-releasable. Every change, the maintainer's included, is a short branch and a
-pull request, squash-merged.
+releasable. Every change is a short branch and a pull request, squash-merged;
+only the commit of a release goes to `main` directly.
 
 ## Branches
 
@@ -21,9 +21,9 @@ pull request, squash-merged.
 
 ## Pull requests and commits
 
-- A change reaches `main` by a pull request, never by a direct push. It is
-  merged when CI is green and the branch is up to date; history stays linear;
-  no force-push.
+- A change reaches `main` by a pull request, merged when CI is green and the
+  branch is up to date. The maintainer pushes the commit of a release to
+  `main` directly. History stays linear; no force-push.
 - These are rules the maintainer follows. GitHub enforces none of the checks:
   no status check is required on `main` (2026-12-23), so a red or missing one
   does not stop a merge by itself. Look at the checks of a commit rather than
@@ -36,9 +36,10 @@ pull request, squash-merged.
   `msrv`, `stable`, `image`, `ci-scripts`), of `security.yml` (`deny`,
   `gitleaks`, `dependency-review`, `workflow-lint`) and of `codeql.yml`
   (`codeql`). No job runs `cargo audit`.
-- Ordinary commits are not signed. The first public commit and every release
-  tag are signed by the maintainer (SSH key); check with `git tag -v vX.Y.Z`.
-  The same key signs each release's `SHA256SUMS` (step 7 below).
+- Every commit on `main` is signed: GitHub refuses one that is not
+  (2026-12-25). Every release tag is signed by the maintainer (SSH key);
+  check with `git tag -v vX.Y.Z`. The same key signs each release's
+  `SHA256SUMS` (step 7 below).
 
 ## Versions and releases
 
@@ -62,7 +63,8 @@ workspace; tag `vX.Y.Z` equals it. Pre-releases: `-alpha.N`, `-beta.N`, `-rc.N`.
    the file then names no image and no register (`"image": null, "registers": {}`), and
    the release workflow refuses the tag (`ci/release-values.py`) until the file holds the
    values of a release run and `x0ne-proxy/pins/` the image's pins.
-3. Pull request `chore: release vX.Y.Z`; squash-merge on green CI.
+3. Commit `chore: release vX.Y.Z`; once CI is green on it, the maintainer
+   pushes it to `main`.
 4. On the updated `main`: `git tag -s vX.Y.Z -m vX.Y.Z && git tag -v vX.Y.Z`.
 5. `git push origin refs/tags/vX.Y.Z`; the release workflow builds, checksums
    and attests the artifacts, installs the archive with `install.sh` in

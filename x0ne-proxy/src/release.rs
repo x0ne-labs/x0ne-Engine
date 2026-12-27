@@ -24,6 +24,7 @@ pub struct Signed {
 }
 
 /// The simulated platform's roots, in place of Intel's and Google's.
+#[derive(Clone)]
 pub struct DevAnchors {
     pub root_der: Vec<u8>,
     pub gce_root_der: Vec<u8>,
@@ -67,8 +68,8 @@ pub const CONSISTENCY_MAX_BYTES: u64 = 69_632;
 
 /// The size of the checkpoint `memory` keeps and of the one `tlog_proof` is against, when the
 /// proof's is the larger: the log grew past the memory. None without a memory, when the log did
-/// not grow, or when a size does not read. Both are read unverified, to choose a file and nothing
-/// else: x0ne-sdk verifies the memory, the proof and what leads from one to the other.
+/// not grow, or when a size does not read. Both are read unverified, to choose a consistency body
+/// and nothing else: x0ne-sdk verifies the memory, the proof and what leads from one to the other.
 pub fn grown(memory: &LogMemory, tlog_proof: &str) -> Option<(u64, u64)> {
     let (kept, _) = memory.checkpoint()?;
     let (_, note) = tlog_proof.split_once("\n\n")?;
@@ -152,6 +153,12 @@ pub struct NotAdmitted {
     /// True when the proof's checkpoint alone was refused, for the age or the number of its
     /// cosignatures (`LACKS_FRESH_QUORUM`): where x0ne Engine's online check reads the log.
     pub lacks_fresh_quorum: bool,
+    /// True when the memory alone refused it, for want of a consistency proof from the size it
+    /// keeps to the proof's checkpoint: none was given, or the one given does not lead there.
+    pub lacks_consistency: bool,
+    /// True when the memory alone refused it, for a proof that shows the log at a smaller size
+    /// than the one it keeps: a log gone back, or a proof made before that checkpoint.
+    pub behind_the_memory: bool,
 }
 
 impl NotAdmitted {
@@ -160,6 +167,8 @@ impl NotAdmitted {
         NotAdmitted {
             detail: detail.into(),
             lacks_fresh_quorum: false,
+            lacks_consistency: false,
+            behind_the_memory: false,
         }
     }
 
@@ -168,6 +177,8 @@ impl NotAdmitted {
         NotAdmitted {
             detail: format!("{keys}: {r} (code {})", r.code),
             lacks_fresh_quorum: r.reason.ends_with(LACKS_FRESH_QUORUM),
+            lacks_consistency: r.step == "log-consistency",
+            behind_the_memory: r.step == "log-rollback",
         }
     }
 }
@@ -217,7 +228,9 @@ pub fn policy_under(
         signature: &signed.signature,
         tlog_proof,
     };
-    let consistency = signed.consistency.as_deref();
+    // Handed on only where the log grew past `memory`: the verifier refuses a body from any other
+    // size than the kept one, so one left in the pins refused every judgment after its own start.
+    let consistency = grown(memory, tlog_proof).and(signed.consistency.as_deref());
     match dev {
         None if DEV_BUILD => Err(NotAdmitted::by_the_build(
             "release: this build carries the TEST release key (feature dev-node): \
@@ -281,8 +294,8 @@ pub fn sign_under_test_keys(json: &[u8], now: u64) -> (Vec<u8>, String) {
 }
 
 /// A key [`verify`] refused: the step of `verify_key` that refused it (`document` when the
-/// key document or its collateral does not parse, `session` for a config that sets `batch`,
-/// [`without_batch`]), and the whole reason, code included.
+/// key document or its collateral does not parse, `session` for a config whose `batch` is not
+/// its callers' own, [`batch_by_secret_alone`]), and the whole reason, code included.
 #[derive(Debug)]
 pub struct Refused {
     pub step: &'static str,
@@ -295,23 +308,47 @@ impl From<Refused> for String {
     }
 }
 
-/// `Ok` when a TD's session config sets no `batch`: until a TD batches a request
-/// only with those that hold a secret its caller sealed in it, no node whose config sets one is
-/// taken, whatever its value, by any admission of the gateway or by this proxy. On the config's
-/// bytes as a key document carries them, which its quote must bind, read as the TD reads them
-/// (serde_json): the field at the top of the object, its name escaped or not, `null` included,
-/// and any shape (the blind batch x0ne-sdk reads, Engine's later `scope = client`, one to come).
-/// A config that is no JSON object is refused too: an array, which serde reads into the TD's
-/// fields by position, carries no name to judge.
-pub fn without_batch(session_config: &[u8]) -> Result<(), String> {
+/// SECURITY: `Ok` when a TD's session config sets no `batch`, or one of the scope
+/// `sealed_caller`, whose steps hold the requests of one secret sealed inside them. Any other
+/// value is refused, whatever it is: the blind batch, whose one client is here the gateway that
+/// carries everyone's questions, a scope to come, `null`. On the config's bytes as a key document
+/// carries them, which its quote must bind, read as the TD reads them (serde_json): the field at
+/// the top of the object, its name escaped or not. The batch's shape, and a field named twice,
+/// are `verify_key`'s to refuse. A config that is no JSON object is refused too: an array, which
+/// serde reads into the TD's fields by position, carries no name to judge.
+pub fn batch_by_secret_alone(session_config: &[u8]) -> Result<(), String> {
+    batch_accepted(session_config, false)
+}
+
+/// SECURITY: [`batch_by_secret_alone`], and, for a policy that accepts it (`across`,
+/// `--accept-across-callers`), a `batch` of the scope `across_callers`: different callers'
+/// requests in one step. Off, that scope is refused by the option's name.
+fn batch_accepted(session_config: &[u8], across: bool) -> Result<(), String> {
     let config: serde_json::Map<String, Value> =
         serde_json::from_slice(session_config).map_err(|e| {
             format!("the TD's session config is not a JSON object: no `batch` is ruled out: {e}")
         })?;
-    if config.contains_key("batch") {
-        return Err("the TD's session config sets `batch`: no batched session is taken yet".into());
+    let Some(batch) = config.get("batch") else {
+        return Ok(());
+    };
+    match batch.get("scope").and_then(Value::as_str) {
+        Some("sealed_caller") => return Ok(()),
+        Some("across_callers") if across => return Ok(()),
+        Some("across_callers") => {
+            return Err(
+                "the TD's session config sets `batch` under the scope `across_callers`: its steps \
+                 are not held to one caller's requests; x0ne-proxy takes it with \
+                 --accept-across-callers only"
+                    .into(),
+            )
+        }
+        _ => {}
     }
-    Ok(())
+    Err(
+        "the TD's session config sets `batch` under another scope than `sealed_caller`: its steps \
+         are not held to one caller's requests"
+            .into(),
+    )
 }
 
 /// A key document and its collateral, as the relay serves them
@@ -331,16 +368,15 @@ pub fn verify(
         serde_json::from_value(doc.clone()).map_err(|e| unparsed(format!("key document: {e}")))?;
     let collateral: attest::Collateral = serde_json::from_value(collateral.clone())
         .map_err(|e| unparsed(format!("collateral: {e}")))?;
-    // Before `verify_key`, which takes `null` for no batch, refuses a shape it does not know as an
-    // unknown field, and the one it reads only once all the evidence holds: here the field is
-    // named whatever its value, and a refusal needs no proof. The lenient decoder reads all that
-    // the SDK's strict one does, the same bytes.
+    // Before `verify_key`, which takes `null` for no batch and judges a scope only once all the
+    // evidence holds: here the field is named whatever its value, and a refusal needs no proof.
+    // The lenient decoder reads all that the SDK's strict one does, the same bytes.
     let config =
         crate::deadlines::base64_decode(&doc.session_config_b64, false).ok_or_else(|| Refused {
             step: "key",
             detail: "session_config_b64: not base64".into(),
         })?;
-    without_batch(&config).map_err(|e| Refused {
+    batch_accepted(&config, policy.across_callers).map_err(|e| Refused {
         step: "session",
         detail: format!("session: {e}"),
     })?;
@@ -523,18 +559,24 @@ pub fn kind(provenance: &Value) -> Kind {
 pub fn load_memory(file: &Path) -> Result<LogMemory, String> {
     #[cfg(test)]
     crate::wire::hold::here(file, crate::wire::hold::READING);
-    let at = |e: &dyn std::fmt::Display| format!("log memory {}: {e}", file.display());
+    let note = kept_text(file).map_err(|e| format!("log memory {}: {e}", file.display()))?;
+    Ok(note.map_or_else(LogMemory::new, LogMemory::from_note))
+}
+
+/// The text kept in `file` between runs, `None` when nothing is at `file`: any other failure is
+/// an error ([`load_memory`]).
+pub(crate) fn kept_text(file: &Path) -> Result<Option<String>, String> {
     match crate::wire::read_regular_to_string(file) {
-        Ok(note) if !note.trim().is_empty() => Ok(LogMemory::from_note(note)),
-        Ok(_) => Err(at(&"empty")),
+        Ok(text) if !text.trim().is_empty() => Ok(Some(text)),
+        Ok(_) => Err("empty".into()),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             match std::fs::symlink_metadata(file) {
-                Err(m) if m.kind() == std::io::ErrorKind::NotFound => Ok(LogMemory::new()),
-                Ok(_) => Err(at(&"a link that leads nowhere")),
-                Err(m) => Err(at(&m)),
+                Err(m) if m.kind() == std::io::ErrorKind::NotFound => Ok(None),
+                Ok(_) => Err("a link that leads nowhere".into()),
+                Err(m) => Err(m.to_string()),
             }
         }
-        Err(e) => Err(at(&e)),
+        Err(e) => Err(e.to_string()),
     }
 }
 
@@ -578,31 +620,73 @@ pub fn keep_memory(file: &Path, memory: &LogMemory) -> Result<(), String> {
 mod tests {
     use super::*;
 
-    /// A session config that sets `batch` is refused, whatever its value, naming the
-    /// field, and one that is no JSON object too; the same config without it is taken.
+    /// A node of the scope `across_callers` is refused, by the option's name, unless the policy
+    /// accepts it; accepting it opens no other scope.
     #[test]
-    fn a_session_config_that_sets_batch_is_refused_whatever_its_value() {
+    fn a_node_across_callers_is_taken_with_the_option_only() {
+        use serde_json::json;
+        let of = |batch: Value| json!({ "model": "m", "batch": batch }).to_string();
+        let shape = |scope: &str| json!({ "scope": scope, "lanes": 32 });
+        let across = of(shape("across_callers"));
+        let e = batch_accepted(across.as_bytes(), false).expect_err("refused by default");
+        assert!(e.contains("--accept-across-callers"), "{e}");
+        assert_eq!(batch_by_secret_alone(across.as_bytes()), Err(e));
+        assert_eq!(batch_accepted(across.as_bytes(), true), Ok(()));
+        for other in [
+            shape("client"),
+            shape("across"),
+            shape(""),
+            Value::Null,
+            json!([]),
+        ] {
+            assert!(
+                batch_accepted(of(other.clone()).as_bytes(), true).is_err(),
+                "{other}"
+            );
+        }
+    }
+
+    /// A session config that sets `batch` is taken for the scope `sealed_caller` alone, and
+    /// refused for any other value, naming the field; one that is no JSON object too.
+    #[test]
+    fn a_session_config_batches_by_its_callers_secret_or_not_at_all() {
         use serde_json::json;
         let config = json!({ "schema": "x0ne-engine/cloud-config/v1", "model": "m",
             "attest": "cpu", "max_completion_tokens": 64 });
-        assert_eq!(without_batch(config.to_string().as_bytes()), Ok(()));
         let with = |batch: Value| {
             let mut config = config.clone();
             config["batch"] = batch;
             config.to_string()
         };
+        let escaped = |text: String| text.replace("\"batch\"", "\"b\\u0061tch\"");
+        let sealed = json!({ "scope": "sealed_caller", "lanes": 32, "max_ctx": 16384,
+            "chunk": 512, "pages": 0 });
+        for (what, text) in [
+            ("no batch", config.to_string()),
+            ("the callers' secrets", with(sealed.clone())),
+            ("the same, its name escaped", escaped(with(sealed.clone()))),
+        ] {
+            assert_eq!(batch_by_secret_alone(text.as_bytes()), Ok(()), "{what}");
+        }
         let blind = json!({ "slots": 4, "class": 4096, "chunk": 512, "cadence": 4,
             "host_rows": 4, "host_window_ms": 3 });
+        let of_scope = |scope: Value| {
+            let mut batch = sealed.clone();
+            batch["scope"] = scope;
+            with(batch)
+        };
         for (what, text) in [
             ("the blind batch", with(blind.clone())),
-            ("scope client", with(json!({ "scope": "client" }))),
+            ("scope client", of_scope("client".into())),
+            ("a scope to come", of_scope("across_callers".into())),
+            ("another case", of_scope("Sealed_Caller".into())),
+            ("a list of scopes", of_scope(json!(["sealed_caller"]))),
+            ("no scope", of_scope(Value::Null)),
+            ("the scope alone", with("sealed_caller".into())),
             ("null", with(Value::Null)),
             ("an empty object", with(json!({}))),
             ("false", with(false.into())),
-            (
-                "its name escaped",
-                with(blind).replace("\"batch\"", "\"b\\u0061tch\""),
-            ),
+            ("its name escaped", escaped(with(blind))),
             (
                 "an array",
                 json!(["x0ne-engine/cloud-config/v1", "m"]).to_string(),
@@ -610,7 +694,7 @@ mod tests {
             ("no JSON", "batch".to_string()),
             ("nothing", String::new()),
         ] {
-            let e = without_batch(text.as_bytes()).expect_err(what);
+            let e = batch_by_secret_alone(text.as_bytes()).expect_err(what);
             assert!(e.contains("`batch`"), "{what}: {e}");
         }
     }
@@ -1055,7 +1139,7 @@ mod tests {
     /// policy takes and refuses it, in the same words, and leaves the memory it is handed where
     /// the admission would: a first checkpoint, the same log, a log grown with and without the
     /// body that proves it, a fork's body, a log gone back, a fork at the kept size, a memory that
-    /// is no checkpoint.
+    /// is no checkpoint. A body still named once the log has not grown changes none of it.
     #[cfg(feature = "dev-node")]
     #[test]
     fn the_reference_alone_is_judged_as_the_admission_judges_it() {
@@ -1072,6 +1156,7 @@ mod tests {
         };
         let two = log_of(&[b"filler 0", &json]);
         let three = log_of(&[b"filler 0", &json, b"filler 2"]);
+        let four = log_of(&[b"filler 0", &json, b"filler 2", b"filler 3"]);
         let fork = log_of(&[b"another 0", &json, b"filler 2"]);
         let dev = DevAnchors {
             root_der: vec![1],
@@ -1110,6 +1195,11 @@ mod tests {
             judged(Some(at_two.clone()), proof(), Some(body)),
             (Ok(()), Some(3))
         );
+        // The same body from the proof's own size, where its start left the memory, and from none.
+        let spent = || Some(three.consistency(2, NOW));
+        for kept in [Some(at_three.clone()), None] {
+            assert_eq!(judged(kept, proof(), spent()), (Ok(()), Some(3)));
+        }
         let refused = [
             (
                 "grown, no body",
@@ -1128,11 +1218,43 @@ mod tests {
                 2,
             ),
             (
+                "grown, a body from another size",
+                at_two.clone(),
+                proof(),
+                Some(three.consistency(1, NOW)),
+                "log-consistency",
+                2,
+            ),
+            (
+                "grown, a body to another size",
+                at_two.clone(),
+                proof(),
+                Some(four.consistency(2, NOW)),
+                "log-consistency",
+                2,
+            ),
+            (
                 "gone back",
                 at_three.clone(),
                 two.proof(1, NOW),
                 None,
                 "log-rollback",
+                3,
+            ),
+            (
+                "gone back, a body named",
+                at_three.clone(),
+                two.proof(1, NOW),
+                spent(),
+                "log-rollback",
+                3,
+            ),
+            (
+                "a fork at the kept size, a body named",
+                fork.checkpoint_note(NOW),
+                proof(),
+                spent(),
+                "log-fork",
                 3,
             ),
             (
@@ -1150,9 +1272,11 @@ mod tests {
             assert!(e.contains(step), "{what}: {e}");
             assert_eq!(left, Some(size), "{what}");
         }
-        let (said, _) = judged(Some("not a note".into()), proof(), None);
-        let e = said.unwrap_err();
-        assert!(e.contains("log-memory"), "{e}");
+        for body in [None, spent()] {
+            let (said, _) = judged(Some("not a note".into()), proof(), body);
+            let e = said.unwrap_err();
+            assert!(e.contains("log-memory"), "{e}");
+        }
         // A development build admits no reference under the release keys, here either.
         let signed = Signed {
             json: json.clone(),

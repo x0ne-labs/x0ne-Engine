@@ -1,0 +1,28 @@
+== x0ne-sdk/src/pins.rs
+
+-- key+log: x0ne-sdk/src/pins.rs and the module it calls, x0ne-infer/src/service_pins.rs, held by x0ne-sdk/tests/service_pins.rs and service_pins::tests
+[read] under the TEST archive key: test-anchor builds only.
+
+-- key+log: x0ne-sdk/src/pins.rs (signed_under), which calls archive_key::Anchor::verify, held by x0ne-sdk/tests/service_pins.rs (bytes_the_archive_key_did_not_sign_are_refused)
+[signed] under the TEST archive key: test-anchor builds only.
+
+-- key+log: x0ne-sdk/src/pins.rs and the module it calls, x0ne-infer/src/service_pins.rs, held by x0ne-sdk/tests/service_pins.rs and service_pins::tests
+Reads on from state to the log that checkpoint signs, under the pinned log's keys.
+
+-- key+log: x0ne-sdk/src/pins.rs and the module it calls, x0ne-infer/src/service_pins.rs, held by x0ne-sdk/tests/service_pins.rs and service_pins::tests
+The document latest names, once its bytes, its signature by the pinned archive key and what it says pass, for the service it names it for.
+
+-- key+log: x0ne-sdk/src/pins.rs and the module it calls, x0ne-infer/src/service_pins.rs, held by x0ne-sdk/tests/service_pins.rs and service_pins::tests
+The entry bundles to ask the log for, by their paths below its own: what [advance] is given, in this order. A checkpoint that does not verify under the pinned log's keys names none.
+
+-- key+log: x0ne-sdk/src/pins.rs and the module it calls, x0ne-infer/src/service_pins.rs, held by x0ne-sdk/tests/service_pins.rs and service_pins::tests
+The images and the models a service may answer with, followed from one document to the next. x0ne signs one document at a time for a service and names each in its transparency log. A client keeps a [State], as text, between two visits to the service it is for. At each: the checkpoint (<log>/checkpoint), the entries added since ([to_ask], paths below the log's own), [advance], then the document that [State::latest] names and its signature, and [read]. The state that [advance] returns is kept at once, before the document is there: from then on that document alone will do, and one that is not served stops the client. [Reading::expires_at] is the last second a reading may be relied on. No network here, no clock and no file: the caller brings the bytes and now.
+
+-- key+log: x0ne-sdk/src/pins.rs and the module it calls, x0ne-infer/src/service_pins.rs, held by x0ne-sdk/tests/service_pins.rs and service_pins::tests
+The TEST archive key's signature of document at now: test-anchor builds only.
+
+-- key+log: x0ne-sdk/src/pins.rs and the module it calls, x0ne-infer/src/service_pins.rs, held by x0ne-sdk/tests/service_pins.rs and service_pins::tests
+The longest signature read of a document.
+
+-- key+log: x0ne-sdk/src/pins.rs (signed_under), which calls archive_key::Anchor::verify, held by x0ne-sdk/tests/service_pins.rs (bytes_the_archive_key_did_not_sign_are_refused)
+Whether the pinned archive key signed bytes: an image's reference as served, before [crate::attest::admit_reference] judges it whole.

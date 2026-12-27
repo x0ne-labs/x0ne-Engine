@@ -1036,7 +1036,7 @@ mod tests {
 
     /// SECURITY: a harmony answer is signed under the counts of the loop that wrote its channels,
     /// and no others, even within the context. A failure: an adapter that counts the final
-    /// channel alone, 4 tokens of 16, gets 2056 tokens signed as 2044.
+    /// channel alone, 4 tokens of 16, gets 8200 tokens signed as 8188.
     #[test]
     fn channels_are_signed_only_with_the_counts_of_their_own_loop() {
         let digest = pinned_digest("gpt-oss:20b");

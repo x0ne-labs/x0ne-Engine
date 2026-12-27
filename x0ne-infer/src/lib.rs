@@ -155,6 +155,8 @@ pub mod keys;
 pub mod local_api;
 /// `x0ne-engine-proxy chat`: a terminal client of that endpoint.
 pub mod local_chat;
+/// A transparency log read whole, a part at a time: what a reader keeps between two parts.
+pub mod log_range;
 /// Reference measurements published per version, pinned by default.
 pub mod measurements;
 /// Ministral 3 (text), on the Qwen3 fork's in-place KV cache (candle).
@@ -216,13 +218,16 @@ pub mod run_fixtures;
 pub mod sampler;
 pub mod seal;
 pub mod server;
+/// The images and models a service may answer with: one signed document, followed in the log.
+pub mod service_pins;
 /// Properties of the HTTP service: admission, hang-ups, sizes.
 #[cfg(test)]
 mod service_prop_tests;
 /// The key lease on two clocks, judged when a computation starts.
 pub mod serving_lease;
-/// The session batch: one client's requests stepped together by an engine
-/// that is not blind, back to back (x0ne Core's session engine).
+/// The session batch: one client's requests, or several callers' under the
+/// scope `across_callers`, stepped together by an engine that is not blind,
+/// back to back or by turns (x0ne Core's session engine).
 pub mod session_batch;
 pub mod shards;
 /// AMD SEV-SNP: the VCEK or VLEK chain to a pinned AMD root, AMD's CRL, the
@@ -268,6 +273,8 @@ pub mod tlog;
 pub mod tlog_ops;
 /// TLS 1.3 for the attested channel, both ends pinned by SPKI.
 pub mod tls;
+/// Tool calling: OpenAI's JSON, Qwen3's prompt, the calls of an answer. Not served yet.
+pub mod tools;
 /// The log of image references this build pins, and its check.
 pub mod transparency;
 pub mod verify;

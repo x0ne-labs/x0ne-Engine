@@ -33,14 +33,16 @@ them, with this path's own gaps.
 > pins the x0ne archive key, primary `4ABAB3DA15976EB6054D030B2467A45BD3127429`, since 2026-12-02,
 > and the transparency log `x0ne.co/tlog/engine` since 2026-12-06. No `x0ne-cvm` image is
 > published to import:
-> [x0ne OS](https://x0ne.co/x0ne-os/) builds one. What follows describes
+> [x0ne OS](https://x0ne.co/x0ne-os/) builds one, and the recipe of image
+> 0.2.17 is public since 2026-12-24
+> ([its repository](https://github.com/x0ne-labs/x0ne-OS)). What follows describes
 > the code and its tests.
 
 This is **not end-to-end confidential**: see
 [what that covers](#what-not-end-to-end-confidential-covers), segment by
 segment, and [What it does not protect](#what-it-does-not-protect). The path
 meant to lift it is the caller sealing its question to the TD; what that path
-still needs, in order, is in [docs/sdk-e2e.md](sdk-e2e.md#what-is-left-in-order).
+still needs is in [docs/sdk-e2e.md](sdk-e2e.md#what-is-left).
 
 ## Two processes, two secrets
 
@@ -82,7 +84,9 @@ workflow does. The release profile keeps symbols and line tables:
 37 MB as built, 5.9, 10.3 and 5.6 MB once `ci/strip-release.sh <debug dir>
 <binary>...` has moved them to debug files, as the packages do (measured on
 2026-11-03, [ci-local.md](ci-local.md#built-from-source)). `make deb` packages them locally, given an x0ne OS checkout
-(`X0NE_OS`, not public yet); `make deb` publishes nothing ([ci-local.md](ci-local.md)).
+with its packaging scripts (`X0NE_OS`; they are not public yet: the public
+x0ne OS holds the recipe of the image, not the packaging of the `.deb` files);
+`make deb` publishes nothing ([ci-local.md](ci-local.md)).
 
 ## Usage
 
@@ -189,7 +193,11 @@ Before anything is created:
      `PREEMPTIBLE-NVIDIA-H100-GPUS-per-project-region` for the region, else its
      default entry, with the H100 GPUs of the project's VMs in the region as
      usage. A Cloud Quotas answer of 400, 403 or 404 is a warning, not a refusal:
-     Google refuses the create if there is no quota, and nothing is billed;
+     Google refuses the create if there is no quota, and no VM is billed;
+   - not read: the project's global GPU quota, `GPUS_ALL_REGIONS`. A new
+     project may have it at 0: Google then refuses the create, and no VM is
+     billed (an image already imported is, for its storage). Ask Google to raise
+     it before a first run;
    - in the zone picked, `PREEMPTIBLE_CPUS` and, for a machine type with local
      SSD (a3-highgpu-1g: 26 vCPU, 750 GiB), `PREEMPTIBLE_LOCAL_SSD_GB` cover the
      machine when `regions.get` lists them; a zone short of either is skipped;
@@ -430,7 +438,9 @@ production deployments" and calls the keys "currently an optional step"
   attestation document, its key documents and the relay's refusal files.
 - In the VM, `x0ne-infer --nras-key-file <file>` reads it before any evidence
   (exit 101 on a refused file) and sends it as `Authorization: Bearer` on the
-  attest call; the JWKS fetch stays anonymous. A refusal NRAS sends back has
+  attest call; the JWKS fetch stays anonymous. With an `--nras-url` that is
+  not https, the key is not sent and the call is refused, unless the host is
+  a loopback address. A refusal NRAS sends back has
   the key replaced by `(key not printed)` before it is printed. NRAS
   answering 401 or 403 to a call that carried the key exits 103: the image
   passes the same key at every start, so `up` ends its wait on it (see
@@ -1200,6 +1210,29 @@ x0ne-engine-proxy check-reference --reference <reference.json> \
   --tlog-proof <reference.json.tlog-proof> --offline
 ```
 
+**The images and models a service accepts.** One JSON document
+(`x0ne-engine/service-pins/v1`), signed by the archive key, lists the images a
+service may run, each by the SHA-256 of its signed reference and the machine
+types it runs on, and the models it serves, each by its digest. Its number goes
+up by one with each document of that service, and the log names it by an entry
+of its own type: the service, the number and the document's SHA-256. A client
+that follows it (`x0ne-sdk`, `pins`) reads every entry of the log up to a
+checkpoint cosigned in the last three days, so it knows which document is the
+last one in that checkpoint, and, if it kept the one before, that nothing it
+read then has changed. An image that the last
+document does not list is withdrawn. An entry with any other number than the
+service's next one, or written otherwise, is skipped, and the client says so: a
+log cannot take an entry back. `x0ne-engine-tlog check-service-pins` prints what a
+document says, to read before it is signed. `check-signed-service-pins` then
+makes every check of a client but the log's cosignatures and logs nothing: the
+document's signature, and the reference of each image with its own, read in the
+folder they are served from (`references/<its SHA-256>.json` and `.json.sig`).
+`append-service-pins` logs the document once these checks pass;
+`verify-service-pins` reads what is then served as a client does on its first
+visit, the references too. `x0ne-proxy --follow <service>` goes by these
+documents (`x0ne-proxy/README.md`, "Following a service"); x0ne's log names none
+on 2026-12-24.
+
 **Running the log.** `x0ne-engine-tlog` (in `x0ne-infer`, in no release
 archive) runs it on the operator's machine and opens no connection.
 `keygen log|witness` makes a key: the secret goes to a new file of mode
@@ -1524,15 +1557,19 @@ H100 on 2026-10-28, 2026-10-30, 2026-10-31, 2026-11-01 (with the answer
 also streamed sealed through the relay) and 2026-11-04 (on x0ne Core), under the TEST archive key and log
 ([hardware-runs.md](hardware-runs.md)); the
 archive key and the log are pinned (the status at the top of this page) and
-no image is published for a release build to admit, here as in the relay;
-`x0ne cloud chat` and the plain `/v1` routes do not use it.
-The claim above stands until [what is left](sdk-e2e.md#what-is-left-in-order)
+no image is published for you to start, only a signed reference, here as in
+the relay; `x0ne cloud chat` and the plain `/v1` routes do not use it. On
+2026-12-23 the SDK's sealed routes ran once under the release key and log, not
+through this relay: a release build of x0ne proxy, which verifies with
+x0ne-sdk, sealed one question to a node of x0ne's hosted service, through its
+gateway ([hardware-runs.md](hardware-runs.md)).
+The claim above stands until [what is left](sdk-e2e.md#what-is-left)
 is done.
 
-No question or answer passes through a server of x0ne on this path. The
-lifecycle, the relay and the TD reach Google Cloud, Intel PCS, NVIDIA NRAS,
-Google's endorsement bucket and, from the TD, Hugging Face. One read
-reaches a server x0ne runs: the relay reads the log's public files at
+On the path of `x0ne cloud`, no question or answer passes through a server of
+x0ne. The lifecycle, the relay and the TD reach Google Cloud, Intel PCS,
+NVIDIA NRAS, Google's endorsement bucket and, from the TD, Hugging Face. One
+read reaches a server x0ne runs: the relay reads the log's public files at
 `inference.x0ne.co` when the proof next to the reference is more than seven
 days old, or when the log has another size than this machine last verified.
 That server then sees your address. If it does not answer, the relay refuses

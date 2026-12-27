@@ -147,18 +147,18 @@ if [ "$RC" = 0 ] && grep -q 'bash /ci/inside.sh' "$T/podman.log"; then pass "run
 else fail "run starts with 150 GB on both" "exit $RC, $(tail -n 2 <<<"$OUT" | tr '\n' ' ')"; fi
 if ! grep -q -- '--cgroup-parent' "$T/podman.log"; then pass "run sets no cgroup parent unless CI_CGROUP_PARENT names one"
 else fail "run sets no cgroup parent unless CI_CGROUP_PARENT names one" "$(grep -- '--cgroup-parent' "$T/podman.log" | head -n 1)"; fi
-if grep 'bash /ci/inside.sh' "$T/podman.log" | grep -q -- '--memory=16g .*-e CI_LANES=1 '; then pass "run caps one container at CI_MEMORY and passes CI_LANES"
+if grep -q -- '--memory=16g .*-e CI_LANES=1 ' <<<"$(grep 'bash /ci/inside.sh' "$T/podman.log")"; then pass "run caps one container at CI_MEMORY and passes CI_LANES"
 else fail "run caps one container at CI_MEMORY and passes CI_LANES" "$(grep inside.sh "$T/podman.log" | head -n 1)"; fi
 EXTRA="CI_MEMORY=3g CI_LANES=0" ci run
-if grep 'bash /ci/inside.sh' "$T/podman.log" | grep -q -- '--memory=3g .*-e CI_LANES=0 '; then pass "CI_MEMORY and CI_LANES reach the container"
+if grep -q -- '--memory=3g .*-e CI_LANES=0 ' <<<"$(grep 'bash /ci/inside.sh' "$T/podman.log")"; then pass "CI_MEMORY and CI_LANES reach the container"
 else fail "CI_MEMORY and CI_LANES reach the container" "$(grep inside.sh "$T/podman.log" | head -n 1)"; fi
 # The networked containers of refresh: the advisory fetch (a database older than -1 s), then
 # the vendoring (ci refresh, which the fake podman leaves without config.toml: exit 2).
 EXTRA="CI_MEMORY=3g CI_CGROUP_PARENT=t.slice CI_ADVISORY_MAX_AGE=-1" ci run
-if grep 'engine-ci-advisory-' "$T/podman.log" | grep -q -- '--cgroup-parent=t.slice --memory=3g '; then pass "the advisory fetch runs under CI_MEMORY and CI_CGROUP_PARENT"
+if grep -q -- '--cgroup-parent=t.slice --memory=3g ' <<<"$(grep 'engine-ci-advisory-' "$T/podman.log")"; then pass "the advisory fetch runs under CI_MEMORY and CI_CGROUP_PARENT"
 else fail "the advisory fetch runs under CI_MEMORY and CI_CGROUP_PARENT" "[$(grep -- '-advisory-' "$T/podman.log" | head -n 1)]"; fi
 EXTRA="CI_MEMORY=3g CI_CGROUP_PARENT=t.slice" ci refresh
-if [ "$RC" = 2 ] && grep 'engine-ci-vendor-' "$T/podman.log" | grep -q -- '--cgroup-parent=t.slice --memory=3g '; then pass "the vendoring runs under CI_MEMORY and CI_CGROUP_PARENT"
+if [ "$RC" = 2 ] && grep -q -- '--cgroup-parent=t.slice --memory=3g ' <<<"$(grep 'engine-ci-vendor-' "$T/podman.log")"; then pass "the vendoring runs under CI_MEMORY and CI_CGROUP_PARENT"
 else fail "the vendoring runs under CI_MEMORY and CI_CGROUP_PARENT" "exit $RC, [$(grep -- '-vendor-' "$T/podman.log" | head -n 1)]"; fi
 echo '[source]' > "$CI_CACHE/vendor/$KEY/config.toml"
 # The verdict carries the advisory database's age (advisory_db_age_s). A failed fetch leaves
@@ -302,7 +302,7 @@ else fail "deb-repro: DEB_REPRO_SCCACHE=1 shares sccache in the second build onl
 
 # ---- the packaging, diffoscope and install-check containers run under CI_MEMORY and
 # CI_CGROUP_PARENT, without network, as the builds do.
-capped() { grep "$1" "$T/podman.log" | grep -q -- '--cgroup-parent=t.slice --memory=3g --network=none '; }
+capped() { grep -q -- '--cgroup-parent=t.slice --memory=3g --network=none ' <<<"$(grep "$1" "$T/podman.log")"; }
 EXTRA="CI_MEMORY=3g CI_CGROUP_PARENT=t.slice" ci deb
 if [ "$RC" = 0 ] && capped 'engine-deb-pkg-'; then pass "the packaging runs under CI_MEMORY and CI_CGROUP_PARENT"
 else fail "the packaging runs under CI_MEMORY and CI_CGROUP_PARENT" "exit $RC, [$(grep -- 'engine-deb-pkg-' "$T/podman.log" | head -n 1)]"; fi
@@ -689,6 +689,35 @@ for t in strip-release deb-verify deb-pack release-guards release-values release
   if bash "$SRC/ci/tests/$t.sh" > "$T/$t.log" 2>&1; then pass "$t: $(tail -n 1 "$T/$t.log")"
   else fail "$t" "$(grep FAIL "$T/$t.log" | tr '\n' ' ')"; fi
 done
+
+# ---- scripts: no search that stops early behind a pipe. Under pipefail, `producer | grep -q x` is
+# false when grep finds x and leaves before the producer's last write: the producer dies of SIGPIPE
+# (141). A test is then red for nothing (24 times in 12,963 under load, 2026-12-24), and with a "!"
+# in front, or as the condition of a refusal, what was found is told as absent. Such a search reads
+# a here-string: out=$(producer) && grep -q x <<<"$out", which still sees a producer that fails.
+# One file is left out: its pipes run on the VM, in a shell without pipefail.
+early_greps() {
+  (cd "$1" && find . -type d \( -name target -o -path ./out -o -path ./vendor -o -path ./.git \) -prune \
+    -o -type f \( -name '*.sh' -o -name '*.bash' \) ! -path ./x0ne-infer/scripts/gcp-cvm.sh -print0 \
+    | while IFS= read -r -d '' f; do
+      if grep -qE '^[^#]*set -[a-zA-Z]*o pipefail' "$f"; then
+        grep -HnE '(^|[^|])\|[[:space:]]*(LC_ALL=C[[:space:]]+)?grep[[:space:]]+(-[^[:space:]]+[[:space:]]+)*(-[a-zA-Z]*[qm]|--quiet|--silent|--max-count)' "$f" | grep -vE '^[^:]*:[0-9]+:[[:space:]]*#' || true
+      fi
+    done | cut -d: -f1,2 | LC_ALL=C sort)
+}
+X="$T/pipe-cases"; mkdir -p "$X/ci"
+E='grep -q' # apart from its pipe: this file is searched too
+printf 'set -euo pipefail\n%s\n%s\n' 'if a # | grep x' "if b '#' | $E x; then c; fi" > "$X/ci/plain.sh"
+printf 'set -uo pipefail\n%s\n' "! a | LC_ALL=C ${E% *} -a -vqF -- x" > "$X/ci/options.sh"
+printf 'set -eo pipefail\n%s\n' "a |  ${E% *} -m 1 x" > "$X/ci/first.sh"
+printf 'set -euo pipefail\n%s\n%s\n%s\n%s\n' "  # a | $E x" "a || $E x f" 'grep -q x <<<"$(a)"' 'a | grep x > "$f"' > "$X/ci/whole.sh"
+printf 'set -eu\n%s\n' "a | $E x" > "$X/ci/no-pipefail.sh"
+got=$(early_greps "$X" | tr '\n' ' ')
+if [ "$got" = "./ci/first.sh:2 ./ci/options.sh:2 ./ci/plain.sh:3 " ]; then pass "scripts: a grep that stops early behind a pipe under pipefail is found, whatever its options; a comment, a here-string, a grep after ||, a grep that reads all are not"
+else fail "scripts: early greps" "$got"; fi
+EARLY=$(early_greps "$SRC")
+if [ -z "$EARLY" ]; then pass "scripts: no search of the tree stops early behind a pipe"
+else fail "scripts: a search that stops early behind a pipe, read it whole first" "$(tr '\n' ' ' <<<"$EARLY")"; fi
 
 # ---- scripts: every script of the tree is executable. A script make, a hook or a document runs by
 # its path needs it: until 2026-12-06, make sdk-wasm, make e2e-local and make bench stopped on

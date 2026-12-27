@@ -1117,6 +1117,22 @@ impl Hand {
     }
 
     fn join(&self, id: u64, len: usize, budget: usize, mode: Mode) -> Receiver<Out> {
+        self.join_as(client(0), id, len, budget, mode)
+    }
+
+    /// A request of one token of client `of`.
+    fn ask(&self, of: usize, id: u64, len: usize) -> Receiver<Out> {
+        self.join_as(client(of), id, len, 1, Mode::Device)
+    }
+
+    fn join_as(
+        &self,
+        key: BatchKey,
+        id: u64,
+        len: usize,
+        budget: usize,
+        mode: Mode,
+    ) -> Receiver<Out> {
         let (out, from) = std::sync::mpsc::channel();
         let ids: Vec<u32> = (0..len as u32)
             .map(|i| (i * 7 + id as u32) % WORDS as u32)
@@ -1129,7 +1145,7 @@ impl Hand {
             .send(In::Join {
                 id,
                 place,
-                key: client(0),
+                key,
                 prompt: wiped::buf(&ids),
                 mode,
                 budget,
@@ -2450,6 +2466,169 @@ fn the_line_is_first_come_first_served_and_never_overtaken() {
     opened(&c);
 }
 
+/// The lane and the offset of the chunk of each of the next `steps` steps.
+fn chunks_of(h: &Hand, steps: usize) -> Vec<(usize, usize)> {
+    let chunk = |s: FakeStep| s.chunk.expect("a step with no chunk");
+    (0..steps)
+        .map(|_| chunk(h.step()))
+        .map(|(lane, offset, ..)| (lane, offset))
+        .collect()
+}
+
+/// A prompt of one chunk opened behind one of eight is read at the next
+/// step, not after the eight; the long one then goes on where it was. A
+/// failure is a short question that waits for a whole document to be read.
+#[test]
+fn a_short_prompt_is_read_before_the_rest_of_a_long_one() {
+    let h = Hand::new(Fake::new(4, 32, 1024, 64));
+    let long = h.join(1, 8 * 64, 1, Mode::Device);
+    opened(&long);
+    // The long prompt's first chunk is under way: the short one joins now.
+    let short = h.join(2, 10, 1, Mode::Device);
+    assert_eq!(chunks_of(&h, 3), [(0, 0), (1, 0), (0, 64)]);
+    opened(&short);
+    assert!(matches!(got(&short), Out::Word(_)));
+    assert!(long.try_recv().is_err(), "the long prompt is not read yet");
+    assert_eq!(
+        chunks_of(&h, 6),
+        [128, 192, 256, 320, 384, 448].map(|o| (0, o))
+    );
+    assert!(matches!(got(&long), Out::Word(_)));
+}
+
+/// However many short prompts are there, the oldest one has a chunk in
+/// every [`OLDEST_EVERY`]. A failure is a long prompt that short ones keep
+/// waiting for longer than twice its own chunks.
+#[test]
+fn the_oldest_prompt_has_its_chunk_whatever_joins() {
+    assert_eq!(OLDEST_EVERY, 2);
+    let h = Hand::new(Fake::new(16, 64, 1024, 64));
+    let long = h.join(1, 8 * 64, 1, Mode::Device);
+    opened(&long);
+    let short: Vec<_> = (2..14).map(|id| h.join(id, 10, 1, Mode::Device)).collect();
+    let lanes: Vec<usize> = chunks_of(&h, 20).iter().map(|c| c.0).collect();
+    // One chunk left, as the short ones: the oldest of equals goes first.
+    let beside = [0, 1, 0, 2, 0, 3, 0, 4, 0, 5, 0, 6, 0, 0];
+    assert_eq!(lanes[..14], beside);
+    assert_eq!(lanes[14..], [7, 8, 9, 10, 11, 12]);
+    for from in std::iter::once(&long).chain(&short[..12]) {
+        while !matches!(got(from), Out::Word(_)) {}
+    }
+}
+
+/// Whatever comes and when, lanes used again included, [`OLDEST_EVERY`]
+/// chunks in a row never all pass the oldest prompt being read. The stand-in
+/// refuses a chunk that does not continue its prompt. A failure is a prompt
+/// whose wait has no bound.
+#[test]
+fn no_arrival_makes_the_oldest_prompt_wait_past_its_turn() {
+    const PROMPTS: u64 = 40;
+    for seed in 0..12 {
+        let mut rng = crate::prop_kit_tests::Rng::new(0x1793_0000 + seed);
+        let h = Hand::new(Fake::new(6, 64, 1024, 64));
+        // The chunks left of each prompt sent and not read whole: they open
+        // in the order they are sent, so the first is open if any is.
+        let mut left = std::collections::BTreeMap::new();
+        let (mut callers, mut sent, mut passed) = (Vec::new(), 0, 0);
+        while sent < PROMPTS || !left.is_empty() {
+            while sent < PROMPTS && (left.is_empty() || rng.below(3) == 0) {
+                sent += 1;
+                let chunks = rng.between(1, 6);
+                callers.push(h.join(sent, chunks * 64 - rng.below(60), 1, Mode::Device));
+                left.insert(sent as u32, chunks);
+            }
+            let step = h.step();
+            let Some((lane, ..)) = step.chunk else {
+                continue;
+            };
+            // A prompt's first token is its request's number ([`Hand::join`]).
+            let id = step.holding[lane].as_ref().expect("a lane read, not held")[0];
+            let oldest = left.keys().next().copied();
+            passed = if Some(id) == oldest { 0 } else { passed + 1 };
+            assert!(passed < OLDEST_EVERY, "seed {seed}: {id} before {oldest:?}");
+            let chunks = left.get_mut(&id).expect("a chunk of a prompt read whole");
+            *chunks -= 1;
+            if *chunks == 0 {
+                left.remove(&id);
+            }
+        }
+    }
+}
+
+/// Prompts of as many chunks are read whole, one after the other, in the
+/// order they came, one a few tokens shorter than the one before included.
+#[test]
+fn prompts_of_as_many_chunks_are_read_in_the_order_they_came() {
+    let h = Hand::new(Fake::new(4, 32, 1024, 64));
+    let first = h.join(1, 3 * 64, 1, Mode::Device);
+    opened(&first);
+    let _others = [(2, 3 * 64), (3, 3 * 64 - 10)].map(|(id, n)| h.join(id, n, 1, Mode::Device));
+    let read = chunks_of(&h, 9);
+    let whole = |lane: usize| [0, 64, 128].map(|o| (lane, o));
+    assert_eq!(read, [whole(0), whole(1), whole(2)].concat());
+}
+
+/// What counts is what is left to read: a prompt of eight chunks with three
+/// left is not passed by a new one of three.
+#[test]
+fn a_prompt_nearly_read_is_not_passed_by_a_new_one_as_long_as_its_rest() {
+    let h = Hand::new(Fake::new(4, 32, 1024, 64));
+    let _long = h.join(1, 8 * 64, 1, Mode::Device);
+    assert_eq!(chunks_of(&h, 5), [0, 64, 128, 192, 256].map(|o| (0, o)));
+    let _new = h.join(2, 3 * 64, 1, Mode::Device);
+    let rest = [(0, 320), (0, 384), (0, 448), (1, 0), (1, 64), (1, 128)];
+    assert_eq!(chunks_of(&h, 6), rest);
+}
+
+/// The oldest prompt's caller leaves when its turn is due: it takes no
+/// chunk, and the turn is the next oldest's, before a shorter one.
+#[test]
+fn a_prompt_released_in_its_turn_leaves_it_to_the_next_oldest() {
+    let h = Hand::new(Fake::new(8, 64, 1024, 64));
+    let long = h.join(1, 8 * 64, 1, Mode::Device);
+    opened(&long);
+    let short = h.join(2, 10, 1, Mode::Device);
+    let _others = [(3, 4 * 64), (4, 10)].map(|(id, n)| h.join(id, n, 1, Mode::Device));
+    assert_eq!(chunks_of(&h, 1), [(0, 0)]);
+    // The short one's chunk is under way: the next was to be the long one's.
+    opened(&short);
+    h.release(1);
+    let read = [(1, 0), (2, 0), (3, 0), (2, 64), (2, 128), (2, 192)];
+    assert_eq!(chunks_of(&h, 6), read);
+}
+
+/// A client's prompts are read in the order they have on a new thread,
+/// whatever the client before left: here a long prompt whose caller went
+/// when its turn was due. A failure is one client's departures read in the
+/// order of another's answers.
+#[test]
+fn the_reading_order_starts_anew_with_another_client() {
+    let lengths = |h: &Hand, chunks: usize| {
+        let mut read = Vec::new();
+        while read.len() < chunks {
+            read.extend(h.step().chunk.map(|c| c.2));
+        }
+        read
+    };
+    let of_second = |h: &Hand| [(11, 4 * 64), (12, 10), (13, 10)].map(|(id, n)| h.ask(1, id, n));
+    let alone = Hand::new(Fake::new(8, 64, 1024, 64));
+    let before = alone.join(1, 10, 1, Mode::Device);
+    opened(&before);
+    let _second = of_second(&alone);
+    let expected = lengths(&alone, 7);
+    assert_eq!(expected, [10, 10, 64, 10, 64, 64, 64]);
+
+    let h = Hand::new(Fake::new(8, 64, 1024, 64));
+    let long = h.join(1, 8 * 64, 1, Mode::Device);
+    opened(&long);
+    let short = h.join(2, 10, 1, Mode::Device);
+    let _second = of_second(&h);
+    assert_eq!(lengths(&h, 1), [64]);
+    opened(&short);
+    h.release(1);
+    assert_eq!(lengths(&h, 7), expected);
+}
+
 /// Finding 8: a request that asks for no token gets an empty answer at once,
 /// with no lane, no page and no step: never a refusal that names a class it
 /// fits. A failure is a request of no token refused as past the class.
@@ -3631,6 +3810,11 @@ struct SealedAnswer {
     /// When the response that carried it came, its head with its first
     /// chunk, from the request.
     head: Duration,
+    /// The same, as an instant: [`Self::head`] starts once the request is
+    /// sealed, later than its caller's own clock.
+    came: tokio::time::Instant,
+    /// The usage record of a stream asked with a reference.
+    record: Option<String>,
 }
 
 /// Its statuses, and its content without the line feeds that pad it.
@@ -3753,7 +3937,21 @@ impl SealedTd {
         tick_ms: u32,
         ends_in: u64,
     ) -> SealedAnswer {
+        self.ask_for(slot, max, tick_ms, ends_in, None).await
+    }
+
+    /// [`Self::ask_ending`] as a carrier that sends the usage reference
+    /// `reference` asks it: the frames of the answer taken off.
+    async fn ask_for(
+        &self,
+        slot: Option<crate::server::AdmissionSlot>,
+        max: u32,
+        tick_ms: u32,
+        ends_in: u64,
+        reference: Option<[u8; 32]>,
+    ) -> SealedAnswer {
         use x0ne_sdk::bhttp::{Part, ResponseReader};
+        use x0ne_sdk::metered::{Demux, Frame};
         let now = unix_now();
         let body = serde_json::to_vec(&serde_json::json!({
             "stream": true,
@@ -3785,9 +3983,11 @@ impl SealedTd {
             now,
             asked,
             terms,
+            reference,
         )
         .await;
-        let head = asked.elapsed();
+        let came = tokio::time::Instant::now();
+        let head = came - asked;
         let carried = response.status().as_u16();
         let carried_retry_after = response
             .headers()
@@ -3804,10 +4004,25 @@ impl SealedTd {
             retry_after: None,
             content: String::new(),
             head,
+            came,
+            record: None,
         };
         if carried != 200 {
             answer.content = String::from_utf8_lossy(&wire).into_owned();
             return answer;
+        }
+        let mut wire = wire.to_vec();
+        if reference.is_some() {
+            let mut demux = Demux::new();
+            let frames = demux.push(&wire).unwrap();
+            demux.end().unwrap();
+            wire.clear();
+            for frame in frames {
+                match frame {
+                    Frame::Ohttp(chunk) => wire.extend(chunk),
+                    Frame::Record(record) => answer.record = Some(record),
+                }
+            }
         }
         let mut reader = client.reader();
         let mut pts: Vec<Vec<u8>> = reader
@@ -3912,6 +4127,29 @@ fn a_sealed_stream_past_the_class_is_a_413_before_any_header() {
     });
 }
 
+/// SECURITY: a referenced stream the model's own line refuses is billed
+/// nothing: past the class of its batch, the sealed 413 carries the zero
+/// record, signed for the reference; the same stream within the class, in
+/// its lane, carries the record of its receipt. A failure is a caller billed
+/// for a request that never held a lane.
+#[test]
+fn a_referenced_stream_the_line_refuses_carries_the_zero_record() {
+    on_a_runtime(60, async {
+        let model = Rig::new(Fake::new(1, 4, 512, 64)).model;
+        let td = SealedTd::over(Box::new(model));
+        let key = td.server.identity.public_key().to_bytes();
+        let reference = [0x3c; 32];
+        for (max, status) in [(600, 413), (5, 200)] {
+            let asked = td.ask_for(None, max, 20, 3600, Some(reference)).await;
+            assert_eq!((asked.carried, asked.status), (200, status), "{asked:?}");
+            let record = asked.record.as_deref().expect("a record");
+            let billed = x0ne_sdk::usage::check(record, &key, &reference, None).unwrap();
+            assert_eq!(billed.is_zero(), status == 413, "{asked:?}");
+            assert_eq!(asked.content.contains("[DONE]"), status == 200, "{asked:?}");
+        }
+    });
+}
+
 /// Finding B, the wait: a sealed stream's head, and its status in its first
 /// chunk, leave only once the model has decided of its request. One lane,
 /// held by A, each of its steps let through by the test; B, a sealed stream
@@ -3921,42 +4159,54 @@ fn a_sealed_stream_past_the_class_is_a_413_before_any_header() {
 /// request that still waits in the line.
 #[test]
 fn a_sealed_stream_s_200_leaves_only_once_its_request_holds_its_lane() {
-    on_a_runtime(60, async {
-        let (td, opens, queued, gate) = sealed_td(true, LINE_WAIT_AT_MOST, |model| Box::new(model));
-        let gate = gate.expect("a gate");
-        // A holds the lane: the thread waits at the gate inside its step.
-        let held = hold_the_lane(&td, &opens, &queued, 2, false).await;
-        let td = Arc::new(td);
-        let asking = td.clone();
-        let asked = Instant::now();
-        let waited = tokio::spawn(async move { asking.ask(5, 20).await });
-        in_time("the sealed request in the line", || {
-            queued.load(Ordering::SeqCst) == 1
-        })
-        .await;
-        assert_eq!(opens.lock().unwrap().len(), 1, "opened beside A");
-        tokio::time::sleep_until((asked + Duration::from_millis(200)).into()).await;
-        // Every step from here on is let through: A ends, the line's head
-        // is opened.
-        for _ in 0..64 {
-            gate.send(()).unwrap();
-        }
-        let waited = waited.await.unwrap();
-        assert_eq!((waited.carried, waited.status), (200, 200), "{waited:?}");
-        assert!(
-            waited.content.contains("[DONE]") && !waited.content.contains("\"error\""),
-            "{waited:?}"
-        );
-        assert_eq!(opens.lock().unwrap().len(), 2, "never opened");
-        assert!(
-            waited.head >= Duration::from_millis(200),
-            "its 200 left {:?} after its request, while the lane was another's for 200 ms",
-            waited.head
-        );
-        for h in held {
-            h.await.unwrap().unwrap();
-        }
-    });
+    on_a_runtime(60, a_200_that_waits_for_its_lane(None));
+}
+
+/// The same of a stream its carrier meters: its head waits for the lane, and
+/// its frames and its record come behind it. A failure is a carrier that
+/// starts a stream's clock on a request still in the line.
+#[test]
+fn a_referenced_stream_s_200_leaves_only_once_its_request_holds_its_lane() {
+    on_a_runtime(60, a_200_that_waits_for_its_lane(Some([0x3c; 32])));
+}
+
+async fn a_200_that_waits_for_its_lane(reference: Option<[u8; 32]>) {
+    let (td, opens, queued, gate) = sealed_td(true, LINE_WAIT_AT_MOST, |model| Box::new(model));
+    let gate = gate.expect("a gate");
+    // A holds the lane: the thread waits at the gate inside its step.
+    let held = hold_the_lane(&td, &opens, &queued, 2, false).await;
+    let td = Arc::new(td);
+    let asking = td.clone();
+    let asked = Instant::now();
+    let waited = tokio::spawn(async move { asking.ask_for(None, 5, 20, 3600, reference).await });
+    in_time("the sealed request in the line", || {
+        queued.load(Ordering::SeqCst) == 1
+    })
+    .await;
+    assert_eq!(opens.lock().unwrap().len(), 1, "opened beside A");
+    tokio::time::sleep_until((asked + Duration::from_millis(200)).into()).await;
+    // Every step from here on is let through: A ends, the line's head
+    // is opened.
+    let freed = tokio::time::Instant::now();
+    for _ in 0..64 {
+        gate.send(()).unwrap();
+    }
+    let waited = waited.await.unwrap();
+    assert_eq!((waited.carried, waited.status), (200, 200), "{waited:?}");
+    assert!(
+        waited.content.contains("[DONE]") && !waited.content.contains("\"error\""),
+        "{waited:?}"
+    );
+    assert_eq!(opens.lock().unwrap().len(), 2, "never opened");
+    assert!(
+        waited.came >= freed,
+        "its 200 left {:?} before the lane was let go",
+        freed - waited.came
+    );
+    assert_eq!(waited.record.is_some(), reference.is_some(), "{waited:?}");
+    for h in held {
+        h.await.unwrap().unwrap();
+    }
 }
 
 /// Finding B, the wait's end: a sealed stream that waits in the line past
@@ -4583,6 +4833,36 @@ fn a_departure_is_said_before_its_publication_waits_for_the_lock() {
 
 /// The history of launches and the batch keys of sealed secrets.
 mod keys;
+
+/// The scope `across_callers`.
+mod across;
+
+/// The session batch across callers over a stand-in of `lanes` lanes, for a
+/// test of the whole path, and the most requests one step of it held so far.
+pub(crate) fn across_stand_in(
+    lanes: usize,
+    digest_hex: String,
+) -> (SessionBatchModel, impl Fn() -> usize) {
+    let mut fake = Fake::new(lanes, 64, 512, 64);
+    fake.delay = Duration::from_millis(5);
+    let seen = fake.seen.clone();
+    let model = SessionBatchModel::over_unbounded(
+        Box::new(fake),
+        crate::stepped::tests::tokenizer(WORDS),
+        Vec::new(),
+        digest_hex,
+        "cpu".into(),
+        Line::of(lanes),
+        None,
+    )
+    .and_then(|m| m.across_callers(across::QUICK))
+    .expect("a shape that has room");
+    let widest = move || {
+        let held = |s: &FakeStep| s.holding.iter().flatten().count();
+        seen.lock().unwrap().iter().map(held).max().unwrap_or(0)
+    };
+    (model, widest)
+}
 
 /// The tests of this module held on the host's clock: `make ci` runs them
 /// alone, one at a time, in steps of their own (`test-timing*`,

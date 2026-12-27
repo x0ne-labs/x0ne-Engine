@@ -68,6 +68,11 @@ pub enum ScopedBatch {
     /// secret, is a key of its own. It names no account: callers who share
     /// a secret share steps.
     SealedCaller(SessionBatch),
+    /// `across_callers`: the session batch, a step of which may hold the
+    /// caller-sealed requests of different batch secrets, so of different
+    /// callers. A `/v1` request, and a sealed one with no valid secret, is
+    /// refused.
+    AcrossCallers(SessionBatch),
 }
 
 impl ScopedBatch {
@@ -76,6 +81,7 @@ impl ScopedBatch {
         match self {
             Self::Client(_) => BatchScope::Client,
             Self::SealedCaller(_) => BatchScope::SealedCaller,
+            Self::AcrossCallers(_) => BatchScope::AcrossCallers,
         }
     }
 
@@ -83,7 +89,12 @@ impl ScopedBatch {
     pub fn check(&self) -> Result<(), String> {
         match self {
             Self::Client(b) => b.check(),
-            Self::SealedCaller(s) => s.check(),
+            // One caller holds a quarter of the lanes at most.
+            Self::AcrossCallers(s) if s.lanes < 4 => Err(format!(
+                "batch.lanes {}: at least 4 under the scope `across_callers`",
+                s.lanes
+            )),
+            Self::SealedCaller(s) | Self::AcrossCallers(s) => s.check(),
         }
     }
 }
@@ -111,8 +122,7 @@ pub struct Batch {
 }
 
 /// Whose requests a batch serves in one step: the `scope` of a [`ScopedBatch`].
-/// No other value parses: a batch across clients is not
-/// served.
+/// No other value parses.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum BatchScope {
@@ -122,10 +132,14 @@ pub enum BatchScope {
     Client,
     /// The caller-sealed requests of one batch secret.
     SealedCaller,
+    /// The caller-sealed requests of any batch secrets: different callers'
+    /// in one step. A client takes it only when its policy says so.
+    AcrossCallers,
 }
 
-/// The shape of x0ne Core's session batch (the scope `sealed_caller`): its
-/// steps follow the requests that run, back to back, and so does their time.
+/// The shape of x0ne Core's session batch (the scopes `sealed_caller` and
+/// `across_callers`): its steps follow the requests that run, back to back
+/// under the first, by turns under the second, and so does their time.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SessionBatch {

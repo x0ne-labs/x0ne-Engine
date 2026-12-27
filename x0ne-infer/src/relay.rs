@@ -35,10 +35,12 @@
 //! `refused` with the TD's code. The events and their fields are protocol
 //! 1's.
 //!
-//! With a session batch (`Args::session_batch`, `--session-batch`)
-//! the config names the scope `sealed_caller` and the shape asked:
-//! the TD serves its callers' sealed requests in steps of one batch secret
-//! each. A model x0ne Core's session engine does not take is refused with
+//! With a session batch (`Args::session_batch`, `--session-batch`) the config
+//! names the scope `sealed_caller` and the shape asked: the TD serves its
+//! callers' sealed requests in steps of one batch secret each. With
+//! `--across-callers` too the scope is `across_callers`: a step may hold
+//! different callers' requests, for a listed model alone. A model x0ne
+//! Core's session engine does not take is refused with
 //! 96 before the config, so before any VM. Nothing in this tree asks for
 //! one.
 
@@ -88,6 +90,10 @@ pub struct Args {
     /// callers' requests served in steps of one batch secret each. `None`,
     /// the default: one request at a time, as every config of before.
     pub session_batch: Option<SessionBatch>,
+    /// SECURITY: that batch under the scope `across_callers` instead
+    /// (`--across-callers`): different callers' sealed requests in one step.
+    /// False, the default; refused without a session batch.
+    pub across_callers: bool,
 }
 
 /// What the relay runs with; production values in `src/bin/proxy.rs`.
@@ -398,6 +404,11 @@ fn prepare(args: &Args, env: &Env) -> Result<(TlsIdentity, Loaded), (i32, String
     }
     if let Some(shape) = args.session_batch {
         config = config.with_batch(ScopedBatch::SealedCaller(shape));
+    }
+    if args.across_callers {
+        config = config
+            .batching_across_callers()
+            .map_err(|e| (EXIT_PROTOCOL, format!("config: {e}; nothing was created")))?;
     }
     let config = config
         .to_loaded()

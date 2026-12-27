@@ -30,6 +30,9 @@
   measurement, the relay pinning a TEST key for the image reference and a
   TEST transparency log, not a release measurement
   ([the list below](#proven-on-hardware-versus-merely-implemented), [What is left](limitations.md#what-is-left-in-full)).
+  A release build ran on 2026-12-07: its relay pinned the release archive key
+  and the log, the verdict was VERIFIED and the TD served `qwen3:8b` on x0ne
+  Core; its figures are not published.
 - **The client-sealed path.** With `x0ne-sdk`, the caller checks the TD's
   quote itself, in the relay's order, and seals its request to a key that
   quote binds (HPKE, framed as Oblivious HTTP); the TD serves the routes for
@@ -45,8 +48,12 @@
   each of those days, a word written only in the question was in none of
   the bytes the SDK exchanged with the relay, nor in the relay's logs or
   state. Each run took its image reference under a test key and a test log,
-  through a relay built for tests ([What is left](limitations.md#what-is-left-in-full)). Before
-  them, tested from the SDK through the TD's own server code, on synthetic
+  through a relay built for tests ([What is left](limitations.md#what-is-left-in-full)). On
+  2026-12-23 the path ran once under the release key and log: a release build
+  of x0ne proxy, which verifies with the same SDK, sealed one question to a
+  node of x0ne's hosted service
+  ([the list below](#proven-on-hardware-versus-merely-implemented)). Before
+  those runs, tested from the SDK through the TD's own server code, on synthetic
   TDX evidence, with a carrier that records every byte it moves: neither the
   question nor the answer is in any of them, where the same recorder finds
   both on the plain route, and a changed quote, key, image or event log is
@@ -115,8 +122,11 @@ item says without naming a file rests on this account alone:
   relay was built `--release`
   with debug assertions and `test-archive-key`: it pinned the TEST archive
   key, which signed that reference. RTMR1 and RTMR2
-  equal what x0ne OS (not public yet) `cvm/predict_measurements.py` computed for
-  that image. Kept here: its event log and TD report
+  equal what `cvm/predict_measurements.py` of
+  [x0ne OS](https://github.com/x0ne-labs/x0ne-OS), as it was that day,
+  computed for that image. x0ne OS is public since 2026-12-24 with the recipe
+  of image x0ne-cvm 0.2.17 only: the recipes of the earlier images of this
+  list are not published. Kept here: its event log and TD report
   (`x0ne-infer/tests/ccel/*2026-10-18*`), its reference
   (`x0ne-infer/tests/reference/x0ne-cvm-0.2.3.json`), its whole quote and
   the reference's signature (`x0ne-infer/tests/run_fixtures/`) and its
@@ -133,8 +143,8 @@ item says without naming a file rests on this account alone:
   0.66 USD for a VM that lived 339 s from creation to deletion. The relay
   was built `--release` with debug assertions and `test-archive-key`: it
   pinned the TEST archive key, which signed that reference, and predates
-  the transparency-log check. RTMR1 and RTMR2 equal what x0ne OS (not public yet)
-  `cvm/predict_measurements.py` computed for that image.
+  the transparency-log check. RTMR1 and RTMR2 equal what x0ne OS's
+  `cvm/predict_measurements.py`, as it was that day, computed for that image.
   Observed in the run: 49 requests, 41 non-streamed and
   8 streamed, each with a receipt the relay verified that names `cuda:0`,
   in an environment of Intel TDX with the GPU in CC mode; 256 tokens took
@@ -214,8 +224,8 @@ item says without naming a file rests on this account alone:
   relay was built `--release` with
   debug assertions and `test-archive-key`: it pinned the TEST archive key,
   which signed that reference, and the TEST transparency log, which recorded
-  its SHA-256 at index 0 of a log of size 1. RTMR1 and RTMR2 equal what x0ne OS (not public yet)
-  `cvm/predict_measurements.py` computed for that image. RTMR0 was reported,
+  its SHA-256 at index 0 of a log of size 1. RTMR1 and RTMR2 equal what x0ne OS's
+  `cvm/predict_measurements.py`, as it was that day, computed for that image. RTMR0 was reported,
   not pinned; the OCSP of NVIDIA's chain was not checked. No file
   of this run is in this repository, and its RTMR1/RTMR2 are not in
   `measurements/`.
@@ -224,7 +234,7 @@ item says without naming a file rests on this account alone:
   sources of the same day, image x0ne-cvm 0.2.5.3 (disk tar `55ff982a…`),
   `ministral3:14b`: the relay's verdict VERIFIED under `transparent`, on the
   same TCB line as above (RTMR1 and RTMR2 matched the reference and equal
-  what x0ne OS (not public yet) `cvm/predict_measurements.py` computed for that image, RTMR3
+  what x0ne OS's `cvm/predict_measurements.py`, as it was that day, computed for that image, RTMR3
   empty; one GPU in CC mode; model digest `ba565c1c…`). Then the
   application's side, on the operator's machine: x0ne-sdk built for wasm32
   with `test-anchor`, run in Node, fetched the TD's key document and the
@@ -256,8 +266,8 @@ item says without naming a file rests on this account alone:
   collateral of evaluation 20, fetched live; the VERIFIED line named the
   platform's level of 2026-02-11 OutOfDate under Intel's evaluation 22, and
   INTEL-DOC-10003, INTEL-SA-01439 and INTEL-SA-01442 as not fixed; RTMR1 and
-  RTMR2 matched the reference and equal what x0ne OS (not public yet)
-  `cvm/predict_measurements.py` computed for that image, RTMR3 empty; one
+  RTMR2 matched the reference and equal what x0ne OS's
+  `cvm/predict_measurements.py`, as it was that day, computed for that image, RTMR3 empty; one
   GPU in CC mode; model digest `ba565c1c…`); the session served 187 s after
   `up` started. Then the application's side, on the operator's machine:
   x0ne-sdk built for wasm32 with `test-anchor`, run in Node, fetched the
@@ -322,7 +332,7 @@ item says without naming a file rests on this account alone:
 - 2026-10-31, a second VM of the same type, zone, image, client and TD
   (07:33 to 07:47 UTC): the same verdict VERIFIED under `transparent`, on
   the same TCB line, with RTMR0 pinned (RTMR1 and RTMR2 equal what x0ne OS
-  (not public yet) predicted for that image before the run; model digest `ba565c1c…`); the
+  predicted for that image before the run; model digest `ba565c1c…`); the
   session served 176 s after `up` started. The TD's serial console
   reported `efi_options=var:absent manager_env:set
   default_standard_output:journal`, `Secure boot disabled` and
@@ -549,6 +559,14 @@ item says without naming a file rests on this account alone:
   (`x0ne-infer/tests/ccel/*2026-12-23*`), its reference
   (`x0ne-infer/tests/reference/x0ne-cvm-0.2.17.json`) and its RTMR1/RTMR2
   (`measurements/0.2.0-beta.10.json`). Estimated cost 0.23 USD; the VM deleted.
+- 2026-12-23, a node of x0ne's hosted service, image x0ne-cvm 0.2.17, TDX and
+  an H100, the caller-sealed path under the release key: a release build of
+  x0ne proxy (sha256 `a127fe0f…f9f6c`), which verifies with x0ne-sdk, admitted
+  the image reference from its pins, signed by the x0ne archive key and shown
+  in `x0ne.co/tlog/engine`, verified the node's key under the transparent TCB
+  policy, sealed one question to `qwen3:8b` and verified the answer's receipt:
+  28 tokens in, 49 out. One request, through x0ne's gateway. No file of it is
+  in this repository ([x0ne proxy](../x0ne-proxy/README.md), "Status").
 - The DCAP and collateral verifiers against a genuine TD Quote v4 and
   in x0ne-sdk's build too, offline, on the quote of the 2026-10-18 run
   (`x0ne-sdk/tests/real_quote_2026_10_18.rs`). That quote binds the relay's
@@ -563,9 +581,7 @@ Reported, with no file of them in this repository: a run on 2026-08-21 with the
 live Intel PCS check and CUDA inference on the H100; a turn of the
 wake-ask-verify-sleep client, its time and cost not noted.
 
-No hardware run recorded for: a release build of this Engine on x0ne Core
-(2026-11-04: `up` refused the run's test relay before any VM; the run after
-it pinned the TEST keys), what landed on 2026-09-18 on
+No hardware run recorded for: what landed on 2026-09-18 on
 the server path
 without the relay (per-GPU token checks and `ueid` binding, measurement
 pinning, receipt protocol v1, client-side quote verification — fixtures
@@ -574,16 +590,22 @@ in the relay), sealed weights, CUDA inference outside cloud mode (the runs
 of 2026-10-17, 2026-10-18, 2026-10-22, 2026-10-25 and 2026-10-28 ran it in
 cloud mode),
 more than one client per session (a session admits the one client key its
-config pins) and more than three concurrent requests within a session,
+config pins) and more than three concurrent requests within a session (a bench
+of 2026-12-23 sent more, and a test of 2026-12-26, with simulated
+attestation, served four callers at once: [CHANGELOG](../CHANGELOG.md) names
+both, and neither is recorded here),
 more than one real GPU, and MIG
 partitioning in CC mode (forum reports say it is refused outright; not
 checked here), a model larger than `qwen3:0.6b` served in a TD by the
 Engine of 2026-10-25 (the three VMs of that day meant to serve `qwen3:32b`
 were refused by their host's TCB level), the caller-sealed path past one
-question per run (asked whole, then streamed, on 2026-11-01) or under keys
-other than the TEST ones, and a sealed stream opened in a browser tab (the
-SDK ran in Node). The relay's transparency-log check ran against a log
-other than the TEST one on 2026-12-07, `x0ne.co/tlog/engine`.
+question per run (asked whole, then streamed, on 2026-11-01), and a sealed
+stream opened in a browser tab (the SDK ran in Node). A release build of
+this Engine ran on 2026-12-07, its TD serving `qwen3:8b` on x0ne Core; its
+figures are not published. The relay's transparency-log check ran against a
+log other than the TEST one that day, `x0ne.co/tlog/engine`. The
+caller-sealed path ran under the release key on 2026-12-23: one question,
+from a release build of x0ne proxy.
 Where a [limitation](limitations.md) says "not yet", it means not yet,
 not "probably fine".
 

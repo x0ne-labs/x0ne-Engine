@@ -131,10 +131,13 @@
 ++ claim_register/x0ne-sdk/src/e2e.rs.txt
 ++ claim_register/x0ne-sdk/src/fleet.rs.txt
 ++ claim_register/x0ne-sdk/src/hpke.rs.txt
+++ claim_register/x0ne-sdk/src/metered.rs.txt
 ++ claim_register/x0ne-sdk/src/model_key.rs.txt
 ++ claim_register/x0ne-sdk/src/ohttp.rs.txt
+++ claim_register/x0ne-sdk/src/pins.rs.txt
 ++ claim_register/x0ne-sdk/src/receipt.rs.txt
 ++ claim_register/x0ne-sdk/src/sealed_stream.rs.txt
+++ claim_register/x0ne-sdk/src/tool_calls.rs.txt
 ++ claim_register/x0ne-sdk/src/usage.rs.txt
 ++ claim_register/x0ne-engine-cloud/src/catalog.rs.txt
 ++ claim_register/x0ne-engine-cloud/src/http.rs.txt

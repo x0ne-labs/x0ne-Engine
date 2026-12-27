@@ -154,8 +154,8 @@ if [ "$(sha256sum < "$T/x/$NAME/x0ne-proxy" | cut -d' ' -f1)  x0ne-proxy" = "$(c
 else fail "pack: the binary's sha256" "$(cat "$O/x0ne-proxy.sha256" 2>/dev/null)"; fi
 # The shipped binary is stripped, and its debug file is in the debug archive by build-id.
 id=$(readelf -n "$T/x/$NAME/x0ne-proxy" 2>/dev/null | sed -n 's/.*Build ID: //p')
-if ! readelf -S -W "$T/x/$NAME/x0ne-proxy" | grep -q ' \.symtab ' \
-  && tar -tzf "$O/$NAME-debug.tar.gz" | grep -q "^debug/.build-id/${id:0:2}/${id:2}.debug$"; then
+if sections=$(readelf -S -W "$T/x/$NAME/x0ne-proxy") && ! grep -q ' \.symtab ' <<<"$sections" \
+  && held=$(tar -tzf "$O/$NAME-debug.tar.gz") && grep -q "^debug/.build-id/${id:0:2}/${id:2}.debug$" <<<"$held"; then
   pass "pack: the binary is stripped, its debug file is in the debug archive under its build-id"
 else fail "pack: strip" "build-id '$id', $(tar -tzf "$O/$NAME-debug.tar.gz" 2>/dev/null | tr '\n' ' ')"; fi
 # Owner 0, the commit's time, modes that do not depend on the umask.
@@ -235,7 +235,7 @@ for over in tree.txt metadata.json rustc.txt; do
   evil "$T/bins/over-$over" over "$T/over-$over/t1/$over"
   builds "over-$over" "$T/bins/over-$over" "$T/bins/over-$over"; pack "over-$over"
   if [ "$RC" = 0 ] && grep -qx 'other bytes' "$T/over-$over/t1/$over" && grep -q '"serde_derive"' "$O/x0ne-proxy.cdx.json" \
-    && tar -xzOf "$O/$NAME.tar.gz" "$NAME/RELEASE_NOTES.md" | grep -q 'rustc 1.98.1 (test)'; then
+    && notes=$(tar -xzOf "$O/$NAME.tar.gz" "$NAME/RELEASE_NOTES.md") && grep -q 'rustc 1.98.1 (test)' <<<"$notes"; then
     pass "pack: a binary that, run, writes over $over of its build: the SBOM and the notes are the build's"
   else fail "pack: a binary that writes over $over" "exit $RC, $ERR, $(head -c 80 "$T/over-$over/t1/$over" | tr '\n' ' ')"; fi
 done
@@ -291,7 +291,7 @@ refused "pack: a line of PROXY_FORBIDDEN longer than one argument may be, held b
 # ---- SECURITY: the output directory is the script's own from its first moment.
 evil "$T/bins/squat" squat "$T/squat/out"
 builds squat "$T/bins/squat" "$T/bins/squat"; pack squat
-if [ "$RC" != 0 ] && [ ! -e "$O/out" ] && ! ls "$O" 2>/dev/null | grep -q -e 'tar\.gz' -e 'cdx' -e 'sha256'; then
+if [ "$RC" != 0 ] && [ ! -e "$O/out" ] && ! grep -q -e 'tar\.gz' -e 'cdx' -e 'sha256' <<<"$(ls "$O" 2>/dev/null)"; then
   pass "pack: a file put in the output directory while it packs: no release file is written there (exit $RC)"
 else fail "pack: an output directory written by another" "exit $RC, $ERR, $(ls "$O" "$O/out" 2>/dev/null | tr '\n' ' ')"; fi
 
@@ -390,12 +390,12 @@ if [ "$(grep -c 'ci/proxy-build.sh' "$LOG")" = 2 ] && [ -n "$s1" ] && [ -n "$s2"
   && [ "$(cut -d: -f1 <<<"$s1")" != "$(cut -d: -f1 <<<"$s2")" ] && [ "$(cut -d: -f2 <<<"$s1")" != "$(cut -d: -f2 <<<"$s2")" ]; then
   pass "release: the two builds read two copies of the commit, at two different paths of their containers"
 else fail "release: two directories" "$s1 | $s2"; fi
-if ! grep -v -- '--network=none' "$LOG" | grep -q . && ! grep -q -- '--features' "$LOG"; then
+if [ -s "$LOG" ] && [ -z "$(grep -v -- '--network=none' "$LOG")" ] && ! grep -q -- '--features' "$LOG"; then
   pass "release: with vendored crates no container has a network; no feature is asked of the build (no dev-node)"
 else fail "release: network and features" "$(grep -v -- '--network=none' "$LOG" | cut -c1-200 | tr '\n' ' ')"; fi
 # Every image by digest, and the tools image is the one .github/workflows/release.yml builds in.
 wf_digest=$(sed -n 's/^  BUILD_IMAGE: .*@\(sha256:[0-9a-f]\{64\}\)$/\1/p' "$SRC/.github/workflows/release.yml")
-if [ -n "$wf_digest" ] && grep 'ci/proxy-pack.sh' "$LOG" | grep -q "@$wf_digest " \
+if [ -n "$wf_digest" ] && grep -q "@$wf_digest " <<<"$(grep 'ci/proxy-pack.sh' "$LOG")" \
   && [ "$(grep -c 'ci/proxy-build.sh' "$LOG")" = "$(grep 'ci/proxy-build.sh' "$LOG" | grep -c -E ' [a-z0-9./-]+@sha256:[0-9a-f]{64} ')" ]; then
   pass "release: the builds and the pack run in images named by digest; the pack in release.yml's BUILD_IMAGE"
 else fail "release: images" "workflow digest '$wf_digest'"; fi
@@ -417,7 +417,7 @@ if [ "$RC" = 2 ] && [ ! -s "$LOG" ]; then pass "release: an output directory tha
 else fail "release: existing output" "exit $RC, $ERR"; fi
 # SECURITY: a directory that appears where the files go, while the builds run, receives nothing.
 release squat FAKE_SQUAT="$T/rel-squat/out"
-if [ "$RC" != 0 ] && [ ! -e "$O/out" ] && ! ls "$O" 2>/dev/null | grep -q -e 'tar\.gz' -e 'cdx' -e 'sha256'; then
+if [ "$RC" != 0 ] && [ ! -e "$O/out" ] && ! grep -q -e 'tar\.gz' -e 'cdx' -e 'sha256' <<<"$(ls "$O" 2>/dev/null)"; then
   pass "release: a file put in the output directory during the builds: no release file is written there (exit $RC)"
 else fail "release: an output directory written by another" "exit $RC, $ERR, $(ls "$O" "$O/out" 2>/dev/null | tr '\n' ' ')"; fi
 # SECURITY: the files delivered are the four the pack made, by the sha256 it said before it ran
@@ -472,9 +472,9 @@ WF_LINES=(
 # wf_holds <file>: every line above is in its job, and SHA256SUMS lists the archives and the SBOMs.
 wf_holds() {
   local e
-  for e in "${WF_LINES[@]}"; do wf_job "$1" "${e%%|*}" | grep -qxF -- "${e#*|}" || { WF_MISS=${e#*|}; return 1; }; done
+  for e in "${WF_LINES[@]}"; do grep -qxF -- "${e#*|}" <<<"$(wf_job "$1" "${e%%|*}")" || { WF_MISS=${e#*|}; return 1; }; done
   WF_MISS='the list of SHA256SUMS'
-  wf_job "$1" release | grep -qF -- 'sha256sum -- *.tar.gz *.deb *.cdx.json install.sh; } > SHA256SUMS'
+  grep -qF -- 'sha256sum -- *.tar.gz *.deb *.cdx.json install.sh; } > SHA256SUMS' <<<"$(wf_job "$1" release)"
 }
 if wf_holds "$WF"; then pass "workflow: the build job runs the script and copies its files, reproducible compares the four, release lists them in SHA256SUMS"
 else fail "workflow" "release.yml lacks: ${WF_MISS# }"; fi

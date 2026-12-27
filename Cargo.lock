@@ -3807,6 +3807,7 @@ dependencies = [
  "axum",
  "bytes",
  "ed25519-dalek",
+ "futures-core",
  "getrandom 0.3.4",
  "memchr",
  "rcgen",
@@ -3820,6 +3821,7 @@ dependencies = [
  "tokio-rustls",
  "toml",
  "x0ne-sdk",
+ "zeroize",
 ]
 
 [[package]]
@@ -3828,9 +3830,11 @@ version = "0.2.0-beta.10"
 dependencies = [
  "aes-gcm",
  "base64 0.22.1",
+ "bhttp",
  "curve25519-dalek",
  "ed25519-dalek",
  "hmac",
+ "ohttp",
  "p256",
  "p384",
  "rsa",

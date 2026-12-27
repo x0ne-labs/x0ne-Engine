@@ -644,12 +644,12 @@ pub struct Isolation {
     pub requests_batched_across_clients: bool,
     /// Any fragment of prompt or completion reaching a log.
     pub prompt_text_logged: bool,
-    /// Requests of one client, the one the TD authenticates ([`BatchKey`]),
-    /// may share a forward pass with each other: "batched within your
-    /// session". Never another client's: that is
-    /// `requests_batched_across_clients`, which stays false. Absent from a
-    /// receipt that says false, so a receipt of an engine that serves one
-    /// request at a time keeps the signed bytes it had before the field.
+    /// Requests of one client, as far as the server can prove it
+    /// ([`BatchKey`]), may share a forward pass with each other: "batched
+    /// within your session". Another client's is
+    /// `requests_batched_across_clients`. Absent from a receipt that says
+    /// false, so a receipt of an engine that serves one request at a time
+    /// keeps the signed bytes it had before the field.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub requests_batched_within_client: bool,
 }
@@ -673,11 +673,22 @@ impl Isolation {
         requests_batched_within_client: true,
         ..Self::NONE_OF_IT
     };
+
+    /// An engine whose steps may hold the requests of different callers (the
+    /// session scope `across_callers`): signed in every receipt it serves,
+    /// that of a request alone in its steps too. It says what is allowed,
+    /// not what happened.
+    pub const ACROSS_CLIENTS: Self = Self {
+        requests_batched_across_clients: true,
+        ..Self::WITHIN_ONE_CLIENT
+    };
 }
 
 /// Whose request this is, as far as the server can prove it: what a batch
 /// may serve in one step. A batch serves the requests of one key at a time
-/// (`core_batch`): requests of two keys never share a step.
+/// (`core_batch`): requests of two keys never share a step. Under the session
+/// scope `across_callers` alone, those of two [`Self::Sealed`] keys may
+/// (`session_batch`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum BatchKey {
     /// The one client the TD's mutual TLS accepts (`tls::server_config`):
@@ -692,7 +703,7 @@ pub enum BatchKey {
     /// A request that names no client the server authenticated (a
     /// caller-sealed request with no valid batch secret, a server without a
     /// pinned client): a key of its own, equal to no other request's, so it
-    /// shares a step with none.
+    /// shares a step with none. The scope `across_callers` refuses it.
     Alone(u64),
 }
 

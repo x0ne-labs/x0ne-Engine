@@ -38,8 +38,8 @@
 //! `pcs.rs`, `tcb.rs`, `tcb_disclosure.rs`, `gce_endorsement.rs`, `ccel.rs`,
 //! `reference.rs`, `openpgp.rs`, `archive_key.rs`, `tlog.rs`,
 //! `transparency.rs`, `tdvf.rs`, `nras.rs`, `cloud_config_types.rs`,
-//! `model_key_wire.rs` and `hpke.rs` are x0ne-infer's files,
-//! compiled here as they are (`#[path]`):
+//! `model_key_wire.rs`, `log_range.rs`, `service_pins.rs` and `hpke.rs` are
+//! x0ne-infer's files, compiled here as they are (`#[path]`):
 //! one verifier, two builds. Nothing in this crate opens a
 //! socket, reads a clock or keeps a file: the caller passes `now` and the
 //! collateral, and keeps the log's last verified checkpoint
@@ -60,10 +60,13 @@ pub mod collateral_memory;
 pub mod e2e;
 pub mod fleet;
 pub mod hpke;
+pub mod metered;
 pub mod model_key;
 pub mod ohttp;
+pub mod pins;
 pub mod receipt;
 pub mod sealed_stream;
+pub mod tool_calls;
 pub mod usage;
 
 /// x0ne's archive key, pinned: the signer of every image reference
@@ -112,6 +115,10 @@ mod nras;
 #[allow(dead_code)]
 mod nras_ocsp;
 pub use nras_ocsp::{NrasOcspMode, NrasOcspPolicy};
+/// The log's entries read in full, to the root signed (x0ne-infer's file).
+#[path = "../../x0ne-infer/src/log_range.rs"]
+#[allow(dead_code)]
+mod log_range;
 /// OpenPGP detached signatures under the archive key (x0ne-infer's file).
 #[path = "../../x0ne-infer/src/openpgp.rs"]
 #[allow(dead_code)]
@@ -126,6 +133,10 @@ mod pcs;
 #[path = "../../x0ne-infer/src/reference.rs"]
 #[allow(dead_code, unused_imports)]
 mod reference;
+/// The signed document of the images and models a service may answer with (x0ne-infer's file).
+#[path = "../../x0ne-infer/src/service_pins.rs"]
+#[allow(dead_code)]
+mod service_pins;
 /// Intel PCS collateral: TCB info, QE identity, PCK CRL (x0ne-infer's file).
 #[path = "../../x0ne-infer/src/tcb.rs"]
 #[allow(dead_code)]
@@ -191,7 +202,7 @@ pub(crate) fn unhex<const N: usize>(s: &str) -> Result<[u8; N], String> {
 /// What a verified key does not establish. Returned with every
 /// [`attest::VerifiedKey`]; a caller that shows a verdict shows these.
 pub const LIMITATIONS: &[&str] = &[
-    "prototype: the TD's e2e routes ran on Intel TDX hardware with one H100 (Google Cloud a3-highgpu-1g) on 2026-10-28, 2026-10-30, 2026-10-31 and 2026-11-01, one sealed question each time, asked whole and, on 2026-11-01, streamed as well, under the TEST archive key and TEST transparency log; every other test ran on synthetic TDX evidence",
+    "prototype: the TD's e2e routes ran on Intel TDX hardware with one H100 (Google Cloud a3-highgpu-1g) on 2026-10-28, 2026-10-30, 2026-10-31, 2026-11-01 and 2026-11-04, one sealed question each time, asked whole and, on 2026-11-01, streamed as well, under the TEST archive key and TEST transparency log, and on 2026-12-23, one question, under x0ne's own archive key and log; every other test ran on synthetic TDX evidence",
     "the clock is the caller's: collateral windows, certificate validity, the reference's signature and its log checkpoint are judged against it, and it is not checked against the Date Intel's PCS answers with, as the relay checks its own",
     "the image reference is the caller's: whoever supplies it chooses the image accepted among those x0ne signed (its registers, its version, the name shown as image), so it must come from the integrator, never from the carrier; it is admitted only signed by the archive key this build pins and shown in the log this build pins under a fresh quorum of its witnesses, by the relay's own steps, and held to the caller's memory of the log: the last checkpoint verified is returned to keep and must be handed back, a checkpoint of that size must show the same root, a smaller one is refused, a larger one is admitted only with a consistency proof the caller supplies; no checkpoint is fetched here, so a fork is seen only once this caller has met both heads, and a memory lost or emptied starts over; a release build of this tree without test-anchor that checks the reference's signature, made before the signing ceremony, pins no key and admits no reference",
     "the TCB policy is the relay's: transparent by default, the platform accepted on Intel's standard collateral and Intel's early view of it named in the disclosure, not judged; strict accepts on early alone and holds every receipt to it; the disclosure (x0ne-infer/tcb-disclosure/v1) says which",
@@ -213,7 +224,7 @@ pub const CPU_ONLY_LIMITATIONS: &[&str] = &[
 
 /// Added to [`LIMITATIONS`] for a key verified under `attest=cpu+gpu`.
 pub const GPU_LIMITATIONS: &[&str] = &[
-    "prototype: the GPU path ran on one H100 in CC mode with NVIDIA's NRAS on 2026-10-28, 2026-10-30, 2026-10-31 and 2026-11-01, under the TEST archive key and TEST transparency log; every other test ran on a simulated NVIDIA and NRAS",
+    "prototype: the GPU path ran on one H100 in CC mode with NVIDIA's NRAS on 2026-10-28, 2026-10-30, 2026-10-31, 2026-11-01 and 2026-11-04, under the TEST archive key and TEST transparency log, and on 2026-12-23, under x0ne's own; every other test ran on a simulated NVIDIA and NRAS",
     "the H100's report names no TD: it is tied to this one by the quote, which binds each report and certificate chain the TD read, and by the nonce each report answers, derived from this caller's nonce (checked by NRAS, and by the TD's measured code reading the reports it binds, not by this SDK); a GPU the host attaches elsewhere is not excluded by NVIDIA's evidence itself",
     "this SDK checks neither the bound certificate chains nor the bound reports: the GPU's identity rests on the leaf serial alone, each token's ueid matched to the serial a bound chain names",
     "NVIDIA's NRAS is trusted: it verifies the reports, the GPUs' certificate chains and their revocation, and the driver and VBIOS measurements against NVIDIA's RIMs; this SDK checks NRAS's signed verdict, not the reports",

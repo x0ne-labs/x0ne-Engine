@@ -22,6 +22,8 @@
 //! for type 0x01; the same form with type 0x04 for a witness). The tool
 //! refuses one that others can read and never prints one.
 
+use crate::log_range::{self, bundle_path, MAX_ENTRY_BYTES};
+use crate::service_pins::{self, Document, Latest};
 use crate::tlog::{self, Checkpoint, Hash, KeyKind, NoteKey};
 use crate::transparency::{self, DirTiles};
 use base64::Engine as _;
@@ -33,7 +35,6 @@ use zeroize::Zeroizing;
 
 const SECRET_PREFIX: &str = "PRIVATE+KEY+";
 const MAX_SECRET_BYTES: u64 = 1024;
-const MAX_ENTRY_BYTES: usize = u16::MAX as usize;
 
 fn b64(bytes: &[u8]) -> String {
     base64::engine::general_purpose::STANDARD.encode(bytes)
@@ -711,16 +712,6 @@ fn write_tile(path: &Path, bytes: &[u8]) -> Result<(), String> {
     }
 }
 
-/// `tile/entries/<N>[.p/<W>]`.
-fn bundle_path(index: u64, width: u64) -> String {
-    let base = format!("tile/entries/{}", tlog::tile_index_path(index));
-    if width == tlog::TILE_WIDTH {
-        base
-    } else {
-        format!("{base}.p/{width}")
-    }
-}
-
 /// A log of static files: its entries, their leaf hashes, its checkpoint.
 pub struct Log {
     pub dir: PathBuf,
@@ -773,24 +764,10 @@ impl Log {
             let width = (cp.size - index * tlog::TILE_WIDTH).min(tlog::TILE_WIDTH);
             let rel = bundle_path(index, width);
             let path = dir.join(&rel);
-            let bytes =
-                crate::fsread::read_capped(&path, tlog::TILE_WIDTH * (2 + MAX_ENTRY_BYTES as u64))
-                    .map_err(|e| format!("{}: {e}", path.display()))?;
-            let mut rest = bytes.as_slice();
-            for _ in 0..width {
-                let (len, tail) = rest
-                    .split_first_chunk::<2>()
-                    .ok_or_else(|| format!("{rel}: fewer than {width} entries"))?;
-                let len = u16::from_be_bytes(*len) as usize;
-                if tail.len() < len {
-                    return Err(format!("{rel}: an entry runs past the bundle"));
-                }
-                entries.push(tail[..len].to_vec());
-                rest = &tail[len..];
-            }
-            if !rest.is_empty() {
-                return Err(format!("{rel}: bytes after its {width} entries"));
-            }
+            let bytes = crate::fsread::read_capped(&path, log_range::MAX_BUNDLE_BYTES as u64)
+                .map_err(|e| format!("{}: {e}", path.display()))?;
+            let held = log_range::entries_of(&bytes, width).map_err(|e| format!("{rel}: {e}"))?;
+            entries.extend(held.into_iter().map(<[u8]>::to_vec));
             index += 1;
         }
         let leaves: Vec<Hash> = entries.iter().map(|e| tlog::leaf_hash(e)).collect();
@@ -837,6 +814,70 @@ impl Log {
             .iter()
             .position(|l| *l == leaf)
             .map(|i| i as u64)
+    }
+
+    /// `document` read as the next one of `service` that this log may name: written as its
+    /// clients read one, its number the one after the last they take here, and each image it
+    /// lists by a reference logged here, under an entry its clients do not pass over. Its
+    /// signature is not looked at: x0ne asks this of a document before it signs it.
+    pub fn check_service_pins(&self, service: &str, document: &[u8]) -> Result<Document, String> {
+        let next =
+            service_pins::last_of(service, self.entries.iter()).map_or(1, |last| last.serial + 1);
+        let read = Document::parse(document, next, service)?;
+        for image in read.images() {
+            let digest = &image.reference_sha256;
+            if self.find(&transparency::entry_of(digest)).is_none() {
+                let version = &image.version;
+                return Err(format!(
+                    "the reference {digest} of image {version} is not in the log"
+                ));
+            }
+        }
+        let named = Latest::of(service, next, document);
+        let entry = named.entry();
+        if service_pins::last_of(service, self.entries.iter().chain([&entry])) != Some(named) {
+            return Err(format!(
+                "the clients of {service:?} would pass over the entry of document {next}"
+            ));
+        }
+        Ok(read)
+    }
+
+    /// [`Self::check_service_pins`] and every check a client makes of the document, its
+    /// signature and the references of its images included, but for the log's cosignatures.
+    /// Nothing is logged: x0ne asks this of the files before it serves them.
+    pub fn check_signed_service_pins(
+        &self,
+        service: &str,
+        (document, signature): (&[u8], &[u8]),
+        references: SignedReferences<'_>,
+        key: &crate::archive_key::Anchor,
+        now: u64,
+    ) -> Result<Document, String> {
+        let serial = self.check_service_pins(service, document)?.serial();
+        let named = Latest::of(service, serial, document);
+        let read = service_pins::read(document, signature, &named, key, now)?;
+        check_references(&read, references, key, now)?;
+        Ok(read)
+    }
+
+    /// Logs a document of service pins under the entry that names it, once it passes
+    /// [`Self::check_signed_service_pins`]. An entry cannot be taken back, and clients pass over
+    /// one that does not count: a withdrawal written that way would leave the image accepted,
+    /// without a word to x0ne.
+    pub fn append_service_pins(
+        &mut self,
+        secret: &Secret,
+        service: &str,
+        signed: (&[u8], &[u8]),
+        references: SignedReferences<'_>,
+        key: &crate::archive_key::Anchor,
+        now: u64,
+    ) -> Result<(u64, String), String> {
+        let read = self.check_signed_service_pins(service, signed, references, key, now)?;
+        let named = Latest::of(service, read.serial(), signed.0);
+        let (at, note) = self.append(secret, &[named.entry()])?;
+        Ok((at[0], note))
     }
 
     /// Append entries, write their bundles and tiles, then the checkpoint
@@ -1298,6 +1339,69 @@ pub fn verify(
     transparency::check(&bytes, &proof, &policy, source.as_ref(), state_dir, now)
 }
 
+/// What gives a reference and its signature by the reference's SHA-256 (hex).
+pub type SignedReferences<'a> = &'a dyn Fn(&str) -> Result<(Vec<u8>, Vec<u8>), String>;
+
+/// The reference of each image of `document` held to what its clients hold it to but for the
+/// log, to the version and to the machine types the document gives. A client leaves out an image
+/// whose reference it refuses, and says so to its user alone.
+fn check_references(
+    document: &Document,
+    references: SignedReferences<'_>,
+    key: &crate::archive_key::Anchor,
+    now: u64,
+) -> Result<(), String> {
+    for image in document.images() {
+        let (digest, version) = (&image.reference_sha256, &image.version);
+        let refused = |e: String| format!("the reference {digest} of image {version}: {e}");
+        let (bytes, signature) = references(digest).map_err(refused)?;
+        if tlog::hex(&Sha256::digest(&bytes)) != *digest {
+            return Err(refused("other bytes are in its place".into()));
+        }
+        let on = &image.machine_types;
+        let reference =
+            crate::reference::check_signed(&bytes, &signature, on, key, now).map_err(refused)?;
+        if reference.image.version != *version {
+            let of = &reference.image.version;
+            return Err(refused(format!("it is the one of image {of}")));
+        }
+    }
+    Ok(())
+}
+
+/// What a client takes on its first visit to the log served from `log_dir`: every entry read,
+/// `document` the last one named, its signature, what it says, and the references of its images.
+/// Asked of what is served, after a document is logged.
+pub fn verify_service_pins(
+    pin: &PinFile,
+    log_dir: &Path,
+    service: &str,
+    (document, signature): (&[u8], &[u8]),
+    references: SignedReferences<'_>,
+    key: &crate::archive_key::Anchor,
+    now: u64,
+) -> Result<(Document, service_pins::Reading), String> {
+    let served = |path: &str, cap: usize| {
+        let path = log_dir.join(path);
+        crate::fsread::read_capped(&path, cap as u64)
+            .map_err(|e| format!("{}: {e}", path.display()))
+    };
+    let (policy, state) = (pin.policy()?, service_pins::State::first(service));
+    let note = String::from_utf8(served("checkpoint", tlog::MAX_NOTE_BYTES)?)
+        .map_err(|_| "the checkpoint is not UTF-8")?;
+    let asked = service_pins::to_ask(&state, &note, &policy, now).map_err(|e| e.to_string())?;
+    let bundles = asked
+        .iter()
+        .map(|path| served(path, log_range::MAX_BUNDLE_BYTES))
+        .collect::<Result<Vec<_>, _>>()?;
+    let read =
+        service_pins::advance(&state, &note, &bundles, &policy, now).map_err(|e| e.to_string())?;
+    let latest = read.state.latest().ok_or("the log names no document")?;
+    let document = service_pins::read(document, signature, latest, key, now)?;
+    check_references(&document, references, key, now)?;
+    Ok((document, read))
+}
+
 /// The directory of the consistency bodies, under the directory they are
 /// written to: `consistency/<k>`.
 pub const CONSISTENCY_DIR: &str = "consistency";
@@ -1613,6 +1717,21 @@ mod tests {
         assert!(lock_file_as(&lock, me).is_ok());
         let err = lock_file_as(&lock, me.wrapping_add(1)).unwrap_err();
         assert!(err.contains("owned by uid"), "{err}");
+    }
+
+    /// An entry longer than its readers take is not written: one alone would leave a log that
+    /// none of them reads again. The longest they take is written, and read back.
+    #[test]
+    fn an_entry_its_readers_would_refuse_is_not_written() {
+        let t = tempfile::tempdir().unwrap();
+        let key = Secret::generate("log.invalid/tlog", KeyKind::Ed25519).unwrap();
+        let mut log = Log::open(t.path()).unwrap();
+        let of = |len| vec![b'e'; len];
+        let err = log.append(&key, &[of(1), of(MAX_ENTRY_BYTES + 1)]);
+        assert_eq!(err.unwrap_err(), "an entry of 1025 bytes");
+        assert_eq!(Log::open(t.path()).unwrap().entries.len(), 0);
+        log.append(&key, &[of(MAX_ENTRY_BYTES)]).unwrap();
+        assert_eq!(Log::open(t.path()).unwrap().entries, [of(MAX_ENTRY_BYTES)]);
     }
 
     /// A log of one entry in `dir`, its key and a witness key: the

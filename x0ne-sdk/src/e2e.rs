@@ -27,6 +27,7 @@ use crate::bhttp::{self, BhttpError};
 use crate::hpke::{self, PrivateKey};
 use crate::ohttp::{self, KeyConfig, OhttpError, RESPONSE_NONCE_LEN};
 use crate::receipt::{self, Checked};
+use crate::sealed_stream::PendingStream;
 use sha2::{Digest, Sha256, Sha512};
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Mutex, PoisonError};
@@ -86,6 +87,10 @@ pub enum E2eError {
     Receipt(String),
     #[error("stream: {0}")]
     Stream(String),
+    /// The usage record of a metered stream does not check
+    /// ([`crate::usage`]), or is not the one of what the stream came to.
+    #[error("usage: {0}")]
+    Usage(String),
     /// The key no longer holds: past
     /// [`crate::attest::VerifiedKey::evidence_until_unix`] or within the
     /// session's guard. Nothing is sealed to it; verify a new key. The C ABI
@@ -816,16 +821,22 @@ pub fn chat_response(status: u16, body: &[u8]) -> Result<Vec<u8>, E2eError> {
 /// `batch_secret::FIELD`).
 pub const BATCH_SECRET_FIELD: &str = "batch_secret";
 
-/// SECURITY: the batch secret of one client session, 32 bytes
-/// its caller drew from its system's random source for that session (in a
-/// page, `crypto.getRandomValues`; this crate never draws). A TD whose
-/// session config names the scope `sealed_caller` puts in one step only the
-/// requests that carry one secret, keyed under a key of its boot: the
-/// requests of one session may share steps, and those of a caller who does
-/// not hold the secret never join them. Held in memory wiped as it drops; no
-/// `Debug`, no `Clone`, no accessor: it leaves this crate only inside the
-/// requests [`Client::seal_chat`] and [`Client::seal_chat_stream`] seal to
-/// such a TD, and is written in no error. Another session draws another.
+/// The field of a chat request's `x0ne` options that carries the usage
+/// reference its receipt signs, inside the sealed request.
+pub const REFERENCE_FIELD: &str = "reference";
+
+/// SECURITY: the batch secret of one client session, 32 bytes its caller drew
+/// from its system's random source for that session (in a page,
+/// `crypto.getRandomValues`; this crate never draws). A TD whose session
+/// config names the scope `sealed_caller` puts in one step only the requests
+/// that carry one secret, keyed under a key of its boot: the requests of one
+/// session may share steps, and those of a caller who does not hold the secret
+/// never join them. Under the scope `across_callers` they may join them, and
+/// one secret holds a quarter of the lanes at most. Held in memory wiped as it
+/// drops; no `Debug`, no `Clone`, no accessor: it leaves this crate only
+/// inside the requests [`Client::seal_chat`] and [`Client::seal_chat_stream`]
+/// seal to such a TD, and is written in no error. Another session draws
+/// another.
 pub struct BatchSecret(Zeroizing<[u8; 32]>);
 
 impl BatchSecret {
@@ -871,6 +882,8 @@ pub struct Pending {
     /// reason, for a body the TD will refuse (no 200 is checked against it).
     /// The body itself is not kept: it holds the prompt.
     asked: Result<crate::decoding::Asked, String>,
+    /// The key's `batches_across_callers`: what the receipt must sign.
+    across: bool,
 }
 
 /// What came back, decrypted.
@@ -923,6 +936,38 @@ pub fn sealed_body(
     to_vec_wiped(&value.0).map_err(|e| E2eError::Refused(format!("the body: {e}")))
 }
 
+/// SECURITY: the chat body of a metered stream: the caller's JSON object
+/// `body` with `reference` as its `x0ne.reference` (64 lowercase hex
+/// digits), inside the encryption, where no carrier changes it: the TD
+/// refuses a request whose carrier sends another. A body that names that
+/// one already is kept as it is; one that names another, or anything else
+/// there, is refused. Every copy made of the body is wiped as it drops.
+pub fn referenced_body(body: &[u8], reference: &[u8; 32]) -> Result<Zeroizing<Vec<u8>>, E2eError> {
+    let refused = |m: &str| E2eError::Refused(m.into());
+    let mut value = serde_json::from_slice::<Wiped>(body)
+        .map_err(|_| refused("the body is not one JSON object with a boolean stream"))?;
+    let object = value
+        .0
+        .as_object_mut()
+        .ok_or_else(|| refused("the body is not one JSON object with a boolean stream"))?;
+    let options = object
+        .entry("x0ne")
+        .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()))
+        .as_object_mut()
+        .ok_or_else(|| refused("x0ne is not an object: the usage reference has no place"))?;
+    let hex: String = reference.iter().map(|b| format!("{b:02x}")).collect();
+    match options.get(REFERENCE_FIELD) {
+        None => {
+            options.insert(REFERENCE_FIELD.into(), hex.into());
+            to_vec_wiped(&value.0).map_err(|e| E2eError::Refused(format!("the body: {e}")))
+        }
+        Some(named) if named.as_str() == Some(hex.as_str()) => Ok(Zeroizing::new(body.to_vec())),
+        Some(_) => Err(refused(
+            "the body names another x0ne.reference than the one its stream is sealed for",
+        )),
+    }
+}
+
 /// A writer that counts what it is given and keeps none of it.
 struct Counted(usize);
 
@@ -939,7 +984,8 @@ impl std::io::Write for Counted {
 
 impl Client {
     /// A client session with no batch secret: each request it seals to a
-    /// TD of the scope `sealed_caller` is served alone.
+    /// TD of the scope `sealed_caller` is served alone; one of the scope
+    /// `across_callers` answers it 400.
     pub fn new(key: VerifiedKey) -> Self {
         Self {
             key,
@@ -947,13 +993,13 @@ impl Client {
         }
     }
 
-    /// SECURITY: a client session with its batch secret,
-    /// drawn by its caller for this session alone. Each request it seals to
-    /// a TD whose verified session config names the scope `sealed_caller`
+    /// SECURITY: a client session with its batch secret, drawn by its caller
+    /// for this session alone. Each request it seals to a TD whose verified
+    /// session config names the scope `sealed_caller` or `across_callers`
     /// carries the secret inside the encryption, as `x0ne.batch_secret` (64
     /// lowercase hex digits), the caller's body otherwise kept; to a TD of
-    /// another config it is sealed in no request. The carrier, the relay
-    /// and the host never see it.
+    /// another config it is sealed in no request. The carrier, the relay and
+    /// the host never see it.
     pub fn with_batch_secret(key: VerifiedKey, secret: BatchSecret) -> Self {
         Self {
             key,
@@ -963,7 +1009,7 @@ impl Client {
 
     /// Whether the requests this client seals carry its batch secret: it
     /// has one, and the key's session config names the scope
-    /// `sealed_caller`.
+    /// `sealed_caller` or `across_callers`.
     pub fn seals_a_batch_secret(&self) -> bool {
         self.batch_secret.is_some() && self.key.batches_by_secret()
     }
@@ -1009,6 +1055,7 @@ impl Client {
                 session_pubkey: *self.key.session_pubkey(),
                 strict_tcb: self.strict_tcb(),
                 asked,
+                across: self.key.batches_across_callers(),
             },
         ))
     }
@@ -1025,7 +1072,7 @@ impl Client {
         body: &[u8],
         ikm: &[u8; 32],
         now: u64,
-    ) -> Result<(Vec<u8>, crate::sealed_stream::PendingStream), E2eError> {
+    ) -> Result<(Vec<u8>, PendingStream), E2eError> {
         self.check_session(now)?;
         let cadence =
             crate::sealed_stream::cadence(&self.key.session_config).map_err(E2eError::Stream)?;
@@ -1036,15 +1083,37 @@ impl Client {
         let chunks: Vec<&[u8]> = inner.chunks(ohttp::MAX_CHUNK_DATA).collect();
         let (bytes, response) =
             ohttp::encapsulate_chunked_request(self.key.key_config(), &chunks, ikm)?;
-        let pending = crate::sealed_stream::PendingStream::new(
+        let pending = PendingStream::new(
             response,
             cadence,
             (now, self.key.session_config.expires_at_unix),
             *self.key.session_pubkey(),
             self.strict_tcb(),
             asked,
+            self.key.batches_across_callers(),
         )?;
         Ok((bytes, pending))
+    }
+
+    /// SECURITY: [`Self::seal_chat_stream`] for a stream whose carrier bills
+    /// ([`crate::metered`]): `reference` goes inside the encryption
+    /// ([`referenced_body`]), and the reader it returns takes the metered
+    /// framing alone and a usage record the TD signed for that reference.
+    /// Decided here, before anything is sent: nothing in the answer turns one
+    /// kind of stream into the other. The caller gives `reference` to its
+    /// carrier too, which sends it as [`crate::usage::REFERENCE_HEADER`]: a
+    /// fresh one for each request, since a carrier cannot tell apart two
+    /// answers under one.
+    pub fn seal_chat_stream_metered(
+        &self,
+        body: &[u8],
+        ikm: &[u8; 32],
+        now: u64,
+        reference: &[u8; 32],
+    ) -> Result<(Vec<u8>, PendingStream), E2eError> {
+        let body = referenced_body(body, reference)?;
+        let (bytes, pending) = self.seal_chat_stream(&body, ikm, now)?;
+        Ok((bytes, pending.metered(*reference)))
     }
 
     /// [`E2eError::KeyExpired`] from
@@ -1138,11 +1207,12 @@ impl Pending {
             .asked
             .as_ref()
             .map_err(|e| E2eError::Receipt(format!("decoding: the request: {e}")))?;
-        let checked = receipt::check_answer_for(
+        let checked = receipt::check_answer_under(
             &answer.body,
             &self.session_pubkey,
             Some(model_digest_hex),
             asked,
+            self.across,
         )
         .map_err(E2eError::Receipt)?;
         strict_check(self.strict_tcb.as_ref(), &checked, now)?;

@@ -80,7 +80,11 @@ const MAX_TILE_BYTES: u64 = tlog::TILE_WIDTH * 32;
 /// The logged entry of a reference: what the inclusion proof must lead from.
 pub fn entry(reference: &[u8]) -> Vec<u8> {
     use sha2::Digest as _;
-    let digest = tlog::hex(&sha2::Sha256::digest(reference));
+    entry_of(&tlog::hex(&sha2::Sha256::digest(reference)))
+}
+
+/// [`entry`] of the reference whose SHA-256 is `digest`, in lower-case hex.
+pub(crate) fn entry_of(digest: &str) -> Vec<u8> {
     format!("{ENTRY_HEADER}\nsha256 {digest}\n").into_bytes()
 }
 
@@ -703,6 +707,28 @@ impl Policy {
         let oldest_of_quorum = times.get(self.quorum.checked_sub(1)?)?;
         Some(oldest_of_quorum.saturating_add(self.max_age_s))
     }
+
+    /// The cosignatures that count at `now` when they are a quorum, and the
+    /// last second at which they are one; otherwise why they are not.
+    fn quorum_at(
+        &self,
+        cosigned: &[(String, u64)],
+        now: u64,
+    ) -> Result<(Vec<(String, u64)>, u64), String> {
+        let fresh = self.fresh(cosigned, now);
+        match self.expires_at(cosigned, now) {
+            Some(expires_at) if fresh.len() >= self.quorum => Ok((fresh, expires_at)),
+            _ => Err(stale(self, cosigned, fresh.len())),
+        }
+    }
+
+    /// A signed checkpoint of this log that a quorum cosigned lately, and the
+    /// last second at which it is accepted.
+    pub(crate) fn open_at(&self, note: &str, now: u64) -> Result<(Checkpoint, u64), String> {
+        let (cp, cosigned) = self.open(note)?;
+        let (_, expires_at) = self.quorum_at(&cosigned, now)?;
+        Ok((cp, expires_at))
+    }
 }
 
 fn root_line(cp: &Checkpoint) -> String {
@@ -767,22 +793,15 @@ pub fn check_offline(
         cosigned,
         ..
     } = proven(reference, proof_text, policy)?;
-    let fresh = policy.fresh(&cosigned, now);
-    if fresh.len() < policy.quorum {
-        return Err(format!(
-            "{}; this verifier reads no log to refresh it",
-            stale(policy, &cosigned, fresh.len())
-        ));
-    }
-    let expires_at = policy
-        .expires_at(&cosigned, now)
-        .ok_or_else(|| stale(policy, &cosigned, fresh.len()))?;
+    let (cosigned_by, expires_at) = policy
+        .quorum_at(&cosigned, now)
+        .map_err(|e| format!("{e}; this verifier reads no log to refresh it"))?;
     Ok(Logged {
         origin: cp.origin.clone(),
         index: proof.index,
         size: cp.size,
         root_hex: tlog::hex(&cp.root),
-        cosigned_by: fresh,
+        cosigned_by,
         refreshed: false,
         expires_at,
     })
@@ -2333,12 +2352,12 @@ pub mod test_log {
         log.proof(0, time)
     }
 
-    /// The TEST log in memory: its leaves, and what it signs at any size.
+    /// The TEST log in memory: its entries, and what it signs at any size.
     /// x0ne-sdk's tests grow it, fork it (a second one with other entries,
     /// under the same TEST key) and take its consistency proofs.
     #[derive(Debug, Clone, Default)]
     pub struct MemoryLog {
-        leaves: Vec<tlog::Hash>,
+        entries: Vec<Vec<u8>>,
     }
 
     impl MemoryLog {
@@ -2348,21 +2367,49 @@ pub mod test_log {
 
         /// Logs a reference's bytes; its index.
         pub fn append(&mut self, reference: &[u8]) -> u64 {
-            self.leaves.push(tlog::leaf_hash(&entry(reference)));
-            self.leaves.len() as u64 - 1
+            self.append_entry(entry(reference))
+        }
+
+        /// Logs an entry of any type as it is; its index.
+        pub fn append_entry(&mut self, entry: Vec<u8>) -> u64 {
+            self.entries.push(entry);
+            self.size() - 1
         }
 
         pub fn size(&self) -> u64 {
-            self.leaves.len() as u64
+            self.entries.len() as u64
+        }
+
+        fn leaves(&self) -> Vec<tlog::Hash> {
+            self.entries.iter().map(|e| tlog::leaf_hash(e)).collect()
+        }
+
+        /// The entry bundles that a client which read `from` entries asks for, as a log serves
+        /// them.
+        pub fn bundles(&self, from: u64) -> Vec<Vec<u8>> {
+            let bundle = |(index, width)| {
+                let at = (index * tlog::TILE_WIDTH) as usize;
+                let held = &self.entries[at..at + width as usize];
+                let one = |e: &Vec<u8>| [&(e.len() as u16).to_be_bytes()[..], e].concat();
+                held.iter().flat_map(one).collect()
+            };
+            crate::log_range::bundles(from, self.size())
+                .map(bundle)
+                .collect()
         }
 
         /// The checkpoint of the current size, signed by the TEST log and
         /// cosigned by the TEST witness at `time`.
         pub fn checkpoint_note(&self, time: u64) -> String {
+            self.checkpoint_note_of(self.size(), time)
+        }
+
+        /// The same, of a log that would have `size` entries.
+        pub fn checkpoint_note_of(&self, size: u64, time: u64) -> String {
             let text = Checkpoint {
                 origin: ORIGIN.into(),
-                size: self.size(),
-                root: tlog::mth_of(&self.leaves),
+                size,
+                root: tlog::mth_of(&self.leaves()),
                 extensions: vec![],
             }
             .text();
@@ -2376,16 +2423,18 @@ pub mod test_log {
         /// `<reference>.tlog-proof` of the entry at `index`, against the
         /// current checkpoint.
         pub fn proof(&self, index: u64, time: u64) -> String {
-            let hashes = tlog::inclusion_proof(&mut tlog::Leaves(&self.leaves), index, self.size())
-                .expect("an index of this log");
+            let hashes =
+                tlog::inclusion_proof(&mut tlog::Leaves(&self.leaves()), index, self.size())
+                    .expect("an index of this log");
             tlog::format_tlog_proof(index, &hashes, &self.checkpoint_note(time))
         }
 
         /// The tlog-witness `add-checkpoint` body from size `old` to the
         /// current checkpoint, cosigned at `time`.
         pub fn consistency(&self, old: u64, time: u64) -> String {
-            let hashes = tlog::consistency_proof(&mut tlog::Leaves(&self.leaves), old, self.size())
-                .expect("a size this log passed");
+            let hashes =
+                tlog::consistency_proof(&mut tlog::Leaves(&self.leaves()), old, self.size())
+                    .expect("a size this log passed");
             tlog::format_add_checkpoint(old, &hashes, &self.checkpoint_note(time))
         }
     }

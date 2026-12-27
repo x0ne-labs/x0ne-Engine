@@ -67,7 +67,10 @@ fn effort(p: &serde_json::Value) -> Effort {
 }
 
 fn dir() -> PathBuf {
-    let var = "X0NE_INFER_CORE_GPT_OSS_20B";
+    dir_of("X0NE_INFER_CORE_GPT_OSS_20B")
+}
+
+fn dir_of(var: &str) -> PathBuf {
     PathBuf::from(std::env::var(var).unwrap_or_else(|_| panic!("set {var}")))
 }
 
@@ -84,6 +87,32 @@ fn user(content: &str) -> Vec<ChatMessage> {
         role: "user".into(),
         content: content.into(),
     }]
+}
+
+/// A question in harmony, at low effort, whose prompt is exactly `n` ids.
+fn question_of(model: &crate::core_backend::GptOssModel, today: &Day, n: usize) -> Prompt {
+    let asked = |t: &str| crate::harmony::prompt(&user(t), Effort::Low, today).unwrap();
+    let count = |t: &str| {
+        crate::prompt::encode(&model.tokenizer, &asked(t))
+            .unwrap()
+            .len()
+    };
+    let filler = "The river runs north past the old mill. ";
+    let per = (count(&filler.repeat(20)) - count(&filler.repeat(10))) / 10;
+    let mut reps = n / per;
+    while count(&filler.repeat(reps)) > n {
+        reps -= 1;
+    }
+    let mut text = filler.repeat(reps);
+    for have in count(&text)..n {
+        let piece = [" a", " b", "a", ".", " the"]
+            .into_iter()
+            .find(|p| count(&format!("{text}{p}")) == have + 1)
+            .expect("a piece that adds one token");
+        text.push_str(piece);
+    }
+    assert_eq!(count(&text), n);
+    asked(&text)
 }
 
 /// A session that records the time of each step it is fed: a decode step,
@@ -127,17 +156,32 @@ struct Greedy {
 /// (`stepped::run_written`) over x0ne Core's gpt-oss session, as
 /// `GptOssModel` runs it, the end token apart as the loop hands it over.
 fn greedy_ids(model: &crate::core_backend::GptOssModel, prompt: &Prompt, n: usize) -> Greedy {
+    greedy_ids_past(model, prompt, n, &model.eos_ids)
+}
+
+/// [`greedy_ids`], ended by the ids of `eos` alone: none of them, an answer
+/// goes on to `n` ids or the end of the context.
+fn greedy_ids_past(
+    model: &crate::core_backend::GptOssModel,
+    prompt: &Prompt,
+    n: usize,
+    eos: &[u32],
+) -> Greedy {
     let req = crate::stepped::prepare(&model.tokenizer, prompt, n, model.context_tokens).unwrap();
     let steps = Rc::new(RefCell::new(Vec::new()));
     let opened = RefCell::new((Vec::new(), 0.0));
-    let mut guard = model.engine.lock().unwrap();
+    // A reader that panicked before leaves the lock poisoned and the engine usable.
+    let mut guard = model
+        .engine
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let engine: &mut x0ne_core_runtime::gpt_oss_engine::GptOssEngine = &mut guard;
     let timed = steps.clone();
     let record = &opened;
     let t0 = Instant::now();
     let (_, written) = crate::stepped::run_written(
         &model.tokenizer,
-        &model.eos_ids,
+        eos,
         None,
         &req,
         &GenerationParams::greedy(n),
@@ -176,7 +220,7 @@ fn median(v: &[f64]) -> f64 {
 
 /// The served path's load, once: the catalog's files (their served digest is
 /// its pin), the registry's default backend, a model that speaks harmony and
-/// serves one request at a time within a context of 2048 tokens, 128
+/// serves one request at a time within a context of 8192 tokens, 128
 /// positions per prefill pass; a chat template is never asked of it. Then a
 /// question through the TD's server (`server::chat`, HTTP on 127.0.0.1): the
 /// prompt harmony's, with the effort asked and the day of the signed start,
@@ -221,7 +265,7 @@ async fn gpt_oss_20b_is_served_as_a_server_loads_it_and_answers_through_the_tds_
     drop(weights);
     assert_eq!(model.model_digest_hex(), pin);
     assert_eq!(model.compute_device(), "cuda:0");
-    assert_eq!(model.serving_limits(), Some((2048, 128)));
+    assert_eq!(model.serving_limits(), Some((8192, 128)));
     assert_eq!(model.prefill_chunk_for(100), Some(128));
     assert_eq!(model.isolation(), crate::backend::Isolation::NONE_OF_IT);
     assert!(model.speaks_harmony());
@@ -337,9 +381,9 @@ async fn gpt_oss_20b_is_served_as_a_server_loads_it_and_answers_through_the_tds_
 /// reference's ids; Engine's greedy ids (the end token included) are those of
 /// x0ne Core's own `greedy` on the same engine, bit for bit, the first 16
 /// those transformers generated in f32; every client region of the arena
-/// reads zero after each answer. The context served is 2048 tokens, the
-/// prompt and the completion together: a prompt of 2047 is answered with its
-/// one token, one of 2048 refused before the engine, and the first answer is
+/// reads zero after each answer. The context served is 8192 tokens, the
+/// prompt and the completion together: a prompt of 8191 is answered with its
+/// one token, one of 8192 refused before the engine, and the first answer is
 /// the same after both. Times printed: the
 /// prompt's positions, the decode steps of Engine's loop (each reads a
 /// logits row back) and those of Core's `greedy` (each reads an argmax).
@@ -356,8 +400,8 @@ fn gpt_oss_20b_greedy_ids_are_cores_bit_for_bit_and_the_references() {
         crate::core_backend::GPT_OSS_PREFILL_CHUNK,
     )
     .unwrap();
-    assert_eq!(model.context_tokens, 2048);
-    assert_eq!(model.engine.lock().unwrap().max_ctx(), 2048);
+    assert_eq!(model.context_tokens, 8192);
+    assert_eq!(model.engine.lock().unwrap().max_ctx(), 8192);
     println!("MEASURE gpt-oss:20b engine {}", model.facts().decode);
     let g = golden();
     let today = Day::parse(g["date_pinned"].as_str().unwrap()).unwrap();
@@ -434,34 +478,15 @@ fn gpt_oss_20b_greedy_ids_are_cores_bit_for_bit_and_the_references() {
         1.0 / c
     );
 
-    // The context served: 2048 tokens. One token under it, the last position
+    // The context served: 8192 tokens. One token under it, the last position
     // is answered; at it, the prompt is refused before the engine.
-    let context = 2048;
-    let count = |t: &str| {
-        let p = crate::harmony::prompt(&user(t), Effort::Low, &today).unwrap();
-        crate::prompt::encode(&model.tokenizer, &p).unwrap().len()
-    };
-    let filler = "The river runs north past the old mill. ";
-    let per = (count(&filler.repeat(20)) - count(&filler.repeat(10))) / 10;
-    let mut reps = context / per;
-    while count(&filler.repeat(reps)) >= context {
-        reps -= 1;
-    }
-    let mut text = filler.repeat(reps);
-    let mut have = count(&text);
-    while have < context - 1 {
-        let piece = [" a", " b", "a", ".", " the"]
-            .into_iter()
-            .find(|p| count(&format!("{text}{p}")) == have + 1)
-            .expect("a piece that adds one token");
-        text.push_str(piece);
-        have += 1;
-    }
-    assert_eq!(count(&text), context - 1, "one token under the context");
-    let asked = |t: &str| crate::harmony::prompt(&user(t), Effort::Low, &today).unwrap();
+    let context = 8192;
     let t0 = Instant::now();
     let last = model
-        .generate_with(&asked(&text), &GenerationParams::greedy(8))
+        .generate_with(
+            &question_of(&model, &today, context - 1),
+            &GenerationParams::greedy(8),
+        )
         .unwrap();
     println!(
         "MEASURE gpt-oss:20b prompt of {} tokens: {} token(s) in {:.2} s",
@@ -474,13 +499,11 @@ fn gpt_oss_20b_greedy_ids_are_cores_bit_for_bit_and_the_references() {
         (context - 1, 1),
         "the last position of the context served, and no more"
     );
-    let piece = [" a", " b", "a", ".", " the"]
-        .into_iter()
-        .find(|p| count(&format!("{text}{p}")) == context)
-        .expect("a piece that adds one token");
-    text.push_str(piece);
     let refused = model
-        .generate_with(&asked(&text), &GenerationParams::greedy(8))
+        .generate_with(
+            &question_of(&model, &today, context),
+            &GenerationParams::greedy(8),
+        )
         .expect_err("a prompt of the whole context");
     assert!(
         refused.downcast_ref::<PromptTooLong>().is_some(),
@@ -516,14 +539,13 @@ fn gpt_oss_20b_with_another_config_is_not_loaded() {
     assert!(why.to_string().starts_with("gpt-oss: "), "{why:#}");
 }
 
-/// SECURITY: a harmony request whose reader panics or leaves in the middle of
-/// its answer, through the path the server takes
-/// ([`LoadedModel::generate_harmony`]), leaves no client byte in the arena of
-/// x0ne Core's engine, and the answer after it is the one before. A failure:
-/// a request's K/V, rows or ids kept on the card for the next caller.
-#[test]
-#[ignore = "GPU: X0NE_INFER_CORE_GPT_OSS_20B"]
-fn gpt_oss_20b_keeps_no_client_byte_of_a_harmony_request_that_panics_or_leaves() {
+/// A reader that panics, then one that leaves, at the third piece of the answer
+/// to `prompt`: after each, and after every whole answer, the client regions
+/// read zero, and the answer is the one before.
+fn nothing_is_kept_of_a_reader_that_panics_or_leaves(
+    model: &crate::core_backend::GptOssModel,
+    prompt: &Prompt,
+) {
     use std::ops::ControlFlow;
     use std::panic::{catch_unwind, AssertUnwindSafe};
     use std::sync::PoisonError;
@@ -544,6 +566,44 @@ fn gpt_oss_20b_keeps_no_client_byte_of_a_harmony_request_that_panics_or_leaves()
             }
         }
     }
+    let params = GenerationParams::greedy(64);
+    let zero = |at: &str| {
+        let engine = model.engine.lock().unwrap_or_else(PoisonError::into_inner);
+        assert!(engine.client_data_is_zero().unwrap(), "{at}: a client byte");
+    };
+    let whole = || {
+        let a = model
+            .generate_harmony(prompt, &params, &mut crate::backend::NoSink)
+            .unwrap();
+        (
+            a.channels().reasoning().to_string(),
+            a.channels().content().to_string(),
+        )
+    };
+    let first = whole();
+    zero("a whole answer");
+    for panics in [true, false] {
+        let mut reader = Third { seen: 0, panics };
+        let ended = catch_unwind(AssertUnwindSafe(|| {
+            model.generate_harmony(prompt, &params, &mut reader)
+        }));
+        assert_eq!(reader.seen, 3, "the reader did not reach its third piece");
+        assert_eq!(ended.is_err(), panics);
+        assert!(!matches!(ended, Ok(Ok(_))), "an answer without its reader");
+        zero(if panics { "a panic" } else { "a reader gone" });
+        assert_eq!(whole(), first, "the answer after it changed");
+        zero("the answer after it");
+    }
+}
+
+/// SECURITY: a harmony request whose reader panics or leaves in the middle of
+/// its answer, through the path the server takes
+/// ([`LoadedModel::generate_harmony`]), leaves no client byte in the arena of
+/// x0ne Core's engine, and the answer after it is the one before. A failure:
+/// a request's K/V, rows or ids kept on the card for the next caller.
+#[test]
+#[ignore = "GPU: X0NE_INFER_CORE_GPT_OSS_20B"]
+fn gpt_oss_20b_keeps_no_client_byte_of_a_harmony_request_that_panics_or_leaves() {
     let d = dir();
     let weights = crate::shards::map_dir(&d).unwrap();
     let model = crate::core_backend::GptOssModel::load(
@@ -556,34 +616,91 @@ fn gpt_oss_20b_keeps_no_client_byte_of_a_harmony_request_that_panics_or_leaves()
     let today = Day::parse("2026-12-18").unwrap();
     let asked = user("Name the largest planet of the solar system.");
     let prompt = crate::harmony::prompt(&asked, Effort::Low, &today).unwrap();
-    let params = GenerationParams::greedy(64);
+    nothing_is_kept_of_a_reader_that_panics_or_leaves(&model, &prompt);
+}
+
+/// SECURITY: `gpt-oss:120b` at the edges of the context served, 8192 tokens,
+/// its client regions read zero after each request: a prompt of 8191 ids
+/// answered with its one token, one of 8192 refused before the engine, an
+/// answer that takes every position left, past every end token, a reader that
+/// panics or leaves on a prompt past the 2048 tokens served before, and a
+/// short answer the same after all of them. A failure: a longer context that
+/// keeps a byte, or that answers one position too far or too few.
+#[test]
+#[ignore = "GPU: X0NE_INFER_CORE_GPT_OSS_120B, one H100 80GB"]
+fn gpt_oss_120b_keeps_its_bounds_and_no_client_byte_at_8192_tokens() {
+    let d = dir_of("X0NE_INFER_CORE_GPT_OSS_120B");
+    let weights = crate::shards::map_dir(&d).unwrap();
+    let model = crate::core_backend::GptOssModel::load(
+        &artifacts(&d),
+        &weights.as_files(),
+        "cuda",
+        crate::core_backend::GPT_OSS_PREFILL_CHUNK,
+    )
+    .unwrap();
+    let context = 8192;
+    assert_eq!(model.context_tokens, context);
     let zero = |at: &str| {
-        let engine = model.engine.lock().unwrap_or_else(PoisonError::into_inner);
+        let engine = model
+            .engine
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         assert!(engine.client_data_is_zero().unwrap(), "{at}: a client byte");
     };
-    let whole = || {
-        let a = model
-            .generate_harmony(&prompt, &params, &mut crate::backend::NoSink)
-            .unwrap();
-        (
-            a.channels().reasoning().to_string(),
-            a.channels().content().to_string(),
+    let today = Day::parse("2026-12-18").unwrap();
+    let short = question_of(&model, &today, 100);
+    let first = greedy_ids(&model, &short, 64).ids;
+    zero("a short answer");
+
+    let last = model
+        .generate_with(
+            &question_of(&model, &today, context - 1),
+            &GenerationParams::greedy(8),
         )
-    };
-    let first = whole();
-    zero("a whole answer");
-    for panics in [true, false] {
-        let mut reader = Third { seen: 0, panics };
-        let ended = catch_unwind(AssertUnwindSafe(|| {
-            model.generate_harmony(&prompt, &params, &mut reader)
-        }));
-        assert_eq!(reader.seen, 3, "the reader did not reach its third piece");
-        assert_eq!(ended.is_err(), panics);
-        assert!(!matches!(ended, Ok(Ok(_))), "an answer without its reader");
-        zero(if panics { "a panic" } else { "a reader gone" });
-        assert_eq!(whole(), first, "the answer after it changed");
-        zero("the answer after it");
-    }
+        .unwrap();
+    assert_eq!(
+        (last.prompt_tokens as usize, last.completion_tokens),
+        (context - 1, 1),
+        "the last position of the context served, and no more"
+    );
+    zero("a prompt one token under the context");
+    let refused = model
+        .generate_with(
+            &question_of(&model, &today, context),
+            &GenerationParams::greedy(8),
+        )
+        .expect_err("a prompt of the whole context");
+    assert!(
+        refused.downcast_ref::<PromptTooLong>().is_some(),
+        "{refused:#}"
+    );
+    zero("a prompt refused");
+
+    let left = 512;
+    let filled = greedy_ids_past(
+        &model,
+        &question_of(&model, &today, context - left),
+        context,
+        &[],
+    );
+    println!(
+        "MEASURE gpt-oss:120b {} prompt ids opened in {:.2} s, then {} ids to the end of the context, \
+         decode median {:.3} ms",
+        filled.opened.len(),
+        filled.open_secs,
+        filled.ids.len(),
+        median(&filled.steps) * 1e3
+    );
+    assert_eq!(filled.ids.len(), left, "an answer that fills the context");
+    zero("an answer that fills the context");
+
+    nothing_is_kept_of_a_reader_that_panics_or_leaves(&model, &question_of(&model, &today, 3000));
+    assert_eq!(
+        greedy_ids(&model, &short, 64).ids,
+        first,
+        "the short answer changed after the long ones"
+    );
+    zero("the short answer again");
 }
 
 /// The rules every backend passes (`crate::conformance`), on the catalog's

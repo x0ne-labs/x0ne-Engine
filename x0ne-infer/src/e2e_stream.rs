@@ -26,6 +26,12 @@
 //!   cap with an error event, its generation cancelled: no receipt is ever
 //!   signed for a stream past the session's end.
 //!
+//! A stream its carrier meters ([`SealedStream::metered`](crate::e2e_stream::SealedStream::metered))
+//! is the same chunks at the same ticks, each in a frame of
+//! `x0ne_sdk::metered`, its usage record in the write of the last: 5 bytes
+//! more a chunk and 273 at the end, whatever the outcome, by which the host
+//! sees that it is metered.
+//!
 //! What stays visible to the host: the time the request came, the size
 //! bucket of the question, the count of chunks (a power of two, so the
 //! answer's duration to within a factor of two, its length too when the
@@ -44,6 +50,7 @@ use tokio::sync::mpsc::error::TryRecvError;
 use tokio::sync::mpsc::UnboundedReceiver;
 use tokio::time::Instant;
 use x0ne_sdk::attest::E2eStream;
+use x0ne_sdk::metered;
 use x0ne_sdk::ohttp::ChunkedResponseWriter;
 use x0ne_sdk::sealed_stream::{self, Framer, MIN_CHUNKS};
 
@@ -793,6 +800,11 @@ impl Plan {
     }
 }
 
+/// Signs a metered stream's usage record, once: given the final `x0ne` block
+/// of a stream that ends on its receipt, `None` for one that ends without,
+/// the value of its record; `None` when it cannot sign one.
+pub type Meter = Box<dyn FnOnce(Option<&str>) -> Option<String> + Send>;
+
 /// The body of one caller-sealed stream, read by hyper one chunk at a time.
 pub struct SealedStream<C: Cadence> {
     cadence: C,
@@ -806,6 +818,9 @@ pub struct SealedStream<C: Cadence> {
     /// The stream's turn, told what the stream holds at each chunk built,
     /// and when the last leaves.
     turn: Option<TurnEnd>,
+    /// Signs the stream's usage record, when its carrier meters it: the
+    /// body is framed then. Taken as the last chunk is built.
+    meter: Option<Meter>,
 }
 
 impl<C: Cadence> SealedStream<C> {
@@ -841,6 +856,7 @@ impl<C: Cadence> SealedStream<C> {
             ended: false,
             _place: None,
             turn: None,
+            meter: None,
         };
         match start {
             Start::Refused(e) => {
@@ -884,6 +900,21 @@ impl<C: Cadence> SealedStream<C> {
     pub fn ending(mut self, turn: TurnEnd) -> Self {
         turn.holds(&self.plan, self.rx.is_some());
         self.turn = Some(turn);
+        self
+    }
+
+    /// The body leaves in the frames of `x0ne_sdk::metered`, one a chunk,
+    /// and its usage record, signed by `meter` as the last chunk is built,
+    /// in the write of that chunk, before it: at the same tick and in the
+    /// same size whatever the outcome.
+    ///
+    /// SECURITY: `meter` is given the `x0ne` block the last chunk carries, or
+    /// `None` when that chunk carries no receipt, whatever the generation
+    /// sent. With no record to send the body breaks before its last chunk:
+    /// no whole stream leaves without its record.
+    #[must_use]
+    pub fn metered(mut self, meter: Meter) -> Self {
+        self.meter = Some(meter);
         self
     }
 
@@ -947,7 +978,23 @@ impl<C: Cadence> SealedStream<C> {
         } else {
             self.writer.as_mut().ok_or(Broken)?.chunk(&pt)
         };
-        Ok((Bytes::from(bytes.map_err(|_| Broken)?), last))
+        let bytes = bytes.map_err(|_| Broken)?;
+        if self.meter.is_none() {
+            return Ok((Bytes::from(bytes), last));
+        }
+        let mut write = if last { self.record()? } else { Vec::new() };
+        write.extend(metered::ohttp_frame(&bytes).map_err(|_| Broken)?);
+        Ok((Bytes::from(write), last))
+    }
+
+    /// The usage record's frame, once the last chunk is built.
+    fn record(&mut self) -> Result<Vec<u8>, Broken> {
+        // A failure ends the stream in its receipt's place (`Plan::tail`).
+        let ended = self.plan.finale.as_ref();
+        let ended = ended.filter(|_| self.plan.failure.is_none());
+        let meter = self.meter.take().ok_or(Broken)?;
+        let record = meter(ended.map(|f| f.x0ne_json.as_str())).ok_or(Broken)?;
+        metered::record_frame(&record).map_err(|_| Broken)
     }
 }
 
@@ -1005,6 +1052,7 @@ mod tests {
     use super::*;
     use crate::stream::{Clock, PREPARE_AHEAD};
     use axum::http::StatusCode;
+    use sha2::{Digest as _, Sha256};
     use std::time::Duration;
     use tokio::sync::mpsc::{unbounded_channel, UnboundedSender};
     use x0ne_sdk::bhttp::{Part, ResponseReader};
@@ -1059,6 +1107,8 @@ mod tests {
         content: String,
         /// The generation's channel closed before its script ended.
         cancelled: bool,
+        /// The body as it left, a write each.
+        wire: Vec<Bytes>,
     }
 
     /// `script` played at its times after the request, `start` given its
@@ -1080,27 +1130,61 @@ mod tests {
         hold: Duration,
         cap: u64,
     ) -> Ran {
+        let (sent, client) = drive(c, start, script, hold, cap, |body| body).await;
+        assert!(!sent.broken);
+        let (status, content) = open(client, &sent.wire);
+        Ran {
+            trace: sent.trace,
+            status,
+            content,
+            cancelled: sent.cancelled,
+            wire: sent.wire,
+        }
+    }
+
+    /// A body read to its end, as it left.
+    struct Sent {
+        trace: Trace,
+        wire: Vec<Bytes>,
+        cancelled: bool,
+        /// The body ended in an error, not at its end.
+        broken: bool,
+    }
+
+    /// [`run_at`], the body `dressed` before it is read, its wire not opened.
+    async fn drive(
+        c: E2eStream,
+        start: impl FnOnce(UnboundedReceiver<Event>) -> Start,
+        script: Vec<(Duration, Event)>,
+        hold: Duration,
+        cap: u64,
+        dressed: impl FnOnce(SealedStream<Clock>) -> SealedStream<Clock>,
+    ) -> (Sent, ohttp::ChunkedClientResponse) {
         let asked = Instant::now();
         let (tx, rx) = unbounded_channel();
         let (writer, client) = exchange();
         let body = SealedStream::new(start(rx), c, cap, writer, Clock::every(asked + T, T));
         let player = tokio::spawn(play(tx, script, asked, hold));
-        let mut body = Box::pin(body);
-        let (mut trace, mut wire) = (Trace::new(), Vec::new());
+        let mut body = Box::pin(dressed(body));
+        let (mut trace, mut wire, mut broken) = (Trace::new(), Vec::new(), false);
         while let Some(frame) = std::future::poll_fn(|cx| body.as_mut().poll_frame(cx)).await {
-            let data = frame.unwrap().into_data().unwrap();
+            let Ok(frame) = frame else {
+                broken = true;
+                break;
+            };
+            let data = frame.into_data().unwrap();
             trace.push((asked.elapsed(), data.len()));
             wire.push(data);
         }
         drop(body);
         let cancelled = player.await.unwrap();
-        let (status, content) = open(client, &wire);
-        Ran {
+        let sent = Sent {
             trace,
-            status,
-            content,
+            wire,
             cancelled,
-        }
+            broken,
+        };
+        (sent, client)
     }
 
     /// Sends `script`, then holds the channel open until `hold`; true if
@@ -1275,6 +1359,59 @@ mod tests {
         assert!(long.content.trim_end().ends_with("data: [DONE]"));
     }
 
+    /// SECURITY: a stream no carrier meters is, byte for byte, the one a
+    /// reader of today opens: under fixed keys and a fixed nonce, an answer,
+    /// a longer one, a refusal, an error and a stream cut at its cap leave
+    /// the bytes pinned here, read on 2026-12-23 before a stream could carry
+    /// a usage record. A failure is a frame, a size or a word that reached a
+    /// carrier that asked for no record: its caller refuses the answer.
+    #[tokio::test(start_paused = true)]
+    async fn a_stream_without_a_reference_is_byte_for_byte_the_one_of_2026_12_23() {
+        let digest = |ran: &Ran| {
+            let wire = ran.wire.concat();
+            let digest: [u8; 32] = Sha256::digest(&wire).into();
+            (wire.len(), crate::cloud_config::hex(&digest))
+        };
+        let answer = run(running, tokens("4 and 4", ms(150), ms(50)), ms(0), 8192).await;
+        let long = tokens(&"word ".repeat(1200), ms(100), ms(5));
+        let long = run(running, long, ms(0), 8192).await;
+        let busy = ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "busy").retry_after(5);
+        let refused = run(|_| Start::Refused(busy), vec![], ms(0), 8192).await;
+        let failed = vec![
+            (ms(100), Event::Started),
+            (ms(200), Event::Delta(crate::wiped::text("par"))),
+            (ms(400), Event::Error(crate::stream::GENERATION_FAILED)),
+        ];
+        let failed = run(running, failed, ms(0), 8192).await;
+        let capped = vec![(ms(100), Event::Started)];
+        let capped = run(running, capped, ms(20_000), 32).await;
+        let got = [&answer, &long, &refused, &failed, &capped].map(digest);
+        let want = [
+            (
+                20_527,
+                "a542d66239035144f22004d36bfa1990693d155f979358e1b43ba9292ea04e2b",
+            ),
+            (
+                33_679,
+                "29a5c2ebe9cfcbb19b53e5ad1d6a3bdc3f844f41703e8ab8681c0394b7b2c7db",
+            ),
+            (
+                20_527,
+                "5271aa5e5e3fa326f6d777ee285e0cd3938d4882695d4102a37122677361a1b0",
+            ),
+            (
+                20_527,
+                "079885e99f027cf865b3194b2f749f56c0b24e3126012c0f25d50b797e86e041",
+            ),
+            (
+                24_911,
+                "da9868c67304a2bbc5aaf0f67a57c193a40811b3d44a279d57c1712f12fe55e2",
+            ),
+        ]
+        .map(|(len, hex)| (len, hex.to_string()));
+        assert_eq!(got, want);
+    }
+
     /// An answer longer than 16 chunks can carry ends at the next power of
     /// two, the same sizes throughout.
     #[tokio::test(start_paused = true)]
@@ -1413,6 +1550,330 @@ mod tests {
         let ran = run(running, tokens("late", ms(5_000), ms(50)), ms(0), 8192).await;
         assert_eq!(ran.trace, expected(64));
         assert_eq!(deltas(&ran.content), "late");
+    }
+
+    // ── The metered stream ───────────────────────────────────────────────
+
+    /// What a meter was given, call by call: the stream's final `x0ne`
+    /// block, or `None`.
+    type Asked = std::sync::Arc<std::sync::Mutex<Vec<Option<String>>>>;
+
+    /// A meter that notes what it is given and answers a value of a
+    /// record's size, of `1`s for a stream that ended on its receipt, of
+    /// `0`s for another.
+    fn meter(asked: &Asked) -> Meter {
+        let asked = asked.clone();
+        Box::new(move |x0ne: Option<&str>| {
+            asked.lock().unwrap().push(x0ne.map(str::to_string));
+            Some(if x0ne.is_some() { "1" } else { "0" }.repeat(268))
+        })
+    }
+
+    /// A metered stream, read: its writes as they left, the record, the
+    /// chunks' bytes without their frames, what the meter was given.
+    struct Metered {
+        ran: Ran,
+        record: String,
+        asked: Vec<Option<String>>,
+    }
+
+    /// [`run`], the stream metered: one frame a write, but the last, which
+    /// is the record's frame then the final chunk's.
+    async fn run_metered(
+        start: impl FnOnce(UnboundedReceiver<Event>) -> Start,
+        script: Vec<(Duration, Event)>,
+        hold: Duration,
+        cap: u64,
+    ) -> Metered {
+        use x0ne_sdk::metered::{Demux, Frame};
+        let asked = Asked::default();
+        let signs = meter(&asked);
+        let c = E2eStream::DEFAULT;
+        let (sent, client) =
+            drive(c, start, script, hold, cap, move |body| body.metered(signs)).await;
+        assert!(!sent.broken, "broken after {} writes", sent.wire.len());
+        let (mut demux, mut chunks, mut record) = (Demux::new(), Vec::new(), None);
+        for (k, write) in sent.wire.iter().enumerate() {
+            let frames = demux.push(write).unwrap();
+            let last = k + 1 == sent.wire.len();
+            match (last, &frames[..]) {
+                (false, [Frame::Ohttp(chunk)]) => chunks.push(Bytes::from(chunk.clone())),
+                (true, [Frame::Record(value), Frame::Ohttp(chunk)]) => {
+                    record = Some(value.clone());
+                    chunks.push(Bytes::from(chunk.clone()));
+                }
+                _ => panic!("write {k}: {} frames, the last: {last}", frames.len()),
+            }
+        }
+        demux.end().unwrap();
+        let (status, content) = open(client, &chunks);
+        let asked = asked.lock().unwrap().clone();
+        Metered {
+            ran: Ran {
+                trace: sent.trace,
+                status,
+                content,
+                cancelled: sent.cancelled,
+                wire: chunks,
+            },
+            record: record.unwrap(),
+            asked,
+        }
+    }
+
+    /// One way a stream goes: its name, whether it is refused before the
+    /// model, its script, how long its generation holds its channel, its
+    /// cap, and whether it ends on its receipt.
+    type Way = (
+        &'static str,
+        Option<ApiError>,
+        Vec<(Duration, Event)>,
+        Duration,
+        u64,
+        bool,
+    );
+
+    /// Every way a stream ends: on its receipt, of one token or many;
+    /// refused before the model; failed after its start, by an error, a
+    /// panic, a silence, its cap, and its cap with its receipt heard but its
+    /// text not all sent.
+    fn ways() -> Vec<Way> {
+        let long = "word ".repeat(1200);
+        let role = (ms(100), Event::Started);
+        let busy = ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "busy").retry_after(5);
+        let failed = vec![
+            role.clone(),
+            (ms(200), Event::Delta(crate::wiped::text("par"))),
+            (ms(400), Event::Error(crate::stream::GENERATION_FAILED)),
+        ];
+        let day = Duration::from_secs(200);
+        vec![
+            (
+                "one token",
+                None,
+                tokens("4", ms(150), ms(50)),
+                ms(0),
+                8192,
+                true,
+            ),
+            (
+                "many tokens",
+                None,
+                tokens(&long, ms(100), ms(5)),
+                ms(0),
+                8192,
+                true,
+            ),
+            ("refused", Some(busy), vec![], ms(0), 8192, false),
+            ("failed", None, failed, ms(0), 8192, false),
+            ("panicked", None, vec![role.clone()], ms(0), 8192, false),
+            ("stalled", None, vec![role.clone()], day, 8192, false),
+            ("capped", None, vec![role], ms(20_000), 64, false),
+            (
+                "cut",
+                None,
+                tokens(&long, ms(100), ms(0)),
+                ms(20_000),
+                16,
+                false,
+            ),
+        ]
+    }
+
+    fn starts(refused: Option<ApiError>) -> impl FnOnce(UnboundedReceiver<Event>) -> Start {
+        move |rx| match refused {
+            Some(e) => Start::Refused(e),
+            None => running(rx),
+        }
+    }
+
+    /// SECURITY: a carrier that meters a stream learns no time and no count
+    /// it did not have. Whatever way the stream goes, its metered body
+    /// leaves in as many writes, at the same instants, each 5 bytes longer
+    /// and the last 278; and, its frames taken off, it is the unmetered body
+    /// byte for byte. A failure is a time, a size or a chunk that says
+    /// something of the answer to the carrier that bills it.
+    #[tokio::test(start_paused = true)]
+    async fn chunks_and_ticks_are_the_same_with_and_without_a_reference() {
+        for (name, refused, script, hold, cap, _) in ways() {
+            let plain = run(starts(refused.clone()), script.clone(), hold, cap).await;
+            let metered = run_metered(starts(refused), script, hold, cap).await;
+            let n = plain.trace.len();
+            let framed: Trace = plain
+                .trace
+                .iter()
+                .enumerate()
+                .map(|(k, (at, size))| (*at, size + if k + 1 == n { 278 } else { 5 }))
+                .collect();
+            assert_eq!(metered.ran.trace, framed, "{name}");
+            assert_eq!(metered.ran.wire, plain.wire, "{name}");
+            assert_eq!(metered.ran.cancelled, plain.cancelled, "{name}");
+        }
+    }
+
+    /// [`expected`], as a metered stream leaves it: a frame's head more a
+    /// chunk, the record's frame more in the last write.
+    fn expected_metered(chunks: u64) -> Trace {
+        let mut trace = expected(chunks);
+        for write in &mut trace {
+            write.1 += 5;
+        }
+        trace.last_mut().unwrap().1 += 273;
+        trace
+    }
+
+    /// A carrier that waits 30 s at most for a frame never cuts a sound
+    /// stream: a metered one writes one frame at each tick from its request
+    /// on, while the request waits 5 s for its turn, and while its prompt is
+    /// read, 80 s here from the generation's start to its first word. A
+    /// failure is a stream cut, and unbilled, for a long prompt.
+    #[tokio::test(start_paused = true)]
+    async fn a_metered_stream_writes_at_every_tick_while_its_prompt_is_read() {
+        let mut long_prompt = tokens("late", ms(80_000), ms(50));
+        long_prompt[0].0 = ms(100);
+        for (name, script, chunks) in [
+            ("waits", tokens("late", ms(5_000), ms(50)), 64),
+            ("reads", long_prompt, 1024),
+        ] {
+            let metered = run_metered(running, script, ms(0), 8192).await;
+            assert_eq!(metered.ran.trace, expected_metered(chunks), "{name}");
+            assert_eq!(deltas(&metered.ran.content), "late", "{name}");
+            assert_eq!(metered.record, "1".repeat(268), "{name}");
+        }
+    }
+
+    /// SECURITY: a metered generation that says nothing for [`STALL`], its
+    /// prompt's reading counted, before its first word or after, is told so
+    /// inside the stream and billed nothing: an error event, no receipt, the
+    /// zero record. Its frames go on at each tick to the next size, 1024
+    /// chunks here (102.4 s), and it is cancelled. A failure is a caller
+    /// billed for a model that hung.
+    #[tokio::test(start_paused = true)]
+    async fn a_metered_generation_mute_for_90_s_ends_in_error_and_the_zero_record() {
+        let started = (ms(100), Event::Started);
+        let word = (ms(300), Event::Delta(crate::wiped::text("par")));
+        for (said, script) in [("", vec![started.clone()]), ("par", vec![started, word])] {
+            let day = Duration::from_secs(200);
+            let metered = run_metered(running, script, day, 8192).await;
+            assert_eq!(metered.ran.trace, expected_metered(1024), "{said:?}");
+            assert_eq!(deltas(&metered.ran.content), said);
+            assert!(metered.ran.content.contains(STALLED), "{said:?}");
+            assert!(!metered.ran.content.contains("\"x0ne\":{"), "{said:?}");
+            assert_eq!(metered.record, "0".repeat(268), "{said:?}");
+            assert_eq!(metered.asked, [None], "{said:?}");
+            assert!(metered.ran.cancelled, "{said:?}");
+        }
+    }
+
+    /// The floor holds: a metered answer of one token, and a refusal, are 16
+    /// chunks, the last at the 16th tick, 20880 bytes in all. A failure is a
+    /// short answer told by its length to the carrier that bills it.
+    #[tokio::test(start_paused = true)]
+    async fn the_floor_of_a_referenced_stream_is_still_16_chunks() {
+        for (name, refused, script, hold, cap, _) in ways() {
+            if !["one token", "refused"].contains(&name) {
+                continue;
+            }
+            let trace = run_metered(starts(refused), script, hold, cap)
+                .await
+                .ran
+                .trace;
+            assert_eq!(trace.len(), 16, "{name}");
+            assert_eq!(trace[15].0, T * 16 + PREPARE_AHEAD, "{name}");
+            assert_eq!(trace.iter().map(|w| w.1).sum::<usize>(), 20_880, "{name}");
+        }
+    }
+
+    /// SECURITY: the record, zero or not, leaves in the write of the final
+    /// chunk, at its tick, in one size: only what the record says tells a
+    /// failed stream from a served one, never when or how long it is. A
+    /// failure is an outcome read off the wire by the host, which holds no
+    /// key and no record.
+    #[tokio::test(start_paused = true)]
+    async fn the_last_frame_leaves_at_the_same_tick_zero_record_or_not() {
+        let mut lasts = Vec::new();
+        for (name, refused, script, hold, cap, receipt) in ways() {
+            let metered = run_metered(starts(refused), script, hold, cap).await;
+            let (at, size) = metered.ran.trace[metered.ran.trace.len() - 1];
+            assert_eq!(size, 273 + 5 + 1 + 16_384 + 16, "{name}");
+            assert_eq!(metered.record == "1".repeat(268), receipt, "{name}");
+            if metered.ran.trace.len() == 16 {
+                lasts.push((receipt, at));
+            }
+        }
+        let at = T * 16 + PREPARE_AHEAD;
+        assert_eq!(lasts.iter().filter(|l| **l == (true, at)).count(), 1);
+        assert_eq!(lasts.iter().filter(|l| **l == (false, at)).count(), 4);
+        assert_eq!(lasts.len(), 5);
+    }
+
+    /// SECURITY: a stream is billed by the receipt its caller reads in its
+    /// final chunk, and by nothing else. The meter is asked once a stream:
+    /// for the very `x0ne` block of the final event when that chunk carries
+    /// it, for the zero record when the stream is refused, fails, falls
+    /// silent or meets its cap, even with its receipt heard already. A
+    /// failure is a caller billed for an answer it was told failed.
+    #[tokio::test(start_paused = true)]
+    async fn a_stream_is_metered_by_the_receipt_it_ends_on_or_as_zero() {
+        let Event::Final(sent) = finale(1) else {
+            unreachable!()
+        };
+        for (name, refused, script, hold, cap, receipt) in ways() {
+            let metered = run_metered(starts(refused), script, hold, cap).await;
+            let (asked, content) = (metered.asked, metered.ran.content);
+            assert_eq!(content.contains("\"x0ne\":{"), receipt, "{name}");
+            assert_eq!(content.contains("[DONE]"), receipt, "{name}");
+            let want = receipt.then(|| sent.x0ne_json.clone());
+            assert_eq!(asked, [want], "{name}");
+        }
+    }
+
+    /// SECURITY: a stream whose record cannot be signed, or is not of a
+    /// record's size, breaks before its final chunk: its body ends in an
+    /// error, 15 frames in, and no reader takes it for a whole one. A failure
+    /// is an answer handed out whole that no carrier can bill.
+    #[tokio::test(start_paused = true)]
+    async fn a_metered_stream_with_no_record_breaks_before_its_final_chunk() {
+        for bad in [None, Some("1".repeat(267)), Some(String::new())] {
+            let signs: Meter = Box::new(move |_: Option<&str>| bad);
+            let script = tokens("4", ms(150), ms(50));
+            let c = E2eStream::DEFAULT;
+            let (sent, _) = drive(c, running, script, ms(0), 8192, move |b| b.metered(signs)).await;
+            assert!(sent.broken);
+            assert_eq!(sent.wire.len(), 15);
+            let mut demux = x0ne_sdk::metered::Demux::new();
+            for write in &sent.wire {
+                demux.push(write).unwrap();
+            }
+            let cut = demux.end().unwrap_err();
+            assert_eq!(cut, "frame: the body ended without its usage record");
+        }
+    }
+
+    /// A reader that leaves a metered stream cancels its generation, and
+    /// nothing is signed for it: the meter is never asked. A failure is a
+    /// record of an answer no one was given.
+    #[tokio::test(start_paused = true)]
+    async fn a_reader_that_leaves_cancels_the_generation_and_nothing_is_signed() {
+        let asked = Asked::default();
+        let now = Instant::now();
+        let (tx, rx) = unbounded_channel();
+        let (writer, _) = exchange();
+        let clock = Clock::every(now + T, T);
+        let body = SealedStream::new(running(rx), E2eStream::DEFAULT, 8192, writer, clock);
+        let mut body = Box::pin(body.metered(meter(&asked)));
+        for (_, event) in tokens("4 and 4", ms(0), ms(0)) {
+            tx.send(event).unwrap();
+        }
+        for k in 0..15 {
+            let write = std::future::poll_fn(|cx| body.as_mut().poll_frame(cx)).await;
+            let write = write.unwrap().unwrap().into_data().unwrap();
+            assert_eq!(write[0], 0, "write {k} is a chunk's frame");
+        }
+        assert!(!tx.is_closed());
+        drop(body);
+        assert!(tx.is_closed(), "the generation was not cancelled");
+        assert_eq!(asked.lock().unwrap().len(), 0);
     }
 
     /// The final chunk at the largest cadence (L = 4096) behind the fullest

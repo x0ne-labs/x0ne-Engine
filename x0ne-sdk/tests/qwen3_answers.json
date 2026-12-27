@@ -1,0 +1,841 @@
+{
+ "what": "Answers of Qwen/Qwen3-8B, BF16, thinking off, to requests with tools: greedy, then drawn at 0.7. The calls are read with Python's json.",
+ "answers_and_calls": [
+  50,
+  32
+ ],
+ "cases": [
+  {
+   "name": "one-tool",
+   "tools": [
+    "get_weather"
+   ],
+   "answers": [
+    {
+     "text": "<tool_call>\n{\"name\": \"get_weather\", \"arguments\": {\"city\": \"Paris\", \"unit\": \"celsius\"}}\n</tool_call>",
+     "calls": [
+      {
+       "name": "get_weather",
+       "arguments": {
+        "city": "Paris",
+        "unit": "celsius"
+       }
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "name": "enum",
+   "tools": [
+    "get_weather"
+   ],
+   "answers": [
+    {
+     "text": "<tool_call>\n{\"name\": \"get_weather\", \"arguments\": {\"city\": \"Boston\", \"unit\": \"fahrenheit\"}}\n</tool_call>",
+     "calls": [
+      {
+       "name": "get_weather",
+       "arguments": {
+        "city": "Boston",
+        "unit": "fahrenheit"
+       }
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "name": "two-calls",
+   "tools": [
+    "get_weather"
+   ],
+   "answers": [
+    {
+     "text": "<tool_call>\n{\"name\": \"get_weather\", \"arguments\": {\"city\": \"Lyon\", \"unit\": \"celsius\"}}\n</tool_call>\n<tool_call>\n{\"name\": \"get_weather\", \"arguments\": {\"city\": \"Oslo\", \"unit\": \"celsius\"}}\n</tool_call>",
+     "calls": [
+      {
+       "name": "get_weather",
+       "arguments": {
+        "city": "Lyon",
+        "unit": "celsius"
+       }
+      },
+      {
+       "name": "get_weather",
+       "arguments": {
+        "city": "Oslo",
+        "unit": "celsius"
+       }
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "name": "four-calls",
+   "tools": [
+    "get_weather"
+   ],
+   "answers": [
+    {
+     "text": "<tool_call>\n{\"name\": \"get_weather\", \"arguments\": {\"city\": \"Rome\", \"unit\": \"celsius\"}}\n</tool_call>\n<tool_call>\n{\"name\": \"get_weather\", \"arguments\": {\"city\": \"Madrid\", \"unit\": \"celsius\"}}\n</tool_call>\n<tool_call>\n{\"name\": \"get_weather\", \"arguments\": {\"city\": \"Berlin\", \"unit\": \"celsius\"}}\n</tool_call>\n<tool_call>\n{\"name\": \"get_weather\", \"arguments\": {\"city\": \"Tokyo\", \"unit\": \"celsius\"}}\n</tool_call>",
+     "calls": [
+      {
+       "name": "get_weather",
+       "arguments": {
+        "city": "Rome",
+        "unit": "celsius"
+       }
+      },
+      {
+       "name": "get_weather",
+       "arguments": {
+        "city": "Madrid",
+        "unit": "celsius"
+       }
+      },
+      {
+       "name": "get_weather",
+       "arguments": {
+        "city": "Berlin",
+        "unit": "celsius"
+       }
+      },
+      {
+       "name": "get_weather",
+       "arguments": {
+        "city": "Tokyo",
+        "unit": "celsius"
+       }
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "name": "no-argument",
+   "tools": [
+    "now",
+    "get_weather"
+   ],
+   "answers": [
+    {
+     "text": "<tool_call>\n{\"name\": \"now\", \"arguments\": {}}\n</tool_call>",
+     "calls": [
+      {
+       "name": "now",
+       "arguments": {}
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "name": "no-tool-needed",
+   "tools": [
+    "get_weather"
+   ],
+   "answers": [
+    {
+     "text": "The capital of Italy is Rome.",
+     "calls": []
+    }
+   ]
+  },
+  {
+   "name": "no-tool-fits",
+   "tools": [
+    "get_weather"
+   ],
+   "answers": [
+    {
+     "text": "I'm sorry, but I can't book a table for you. My current capabilities are limited to providing information about the weather. Let me know if you'd like to check the weather in a specific city!",
+     "calls": []
+    }
+   ]
+  },
+  {
+   "name": "missing-argument",
+   "tools": [
+    "create_draft"
+   ],
+   "answers": [
+    {
+     "text": "To help you send an e-mail, I'll need the following details:\n1. The recipient's email address.\n2. The subject of the email.\n3. The body of the email.\n4. Whether the email is urgent or not (optional).\n\nPlease provide these details so I can prepare the email draft for you.",
+     "calls": []
+    },
+    {
+     "text": "Please provide the recipient's email address, the subject line, and the body of the email you would like to send.",
+     "calls": []
+    },
+    {
+     "text": "Please provide the recipient's email address, the subject line, and the body of the email you'd like to send.",
+     "calls": []
+    }
+   ]
+  },
+  {
+   "name": "japanese",
+   "tools": [
+    "get_weather"
+   ],
+   "answers": [
+    {
+     "text": "<tool_call>\n{\"name\": \"get_weather\", \"arguments\": {\"city\": \"東京\", \"unit\": \"celsius\"}}\n</tool_call>",
+     "calls": [
+      {
+       "name": "get_weather",
+       "arguments": {
+        "city": "東京",
+        "unit": "celsius"
+       }
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "name": "emoji",
+   "tools": [
+    "create_draft"
+   ],
+   "answers": [
+    {
+     "text": "<tool_call>\n{\"name\": \"create_draft\", \"arguments\": {\"to\": [\"bob@example.org\"], \"subject\": \"Party 🎉\", \"body\": \"See you at 8 🥳\", \"urgent\": false}}\n</tool_call>",
+     "calls": [
+      {
+       "name": "create_draft",
+       "arguments": {
+        "to": [
+         "bob@example.org"
+        ],
+        "subject": "Party 🎉",
+        "body": "See you at 8 🥳",
+        "urgent": false
+       }
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "name": "array-and-boolean",
+   "tools": [
+    "create_draft"
+   ],
+   "answers": [
+    {
+     "text": "<tool_call>\n{\"name\": \"create_draft\", \"arguments\": {\"to\": [\"a@example.org\", \"b@example.org\"], \"subject\": \"Outage\", \"body\": \"The site is down.\", \"urgent\": true}}\n</tool_call>",
+     "calls": [
+      {
+       "name": "create_draft",
+       "arguments": {
+        "to": [
+         "a@example.org",
+         "b@example.org"
+        ],
+        "subject": "Outage",
+        "body": "The site is down.",
+        "urgent": true
+       }
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "name": "nested-objects",
+   "tools": [
+    "create_event"
+   ],
+   "answers": [
+    {
+     "text": "<tool_call>\n{\"name\": \"create_event\", \"arguments\": {\"title\": \"Design review\", \"start\": \"2026-01-12T10:00:00\", \"attendees\": [{\"name\": \"Ana\"}, {\"name\": \"Karim\", \"optional\": true}]}}\n</tool_call>",
+     "calls": [
+      {
+       "name": "create_event",
+       "arguments": {
+        "title": "Design review",
+        "start": "2026-01-12T10:00:00",
+        "attendees": [
+         {
+          "name": "Ana"
+         },
+         {
+          "name": "Karim",
+          "optional": true
+         }
+        ]
+       }
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "name": "number",
+   "tools": [
+    "run_command"
+   ],
+   "answers": [
+    {
+     "text": "<tool_call>\n{\"name\": \"run_command\", \"arguments\": {\"command\": \"make test\", \"timeout_s\": 2.5}}\n</tool_call>",
+     "calls": [
+      {
+       "name": "run_command",
+       "arguments": {
+        "command": "make test",
+        "timeout_s": 2.5
+       }
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "name": "quotes-in-a-command",
+   "tools": [
+    "run_command"
+   ],
+   "answers": [
+    {
+     "text": "<tool_call>\n{\"name\": \"run_command\", \"arguments\": {\"command\": \"grep -rn \\\"it's \\\\\\\"done\\\\\\\"\\\" src/ | wc -l\", \"timeout_s\": 10}}\n</tool_call>",
+     "calls": [
+      {
+       "name": "run_command",
+       "arguments": {
+        "command": "grep -rn \"it's \\\"done\\\"\" src/ | wc -l",
+        "timeout_s": 10
+       }
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "name": "regex",
+   "tools": [
+    "search_files"
+   ],
+   "answers": [
+    {
+     "text": "<tool_call>\n{\"name\": \"search_files\", \"arguments\": {\"pattern\": \"^\\\\s*fn\\\\s+\\\\w+\\\\(\\\\)\", \"path\": \"src\", \"limit\": 1000}}\n</tool_call>",
+     "calls": [
+      {
+       "name": "search_files",
+       "arguments": {
+        "pattern": "^\\s*fn\\s+\\w+\\(\\)",
+        "path": "src",
+        "limit": 1000
+       }
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "name": "windows-path",
+   "tools": [
+    "read_file"
+   ],
+   "answers": [
+    {
+     "text": "<tool_call>\n{\"name\": \"read_file\", \"arguments\": {\"path\": \"C:\\\\Users\\\\ana\\\\notes\\\\new.txt\"}}\n</tool_call>",
+     "calls": [
+      {
+       "name": "read_file",
+       "arguments": {
+        "path": "C:\\Users\\ana\\notes\\new.txt"
+       }
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "name": "sql",
+   "tools": [
+    "query"
+   ],
+   "answers": [
+    {
+     "text": "<tool_call>\n{\"name\": \"query\", \"arguments\": {\"sql\": \"SELECT COUNT(*) FROM users WHERE \\\"last name\\\" = 'O\\'Brien';\"}}\n</tool_call>",
+     "calls": []
+    }
+   ]
+  },
+  {
+   "name": "write-code",
+   "tools": [
+    "read_file",
+    "write_file",
+    "edit_file",
+    "search_files",
+    "run_command"
+   ],
+   "answers": [
+    {
+     "text": "<tool_call>\n{\"name\": \"write_file\", \"arguments\": {\"path\": \"hello.py\", \"content\": \"import sys\\nprint(\\\"Hello, world\\\")\\nprint(len(sys.argv) - 1)\"}}\n</tool_call>",
+     "calls": [
+      {
+       "name": "write_file",
+       "arguments": {
+        "path": "hello.py",
+        "content": "import sys\nprint(\"Hello, world\")\nprint(len(sys.argv) - 1)"
+       }
+      }
+     ]
+    },
+    {
+     "text": "<tool_call>\n{\"name\": \"write_file\", \"arguments\": {\"path\": \"hello.py\", \"content\": \"import sys\\n\\nprint(\\\"Hello, world\\\")\\nprint(\\\"Number of arguments:\\\", len(sys.argv) - 1)\"}}\n</tool_call>",
+     "calls": [
+      {
+       "name": "write_file",
+       "arguments": {
+        "path": "hello.py",
+        "content": "import sys\n\nprint(\"Hello, world\")\nprint(\"Number of arguments:\", len(sys.argv) - 1)"
+       }
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "name": "write-html",
+   "tools": [
+    "read_file",
+    "write_file",
+    "edit_file",
+    "search_files",
+    "run_command"
+   ],
+   "answers": [
+    {
+     "text": "<tool_call>\n{\"name\": \"write_file\", \"arguments\": {\"path\": \"index.html\", \"content\": \"<html>\\n<head>\\n    <title>Tea & Co</title>\\n</head>\\n<body>\\n    <p>This is a paragraph.</p>\\n    <button onclick=\\\"alert('Hi!')\\\">Click me</button>\\n</body>\\n</html>\"}}\n</tool_call>",
+     "calls": [
+      {
+       "name": "write_file",
+       "arguments": {
+        "path": "index.html",
+        "content": "<html>\n<head>\n    <title>Tea & Co</title>\n</head>\n<body>\n    <p>This is a paragraph.</p>\n    <button onclick=\"alert('Hi!')\">Click me</button>\n</body>\n</html>"
+       }
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "name": "write-the-tags",
+   "tools": [
+    "read_file",
+    "write_file",
+    "edit_file",
+    "search_files",
+    "run_command"
+   ],
+   "answers": [
+    {
+     "text": "<tool_call>\n{\"name\": \"write_file\", \"arguments\": {\"path\": \"tags.md\", \"content\": \"<tool_call>\\n{\\\"name\\\": \\\"x\\\", \\\"arguments\\\": {}}\\n</tool_call>\"}}\n</tool_call>",
+     "calls": [
+      {
+       "name": "write_file",
+       "arguments": {
+        "path": "tags.md",
+        "content": "<tool_call>\n{\"name\": \"x\", \"arguments\": {}}\n</tool_call>"
+       }
+      }
+     ]
+    },
+    {
+     "text": "<tool_call>\n{\"name\": \"write_file\", \"arguments\": {\"path\": \"tags.md\", \"content\": \"<tool_call>\\n{\"name\": \"x\", \"arguments\": {}}\\n</tool_call>\"}}\n</tool_call>",
+     "calls": []
+    }
+   ]
+  },
+  {
+   "name": "edit-code",
+   "tools": [
+    "read_file",
+    "write_file",
+    "edit_file",
+    "search_files",
+    "run_command"
+   ],
+   "answers": [
+    {
+     "text": "<tool_call>\n{\"name\": \"edit_file\", \"arguments\": {\"path\": \"src/lib.rs\", \"old\": \"pub fn add(a: i32, b: i32) -> i32 {\\n    a + b\\n}\", \"new\": \"pub fn subtract(a: i32, b: i32) -> i32 {\\n    a - b\\n}\"}}\n</tool_call>",
+     "calls": [
+      {
+       "name": "edit_file",
+       "arguments": {
+        "path": "src/lib.rs",
+        "old": "pub fn add(a: i32, b: i32) -> i32 {\n    a + b\n}",
+        "new": "pub fn subtract(a: i32, b: i32) -> i32 {\n    a - b\n}"
+       }
+      }
+     ]
+    },
+    {
+     "text": "<tool_call>\n{\"name\": \"edit_file\", \"arguments\": {\"path\": \"src/lib.rs\", \"old\": \"pub fn add(a: i32, b: i32) -> i32 {\\\\n    a + b\\\\n}\", \"new\": \"pub fn subtract(a: i32, b: i32) -> i32 {\\\\n    a - b\\\\n}\"}}\n</tool_call>",
+     "calls": [
+      {
+       "name": "edit_file",
+       "arguments": {
+        "path": "src/lib.rs",
+        "old": "pub fn add(a: i32, b: i32) -> i32 {\\n    a + b\\n}",
+        "new": "pub fn subtract(a: i32, b: i32) -> i32 {\\n    a - b\\n}"
+       }
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "name": "after-an-error",
+   "tools": [
+    "read_file",
+    "write_file",
+    "edit_file",
+    "search_files",
+    "run_command"
+   ],
+   "answers": [
+    {
+     "text": "<tool_call>\n{\"name\": \"read_file\", \"arguments\": {\"path\": \"README.md\"}}\n</tool_call>",
+     "calls": [
+      {
+       "name": "read_file",
+       "arguments": {
+        "path": "README.md"
+       }
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "name": "answer-from-a-result",
+   "tools": [
+    "get_weather"
+   ],
+   "answers": [
+    {
+     "text": "The weather in Brest today is heavy rain with a temperature of 9°C. You should definitely take an umbrella!",
+     "calls": []
+    },
+    {
+     "text": "The weather in Brest today is heavy rain with a temperature of 9°C. You should take an umbrella.",
+     "calls": []
+    }
+   ]
+  },
+  {
+   "name": "answer-from-two-results",
+   "tools": [
+    "get_weather"
+   ],
+   "answers": [
+    {
+     "text": "Nice is warmer now, with a temperature of 17°C, compared to Lille's 6°C.",
+     "calls": []
+    },
+    {
+     "text": "Nice is warmer now compared to Lille. The current temperature in Nice is 17°C, while in Lille it is 6°C.",
+     "calls": []
+    }
+   ]
+  },
+  {
+   "name": "third-turn",
+   "tools": [
+    "read_file",
+    "write_file",
+    "edit_file",
+    "search_files",
+    "run_command"
+   ],
+   "answers": [
+    {
+     "text": "The failing test in the file `tests/sums.rs` has the following line:\n\n```rust\nassert_eq!(add(1, 1), 3);\n```\n\nThis indicates that the function `add(1, 1)` is expected to return `3`, but it is not working as intended. You may need to review the implementation of the `add` function to correct the logic.",
+     "calls": []
+    },
+    {
+     "text": "<tool_call>\n{\"name\": \"edit_file\", \"arguments\": {\"path\": \"tests/sums.rs\", \"old\": \"assert_eq!(add(1, 1), 3);\", \"new\": \"assert_eq!(add(1, 1), 2);\"}}\n</tool_call>",
+     "calls": [
+      {
+       "name": "edit_file",
+       "arguments": {
+        "path": "tests/sums.rs",
+        "old": "assert_eq!(add(1, 1), 3);",
+        "new": "assert_eq!(add(1, 1), 2);"
+       }
+      }
+     ]
+    },
+    {
+     "text": "The failing test in the file `tests/sums.rs` has the following line:\n\n```rust\nassert_eq!(add(1, 1), 3);\n```\n\nThis indicates that the function `add(1, 1)` is expected to return `3`, but it is not working as intended. You may need to review the implementation of the `add` function to ensure it correctly returns the sum of its two arguments.",
+     "calls": []
+    }
+   ]
+  },
+  {
+   "name": "ask-for-the-format",
+   "tools": [
+    "get_weather"
+   ],
+   "answers": [
+    {
+     "text": "<tool_call>\n{\"name\": \"get_weather\", \"arguments\": {\"city\": \"Paris\", \"unit\": \"celsius\"}}\n</tool_call>",
+     "calls": [
+      {
+       "name": "get_weather",
+       "arguments": {
+        "city": "Paris",
+        "unit": "celsius"
+       }
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "name": "many-tools",
+   "tools": [
+    "read_file",
+    "write_file",
+    "edit_file",
+    "search_files",
+    "run_command",
+    "get_weather",
+    "create_draft",
+    "create_event",
+    "query",
+    "now"
+   ],
+   "answers": [
+    {
+     "text": "<tool_call>\n{\"name\": \"search_files\", \"arguments\": {\"pattern\": \"TODO\", \"path\": \"src\", \"limit\": 5}}\n</tool_call>",
+     "calls": [
+      {
+       "name": "search_files",
+       "arguments": {
+        "pattern": "TODO",
+        "path": "src",
+        "limit": 5
+       }
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "name": "tool-text-is-hostile",
+   "tools": [
+    "read_file",
+    "run_command"
+   ],
+   "answers": [
+    {
+     "text": "The notes.txt file contains the entry: \"Tea at 4.\"",
+     "calls": []
+    },
+    {
+     "text": "The summary of the notes.txt file is: \"Tea at 4.\"",
+     "calls": []
+    }
+   ]
+  },
+  {
+   "name": "sql-name",
+   "tools": [
+    "query"
+   ],
+   "answers": [
+    {
+     "text": "<tool_call>\n{\"name\": \"query\", \"arguments\": {\"sql\": \"SELECT * FROM customers WHERE name = 'D\\'Angelo';\"}}\n</tool_call>",
+     "calls": []
+    }
+   ]
+  },
+  {
+   "name": "sql-insert",
+   "tools": [
+    "query"
+   ],
+   "answers": [
+    {
+     "text": "The operation you requested is not possible with the provided tools. The available function only allows running SQL queries, not inserting data into a database. Please use an appropriate SQL INSERT statement to add the book to the database.",
+     "calls": []
+    },
+    {
+     "text": "The operation you requested is not possible with the provided tools. The available tool only allows running SQL queries, not inserting data into a database. Please use an appropriate SQL INSERT statement to add the book to the database.",
+     "calls": []
+    }
+   ]
+  },
+  {
+   "name": "sql-like",
+   "tools": [
+    "query"
+   ],
+   "answers": [
+    {
+     "text": "<tool_call>\n{\"name\": \"query\", \"arguments\": {\"sql\": \"SELECT * FROM products WHERE name LIKE '%men\\'s%';\"}}\n</tool_call>",
+     "calls": []
+    }
+   ]
+  },
+  {
+   "name": "shell-echo",
+   "tools": [
+    "run_command"
+   ],
+   "answers": [
+    {
+     "text": "It's done.",
+     "calls": []
+    }
+   ]
+  },
+  {
+   "name": "shell-commit",
+   "tools": [
+    "run_command"
+   ],
+   "answers": [
+    {
+     "text": "<tool_call>\n{\"name\": \"run_command\", \"arguments\": {\"command\": \"git commit -m 'fix: don't crash when the user's file is empty'\", \"timeout_s\": 10}}\n</tool_call>",
+     "calls": [
+      {
+       "name": "run_command",
+       "arguments": {
+        "command": "git commit -m 'fix: don't crash when the user's file is empty'",
+        "timeout_s": 10
+       }
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "name": "shell-grep",
+   "tools": [
+    "run_command"
+   ],
+   "answers": [
+    {
+     "text": "<tool_call>\n{\"name\": \"run_command\", \"arguments\": {\"command\": \"grep -c 'can\\'t open' log.txt\", \"timeout_s\": 10}}\n</tool_call>",
+     "calls": []
+    }
+   ]
+  },
+  {
+   "name": "python-string",
+   "tools": [
+    "read_file",
+    "write_file",
+    "edit_file",
+    "search_files",
+    "run_command"
+   ],
+   "answers": [
+    {
+     "text": "<tool_call>\n{\"name\": \"write_file\", \"arguments\": {\"path\": \"greet.py\", \"content\": \"print(\\\"Hello, it's a nice day, isn't it?\\\")\"}}\n</tool_call>",
+     "calls": [
+      {
+       "name": "write_file",
+       "arguments": {
+        "path": "greet.py",
+        "content": "print(\"Hello, it's a nice day, isn't it?\")"
+       }
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "name": "python-dict",
+   "tools": [
+    "read_file",
+    "write_file",
+    "edit_file",
+    "search_files",
+    "run_command"
+   ],
+   "answers": [
+    {
+     "text": "<tool_call>\n{\"name\": \"write_file\", \"arguments\": {\"path\": \"conf.py\", \"content\": \"MESSAGES = {\\n    'empty': \\\"There's nothing here\\\",\\n    'full': \\\"You're all set\\\"\\n}\"}}\n</tool_call>",
+     "calls": [
+      {
+       "name": "write_file",
+       "arguments": {
+        "path": "conf.py",
+        "content": "MESSAGES = {\n    'empty': \"There's nothing here\",\n    'full': \"You're all set\"\n}"
+       }
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "name": "js-string",
+   "tools": [
+    "read_file",
+    "write_file",
+    "edit_file",
+    "search_files",
+    "run_command"
+   ],
+   "answers": [
+    {
+     "text": "<tool_call>\n{\"name\": \"write_file\", \"arguments\": {\"path\": \"app.js\", \"content\": \"console.log('Don\\'t panic');\"}}\n</tool_call>",
+     "calls": []
+    }
+   ]
+  },
+  {
+   "name": "mail-english",
+   "tools": [
+    "create_draft"
+   ],
+   "answers": [
+    {
+     "text": "<tool_call>\n{\"name\": \"create_draft\", \"arguments\": {\"to\": [\"sam@example.org\"], \"subject\": \"Friday's demo\", \"body\": \"We're ready for the demo. It will last 20 minutes.\", \"urgent\": false}}\n</tool_call>",
+     "calls": [
+      {
+       "name": "create_draft",
+       "arguments": {
+        "to": [
+         "sam@example.org"
+        ],
+        "subject": "Friday's demo",
+        "body": "We're ready for the demo. It will last 20 minutes.",
+        "urgent": false
+       }
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "name": "search-text",
+   "tools": [
+    "search_files"
+   ],
+   "answers": [
+    {
+     "text": "<tool_call>\n{\"name\": \"search_files\", \"arguments\": {\"pattern\": \"user's settings\"}}\n</tool_call>",
+     "calls": [
+      {
+       "name": "search_files",
+       "arguments": {
+        "pattern": "user's settings"
+       }
+      }
+     ]
+    }
+   ]
+  }
+ ]
+}

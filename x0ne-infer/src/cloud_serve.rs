@@ -310,17 +310,18 @@ impl Default for HandshakeLimits {
     }
 }
 
-/// SECURITY: the write delay of the TLS connections of a TD
-/// of `config`: under the scope `sealed_caller` its session batch's reader
+/// SECURITY: the write delay of the TLS connections of a TD of `config`: under
+/// the scopes `sealed_caller` and `across_callers` its session batch's reader
 /// bound ([`crate::session_batch::READER_WAIT_AT_MOST`], the bound of the
-/// model it loads, which `serves_within_the_write_delay` holds to it);
-/// none under any other config, whose model of one request at a time waits
-/// for its reader and holds nothing of another request while it does.
-/// Decided from the config, before any connection: a connection taken
-/// before the model is loaded, and kept by the relay, carries chats after.
+/// model it loads, which `serves_within_the_write_delay` holds to it); none
+/// under any other config, whose model of one request at a time waits for its
+/// reader and holds nothing of another request while it does. Decided from the
+/// config, before any connection: a connection taken before the model is
+/// loaded, and kept by the relay, carries chats after.
 pub fn write_delay_of(config: &crate::cloud_config::CloudConfig) -> Option<Duration> {
     match crate::core_backend::CoreEngine::of(config.batch.as_ref()) {
-        crate::core_backend::CoreEngine::Session { .. } => {
+        crate::core_backend::CoreEngine::Session { .. }
+        | crate::core_backend::CoreEngine::SessionAcross { .. } => {
             Some(crate::session_batch::READER_WAIT_AT_MOST)
         }
         crate::core_backend::CoreEngine::One | crate::core_backend::CoreEngine::Batch { .. } => {
@@ -1777,12 +1778,12 @@ async fn e2e_chat(
         _ if chunked => return crate::e2e_gateway::refused(server.lease.refusal_at(asked)).await,
         _ => return crate::e2e_gateway::refusal(),
     };
-    // The carrier's reference: a usage record is signed for a whole answer
-    // only, so a malformed one, or one on a chunked request, is refused.
+    // The carrier's reference, which asks for the answer's usage record: a
+    // malformed one is refused, nothing opened.
     let reference = match headers.get(x0ne_sdk::usage::REFERENCE_HEADER) {
         None => None,
         Some(v) => match v.to_str().map(x0ne_sdk::usage::parse_reference) {
-            Ok(Ok(r)) if whole => Some(r),
+            Ok(Ok(r)) => Some(r),
             _ if chunked => {
                 return crate::e2e_gateway::refused(server.lease.refusal_at(asked)).await
             }
@@ -1823,6 +1824,7 @@ async fn e2e_chat(
             (st.clock)(),
             asked,
             terms,
+            reference,
         )
         .await;
     }
@@ -1843,12 +1845,14 @@ async fn e2e_chat(
 /// Whether `/v1` of a TD of `config` reads a chat's body in its turn, from
 /// the tick edge after it arrived ([`chat_on_edges`]), or first, as ever
 /// ([`chat`]): on the edges when the lease of that TD has lanes
-/// (`load`: `CoreEngine::lanes`), so under a batch of either scope, and
+/// (`load`: `CoreEngine::lanes`), so under a batch of any scope, and
 /// first without one.
 ///
 /// The scope `sealed_caller`: `/v1` stays served, each
 /// request a key of its own, alone in its steps
-/// (`CloudConfig::v1_batch_client`), and on the edges. The session batch's
+/// (`CloudConfig::v1_batch_client`), and on the edges. Under
+/// `across_callers` the model refuses it, on the edges too
+/// ([`crate::session_batch::SecretRequired`], 400). The session batch's
 /// lease has lanes as the blind batch's does, and with lanes a turn begins
 /// on the edge after its request arrived and nothing of the request is read
 /// before, on either route (`server::chat_answer`, `e2e_gateway::answer`,
@@ -2056,8 +2060,8 @@ pub(crate) async fn serve_tls_app(
 /// that delay, a reader that stops would keep an answer's body, and the
 /// text queued in it, for as long as it keeps its connection: such a model
 /// is refused when it is loaded, before anything is served. A TD of the
-/// scope `sealed_caller` has the session batch's bound as its write delay
-/// ([`write_delay_of`]); any other has none.
+/// scope `sealed_caller` or `across_callers` has the session batch's bound as
+/// its write delay ([`write_delay_of`]); any other has none.
 pub(crate) fn serves_within_the_write_delay(
     model: &dyn crate::backend::LoadedModel,
     write_delay: Option<Duration>,

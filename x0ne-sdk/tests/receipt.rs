@@ -77,6 +77,35 @@ fn an_answer_signed_by_the_attested_key_passes_and_shows_its_signed_fields() {
     assert_eq!(c.signed["session_public_key_hex"], hex(&m.key));
 }
 
+/// SECURITY: the question the receipt commits to is told from any other, by the
+/// answer's own salt. A failure is a caller who takes an answer to a question
+/// altered on its way.
+#[test]
+fn the_receipt_opens_on_the_prompt_it_commits_to_and_on_no_other() {
+    let c = check(&answer("4", &attested(), RECEIPT_DOMAIN, |_| {}), None).unwrap();
+    assert!(c.opens_prompt("q"));
+    for other in ["", "Q", "q ", "q\n", "4"] {
+        assert!(!c.opens_prompt(other), "{other:?}");
+    }
+    // Another label's commitment, another salt's, none, and one that is no text.
+    let salt = [9u8; 32];
+    for theirs in [
+        json!(commit(receipt::OUTPUT_LABEL, &salt, "q")),
+        json!(commit(receipt::PROMPT_LABEL, &[8; 32], "q")),
+        json!(null),
+        json!(1),
+    ] {
+        let m = answer("4", &attested(), RECEIPT_DOMAIN, |p| {
+            p["prompt_commitment_hex"] = theirs.clone();
+        });
+        assert!(!check(&m, None).unwrap().opens_prompt("q"), "{theirs}");
+    }
+    let m = answer("4", &attested(), RECEIPT_DOMAIN, |p| {
+        p.as_object_mut().unwrap().remove("prompt_commitment_hex");
+    });
+    assert!(!check(&m, None).unwrap().opens_prompt("q"));
+}
+
 #[test]
 fn a_signature_by_any_other_key_is_refused() {
     let m = answer(

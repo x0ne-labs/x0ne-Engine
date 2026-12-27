@@ -415,14 +415,17 @@ pub async fn capped_json(resp: reqwest::Response, max: usize) -> Result<Value, S
 /// An error in OpenAI's shape. Its `code` rides along as an extension of the answer
 /// ([`ErrorCode`]): the gateway's /metrics counts refusals by it, the body unread.
 pub fn error(status: StatusCode, kind: &str, code: &str, message: impl Into<String>) -> Response {
-    // Every refusal of this proxy is made here, and its message may quote another machine.
-    let message: String = message.into();
-    let message = crate::say::line(&message, crate::say::LINE_MAX);
-    let body =
-        json!({ "error": { "message": message, "type": kind, "param": null, "code": code } });
+    let body = error_body(kind, code, &message.into());
     let mut r = (status, Json(body)).into_response();
     r.extensions_mut().insert(ErrorCode(code.to_string()));
     r
+}
+
+/// The body of [`error`], also the event that ends a stream refused.
+pub fn error_body(kind: &str, code: &str, message: &str) -> Value {
+    // Every refusal of this proxy is made here, and its message may quote another machine.
+    let message = crate::say::line(message, crate::say::LINE_MAX);
+    json!({ "error": { "message": message, "type": kind, "param": null, "code": code } })
 }
 
 /// The `code` of an answer [`error`] made, as an extension of that answer: never sent.

@@ -204,8 +204,10 @@ jobs:
           cat dist-first/x0ne-proxy.sha256
 
   # The assets as users get them, before the draft: install.sh installs the
-  # archive (served on 127.0.0.1 as the release, ci/tests/installer.sh) and runs
-  # x0ne-engine in Debian 13, Ubuntu 24.04 and Fedora 43, and refuses on Alpine;
+  # archive and x0ne-proxy's, which it puts beside it (both served on 127.0.0.1
+  # as the release, ci/tests/installer.sh; the matrix refuses one without the
+  # other), and runs x0ne-engine and the x0ne-proxy beside x0ne in Debian 13,
+  # Ubuntu 24.04 and Fedora 43, and refuses on Alpine;
   # the .deb is installed, run and removed in Debian 13 and Ubuntu 24.04.
   check:
     name: check
@@ -230,6 +232,7 @@ jobs:
         env:
           CONTAINER: docker
           ENGINE_ARCHIVE: dist/x0ne-engine-${{ env.TARGET }}.tar.gz
+          PROXY_ARCHIVE: dist/x0ne-proxy-x86_64-unknown-linux-musl.tar.gz
           ENGINE_DEB: dist/x0ne-engine_amd64.deb
         run: bash ci/install-matrix.sh
 

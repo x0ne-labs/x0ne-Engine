@@ -59,7 +59,8 @@
 //!   (`as_secs_f64() * 1000.0 < 250.0`), read as 250 s;
 //! - a whole number a fn gives beside a `Duration` (`(u64, Duration)`); a JSON key with no word of
 //!   time in it (`"latency"`);
-//! - what follows `tokio::time::resume()`: a fn that pauses the clock is read as paused to its end.
+//! - a bound on the host's clock in a fn that also pauses tokio's, before `tokio::time::pause()` or
+//!   after `resume()`, or that writes `start_paused = false`: all of it is read as paused.
 //!
 //! The last three lines are held by a test
 //! (`what_the_header_says_is_not_seen_is_not_seen`). On 2026-12-23 no test of the workspace had a
@@ -1249,6 +1250,16 @@ const BESIDE: &[(&str, &str, &str)] = &[
         "how long a measure asks",
     ),
     (
+        "x0ne-infer/src/e2e_td_tests/metered.rs",
+        "a_busy_referenced_stream_has_no_record_and_may_be_sent_again",
+        "tokio's paused clock, which its helper stops",
+    ),
+    (
+        "x0ne-infer/src/e2e_td_tests/metered.rs",
+        "the_head_of_a_referenced_stream_leaves_one_tick_after_its_request",
+        "tokio's paused clock, which its helper stops",
+    ),
+    (
         "x0ne-infer/src/harden.rs",
         "unevictable_gain",
         "called by a test of host_clock alone",
@@ -1279,9 +1290,19 @@ const BESIDE: &[(&str, &str, &str)] = &[
         "5 s for a line of text",
     ),
     (
+        "x0ne-infer/src/metered_relay_tests.rs",
+        "a_client_that_leaves_still_cancels_the_td",
+        "a count of words, no time",
+    ),
+    (
         "x0ne-infer/src/remote_verify.rs",
         "the_line_and_the_stop_hold_with_callers_on_several_threads",
         "20 s for connections to be given back",
+    ),
+    (
+        "x0ne-infer/src/run_fixtures.rs",
+        "build",
+        "an offset in a log, no time",
     ),
     (
         "x0ne-infer/src/served_load_tests.rs",
@@ -1422,6 +1443,16 @@ const BESIDE: &[(&str, &str, &str)] = &[
         "x0ne-ohttp/tests/relay_gateway.rs",
         "a_byte_flipped_by_the_relay_in_the_request_is_refused_before_the_target",
         "an HTTP status, no time",
+    ),
+    (
+        "x0ne-proxy/tests/live.rs",
+        "a_stream_is_waited_for_as_long_as_the_gateway_may_take_and_no_longer",
+        "tokio's paused clock, which its helper stops",
+    ),
+    (
+        "x0ne-proxy/tests/live.rs",
+        "a_stream_that_does_not_end_is_cut_at_its_whole_wait",
+        "tokio's paused clock, which its helper stops",
     ),
     (
         "x0ne-proxy/tests/warm_key.rs",
@@ -2124,6 +2155,7 @@ impl Fixture {
             "session_batch.rs",
             "session_batch/tests.rs",
             "session_batch/tests/keys.rs",
+            "session_batch/tests/across.rs",
             "api_contract_tests.rs",
             "attest_v2.rs",
             "bench_load_tests.rs",
@@ -2824,6 +2856,10 @@ fn what_the_header_says_is_not_seen_is_not_seen() {
              json!({\"latency\": t.elapsed().as_millis() as u64}) }
          #[test] fn one() { let r = row(); assert!(r[\"latency\"].as_u64().unwrap() < 250); }",
         "#[tokio::test] async fn one() { tokio::time::pause(); call(); tokio::time::resume();
+             let t = tokio::time::Instant::now(); call(); assert!(t.elapsed() < WAIT); }",
+        "#[tokio::test] async fn one() { let t = tokio::time::Instant::now(); call();
+             assert!(t.elapsed() < WAIT); tokio::time::pause(); call(); }",
+        "#[tokio::test(start_paused = false)] async fn one() {
              let t = tokio::time::Instant::now(); call(); assert!(t.elapsed() < WAIT); }",
     ] {
         let named = beside(text);

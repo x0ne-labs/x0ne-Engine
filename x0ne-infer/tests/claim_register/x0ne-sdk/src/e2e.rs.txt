@@ -58,3 +58,14 @@ Entries eviction has read so far: a refused replay reads none.
 
 -- none key key+log: x0ne-sdk/src/e2e.rs replayguard::admit's window; no pin changes it: the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
 Admit the request id sealed at sent_at, at the gateway's now: no older than the window before the highest now seen, no further ahead of this now than the window, not held by the guard.
+
+-- none key key+log: the code of x0ne-sdk/src/e2e.rs it documents; the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+SECURITY: [Self::seal_chat_stream] for a stream whose carrier bills ([crate::metered]): reference goes inside the encryption ([referenced_body]), and the reader it returns takes the metered framing alone and a usage record the TD signed for that reference. Decided here, before anything is sent: nothing in the answer turns one kind of stream into the other. The caller gives reference to its carrier too, which sends it as [crate::usage::REFERENCE_HEADER]: a fresh one for each request, since a carrier cannot tell apart two answers under one.
+
+-- none key key+log: the code of x0ne-sdk/src/e2e.rs it documents; the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+SECURITY: the chat body of a metered stream: the caller's JSON object body with reference as its x0ne.reference (64 lowercase hex digits), inside the encryption, where no carrier changes it: the TD refuses a request whose carrier sends another. A body that names that one already is kept as it is; one that names another, or anything else there, is refused. Every copy made of the body is wiped as it drops.
+
+-- none key key+log: the code of x0ne-sdk/src/e2e.rs it documents; the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+The field of a chat request's x0ne options that carries the usage reference its receipt signs, inside the sealed request.
+-- none key key+log: x0ne-sdk/src/e2e.rs: Pending::across, read by receipt::check_answer_under; tested by e2e_sdk_tests::across_callers; no pin changes it: the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
+The key's batches_across_callers: what the receipt must sign.

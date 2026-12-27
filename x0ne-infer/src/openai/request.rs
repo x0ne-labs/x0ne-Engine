@@ -35,6 +35,9 @@ pub struct ChatRequest {
     /// absent or `null`: gpt-oss's effort ([`crate::harmony::asked_effort`]);
     /// every other model refuses it.
     pub reasoning_effort: Option<crate::harmony::Effort>,
+    /// The tools offered and the calls held, with every message: `messages` is
+    /// then empty. None for a request that has neither.
+    pub tools: Option<crate::tools::Conversation>,
     /// The non-OpenAI part of the request: the conversation, and an adapter
     /// every server refuses by name (`server::admit_chat`).
     pub x0ne: ChatRequestOptions,
@@ -200,8 +203,9 @@ fn not_taken(object: &str, name: &str, known: &[&str], why: &str) -> (StatusCode
 /// Fields accepted only at the value this engine has anyway: one choice.
 pub const PINNED_FIELDS: &[(&str, &str)] = &[("n", "1")];
 
-/// Tool calling, in the request and in its messages: not implemented, so
-/// refused with [`TOOLS_NOT_YET`] rather than answered without the tools.
+/// Tool calling, in the request and in its messages: read for a model prompted
+/// with tools ([`Reads::Tools`]), else refused with [`TOOLS_NOT_YET`] rather
+/// than answered without the tools.
 pub const TOOL_FIELDS: &[&str] = &[
     "tools",
     "tool_choice",
@@ -401,6 +405,9 @@ pub enum Reads {
     /// A model that speaks harmony ([`crate::backend::LoadedModel::speaks_harmony`]):
     /// [`HARMONY_FIELDS`] read.
     Harmony,
+    /// A model prompted with tools ([`crate::tools::prompted`]):
+    /// [`TOOL_FIELDS`] read, but the two OpenAI replaced.
+    Tools,
 }
 
 impl Reads {
@@ -410,9 +417,77 @@ impl Reads {
         if model.speaks_harmony() {
             Self::Harmony
         } else {
+            Self::of_session(&model.model_digest_hex())
+        }
+    }
+
+    /// What the relay passes on to a TD whose attested model has this digest, never harmony:
+    /// its sessions of gpt-oss take no request of `/v1`.
+    pub fn of_session(model_digest_hex: &str) -> Self {
+        if crate::tools::prompted(model_digest_hex) {
+            Self::Tools
+        } else {
             Self::Text
         }
     }
+}
+
+/// Whether `fields` has a word of tool calling, in the request or a message.
+fn names_tools(fields: &serde_json::Map<String, serde_json::Value>) -> bool {
+    use serde_json::Value;
+    let in_message = |m: &serde_json::Map<String, Value>| {
+        let role = m.get("role").and_then(Value::as_str);
+        role.is_some_and(|r| TOOL_ROLES.contains(&r))
+            || TOOL_MESSAGE_FIELDS.iter().any(|f| m.contains_key(*f))
+    };
+    let messages = fields.get("messages").and_then(Value::as_array);
+    TOOL_FIELDS.iter().any(|f| fields.contains_key(*f))
+        || messages.is_some_and(|m| m.iter().filter_map(Value::as_object).any(in_message))
+}
+
+/// The tools and calls of `body` read and taken out of it, its messages with
+/// them. None when it offers no tool and holds no call: `body` is then the
+/// request without tools it amounts to, read as every other one.
+fn take_tools(
+    body: &mut serde_json::Value,
+) -> Result<Option<crate::tools::Conversation>, (StatusCode, String)> {
+    use serde_json::{json, Value};
+    let Some(fields) = body.as_object_mut().filter(|f| names_tools(f)) else {
+        return Ok(None);
+    };
+    for (name, by) in [("functions", "tools"), ("function_call", "tool_choice")] {
+        if fields.contains_key(name) {
+            return Err(refusal(name, &format!("replaced by {by}")));
+        }
+    }
+    // OpenAI's switch for several calls in one answer: nothing here holds the
+    // model to one.
+    match fields.remove("parallel_tool_calls") {
+        None | Some(Value::Null | Value::Bool(true)) => {}
+        Some(_) => {
+            return Err(refusal(
+                "parallel_tool_calls",
+                "only true is supported: the model may write several calls",
+            ))
+        }
+    }
+    let mut tools = fields.remove("tools");
+    let mut choice = fields.remove("tool_choice");
+    let mut messages = fields.remove("messages").unwrap_or_default();
+    let read = crate::tools::Conversation::read(&messages, tools.as_ref(), choice.as_ref());
+    // SECURITY: what was read is in wiped memory, and what it was read from is
+    // wiped here: a tool's result is as private as a question.
+    for value in [&mut tools, &mut choice].into_iter().flatten() {
+        crate::batch_secret::wipe(value);
+    }
+    crate::batch_secret::wipe(&mut messages);
+    let read = read.map_err(|e| refusal(&e.field, e.why))?;
+    let plain = read.plain();
+    let held = plain.is_none().then_some(read);
+    let left = plain.iter().flatten();
+    let left = left.map(|m| json!({"role": m.role, "content": m.content}));
+    fields.insert("messages".into(), left.collect());
+    Ok(held)
 }
 
 /// A chat request for a model that does not speak harmony
@@ -429,11 +504,15 @@ pub fn parse_chat_request(body: serde_json::Value) -> Result<ChatRequest, (Statu
 /// server's and never by a word of the caller's own (`not_taken`), or
 /// out-of-range value, 422 for a field of the wrong shape.
 pub fn parse_chat_request_for(
-    body: serde_json::Value,
+    mut body: serde_json::Value,
     reads: Reads,
 ) -> Result<ChatRequest, (StatusCode, String)> {
     use serde_json::Value;
     let refuse = |field: String, why: &str| Err(refusal(&field, why));
+    let tools = match reads {
+        Reads::Tools => take_tools(&mut body)?,
+        Reads::Text | Reads::Harmony => None,
+    };
     let Some(fields) = body.as_object() else {
         return Err((
             StatusCode::UNPROCESSABLE_ENTITY,
@@ -459,7 +538,7 @@ pub fn parse_chat_request_for(
         }
         let Some((_, only)) = PINNED_FIELDS.iter().find(|(n, _)| n == name) else {
             let why = match reads {
-                Reads::Text => SUPPORTED,
+                Reads::Text | Reads::Tools => SUPPORTED,
                 Reads::Harmony => SUPPORTED_HARMONY,
             };
             return Err(not_taken("", name, OPENAI_FIELDS, why));
@@ -575,6 +654,18 @@ pub fn parse_chat_request_for(
             "not with response_format json_schema (the schema would mask the reasoning too)",
         );
     }
+    if thinking && tools.is_some() {
+        return refuse(
+            "chat_template_kwargs.enable_thinking".into(),
+            "not with tools or tool calls (their prompt is written with thinking off)",
+        );
+    }
+    if json_schema.is_some() && tools.as_ref().is_some_and(|t| t.offers_tools()) {
+        return refuse(
+            "response_format".into(),
+            "json_schema not with tools (the schema would mask a call)",
+        );
+    }
     // OpenAI's three names, gpt-oss's effort; every other model refuses it
     // by name before it runs (`server::admit_chat`). The value is never quoted.
     let reasoning_effort = match fields.get("reasoning_effort") {
@@ -641,6 +732,7 @@ pub fn parse_chat_request_for(
         thinking,
         enable_thinking,
         reasoning_effort,
+        tools,
         x0ne: wire.x0ne,
     })
 }
@@ -910,9 +1002,10 @@ mod tests {
     /// SECURITY: every consumer of a chat request outside this file parses
     /// it with [`super::parse_chat_request`], which refuses
     /// `reasoning_effort`, or with [`super::parse_chat_request_for`] under
-    /// what its model reads ([`super::Reads::of`]): never a `Reads` written
-    /// by hand. The TD's two routes are the consumers that read harmony. A
-    /// failure: a consumer that takes an effort its model does not apply.
+    /// what its model reads ([`super::Reads::of`], and for the relay
+    /// [`super::Reads::of_session`]): never a `Reads` written by hand. The
+    /// TD's two routes are the consumers that read harmony. A failure: a
+    /// consumer that takes an effort its model does not apply.
     #[test]
     fn every_consumer_parses_under_what_its_model_reads() {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
@@ -931,7 +1024,7 @@ mod tests {
             }
         }
         assert!(files.len() > 50, "{}", files.len());
-        let mut harmony_calls = Vec::new();
+        let (mut harmony_calls, mut session_calls) = (Vec::new(), Vec::new());
         for f in &files {
             if f.ends_with("openai/request.rs") {
                 continue;
@@ -944,13 +1037,17 @@ mod tests {
                 }
                 let call: String = src[at..].chars().take(160).collect();
                 let reads = call.contains("Reads::of(");
+                let session = call.contains("Reads::of_session(");
                 assert!(
-                    reads || call.contains("Reads::Text"),
+                    reads || session || call.contains("Reads::Text"),
                     "{}: a Reads written by hand: {call}",
                     f.display()
                 );
+                let file = f.file_name().unwrap().to_string_lossy().to_string();
                 if reads {
-                    harmony_calls.push(f.file_name().unwrap().to_string_lossy().to_string());
+                    harmony_calls.push(file);
+                } else if session {
+                    session_calls.push(file);
                 }
             }
         }
@@ -959,6 +1056,7 @@ mod tests {
             ["server.rs", "server.rs"],
             "{harmony_calls:?}"
         );
+        assert_eq!(session_calls, ["local_api.rs"], "{session_calls:?}");
     }
 
     /// OpenAI's `reasoning_effort` is read as one of its three names, `null`

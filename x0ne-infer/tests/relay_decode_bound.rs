@@ -120,7 +120,7 @@ fn checked(body: Vec<u8>) -> (usize, usize, bool) {
     let held = Held::since();
     let read = rt.block_on(async {
         let turn = gate.turn().await;
-        ChatBody::read(&turn, bytes, false)
+        ChatBody::read(&turn, bytes, false, "")
     });
     let most = held.most();
     let taken = matches!(&read, Ok((_, Ok(_))));

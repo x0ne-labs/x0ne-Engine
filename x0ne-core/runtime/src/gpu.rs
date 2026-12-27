@@ -2044,6 +2044,7 @@ impl Gpu {
         }
         let c = &self.core;
         c.bind()?;
+        c.unhooked(Hook::Launch, "cuGraphLaunch")?;
         bump(&c.tally.graph_launches);
         // SAFETY: a graph instantiated on this context, replayed on its stream; the ranges
         // its launches use are the caller's contract.

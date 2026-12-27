@@ -281,8 +281,10 @@ documentation that can drift. It does not carry all of the list below. Today:
   NRAS derives `ueid` otherwise, the server refuses genuine hardware and prints
   both values — it fails closed, not open. The serial is read through the
   guest's NVIDIA driver, so this binds the token to what the driver reports,
-  inside a guest the TDX half attests but whose image is not yet pinned (see
-  above).
+  inside a guest the TDX half attests. In cloud mode the client pins that
+  guest's image by its signed reference; outside it, the server pins by
+  default the measurements of this tree, taken from one boot and not signed,
+  and its operator can give others.
 - Time comes from the host: every freshness window (collateral, token
   expiry, gate staleness) rests on a clock the operator can move. On the GPU
   path a rollback of more than five minutes is now refused, because the NRAS
@@ -437,8 +439,8 @@ token left after 1.002 s with the wait and leaves after 0.015 s without
   in 0.051 and 0.067 s (medians of 20, two runs); each left after 1.00 s
   with the wait. A failure of the generation leaves when it happens
   (tested on a paused clock, not measured on a GPU).
-- **With lanes** (the batch of one client's requests, `batch` in the
-  session config, which no session config written by the CLI asks for yet),
+- **With lanes** (a batch: `batch` in the session config, which no session
+  config written by the CLI asks for yet),
   a whole answer's turn still begins
   on the 100 ms tick edge after the request arrived; the answer leaves when
   it is ready after that edge, or once its request is read when that is
@@ -471,25 +473,69 @@ of the VM can learn of that client from it:
   the host counts them on the network, as it counted them before the batch
   [deduced from the relay's code, `local_api::td_lanes`].
 - **The same count from the GPU's time, with the session engine.** The
-  engine this build steps is x0ne Core's blind batch: every step does the
+  engine of the scope `client` is x0ne Core's blind batch: every step does the
   same work whatever its slots hold, and the time of a decode step did not
   tell 1 live slot from 16 on an RTX 5090 (x0ne Core's README, "The blind
   batch's timing", measured there, not on an H100; the time of a prefill
-  step still follows the position of its chunk). The engine that is to
-  replace it for throughput (phase B, decided on 2026-12-11)
-  computes only the live requests: its steps take longer as more of the
-  client's requests run, and the host, who sees each step's transfers and
-  the GPU's power, can read how many run [deduced, not measured]. A batch of
-  constant shape that hides the count is research, not built.
+  step still follows the position of its chunk). The engine of the scopes
+  `sealed_caller` and `across_callers`, both off by default, is x0ne Core's
+  session engine. It computes only the live requests: its steps take
+  longer as more requests run, and the host, who sees each step's transfers
+  and the GPU's power, can read how many run [deduced, not measured].
+- **Which of its prompts is shorter, to a chunk.** Of the prompts a batch
+  is reading, the one with the fewest chunks left goes first, the oldest one
+  chunk in two: the order in which the answers start can tell the host the
+  rank of the prompts' lengths, where the padding of the requests on the
+  network gives a power of two [deduced from the code]. The time of each
+  chunk told it already, whatever the order.
 - **Not what a request says, nor another client's.** The count is of one
   client's requests; the frames of each stream stay on the 100 ms grid and
-  padded, and a batch never computes two clients' requests in one step.
+  padded, and the batch of one client never computes another client's
+  requests in its steps. The scope `across_callers` does: see
+  [the next section](#a-step-may-hold-several-callers-requests).
 
 A request whose prompt and answer do not fit a slot (`class` tokens) is
 refused (413) before the batch hears of it, where one request at a time
 holds the model's whole context. x0ne-sdk refuses a TD whose session config
 names a batch under the scope `client`. It takes one under `sealed_caller`,
-which is not served in this version.
+which is off by default, and so does x0ne-proxy. There a step holds
+the requests of one sealed secret. The people who share one x0ne-proxy share
+its secret: each can tell from the time of an answer that the others' requests
+run [deduced from the code, not measured], and none gets another's text.
+
+### A step may hold several callers' requests
+
+Under the session scope `across_callers`, one step of the GPU may compute the
+requests of different callers. It is off by default, and this version allows it
+for Qwen3 32B only, 4 callers at a time. x0ne-sdk and x0ne-proxy refuse such a
+TD unless they are told to take it (`Policy::across_callers`,
+`--accept-across-callers`).
+
+What such a TD leaves open between its callers:
+
+- **The separation between callers is software, not hardware.** TDX is
+  there to keep the host out of the TD. It does nothing between two callers
+  inside it, and the requests of several are in clear in one memory at once.
+  Each caller has its own lane, its own pages of keys and values, zeroed when
+  its request ends, and its own sealed answer. A flaw of the engine could
+  expose every caller whose request is in memory at that moment, not one.
+- **The pace of an answer tells of its neighbours.** The time of each turn of
+  the batch is computed from lengths and counts alone. So a caller, and the
+  host, can tell how many requests run beside its own and, in part, how long
+  their prompts and answers are [deduced from the code; the pace with 1 to 4
+  callers measured on 2026-12-26]. A step that runs over its time gives its
+  results at least one whole turn later, and that can be seen.
+- **A step that fails stops the whole batch.** Every caller in it gets an
+  error, and the TD serves nothing more: a request that comes after gets a 503
+  with the code `out_of_service`, and may go to another node.
+- **One secret has a quarter of the lanes.** At 4 lanes, that is one request
+  at a time. One more gets a 503 sealed as its answer: neither the relay nor
+  x0ne-proxy sends it again, so its caller must ask again. A secret is not an account.
+- **A quarter of the lanes is not a quarter of the TD.** A refused stream
+  keeps its place at the TD until its padded turn ends. So a caller who keeps
+  opening streams, refused or not, can leave no place to the others [measured
+  on a simulated TD, 2026-12-26]. The TD sets no limit by caller: the gateway
+  in front of it must.
 
 ### What a local caller can still hold at the relay
 
@@ -709,8 +755,10 @@ with the 120b, under a spread of 11 ms that would have hidden this one.
 - **Not measured**: whether more than these three kinds of prompt can be
   told apart; the same prompts fed one position per step
   (`--gpt-oss-prefill-chunk 1`); the time of a decode step against the
-  experts chosen; the 120b at another length; these
-  prompts through the TD's server.
+  experts chosen; the 120b between 1,000 and 8,191 ids; these prompts through
+  the TD's server. At 8,191 ids, on 2026-12-25 on an H100 in confidential
+  computing mode, the 120b's three medians were 1.0 ms apart at most, 0.006 %:
+  more than their spread.
 
 ### Conversations kept between turns
 
@@ -782,6 +830,45 @@ accepted as such:
   0. What this section describes ran on the engine before x0ne Core, which
   only the tests build now ([session-kv-cache.md](session-kv-cache.md)).
 
+### A tool's result can steer the model
+
+A model with tools reads what they return: a web page, a file, a mail. Whoever
+wrote that text can write instructions in it, and the model may follow them.
+Qwen3's chat template makes it easier: it marks a tool's result with
+`<tool_response>` and a call with `<tool_call>`, which are ordinary text, so a
+result that holds the same words looks like the template's own. The request's
+text is passed to the model as it came, and those words are not removed.
+
+No TEE protects against this, and no receipt shows it. A receipt says that the
+attested model wrote this text, calls included, for this prompt. It does not
+say that the call is one you want. So your program decides: check the arguments,
+and ask a person before a tool that writes, pays, sends or deletes.
+
+The receipt commits to the prompt, in which the tools and the results are
+written, under a salt that you receive. Neither the relay, nor x0ne-proxy, nor
+the SDK writes that prompt again to check it. `tool_call_id`, `tool_choice` and
+the order in which you sent the results of one turn are not in it.
+
+### Qwen3-8B often breaks an apostrophe in code
+
+The arguments of a call are JSON. Qwen3-8B often writes an apostrophe there as
+`\'`, which JSON does not allow: the call is then not read as a call, and its
+text stays in `content`. When the JSON is right, the code inside may still be
+wrong, such as `'Let's go!'` in JavaScript.
+
+Measured on 2026-12-25 with transformers on a CPU, not with this engine (BF16,
+thinking off). On 32 requests for SQL, shell, JavaScript or Python with an
+apostrophe or a quote in it, one greedy answer each, 7 calls were right, 10
+were lost, 13 held code that does not parse and 2 did something else than
+asked. On 30 requests of all kinds, three answers each (one greedy, two drawn
+at temperature 0.7), 80 answers of 90 were as wanted. Qwen3's other sizes were
+not measured.
+
+Nothing here repairs a call. Holding the model to valid JSON from the opening
+tag on was tried on the same 32 requests: no call was lost, but only 10 were
+right and 20 held code that does not parse. Your program should give the model
+the error it gets, and expect some calls in `content`.
+
 ### gpt-oss-120b does not pass its quality gate on the H100
 
 x0ne Core holds gpt-oss-120b to a quality gate whose values were written
@@ -832,6 +919,12 @@ checked with 0.2.0-beta.9 is accepted by its `x0ne-sdk` without a warning and
 refused by its `receipt::verify_signed` ([api.md](api.md#gpt-oss-harmony-its-channels-and-its-reasoning-effort)).
 What ran on that H100 is in [models.md](models.md#gpt-oss-120b-on-an-h100).
 
+The gate's five prompts hold 79 to 326 tokens. The model is served up to 8192
+tokens, the prompt and the answer together. At that length it was compared with
+the reference on 2026-12-25 on two texts only, of 8,000 tokens each, on one
+H100: on neither does its top token equal the reference's at 90 % of the
+positions, the gate's bound.
+
 ## What is left, in full
 
 Today, this is **not end-to-end confidential**, and the cloud path
@@ -843,7 +936,10 @@ published. A relay built from this tree takes only a reference signed by
 the key and shown in the log that it pins, so no session starts from it
 on a published image yet ([cloud.md](cloud.md)). A release build of the
 SDK without `test-anchor` admits an image reference only signed by the key
-and shown in the log it pins, and no image is published yet.
+and shown in the log it pins, and no image is published yet. What is
+published of image x0ne-cvm 0.2.17: its recipe, since 2026-12-24
+([x0ne OS](https://github.com/x0ne-labs/x0ne-OS)), and its signed reference,
+in x0ne proxy's pins ([x0ne proxy](../x0ne-proxy/README.md)).
 
 - On the relay path, your application speaks plain HTTP to the relay on
   your machine: the attested channel starts at the relay, not at the
@@ -859,7 +955,12 @@ and shown in the log it pins, and no image is published yet.
   TEST transparency log, through a relay built with debug assertions
   ([docs/hardware-runs.md](hardware-runs.md)); the SDK ran in Node,
   not in a browser tab, and no image is published for a release build of
-  the SDK to admit. Since 2026-10-31 the SDK keeps the log's
+  the SDK to admit, only the signed reference of x0ne-cvm 0.2.17. On
+  2026-12-23 the path ran once under the release key and log: a release build
+  of x0ne proxy, which verifies with this SDK,
+  admitted the reference of x0ne-cvm 0.2.17 from its pins and sealed one
+  question to a node of x0ne's hosted service
+  ([docs/hardware-runs.md](hardware-runs.md)). Since 2026-10-31 the SDK keeps the log's
   last verified checkpoint, as the caller's memory, and refuses a log that
   forks, goes back, or grows without a consistency proof (tested on the
   TEST log, not on hardware; [docs/sdk-e2e.md](sdk-e2e.md), "The
@@ -907,8 +1008,7 @@ and shown in the log it pins, and no image is published yet.
   one machine catches that fork only once the machine has seen both heads
   ([docs/cloud.md](cloud.md#the-transparency-log)).
 
-Next, in this order and without a date
-([sdk-e2e.md](sdk-e2e.md#what-is-left-in-order) details each step): the
+Not done today ([sdk-e2e.md](sdk-e2e.md#what-is-left) details each): the
 sealed stream opened in a browser tab; the TD fetching the OCSP responses of
 NVIDIA's signing chain; a third-party relay; for the cloud path, a published
 image; signed distribution of the SDK (npm, crates.io) and an external

@@ -180,7 +180,7 @@ else fail "make coverage builds in its own source and target, without sccache, a
 # env_clear() writes its default_*.profraw, and thrown away after; the copy on the host stays.
 if grep -q "srcopt=O " <<<"$run"; then pass "make coverage mounts the source as a throwaway overlay"
 else fail "make coverage mounts the source as a throwaway overlay" "[$run]"; fi
-if grep 'inside-coverage.sh' "$T/podman.log" | grep -q -- '--network=none'; then pass "make coverage measures with no network"
+if grep -q -- '--network=none' <<<"$(grep 'inside-coverage.sh' "$T/podman.log")"; then pass "make coverage measures with no network"
 else fail "make coverage measures with no network" "$(grep inside-coverage "$T/podman.log" | head -n 1)"; fi
 if [ -n "$WANT_FEATURES" ] && grep -q "features=$WANT_FEATURES\$" <<<"$run"; then pass "make coverage measures the feature set of make ci (ALL_FEATURES of ci/inside.sh)"
 else fail "make coverage measures the feature set of make ci (ALL_FEATURES of ci/inside.sh)" "want [$WANT_FEATURES], [$run]"; fi

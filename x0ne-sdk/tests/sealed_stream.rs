@@ -14,8 +14,14 @@ use x0ne_sdk::ohttp::{self, KeyConfig};
 use x0ne_sdk::receipt::{self, RECEIPT_DOMAIN};
 use x0ne_sdk::sealed_stream::{self, Framer, PendingStream, FINAL_CHUNK_BYTES, MIN_CHUNKS};
 
+/// The same stream in the frames of a carrier that bills.
+#[path = "sealed_stream/metered.rs"]
+mod metered;
+
 const DIGEST: &str = "4242424242424242424242424242424242424242424242424242424242424242";
 const NOW: u64 = 1_800_000_000;
+/// What the model read, by every receipt of this file.
+const PROMPT: &str = "the question, after its template";
 const L: E2eStream = E2eStream::DEFAULT;
 
 fn hex(b: &[u8]) -> String {
@@ -39,8 +45,13 @@ fn last_event_for(text: &str, signer: &SigningKey, reason: &str, f: &dyn Fn(&mut
     h.update(receipt::OUTPUT_LABEL);
     h.update(salt);
     h.update(text.as_bytes());
+    let mut asked = Sha256::new();
+    asked.update(receipt::PROMPT_LABEL);
+    asked.update(salt);
+    asked.update(PROMPT);
     let mut payload = json!({
         "model_digest_hex": DIGEST,
+        "prompt_commitment_hex": hex(&asked.finalize()),
         "output_commitment_hex": hex(&h.finalize()),
         "compute_device": "cpu",
         "session_public_key_hex": hex(session().verifying_key().as_bytes()),
@@ -199,7 +210,10 @@ fn a_stream_opens_delta_by_delta_and_its_receipt_checks_over_the_whole_text() {
     assert_eq!(a.text, "Hello, world");
     assert_eq!(a.finish_reason.as_deref(), Some("stop"));
     assert_eq!(a.chunks, MIN_CHUNKS);
-    assert_eq!(checked.unwrap().text, "Hello, world");
+    let checked = checked.unwrap();
+    assert_eq!(checked.text, "Hello, world");
+    // The salt comes with the final chunk, as with a whole answer.
+    assert!(checked.opens_prompt(PROMPT) && !checked.opens_prompt("Hello, world"));
 }
 
 /// SECURITY: the sizes a carrier reads are the cadence's, whatever the
@@ -409,6 +423,42 @@ fn a_failure_and_a_refusal_come_back_with_no_receipt() {
     assert!(checked.is_none());
 }
 
+/// The receipt comes back as the TD sent it, once it checked: what a caller
+/// keeps, or hands on for another to check. SECURITY: none beside an answer
+/// that no receipt covers, whatever its events carry. A failure: a receipt
+/// shown for a stream that ended in an error.
+#[test]
+fn the_receipt_comes_back_as_sent_and_only_once_checked() {
+    let x0ne = last_event("Hello", &session())["x0ne"].take();
+    let (p, wire) = stream(&["Hello"], MIN_CHUNKS);
+    let (a, checked, _) = read_all(p, &wire).unwrap();
+    assert!(checked.is_some());
+    assert_eq!(a.x0ne.as_ref(), Some(&x0ne));
+    // Whoever is handed it checks the receipt alone.
+    let handed = json!({ "x0ne": a.x0ne });
+    let key = session().verifying_key().to_bytes();
+    let again = receipt::check_text("Hello", &handed, &key, Some(DIGEST)).unwrap();
+    assert_eq!(Some(again), checked);
+
+    // An error event after a whole final event, and one that carries a receipt.
+    let error = json!({ "error": { "message": "stalled" }, "x0ne": x0ne });
+    let after = [sse(&last_event("Hello", &session())), sse(&error)].concat();
+    for tail in [after, sse(&error)] {
+        let (p, w) = exchange(L);
+        let events = answer_events(&["Hello"]);
+        let pts = plaintexts(L, 200, "text/event-stream", &events, &tail, MIN_CHUNKS);
+        let (a, checked, _) = read_all(p, &sealed(&mut Some(w), &pts)).unwrap();
+        assert!(checked.is_none() && a.error.is_some());
+        assert_eq!(a.x0ne, None);
+    }
+    let (p, w) = exchange(L);
+    let body = serde_json::to_vec(&error).unwrap();
+    let pts = plaintexts(L, 503, "application/json", &[body], b"", MIN_CHUNKS);
+    let (a, checked, _) = read_all(p, &sealed(&mut Some(w), &pts)).unwrap();
+    assert!(checked.is_none() && a.error.is_some());
+    assert_eq!(a.x0ne, None);
+}
+
 /// The plaintext is one Binary HTTP response of indeterminate length (RFC
 /// 9292 §3.2), the draft's content: its head, content chunks, the end of
 /// content and trailers, zeros. Any BHTTP reader reads it whole.
@@ -558,6 +608,11 @@ fn a_stream_whose_receipt_hides_or_invents_a_conversations_context_is_refused() 
     )
     .unwrap();
     assert_eq!(checked.unwrap().signed["context"]["turn"], json!(1));
+    // SECURITY: the handle is a bearer secret: in the object as sent, never
+    // in what a log prints of the answer.
+    let object = a.x0ne.as_ref().expect("the object as sent");
+    assert_eq!(object["conversation"]["handle"], issued.hex());
+    assert!(!format!("{a:?}").contains(&issued.hex()));
     assert_eq!(a.conversation.unwrap().handle, issued);
     let (a, checked, _) = stream_ending(
         &next,

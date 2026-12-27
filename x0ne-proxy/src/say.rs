@@ -54,6 +54,7 @@ pub const GATEWAY_CODES: &[&str] = &[
     "directory_unavailable",
     "first_payment_required",
     "fleet_busy",
+    "gateway_busy",
     "gateway_connection_lost",
     "gateway_error",
     "gateway_stopping",
@@ -138,6 +139,7 @@ pub const GATEWAY_CODES: &[&str] = &[
     "td_draining",
     "tier_required",
     "tlog_proof_unavailable",
+    "unbilled_starts_spent",
     "unknown_route",
     "usage_record_refused",
 ];

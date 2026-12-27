@@ -28,6 +28,14 @@ const SHARED: &[(&str, &str)] = &[
         "model_key_wire.rs",
         include_str!("../../x0ne-infer/src/model_key_wire.rs"),
     ),
+    (
+        "log_range.rs",
+        include_str!("../../x0ne-infer/src/log_range.rs"),
+    ),
+    (
+        "service_pins.rs",
+        include_str!("../../x0ne-infer/src/service_pins.rs"),
+    ),
     ("nras.rs", include_str!("../../x0ne-infer/src/nras.rs")),
     ("pcs.rs", include_str!("../../x0ne-infer/src/pcs.rs")),
     (

@@ -148,6 +148,54 @@ async fn a_session_batch_for_a_model_the_session_engine_refuses_is_refused_befor
     );
 }
 
+/// SECURITY: asked for a batch across callers, the relay writes that scope
+/// for a listed model, its shape as given. It refuses any other model, too
+/// few lanes, and the option without a session batch, before the config:
+/// nothing is created. Not asked, it never writes the scope.
+#[tokio::test]
+async fn the_relay_writes_the_scope_across_callers_for_a_listed_model_alone() {
+    // The relay runs on this thread, where the list is the injected one.
+    let _injected =
+        crate::cloud_config::InjectedModels::of(crate::cloud_config::InjectedModels::ONE);
+    let lab = Lab::new().await.short_tick();
+    let first = SessionBatch {
+        lanes: 4,
+        max_ctx: 8192,
+        chunk: 512,
+        pages: 0,
+    };
+    let few = SessionBatch { lanes: 3, ..first };
+    for (model, batch, asked, why) in [
+        ("qwen3:32b", Some(first), true, None),
+        ("qwen3:32b", Some(first), false, None),
+        ("qwen3:32b", Some(few), true, Some("at least 4")),
+        ("qwen3:32b", None, true, Some("needs --session-batch")),
+        (MODEL, Some(first), true, Some("across_callers")),
+    ] {
+        let mut args = args_batching(&lab, model, batch);
+        args.across_callers = asked;
+        let mut relay = start_relay(args, lab.env());
+        let Some(why) = why else {
+            let config = relay_config(&mut relay).await;
+            let scope = if asked {
+                ScopedBatch::AcrossCallers
+            } else {
+                ScopedBatch::SealedCaller
+            };
+            assert_eq!(config.config.batch, batch.map(scope));
+            relay.send(json!({ "v": 1, "cmd": "stop" })).await;
+            assert_eq!(relay.next().await["event"], "stopped");
+            assert_eq!(relay.exit().await, 0);
+            continue;
+        };
+        let said = relay.next().await;
+        assert_eq!(said["event"], "refused", "{model}: {said}");
+        let reason = said["reason"].as_str().unwrap();
+        assert!(reason.contains(why), "{model}: {reason}");
+        assert_ne!(relay.exit().await, 0);
+    }
+}
+
 /// A model of the session batch's kind for the TD's load: its requests
 /// batched within one client's, its reader bounded, as
 /// `crate::session_batch::SessionBatchModel` declares; it answers as any

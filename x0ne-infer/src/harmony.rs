@@ -988,6 +988,9 @@ pub(crate) mod scripted {
         }
     }
 
+    /// The context of gpt-oss's own config, past the one served: [`Model`] prepares for it.
+    const OWN_CONTEXT: usize = 131_072;
+
     /// The served digest the catalog pins for `name`.
     pub(crate) fn pinned(name: &str) -> String {
         let catalog = crate::registry::Catalog::embedded();
@@ -1037,7 +1040,7 @@ pub(crate) mod scripted {
         ) -> anyhow::Result<(String, (u32, u32))> {
             // A plain text through the plain loop: what a cloud TD's warm-up
             // asks of any model (`cloud_serve`), its text read by nobody.
-            let req = crate::stepped::prepare(&self.tok, prompt, max_tokens, 4096)?;
+            let req = crate::stepped::prepare(&self.tok, prompt, max_tokens, OWN_CONTEXT)?;
             let c = crate::stepped::run(
                 &self.tok,
                 &eos(&self.tok),
@@ -1062,7 +1065,7 @@ pub(crate) mod scripted {
                 .lock()
                 .unwrap()
                 .push(prompt.as_str().to_string());
-            let req = crate::stepped::prepare(&self.tok, prompt, params.max_tokens, 4096)?;
+            let req = crate::stepped::prepare(&self.tok, prompt, params.max_tokens, OWN_CONTEXT)?;
             let eos = eos(&self.tok);
             super::generate(&self.tok, &eos, &req, params, sink, |ids| {
                 self.opened.lock().unwrap().push(ids.to_vec());
@@ -1077,6 +1080,11 @@ pub(crate) mod scripted {
         }
         fn isolation(&self) -> Isolation {
             self.isolation
+        }
+        /// What `GptOssModel` reports of the gpt-oss it serves.
+        fn serving_limits(&self) -> Option<(usize, usize)> {
+            use crate::core_backend::{GPT_OSS_CONTEXT, GPT_OSS_PREFILL_CHUNK};
+            Some((GPT_OSS_CONTEXT, GPT_OSS_PREFILL_CHUNK))
         }
     }
 }
@@ -1952,7 +1960,7 @@ mod tests {
             (CONTEXT - 1, 64, 1),
             (CONTEXT - 100, 100, 100),
             (CONTEXT - 100, 101, 100),
-            (1000, 4096, CONTEXT - 1000),
+            (1000, 2 * CONTEXT, CONTEXT - 1000),
             (1000, 16, 16),
         ] {
             let (a, opened) = answer(tokens, budget);
@@ -1979,6 +1987,71 @@ mod tests {
                 })
             );
             assert_eq!(opened, 0, "a session was opened");
+        }
+    }
+
+    /// SECURITY: an answer that fills the served context, 8192 positions, leaves nothing: the
+    /// session's region, sized as x0ne Core's arena is, has a client value in all 8191 positions
+    /// fed, and is all zero once [`generate`] returns. The session is a double whose drop zeroes
+    /// the region; Core's own is `gpt_oss_core_tests`. A failure: a long answer kept in part.
+    #[test]
+    fn an_answer_that_fills_the_context_leaves_no_client_byte() {
+        use crate::backend::{GenerationParams, NoSink};
+        use std::cell::{Cell, RefCell};
+        struct Held<'a> {
+            script: scripted::Session,
+            region: &'a RefCell<Vec<u32>>,
+            fed: &'a Cell<usize>,
+        }
+        impl Drop for Held<'_> {
+            fn drop(&mut self) {
+                self.region.borrow_mut().fill(0);
+            }
+        }
+        impl crate::stepped::LogitsSession for Held<'_> {
+            fn logits(&self) -> &[f32] {
+                self.script.logits()
+            }
+            fn step(&mut self, token: u32) -> anyhow::Result<()> {
+                self.region.borrow_mut()[self.fed.get()] = token + 1;
+                self.fed.set(self.fed.get() + 1);
+                self.script.step(token)
+            }
+            fn finish(self) -> anyhow::Result<()> {
+                let held = self.region.borrow().iter().filter(|&&v| v != 0).count();
+                assert_eq!(held, self.fed.get(), "a position fed holds its value");
+                Ok(())
+            }
+        }
+        let tok = scripted::tokenizer();
+        let endless = format!(
+            "<|channel|> final <|message|> {}",
+            vec!["Paris"; 16_384].join(" ")
+        );
+        let script = scripted::ids(&tok, &endless);
+        for words in [1, 8000] {
+            let text = vec!["river"; words].join(" ");
+            let p = prompt(&[msg("user", &text)], Effort::DEFAULT, &day()).unwrap();
+            let req = crate::stepped::prepare(&tok, &p, 16_384, 131_072).unwrap();
+            let (region, fed) = (RefCell::new(vec![0u32; 8192]), Cell::new(0));
+            let params = GenerationParams::greedy(16_384);
+            let eos = scripted::eos(&tok);
+            let a = generate(&tok, &eos, &req, &params, &mut NoSink, |ids| {
+                for (at, id) in ids.iter().enumerate() {
+                    region.borrow_mut()[at] = id + 1;
+                }
+                fed.set(ids.len());
+                Ok(Held {
+                    script: scripted::Session::new(&tok, script.clone()),
+                    region: &region,
+                    fed: &fed,
+                })
+            })
+            .unwrap();
+            assert_eq!(a.prompt_tokens + a.completion_tokens, 8192, "{words}");
+            assert_eq!(a.channels.ending(), Ending::Length);
+            assert_eq!(fed.get(), 8191, "the last token is never fed");
+            assert!(region.borrow().iter().all(|&v| v == 0), "{words}: kept");
         }
     }
 

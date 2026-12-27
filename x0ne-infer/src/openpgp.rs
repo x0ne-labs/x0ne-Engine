@@ -138,9 +138,16 @@ impl<'a> Reader<'a> {
         let s = self.take(4)?;
         Ok(u32::from_be_bytes([s[0], s[1], s[2], s[3]]))
     }
+    /// A number, its length counted from its first bit set (RFC 9580 §3.2). Any other length is
+    /// refused, in version 4 packets too: GnuPG 2.4.7 writes none.
     fn mpi(&mut self) -> Result<(usize, &'a [u8]), String> {
         let bits = self.u16()?;
-        Ok((bits, self.take(bits.div_ceil(8))?))
+        let value = self.take(bits.div_ceil(8))?;
+        let unset = value.first().map_or(0, |b| b.leading_zeros() as usize);
+        if value.len() * 8 - unset != bits {
+            return Err(format!("a number whose length is not its own: {bits} bits"));
+        }
+        Ok((bits, value))
     }
     fn done(&self) -> bool {
         self.i == self.b.len()
@@ -1880,6 +1887,41 @@ mod tests {
             err.contains("differs") || err.contains("does not verify"),
             "{err}"
         );
+    }
+
+    /// Each number of a signature has one length, the bits of its value: any other that takes
+    /// the same bytes is refused, for values of 31 and 32 bytes, as GnuPG 2.4.7 writes them.
+    #[test]
+    fn a_number_written_with_another_length_is_refused() {
+        let (p, s) = (kp(1, T0), kp(2, T0));
+        let cert = Cert::parse(&keyring(&p, &s, 0)).unwrap();
+        let mut sizes = std::collections::BTreeSet::new();
+        for made in 0..2_000 {
+            let good = detached(&s, b"reference", T0 + made);
+            let at = |i: usize| usize::from(good[i]) << 8 | usize::from(good[i + 1]);
+            let unhashed = 2 + 6 + at(2 + 4);
+            let r = unhashed + 2 + at(unhashed) + 2;
+            let len = at(r).div_ceil(8);
+            let ss = r + 2 + len;
+            assert_eq!(ss + 2 + at(ss).div_ceil(8), good.len());
+            assert_eq!(cert.verify_detached(b"reference", &good, now()).err(), None);
+            for (name, i) in [("R", r), ("S", ss)] {
+                let (bits, bytes) = (at(i), at(i).div_ceil(8));
+                if !sizes.insert((name, bytes)) {
+                    continue;
+                }
+                for other in (bytes * 8 - 7..=bytes * 8).filter(|&b| b != bits) {
+                    let mut bad = good.clone();
+                    bad[i..i + 2].copy_from_slice(&u16::try_from(other).unwrap().to_be_bytes());
+                    let e = cert.verify_detached(b"reference", &bad, now()).unwrap_err();
+                    assert!(e.contains("length"), "{name}, {bits} written {other}: {e}");
+                }
+            }
+            if sizes.len() == 4 {
+                return;
+            }
+        }
+        panic!("no value of 31 bytes: {sizes:?}");
     }
 
     #[test]

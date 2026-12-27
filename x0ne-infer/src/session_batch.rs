@@ -1,11 +1,21 @@
-//! The session batch: the requests of one client served together by an
-//! engine that is not blind (x0ne Core's `SessionEngine`,
-//! phase B), its steps run back to back. A step holds the rows of the
+//! The session batch: requests served together by an engine that is not blind
+//! (x0ne Core's `SessionEngine`). A step holds the rows of the
 //! requests that have one and at most one chunk of one prompt; its time
 //! follows how many of them run, which the host may learn
 //! (docs/limitations.md, "A batch tells the host how many of the client's
-//! requests run"). Nothing of one client is ever in a step of another: the
-//! step thread admits the requests of one batch key at a time.
+//! requests run").
+//!
+//! Under the session scope `sealed_caller` the step thread admits the
+//! requests of one batch key at a time, nothing of one client is ever in a
+//! step of another, and the steps run back to back.
+//!
+//! Under the scope `across_callers`
+//! ([`SessionBatchModel`](crate::session_batch::SessionBatchModel::across_callers))
+//! it admits sealed requests of different keys together: each keeps its lane,
+//! its pages and its session, one key holds a quarter of the lanes at most,
+//! and a request of no secret is refused. The thread goes by turns, and a
+//! turn's times are computed from lengths and counts alone
+//! ([`TurnTime`](crate::session_batch::TurnTime)).
 //!
 //! An engine that steps the session batch is a
 //! [`SessionStep`](crate::session_batch::SessionStep): x0ne Core's
@@ -21,14 +31,14 @@
 //!   then joins, its place with it: the place stays taken for as long as
 //!   the thread holds the request in its line, its message in the channel
 //!   included, whatever its caller does meanwhile; the request at the head
-//!   of the line is opened when it is of
-//!   the batch's key (or no lane holds a request) and the engine can open it
+//!   of the line is opened when it is of the batch's key (or no lane holds a
+//!   request, or across callers) and the engine can open it
 //!   ([`SessionStep::can_open`](crate::session_batch::SessionStep::can_open):
 //!   a free lane, and free pages for every position it may write,
 //!   `prompt + max_tokens - 1`). Until then it waits, and every request
-//!   behind it waits with it: first come, first served, the batch drains
-//!   before it changes hands. Its wait is bounded on its own clock, from the
-//!   instant its place was taken
+//!   behind it waits with it: first come, first served; except across callers,
+//!   the batch drains before it changes hands. Its wait is bounded on its own
+//!   clock, from the instant its place was taken
 //!   ([`Line::wait`](crate::session_batch::Line::wait)): past it, it is
 //!   refused busy too
 //!   ([`LineWaitExpired`](crate::session_batch::LineWaitExpired));
@@ -39,10 +49,15 @@
 //! - only once it is opened, its lane and pages held, is its caller told it
 //!   started ([`crate::backend::TokenSink::started`], the 200 of a stream):
 //!   every refusal above comes before, and is an HTTP status;
-//! - its prompt goes through the engine one chunk a step, first come first
-//!   served; its last chunk gives its first token, and each step after it
-//!   one more: picked on the device (greedy), or on the host from its row
-//!   (sampling, a schema), the token handed back for the next step;
+//! - its prompt goes through the engine one chunk a step. Of the prompts
+//!   being read, the one with the fewest chunks left is read first, and the
+//!   oldest has one chunk in every `OLDEST_EVERY`: a short question does
+//!   not wait for a document to be read, and a document is read in twice
+//!   the chunks at most that it took in the order they came. A prompt is
+//!   cut the same way in any order. Its last chunk gives its
+//!   first token, and each step after it one more: picked on the device
+//!   (greedy), or on the host from its row (sampling, a schema), the token
+//!   handed back for the next step;
 //! - its answer is decided on a thread of its own, which owns everything
 //!   the model holds of the request, its prepared prompt first (`Ready`),
 //!   and hands each piece of text to its caller's thread, where the
@@ -126,6 +141,108 @@ pub const CHUNK_ALIGN: usize = 64;
 /// The largest chunk x0ne Core's session engine takes.
 pub const CHUNK_AT_MOST: usize = 4096;
 
+/// The oldest prompt being read has a chunk at least once in this many. So a
+/// prompt with n chunks left, its own and those of the prompts opened before
+/// it, is read within `OLDEST_EVERY * n` chunks, however many shorter ones
+/// join: in the order they came it took n.
+const OLDEST_EVERY: usize = 2;
+
+/// How long a turn of the step thread lasts across callers, for one model on
+/// the card it is served on: whole microseconds, the longest such turns take
+/// and a margin.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TurnTime {
+    /// A whole chunk read at position 0; a short one counts as whole.
+    pub read: u64,
+    /// More, per 1,000 positions before the chunk.
+    pub read_per_1000: u64,
+    /// More, when a lane answers (it is past its prompt and not at its end),
+    /// and in every turn that reads nothing.
+    pub write: u64,
+    /// More, per 1,000 positions the lanes that answer hold together.
+    pub write_per_1000: u64,
+    /// More, per page given back.
+    pub page: u64,
+}
+
+impl TurnTime {
+    /// SECURITY: the time of a turn that reads a chunk at position `chunk`, or
+    /// none, from lengths and counts alone. A lane that answers counts the
+    /// turns since its prompt was read, not its tokens: the time does not say
+    /// whose token was there.
+    fn of(&self, chunk: Option<usize>, lanes: &[Option<Lane>]) -> Duration {
+        let and_per_1000 = |base: u64, each: u64, positions: usize| {
+            let more = each.saturating_mul(positions as u64).div_ceil(1000);
+            base.saturating_add(more)
+        };
+        let read = chunk.map(|at| and_per_1000(self.read, self.read_per_1000, at));
+        let mut answering = chunk.is_none().then_some(0_usize);
+        let mut pages = 0_u64;
+        for l in lanes.iter().flatten() {
+            if l.release {
+                let positions = l.prompt.len().saturating_add(l.budget).saturating_sub(1);
+                pages = pages.saturating_add(positions.div_ceil(PAGE) as u64);
+            } else if l.live {
+                let held = l.prompt.len().saturating_add(l.turns.min(l.budget));
+                answering = Some(answering.unwrap_or(0).saturating_add(held));
+            }
+        }
+        let written = answering.map(|held| and_per_1000(self.write, self.write_per_1000, held));
+        let parts = [read, written, Some(self.page.saturating_mul(pages))];
+        let time = parts.into_iter().flatten().fold(0, u64::saturating_add);
+        Duration::from_micros(time)
+    }
+}
+
+/// What the step thread is told of the scope `across_callers`.
+#[derive(Clone)]
+struct Across {
+    turn: TurnTime,
+    late: std::sync::Arc<LateCounts>,
+}
+
+/// What came past its time across callers, counted and nothing more.
+#[derive(Default)]
+struct LateCounts {
+    /// [`SessionBatchModel::late_steps`].
+    steps: AtomicU64,
+    /// [`SessionBatchModel::tokens_not_in_time`].
+    tokens: AtomicU64,
+    /// Of each turn that had a step so far, when its results were to go out
+    /// and how long it was: for the tests.
+    #[cfg(test)]
+    turns: std::sync::Mutex<Vec<(Instant, Duration)>>,
+}
+
+impl LateCounts {
+    /// One more of `count`. The log has the count alone, at 1, 2, 4, 8...
+    fn one_more(count: &AtomicU64, what: &'static str) {
+        let late = count.fetch_add(1, Ordering::SeqCst).saturating_add(1);
+        if late.is_power_of_two() {
+            eprintln!("x0ne-infer: session batch across callers: {late} {what}");
+        }
+    }
+}
+
+impl Across {
+    /// SECURITY: waits until the results of a turn go out, and gives that
+    /// time: `at`, whatever its step held. A step that ended later is counted,
+    /// and its results go out whole turns of `time` later, so that how late it
+    /// was does not show.
+    fn hold_until(&self, at: Instant, time: Duration) -> Instant {
+        let past = Instant::now().saturating_duration_since(at);
+        let mut out = at;
+        if !past.is_zero() {
+            LateCounts::one_more(&self.late.steps, "late steps");
+            let turn = time.saturating_add(BETWEEN_TURNS);
+            let turns = past.as_nanos().div_ceil(turn.as_nanos());
+            out += turn.saturating_mul(u32::try_from(turns).unwrap_or(u32::MAX));
+        }
+        std::thread::sleep(out.saturating_duration_since(Instant::now()));
+        out
+    }
+}
+
 /// What a request whose row had no finite maximum is told: one fixed text,
 /// which names no value of it.
 const FAILED: &str = "the batch engine could not compute this answer";
@@ -136,8 +253,12 @@ const STOPPED: &str = "the batch engine stopped";
 /// How long the thread waits, after a step that handed rows to sessions
 /// that pick their tokens on the host, for those tokens before it runs the
 /// next step without them: a host pick that comes later goes into the step
-/// after. Steps are otherwise back to back.
+/// after. Steps are otherwise back to back, except across callers.
 const HOST_PICK_WAIT: Duration = Duration::from_millis(5);
+
+/// Across callers, the time from the results of a turn to the next one: for
+/// the lanes that pick on the host, and the same when none does.
+const BETWEEN_TURNS: Duration = Duration::from_millis(3);
 
 /// Requests a session batch keeps in its line, per lane: past `lanes` times
 /// this, a request is refused busy ([`LineFull`]) before it joins, whatever
@@ -269,6 +390,16 @@ pub struct ReaderStalled;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 #[error("{}", crate::server::OUT_OF_SERVICE_MESSAGE)]
 pub struct OutOfService;
+
+/// A request that names no caller, on a node whose steps hold different
+/// callers' ([`SessionBatchModel::across_callers`]): a `/v1` request, or a
+/// sealed one with no valid batch secret. Refused before it takes a place.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error(
+    "this node computes different callers' requests in the same steps: it takes sealed requests \
+     that carry a batch secret (x0ne.batch_secret, 64 lowercase hex digits), and no other"
+)]
+pub struct SecretRequired;
 
 /// A place in the line of a session batch: taken by the request before it
 /// joins, and carried by its join, then by the thread's entry for it, for
@@ -459,13 +590,16 @@ pub trait SessionStep: Send {
 
 /// A session's messages to the step thread.
 enum In {
+    /// The model's first message, before any join: its steps may hold sealed
+    /// requests of different keys ([`SessionBatchModel::across_callers`]).
+    AcrossCallers(Across),
     Join {
         id: u64,
         /// Its place in the line. Declared before `out`: a join dropped
         /// unread, with the thread's channel, gives its place back before
         /// its session can hear the channel closed.
         place: Place,
-        /// Whose request it is: a step holds requests of one key only.
+        /// Whose request it is: which others share its steps ([`may_share`]).
         key: BatchKey,
         prompt: wiped::Buf<u32>,
         mode: Mode,
@@ -604,6 +738,9 @@ enum Out {
     /// The request reached the head of the line with every lane free and
     /// the engine could not open it.
     Refused,
+    /// Its caller holds its share of the lanes already, across callers:
+    /// refused busy ([`LineFull`]) as it joined, nothing of it launched.
+    Busy,
     /// The batch stopped: [`STOPPED`], the one text every session a launch
     /// held is told.
     Stopped,
@@ -666,6 +803,8 @@ struct Lane {
     sent: usize,
     taken: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     seen_taken: usize,
+    /// Across callers, the turns since its prompt was read ([`TurnTime`]).
+    turns: usize,
     /// Its caller's departure, as its session publishes it.
     gone: Gone,
 }
@@ -699,19 +838,43 @@ fn batch_key(lanes: &[Option<Lane>]) -> Option<BatchKey> {
     lanes.iter().flatten().map(|l| l.key).next()
 }
 
-/// Whether every request in a lane has the same key.
-fn one_key(lanes: &[Option<Lane>]) -> bool {
+/// SECURITY: whether requests of the keys `a` and `b` may share a step: one
+/// key's do; two keys' only `across` callers, both from a valid sealed batch
+/// secret. Any other key shares with none.
+fn may_share(a: BatchKey, b: BatchKey, across: bool) -> bool {
+    a == b || (across && matches!((a, b), (BatchKey::Sealed(_), BatchKey::Sealed(_))))
+}
+
+/// Across callers, the most requests one key holds, in the lanes and the line
+/// together: a quarter of the lanes. Four callers at least fill an engine.
+fn share_of(lanes: usize) -> usize {
+    lanes / 4
+}
+
+/// Across callers, the fewest pages an engine serves with: one caller's share
+/// of the lanes, full, and a whole context for each of three other callers.
+pub(crate) fn pages_across(lanes: usize, max_ctx: usize) -> usize {
+    (share_of(lanes) + 3).saturating_mul(max_ctx / PAGE)
+}
+
+/// Whether every request in a lane may share its steps with the others:
+/// [`may_share`] is an equivalence, so each against the first is all of them.
+fn one_batch(lanes: &[Option<Lane>], across: bool) -> bool {
     let mut keys = lanes.iter().flatten().map(|l| l.key);
     let first = keys.next();
-    keys.all(|other| Some(other) == first)
+    keys.all(|other| first.is_some_and(|first| may_share(first, other, across)))
 }
 
 /// What the step thread keeps between two steps.
 struct Book {
+    /// Its steps may hold different callers' sealed requests ([`may_share`]).
+    across: Option<Across>,
     lanes: Vec<Option<Lane>>,
     waiting: VecDeque<Lane>,
     /// Lanes whose prompt is being prefilled, in the order they were opened.
     prefill: VecDeque<usize>,
+    /// Chunks given in a row to prompts that were not the oldest.
+    passed: usize,
     /// Host lanes handed a row by the last step, whose token is owed.
     owed: Vec<usize>,
     steps: u64,
@@ -834,6 +997,14 @@ impl Book {
     /// Takes one message of a session.
     fn take(&mut self, m: In) {
         match m {
+            In::AcrossCallers(across) => self.across = Some(across),
+            // Its prompt zeroed as it drops here, its place given back.
+            In::Join {
+                key, out, place, ..
+            } if self.across.is_some() && self.has_its_share(key) => {
+                drop(place);
+                let _ = out.send(Out::Busy);
+            }
             In::Join {
                 id,
                 place,
@@ -863,6 +1034,7 @@ impl Book {
                     sent: 0,
                     taken,
                     seen_taken: 0,
+                    turns: 0,
                     gone,
                 });
             }
@@ -898,6 +1070,14 @@ impl Book {
         }
     }
 
+    /// Across callers: whether the caller of `key` holds, in a lane or in the
+    /// line, all it may: [`share_of`] the lanes. A fixed number: a refusal
+    /// tells nothing of the others.
+    fn has_its_share(&self, key: BatchKey) -> bool {
+        let all = self.lanes.iter().flatten().chain(&self.waiting);
+        all.filter(|l| l.key == key).count() >= share_of(self.lanes.len())
+    }
+
     /// The request in lane `k` ends: its release goes in the next step, and
     /// no chunk of its prompt, no row and no token of it after that.
     fn release(&mut self, k: usize) {
@@ -907,6 +1087,33 @@ impl Book {
             lane.token = None;
             lane.owed_since = None;
         }
+    }
+
+    /// The lane whose prompt has the next chunk, of `rows` rows: the prompt
+    /// with the fewest chunks left, the oldest of them if several, or the
+    /// oldest of all when [`OLDEST_EVERY`] says so. All are of one client
+    /// ([`one_batch`]), and the count is nought again once none is read, which
+    /// comes before another client's: the order tells no client of another.
+    /// Across callers it does: a prompt waits for its neighbours' chunks.
+    fn next_read(&mut self, rows: usize) -> Option<usize> {
+        let left = |&k: &usize| {
+            let l = self.lanes[k].as_ref().filter(|l| !l.release && !l.live)?;
+            Some((k, (l.prompt.len() - l.done).div_ceil(rows)))
+        };
+        let mut reading = self.prefill.iter().filter_map(left);
+        let Some(oldest) = reading.next() else {
+            self.passed = 0;
+            return None;
+        };
+        let k = if self.passed + 1 >= OLDEST_EVERY {
+            oldest.0
+        } else {
+            // The first of equals: `min_by_key` keeps the order they came in.
+            let all = std::iter::once(oldest).chain(reading);
+            all.min_by_key(|&(_, chunks)| chunks)?.0
+        };
+        self.passed = if k == oldest.0 { 0 } else { self.passed + 1 };
+        Some(k)
     }
 
     /// The requests in a lane whose release is not asked yet, each with its
@@ -926,15 +1133,22 @@ impl Book {
     /// Whether a host lane handed a row by the last step still owes its
     /// token.
     fn owes(&self) -> bool {
-        self.owed.iter().any(|&k| {
+        self.owing() > 0
+    }
+
+    /// How many do.
+    fn owing(&self) -> usize {
+        let owes = |&&k: &&usize| {
             self.lanes[k]
                 .as_ref()
                 .is_some_and(|l| !l.release && l.token.is_none())
-        })
+        };
+        self.owed.iter().filter(owes).count()
     }
 
     /// SECURITY: requests into free lanes, first come first served, of one
-    /// batch key at a time. The batch's key is that of every request in a
+    /// batch key at a time, or of any sealed keys across callers
+    /// ([`may_share`]). The batch's key is that of every request in a
     /// lane, live, prefilling or releasing; a request of another key at the
     /// head of the line waits until no lane holds one, and every request
     /// behind it waits with it, those of the batch's key too: the batch
@@ -944,7 +1158,7 @@ impl Book {
     fn admit(&mut self, engine: &mut dyn SessionStep) -> Result<(), String> {
         let mut key = batch_key(&self.lanes);
         while let Some(head) = self.waiting.front() {
-            if key.is_some_and(|held| held != head.key) {
+            if key.is_some_and(|held| !may_share(held, head.key, self.across.is_some())) {
                 break;
             }
             // SECURITY: the look at its caller's departure and its open are
@@ -1155,6 +1369,12 @@ fn step_lines(
 /// until every sender is gone or the engine fails. The line's own wait is
 /// not kept here: each request counts it on its own clock
 /// ([`LaneSession::open`]), whatever a step takes.
+///
+/// SECURITY: across callers, while a lane is held, the thread goes by turns at
+/// times computed from lengths and counts alone. A turn hands out its results
+/// at its start and its [`TurnTime`], and the next one starts
+/// [`BETWEEN_TURNS`] later, whoever was ready, even when no lane was. A step
+/// that fails is told at once.
 fn run_lanes(
     engine: &mut dyn SessionStep,
     from: &Receiver<In>,
@@ -1167,9 +1387,11 @@ fn run_lanes(
         ..
     } = engine.shape();
     let mut book = Book {
+        across: None,
         lanes: (0..n).map(|_| None).collect(),
         waiting: VecDeque::new(),
         prefill: VecDeque::new(),
+        passed: 0,
         owed: Vec::new(),
         steps: 0,
         joins: 0,
@@ -1184,6 +1406,8 @@ fn run_lanes(
     let mut words: wiped::Buf<u32> = wiped::Buf::default();
     // No step has work: wait for a session before looking again.
     let mut idle = false;
+    // Across callers, when the next turn starts.
+    let mut next: Option<Instant> = None;
     loop {
         if idle {
             let got = match book.next_stall() {
@@ -1199,9 +1423,11 @@ fn run_lanes(
                 }
             }
         }
-        // The host picks the last step owes, a short while.
-        let until = Instant::now() + HOST_PICK_WAIT;
-        while book.owes() {
+        // The host picks the last step owes, a short while; across callers,
+        // until the turn's own time, whoever has picked.
+        let turn = next.take();
+        let until = turn.unwrap_or_else(|| Instant::now() + HOST_PICK_WAIT);
+        while turn.is_some() || book.owes() {
             let left = until.saturating_duration_since(Instant::now());
             match from.recv_timeout(left) {
                 Ok(m) => book.take(m),
@@ -1211,6 +1437,11 @@ fn run_lanes(
                     return;
                 }
             }
+        }
+        if let Some(across) = book.across.as_ref().filter(|_| turn.is_some()) {
+            // A token not there yet goes into a later step, as under any scope.
+            let tokens = &across.late.tokens;
+            (0..book.owing()).for_each(|_| LateCounts::one_more(tokens, "tokens not in time"));
         }
         book.owed.clear();
         loop {
@@ -1234,8 +1465,9 @@ fn run_lanes(
             return;
         }
         // Checked again on every step, whatever admitted them: a step never
-        // holds requests of two keys; the batch stops rather than run one.
-        if !one_key(&book.lanes) {
+        // holds requests of two keys that may not share it; the batch stops
+        // rather than run one.
+        if !one_batch(&book.lanes, book.across.is_some()) {
             book.stop(Some("two batch keys in a step"));
             return;
         }
@@ -1253,9 +1485,13 @@ fn run_lanes(
         for (op, lane) in ops.iter_mut().zip(book.lanes.iter_mut()) {
             *op = op_for(lane.as_mut());
         }
-        // The first prompt opened and not released: one chunk of it.
-        let chunk = book.prefill.iter().find_map(|&k| {
-            let l = book.lanes[k].as_ref().filter(|l| !l.release && !l.live)?;
+        if book.across.is_some() {
+            let live = book.lanes.iter_mut().flatten().filter(|l| l.live);
+            live.for_each(|l| l.turns = l.turns.saturating_add(1));
+        }
+        // One chunk of one prompt.
+        let chunk = book.next_read(rows).and_then(|k| {
+            let l = book.lanes[k].as_ref()?;
             let start = l.done;
             let end = start.saturating_add(rows).min(l.prompt.len());
             Some(ChunkIn {
@@ -1265,8 +1501,18 @@ fn run_lanes(
                 last: end == l.prompt.len(),
             })
         });
+        // Across callers, when this turn hands out its results and how long it
+        // lasts: known before its step runs.
+        let out = book.across.clone().map(|across| {
+            let time = across.turn.of(chunk.map(|c| c.offset), &book.lanes);
+            (across, turn.unwrap_or_else(Instant::now) + time, time)
+        });
         if chunk.is_none() && ops.iter().all(|op| *op == LaneOp::Idle) {
-            idle = true;
+            // No lane is ready. Across callers the turn lasts as the others do
+            // while one is held; the locks of the look go before the wait.
+            let some = book.lanes.iter().any(Option::is_some);
+            next = out.filter(|_| some).map(|(_, at, _)| at + BETWEEN_TURNS);
+            idle = next.is_none();
             continue;
         }
         idle = false;
@@ -1300,7 +1546,14 @@ fn run_lanes(
             Ok(()) if words.len() != n => {
                 Some("a step returned a word count not of its lanes".into())
             }
-            Ok(()) => dispatch(&mut book, &ops, prefilled, &words, engine),
+            Ok(()) => {
+                next = out.map(|(across, at, time)| {
+                    #[cfg(test)]
+                    across.late.turns.lock().unwrap().push((at, time));
+                    across.hold_until(at, time) + BETWEEN_TURNS
+                });
+                dispatch(&mut book, &ops, prefilled, &words, engine)
+            }
         };
         ops.iter_mut().for_each(Zeroize::zeroize);
         words.zeroize();
@@ -1588,6 +1841,10 @@ impl LaneSession {
                     }
                     .into());
                 }
+                Out::Busy => {
+                    session.open = false;
+                    return Err(LineFull.into());
+                }
                 Out::Stopped => {
                     session.open = false;
                     anyhow::bail!(STOPPED)
@@ -1644,7 +1901,7 @@ impl LaneSession {
             match self.from.recv() {
                 Ok(Out::Released(r)) => return r.map_err(|e| anyhow::anyhow!(e)),
                 // Out of the line with nothing held.
-                Ok(Out::Refused) => return Ok(()),
+                Ok(Out::Refused | Out::Busy) => return Ok(()),
                 Ok(Out::Stopped) | Err(_) => anyhow::bail!(STOPPED),
                 Ok(Out::OutOfService) => return Err(OutOfService.into()),
                 // Outputs computed before the release, for nobody now.
@@ -1960,6 +2217,10 @@ pub struct SessionBatchModel {
     to: Sender<In>,
     steps: Option<std::thread::JoinHandle<()>>,
     shape: SessionShape,
+    /// Its steps may hold different callers' requests ([`Self::across_callers`]).
+    across: bool,
+    /// What came past its time ([`Self::late_steps`], [`Self::tokens_not_in_time`]).
+    late: std::sync::Arc<LateCounts>,
     line: Line,
     /// Places of the line taken: each by a request before it joins, and
     /// given back by the step thread as it lets the request out of its
@@ -2121,6 +2382,8 @@ impl SessionBatchModel {
             to,
             steps: Some(steps),
             shape,
+            across: false,
+            late: std::sync::Arc::default(),
             line,
             queued: std::sync::Arc::default(),
             stopped,
@@ -2145,6 +2408,45 @@ impl SessionBatchModel {
             digest_hex,
             device,
         })
+    }
+
+    /// SECURITY: this model, its steps allowed to hold sealed requests of
+    /// different callers (the session scope `across_callers`, and nothing
+    /// else, calls it: `core_backend`). Told to the step thread before any
+    /// request can join. Refused under 4 lanes and under `pages_across`.
+    /// Its turns last what `turn` computes from lengths and counts alone.
+    pub fn across_callers(mut self, turn: TurnTime) -> anyhow::Result<Self> {
+        let SessionShape {
+            lanes,
+            max_ctx,
+            pages,
+            ..
+        } = self.shape;
+        let least = pages_across(lanes, max_ctx);
+        anyhow::ensure!(
+            share_of(lanes) >= 1 && pages >= least,
+            "session batch across callers: {lanes} lanes of {max_ctx} positions on {pages} pages, \
+             at least 4 lanes and {least} pages"
+        );
+        let late = self.late.clone();
+        self.to
+            .send(In::AcrossCallers(Across { turn, late }))
+            .map_err(|_| anyhow::anyhow!(STOPPED))?;
+        self.across = true;
+        Ok(self)
+    }
+
+    /// Across callers, the steps that ended past their turn's time so far: the
+    /// results of each went out a whole turn later or more. 0 is the rule.
+    pub fn late_steps(&self) -> u64 {
+        self.late.steps.load(Ordering::SeqCst)
+    }
+
+    /// Across callers, the tokens of lanes that pick on the host that were not
+    /// there when the next turn started, so far, whatever they waited for: a
+    /// pick or a reader. Each went into a later step.
+    pub fn tokens_not_in_time(&self) -> u64 {
+        self.late.tokens.load(Ordering::SeqCst)
     }
 
     /// Its shape, `pages` the engine's.
@@ -2457,6 +2759,12 @@ impl LoadedModel for SessionBatchModel {
         if conversation.is_some() {
             return Err(crate::backend::ConversationUnsupported.into());
         }
+        // SECURITY: across callers, a request of no valid sealed secret is
+        // refused before it is read or takes a place: served alone, it would
+        // empty the batch, and anyone could stop everyone with it.
+        if self.across && !matches!(key, BatchKey::Sealed(_)) {
+            return Err(SecretRequired.into());
+        }
         self.generate_keyed(key, prompt, params, sink)
     }
 
@@ -2470,9 +2778,14 @@ impl LoadedModel for SessionBatchModel {
 
     /// The requests of one client in a step, never two clients': the step
     /// thread admits one batch key at a time (`Book::admit`). Signed in every
-    /// receipt ("batched within your session").
+    /// receipt ("batched within your session"). Across callers, two clients'
+    /// may be, and every receipt signs that.
     fn isolation(&self) -> Isolation {
-        Isolation::WITHIN_ONE_CLIENT
+        if self.across {
+            Isolation::ACROSS_CLIENTS
+        } else {
+            Isolation::WITHIN_ONE_CLIENT
+        }
     }
 
     fn serving_limits(&self) -> Option<(usize, usize)> {

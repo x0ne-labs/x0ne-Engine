@@ -6,7 +6,8 @@
 //! - **digest**: the served digest is the digest of the files given.
 //! - **isolation**: the backend declares [`Isolation::NONE_OF_IT`], or
 //!   [`Isolation::WITHIN_ONE_CLIENT`] for a batch of one client's requests,
-//!   never another client's, and what is
+//!   never another client's (a batch across callers needs a session config
+//!   that names it, and no backend is opened with one here), and what is
 //!   observable of it holds: an answer does not change after other requests
 //!   (another prompt, a shared prefix, sampling, a request cancelled or
 //!   panicking mid-way), nor when two requests arrive at once.

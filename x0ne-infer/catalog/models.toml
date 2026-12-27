@@ -175,7 +175,7 @@ files = [
 # gpt-oss-20b (OpenAI), its experts in MXFP4 and every other tensor in bf16,
 # as published: x0ne Core reads it so. Pinned on 2026-12-19, served by
 # `--backend core` and in cloud mode one answer at a time, in harmony, whole
-# answers within 2048 tokens of context, the prompt and the completion
+# answers within 8192 tokens of context, the prompt and the completion
 # together: Engine's decode loop drives x0ne Core's gpt-oss session
 # (core_backend/gpt_oss.rs); no batch takes the family, and local mode
 # refuses it. The revision is the one whose chat_template.jinja the
@@ -209,7 +209,7 @@ files = [
 
 # gpt-oss-120b (OpenAI), pinned on 2026-12-20 as gpt-oss-20b is: the same
 # selection of files, the same family, the same serving (one answer at a
-# time, in harmony, within 2048 tokens of context, the prompt and the
+# time, in harmony, within 8192 tokens of context, the prompt and the
 # completion together). Its tokenizer.json is the 20b's, byte for byte, and
 # so are the files not taken: its chat_template.jinja (sha256 a4c9919c...,
 # the template the harmony prompt was read from), generation_config.json,

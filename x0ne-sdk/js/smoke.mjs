@@ -7,7 +7,9 @@
 // or {"error": ..., "code"?: ..., "unverified"?: ...} with exit code 1. With X0NE_SMOKE_STREAM=1
 // the question goes as a sealed stream (`chatStream`): `streamed` counts the
 // frames and the unverified deltas, and says whether they matched the
-// verified text. With X0NE_SMOKE_TLOG_FILE=<file>, the log's last verified
+// verified text; X0NE_SMOKE_REFERENCE=<64 hex digits> asks that stream with
+// a usage reference (`usage`: its checked counts). With
+// X0NE_SMOKE_TLOG_FILE=<file>, the log's last verified
 // checkpoint is kept in that file between runs, as a page keeps it in
 // localStorage (x0ne-infer src/e2e_sdk_tests.rs, wasm_in_node_keeps_…).
 // X0NE_SMOKE_STORAGE stands a page's localStorage in: "refused" throws a
@@ -262,7 +264,9 @@ try {
   let answer;
   if (process.env.X0NE_SMOKE_STREAM === "1") {
     const deltas = [];
-    answer = await session.chatStream({ stream: true, messages }, (d) => deltas.push(d));
+    const reference = process.env.X0NE_SMOKE_REFERENCE || undefined;
+    const show = (d) => deltas.push(d);
+    answer = await session.chatStream({ stream: true, messages }, show, { reference });
     answer.streamed = {
       frames: answer.frames,
       deltas: deltas.length,
@@ -295,6 +299,7 @@ try {
   if (e && e.code !== undefined) out.code = e.code;
   if (e && e.step !== undefined) out.step = e.step;
   if (e && e.unverified !== undefined) out.unverified = e.unverified;
+  if (e && e.usage !== undefined) out.usage = e.usage;
   out.stored = storedCollateral();
   if (sdk) {
     // The first handle of this instance is the key connect() verified.

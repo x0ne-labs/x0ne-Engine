@@ -1666,6 +1666,24 @@ async fn failing_requests() {
     notes.check(found.iter().any(|f| f.starts_with(id)), || {
         format!("the scan finds no id in the sentence that holds one: {found:?}")
     });
+    // And the model did fail with a sentence of its own, twice, each quoting an
+    // id: the whole answers to those two requests, plain and sealed, say that one
+    // is withheld, and the streamed that the generation failed. Sentences fixed
+    // in the program, or no failure, would leave the scans above no id to find.
+    for what in ["a word past the vocabulary", "a failure midway"] {
+        for (stream, says) in [
+            ("", crate::backend::WITHHELD),
+            (", streamed", "generation_failed"),
+        ] {
+            for how in ["as the application reads it", "sealed, as the SDK opens it"] {
+                let at = format!("{what}{stream}, {how}");
+                let told = read.iter().find(|(place, _)| *place == at);
+                notes.check(told.is_some_and(|(_, said)| said.contains(says)), || {
+                    format!("{at}: not told as {says:?}: {told:?}")
+                });
+            }
+        }
+    }
     // The places were read: the TD reported its panics, bytes crossed both
     // ways, every request was sealed and carried.
     let journal = &sys.td.journal()[1].1;

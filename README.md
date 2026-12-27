@@ -7,7 +7,7 @@
   <a href="docs/limitations.md#what-is-left-in-full"><img src="https://img.shields.io/badge/status-beta-yellow" alt="Status: beta"></a>
 </p>
 <p align="center">
-  <a href="https://x0ne.co/engine">Website</a> · <a href="https://x0ne.co/inference">Hosted API (by the month)</a> · <a href="https://inference.x0ne.co/chat/">Chat</a> ·
+  <a href="https://x0ne.co/engine">Website</a> · <a href="https://x0ne.co/inference">Hosted API (by the month)</a> · <a href="https://x0ne.ai">Chat</a> ·
   <a href="docs/README.md">Documentation</a> · <a href="SECURITY.md">Security</a> · <a href="CHANGELOG.md">Changelog</a>
 </p>
 

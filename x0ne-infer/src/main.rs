@@ -223,7 +223,7 @@ OPTIONS:
   --model-store <dir>            cloud mode: where the catalog model is pulled
                                  [default: /run/x0ne/models]
   --gpt-oss-prefill-chunk <n>    gpt-oss: the prompt positions x0ne Core feeds
-                                 in one prefill pass, 1 to 2048, the same for
+                                 in one prefill pass, 1 to 8192, the same for
                                  every request; each position gets the bits one
                                  position per step gives [default: 128]
   --catalog-endpoint <url>       cloud mode: where it is pulled from, AFTER the
@@ -578,8 +578,8 @@ async fn run(
         }
     };
     // The default device after the pin: a build that cannot serve it (no
-    // `cuda`) says so before any evidence (80), and a release build run with
-    // no argument meets the measurement refusal first (87, release-refusal.sh).
+    // `cuda`) says so before any evidence (80). A release build whose
+    // measurements file is refused has stopped above (87, release-refusal.sh).
     if !args.device_explicit {
         if let Err((code, msg)) = validate_device(&args.device) {
             eprintln!("x0ne-infer: {msg}");
@@ -1086,8 +1086,9 @@ async fn run_cloud(
         let e2e = x0ne_infer::e2e_gateway::E2e::from_seed(&seed, binding, &loaded.bytes)
             .map_err(|e| (97, format!("e2e gateway key: {e}")))?;
         // SECURITY: a sealed request is keyed by the batch
-        // secret its body seals under the scope `sealed_caller` alone; under
-        // any other config, each is a key of its own.
+        // secret its body seals under the scopes `sealed_caller` and
+        // `across_callers` alone; under any other config, each is a key of
+        // its own.
         if loaded.config.batches_by_secret() {
             e2e.batching_by_secret()
                 .map_err(|e| (97, format!("e2e gateway batch key: {e}")))?
@@ -1219,7 +1220,7 @@ async fn run_cloud(
         x0ne_infer::core_backend::CoreEngine::One => {
             open_backend(artifacts, &device, args.gpt_oss_prefill_chunk)?
         }
-        batch => open_batch(artifacts, &device, batch)?,
+        batch => open_batch(artifacts, &device, batch.timed(&loaded.config))?,
     };
     // Sealed: one envelope, opened under the released key (the plaintext is
     // held in memory beside it while the model loads).
@@ -1266,8 +1267,8 @@ async fn run_cloud(
         .await
         .map_err(|e| (69, format!("bind failed: {e}")))?;
     // The batch key of every /v1 request: the one client mutual TLS accepts,
-    // its requests may share a step; under the scope `sealed_caller`, none:
-    // each a key of its own.
+    // its requests may share a step; under the scopes `sealed_caller` and
+    // `across_callers`, none: each a key of its own, which the second refuses.
     let batch_client = loaded.config.v1_batch_client();
     let tls_config = tls::server_config_with(
         &tls_identity,

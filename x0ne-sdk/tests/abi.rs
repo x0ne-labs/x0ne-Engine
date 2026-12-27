@@ -227,6 +227,34 @@ fn a_session_config_under_the_sealed_caller_scope_is_read() {
     }
 }
 
+/// The scope `across_callers` is read as the relay wrote it, and the policy
+/// says in one form whether it is accepted: `across_callers`, a boolean. A
+/// failure is a module that takes the scope for another, or a policy whose
+/// word it guesses.
+#[test]
+fn the_across_callers_scope_and_its_policy_field_are_read() {
+    let batch = json!({ "scope": "across_callers", "lanes": 32, "max_ctx": 16384,
+        "chunk": 512, "pages": 0 });
+    let mut config: Value = serde_json::from_slice(&session_config()).unwrap();
+    config["batch"] = batch.clone();
+    let back: CloudConfig = serde_json::from_value(config.clone()).unwrap();
+    assert_eq!(serde_json::to_value(back.batch).unwrap(), batch);
+    let mut doc = document(KEY_SCHEMA, &a_point());
+    doc["session_config_b64"] = json!(b64(&serde_json::to_vec(&config).unwrap()));
+    for said in [json!(true), json!(false)] {
+        let mut p = policy();
+        p["across_callers"] = said;
+        let out = verify(doc.clone(), p);
+        assert!(error(&out).starts_with("refused at quote:"), "{out}");
+    }
+    for said in [json!("true"), json!(1), Value::Null] {
+        let mut p = policy();
+        p["across_callers"] = said;
+        let out = verify(doc.clone(), p);
+        assert!(!error(&out).starts_with("refused at"), "{out}");
+    }
+}
+
 /// SECURITY: [`OP_VERIFY_KEY`] takes the caller's batch
 /// secret for the key it returns (`batch_secret_hex`, 64 lowercase hex
 /// digits, drawn by the page once per key): one so written goes on to the
@@ -650,6 +678,55 @@ fn a_stream_handle_that_was_never_issued_takes_and_finishes_nothing() {
         error(&finished).contains("no pending stream 7"),
         "{finished}"
     );
+}
+
+/// SECURITY: the reference that makes a stream a metered one has one form.
+/// Another is refused before a key is looked up, `null` with it: a caller
+/// that asked for a metered stream never gets a plain one for a mistyped
+/// field. A whole answer takes none.
+#[test]
+fn the_reference_of_a_stream_is_taken_in_one_form_and_by_a_stream_alone() {
+    let seal = |op: u32, reference: Value| {
+        call(
+            op,
+            json!({ "key": 1, "body": {"stream": true, "messages": []}, "now": NOW,
+                    "ikm_hex": "11".repeat(32), "reference_hex": reference }),
+        )
+    };
+    let good = "3c".repeat(32);
+    let out = seal(OP_SEAL_CHAT_STREAM, json!(good));
+    assert!(error(&out).contains("no verified key"), "{out}");
+    for bad in [
+        json!(null),
+        json!(""),
+        json!("3c".repeat(31)),
+        json!("3C".repeat(32)),
+        json!(format!("{good} ")),
+        json!(7),
+        json!([good]),
+    ] {
+        let out = seal(OP_SEAL_CHAT_STREAM, bad.clone());
+        assert!(error(&out).starts_with("reference_hex: "), "{bad}: {out}");
+    }
+    let whole = seal(OP_SEAL_CHAT, json!(good));
+    assert!(error(&whole).contains("unknown field"), "{whole}");
+}
+
+/// The content type of a stream's answer is a string or is not said.
+#[test]
+fn the_media_type_of_a_stream_is_a_string_or_absent() {
+    let push = |media_type: Value| {
+        call(
+            OP_STREAM_PUSH,
+            json!({ "stream": 7, "bytes_b64": "", "media_type": media_type }),
+        )
+    };
+    let out = push(json!("application/json"));
+    assert!(error(&out).contains("no pending stream 7"), "{out}");
+    for bad in [json!(null), json!(1), json!({})] {
+        let out = push(bad.clone());
+        assert!(error(&out).starts_with("media_type: "), "{bad}: {out}");
+    }
 }
 
 #[test]

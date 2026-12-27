@@ -195,8 +195,10 @@ The cost, measured on one commit (2026-10-30, 24 jobs on a loaded host):
   `RUSTFLAGS` (that would refingerprint the shared target directory).
   `ci/strip-release.sh` then strips the four binaries; `SHA256SUMS.engine` names
   the stripped files, the ones the `.deb` files ship (see [Stripped binaries](#stripped-binaries)).
-- Packaging: `scripts/build.sh` of the x0ne OS checkout at `X0NE_OS` (not public yet; required,
-  mounted read-only), `CHANNEL=edge`, in an image built
+- Packaging: `scripts/build.sh` of the x0ne OS checkout at `X0NE_OS` (required,
+  mounted read-only; not public yet: the public
+  [x0ne OS](https://github.com/x0ne-labs/x0ne-OS) holds the recipe of the
+  image, not this packaging), `CHANNEL=edge`, in an image built
   from its `containers/Containerfile.build` (tag = the file's hash).
   `x0ne-engine.ctl` is this commit's `ci/deb/x0ne-engine.ctl`, mounted over
   the x0ne-OS one: the client, `x0ne`, `x0ne-engine`, `x0ne-engine-cloud` and

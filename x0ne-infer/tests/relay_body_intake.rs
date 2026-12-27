@@ -527,11 +527,19 @@ fn costs_about_its_bytes(alone: bool) {
         );
         drop(sock);
         server.stop().await;
+    });
+    // The endpoint's tasks and the threads that ran them end here: until then
+    // they free what they held, late on a host whose CPUs are taken.
+    drop(runtime);
 
-        // The relay's own reading of a body, apart from the HTTP stack:
-        // counted on this thread, which polls it, while another thread
-        // frees what it held; alone, over the process, no other thread
-        // beside it.
+    // The relay's own reading of a body, apart from the HTTP stack:
+    // counted on this thread, which polls it, while another thread
+    // frees what it held; alone, over the process, which has no thread
+    // left that allocates or frees beside it.
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .expect("a runtime");
+    runtime.block_on(async {
         let aside = (!alone).then(Aside::holding);
         for (bytes, part, announced, room) in [
             (BODY, 1, false, BODY),

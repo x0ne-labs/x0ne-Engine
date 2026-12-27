@@ -21,12 +21,20 @@
 //! deltas it hands out before [`PendingStream::finish`] are not verified,
 //! and their type says so ([`UnverifiedDelta`]): the receipt, in the final
 //! chunk, is checked over the whole text there.
+//!
+//! A metered stream ([`crate::metered`]) is the same chunks in frames, with
+//! the TD's usage record ([`crate::usage`]) before the last one. Which of the
+//! two a caller reads is decided when it seals the question
+//! ([`crate::e2e::Client::seal_chat_stream_metered`]), never by the answer:
+//! the reader of one refuses the other.
 
 use crate::attest::{CloudConfig, E2eStream};
 use crate::bhttp::{self, Part};
 use crate::e2e::E2eError;
+use crate::metered::{Demux, Frame, MEDIA_TYPE_METERED};
 use crate::ohttp::{self, ChunkedResponseReader};
 use crate::receipt::{self, Checked};
+use crate::usage::{self, UsageRecord};
 use serde_json::Value;
 
 /// Chunks of every stream, the final included, at least: 1.6 s at T = 100 ms.
@@ -42,6 +50,15 @@ pub const MAX_STREAM_MS: u64 = 870_400;
 const MAX_LINE: usize = 1 << 20;
 /// Content of one stream, at most.
 const MAX_CONTENT: usize = bhttp::MAX_CONTENT_BYTES;
+/// The final chunk on the wire: its zero length, its data, its tag.
+const WIRE_FINAL: usize = 1 + FINAL_CHUNK_BYTES + ohttp::CHUNK_TAG;
+/// Characters of a carrier's content type a refusal quotes, at most.
+const QUOTED: usize = 80;
+
+/// A chunk of `chunk_bytes` on the wire: its length, its data, its tag.
+fn wire_chunk(chunk_bytes: usize) -> usize {
+    2 + chunk_bytes + ohttp::CHUNK_TAG
+}
 
 /// The session's cadence: its config's, or [`E2eStream::DEFAULT`].
 pub fn cadence(config: &CloudConfig) -> Result<E2eStream, String> {
@@ -64,10 +81,9 @@ pub fn max_chunks(c: &E2eStream) -> u64 {
 /// and tags included: [`max_chunks`] less one chunks of `chunk_bytes`, then
 /// the final one. A carrier that opens nothing still holds a stream to it.
 pub fn max_wire_bytes(c: &E2eStream) -> usize {
-    let chunk = 2 + c.chunk_bytes as usize + ohttp::CHUNK_TAG;
-    let last = 1 + FINAL_CHUNK_BYTES + ohttp::CHUNK_TAG;
+    let chunk = wire_chunk(c.chunk_bytes as usize);
     let before_last = usize::try_from(max_chunks(c) - 1).unwrap_or(usize::MAX);
-    ohttp::RESPONSE_NONCE_LEN + before_last * chunk + last
+    ohttp::RESPONSE_NONCE_LEN + before_last * chunk + WIRE_FINAL
 }
 
 /// The most chunks a stream asked at `now` (Unix seconds) may take in a
@@ -124,6 +140,8 @@ pub struct PendingStream {
     /// The decoding the question asked, which the final receipt must sign;
     /// else why it could not be read. The question itself is not kept.
     asked: Result<crate::decoding::Asked, String>,
+    /// The key's `batches_across_callers`: what the receipt must sign.
+    across: bool,
     head: Option<(u16, bool)>,
     line: Vec<u8>,
     data: Option<String>,
@@ -135,10 +153,22 @@ pub struct PendingStream {
     error: Option<Value>,
     done: bool,
     broken: bool,
+    /// What a metered stream is read with; `None` reads an unmetered one.
+    metered: Option<Metered>,
+    /// The answer's content type was said, or its first bytes came.
+    begun: bool,
+}
+
+/// The frames of a metered stream, and the record they brought.
+struct Metered {
+    demux: Demux,
+    /// The reference sealed inside the question.
+    reference: [u8; 32],
+    record: Option<String>,
 }
 
 /// What a stream came to, decrypted.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct StreamAnswer {
     /// The TD's status: 200 once the stream began, else the refusal's.
     pub status: u16,
@@ -161,6 +191,60 @@ pub struct StreamAnswer {
     /// (`x0ne.conversation`, docs/api.md): the final chunk's, which
     /// [`PendingStream::finish`] checked against the receipt's commitment.
     pub conversation: Option<crate::context::Issued>,
+    /// The usage record of a metered stream, which [`PendingStream::finish`]
+    /// checked; `None` on a stream sealed without a reference.
+    pub record: Option<CheckedRecord>,
+    /// The final event's `x0ne` object as the TD sent it, when `finish`
+    /// returns a checked receipt; `None` beside a refusal or an error. It is
+    /// what another caller needs to check the receipt again: the signed
+    /// payload, its signature, the opening. The handle of the next turn is
+    /// in it, a bearer secret: `Debug` prints none of it.
+    pub x0ne: Option<Value>,
+}
+
+/// Every field but `x0ne`, which holds the next turn's handle: only whether
+/// it is there.
+impl std::fmt::Debug for StreamAnswer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Self {
+            status,
+            text,
+            final_deltas,
+            finish_reason,
+            usage,
+            error,
+            body,
+            chunks,
+            conversation,
+            record,
+            x0ne,
+        } = self;
+        f.debug_struct("StreamAnswer")
+            .field("status", status)
+            .field("text", text)
+            .field("final_deltas", final_deltas)
+            .field("finish_reason", finish_reason)
+            .field("usage", usage)
+            .field("error", error)
+            .field("body", body)
+            .field("chunks", chunks)
+            .field("conversation", conversation)
+            .field("record", record)
+            .field("x0ne", &x0ne.as_ref().map(|_| format_args!("..")))
+            .finish()
+    }
+}
+
+/// The usage record of a metered stream, checked against what the stream
+/// came to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CheckedRecord {
+    /// What it says: the two token counts its receipt signs, or the zero
+    /// record of a stream that ended without a receipt.
+    pub usage: UsageRecord,
+    /// The record as the TD signed it, the value [`usage::check`] takes: what
+    /// a caller keeps to show later what it was billed on.
+    pub value: String,
 }
 
 fn refused(m: impl Into<String>) -> E2eError {
@@ -177,6 +261,7 @@ impl PendingStream {
         session_pubkey: [u8; 32],
         strict_tcb: Option<crate::tcb_disclosure::TcbDisclosure>,
         asked: Result<crate::decoding::Asked, String>,
+        across: bool,
     ) -> Result<Self, E2eError> {
         let max_chunks = cap(&cadence, now, ends).ok_or_else(|| {
             E2eError::Refused(format!(
@@ -192,6 +277,7 @@ impl PendingStream {
             session_pubkey,
             strict_tcb,
             asked,
+            across,
             head: None,
             line: Vec::new(),
             data: None,
@@ -203,7 +289,56 @@ impl PendingStream {
             error: None,
             done: false,
             broken: false,
+            metered: None,
+            begun: false,
         })
+    }
+
+    /// SECURITY: the reader of a metered stream asked under `reference`,
+    /// which the question holds inside the seal: it takes the frames of
+    /// [`crate::metered`] and nothing else, and [`Self::finish`] requires
+    /// the usage record they carry.
+    pub(crate) fn metered(mut self, reference: [u8; 32]) -> Self {
+        self.metered = Some(Metered {
+            demux: Demux::new(),
+            reference,
+            record: None,
+        });
+        self
+    }
+
+    /// The content type this stream's answer must have.
+    fn media_type(&self) -> &'static str {
+        if self.metered.is_some() {
+            MEDIA_TYPE_METERED
+        } else {
+            ohttp::MEDIA_TYPE_CHUNKED_RESPONSE
+        }
+    }
+
+    /// SECURITY: the `content-type` the answer came with, said once, before
+    /// its first byte. Any other type than the one the question was sealed
+    /// for is refused, naming both, and the stream with it. The type chooses
+    /// nothing: a caller that does not say it still reads only the framing it
+    /// sealed for.
+    pub fn answered_as(&mut self, media_type: &str) -> Result<(), E2eError> {
+        let want = self.media_type();
+        let named = media_type.split(';').next().unwrap_or_default().trim();
+        let judged = if self.begun {
+            Err(refused(
+                "the answer's content type is said once, before its first byte",
+            ))
+        } else if named.eq_ignore_ascii_case(want) {
+            Ok(())
+        } else {
+            let named: String = media_type.chars().take(QUOTED).collect();
+            Err(refused(format!(
+                "an answer of type {named:?} to a question sealed for {want}"
+            )))
+        };
+        self.begun = true;
+        self.broken = judged.is_err();
+        judged
     }
 
     /// `bytes` as they came off the transport: every delta they complete,
@@ -213,6 +348,7 @@ impl PendingStream {
         if self.broken {
             return Err(refused("the stream was refused already"));
         }
+        self.begun = true;
         let read = self.read(bytes);
         self.broken = read.is_err();
         Ok(read?.into_iter().map(UnverifiedDelta).collect())
@@ -220,6 +356,49 @@ impl PendingStream {
 
     fn read(&mut self, bytes: &[u8]) -> Result<Vec<String>, E2eError> {
         let mut deltas = Vec::new();
+        let Some(metered) = &mut self.metered else {
+            self.chunked(bytes, &mut deltas)?;
+            return Ok(deltas);
+        };
+        for frame in metered.demux.push(bytes).map_err(E2eError::Stream)? {
+            match frame {
+                Frame::Ohttp(chunk) => {
+                    self.one_chunk(chunk.len())?;
+                    self.chunked(&chunk, &mut deltas)?;
+                }
+                Frame::Record(value) => {
+                    if let Some(metered) = &mut self.metered {
+                        metered.record = Some(value);
+                    }
+                }
+            }
+        }
+        Ok(deltas)
+    }
+
+    /// Whether a frame of `len` bytes is the one chunk its place calls for:
+    /// the final one after the record, one of the session's size before it,
+    /// the response nonce with the first.
+    fn one_chunk(&self, len: usize) -> Result<(), E2eError> {
+        let first = self.reader.as_ref().is_some_and(|r| r.chunks_read() == 0);
+        let want = match &self.metered {
+            Some(Metered {
+                record: Some(_), ..
+            }) => WIRE_FINAL,
+            _ if first => ohttp::RESPONSE_NONCE_LEN + wire_chunk(self.chunk_bytes),
+            _ => wire_chunk(self.chunk_bytes),
+        };
+        if len == want {
+            Ok(())
+        } else {
+            Err(refused(format!(
+                "frame: a chunk of {len} bytes, not {want}"
+            )))
+        }
+    }
+
+    /// `bytes` of the chunked OHTTP response: the deltas they complete.
+    fn chunked(&mut self, bytes: &[u8], deltas: &mut Vec<String>) -> Result<(), E2eError> {
         let reader = self.reader.as_mut().ok_or_else(|| refused("finished"))?;
         let chunks = reader.push(bytes)?;
         let read = reader.chunks_read();
@@ -235,9 +414,9 @@ impl PendingStream {
                     self.chunk_bytes
                 )));
             }
-            self.plaintext(&chunk, &mut deltas)?;
+            self.plaintext(&chunk, deltas)?;
         }
-        Ok(deltas)
+        Ok(())
     }
 
     fn plaintext(&mut self, pt: &[u8], deltas: &mut Vec<String>) -> Result<(), E2eError> {
@@ -372,6 +551,14 @@ impl PendingStream {
     /// model the caller names, the attested key, the decoding the question
     /// asked, the TCB under `strict` at `now`). A 200 with an error event, or a refusal, comes back with no
     /// receipt.
+    ///
+    /// SECURITY: a metered stream is then held to its usage record, whatever
+    /// it came to: signed by the attested key for the reference sealed and
+    /// that model ([`usage::check`]), and the one of the receipt just checked
+    /// ([`usage::matches_answer`]), or the zero record when there is none. A
+    /// record that fails is an error ([`E2eError::Usage`]): no answer comes
+    /// back with it, and the deltas [`Self::push`] handed out are to be
+    /// discarded.
     pub fn finish(
         mut self,
         model_digest_hex: &str,
@@ -380,6 +567,32 @@ impl PendingStream {
         if self.broken {
             return Err(refused("the stream was refused already"));
         }
+        let metered = self.metered.take();
+        if let Some(metered) = &metered {
+            metered.demux.end().map_err(E2eError::Stream)?;
+        }
+        let (mut answer, checked) = self.whole(model_digest_hex, now)?;
+        if let Some(metered) = metered {
+            let beside = checked.as_ref().and(self.last.as_ref());
+            let record = metered
+                .checked(&self.session_pubkey, model_digest_hex, beside)
+                .map_err(E2eError::Usage)?;
+            answer.record = Some(record);
+        }
+        // Moved out, not copied: it holds the next turn's handle.
+        if checked.is_some() {
+            let last = self.last.as_mut().and_then(|last| last.get_mut("x0ne"));
+            answer.x0ne = last.map(Value::take);
+        }
+        Ok((answer, checked))
+    }
+
+    /// The stream held to its own checks, its record apart.
+    fn whole(
+        &mut self,
+        model_digest_hex: &str,
+        now: u64,
+    ) -> Result<(StreamAnswer, Option<Checked>), E2eError> {
         let reader = self.reader.take().ok_or_else(|| refused("finished"))?;
         let chunks = reader.chunks_read() + 1;
         let last = reader.finish()?;
@@ -416,6 +629,8 @@ impl PendingStream {
                     body,
                     chunks,
                     conversation: None,
+                    record: None,
+                    x0ne: None,
                 },
                 None,
             ));
@@ -433,6 +648,8 @@ impl PendingStream {
             body: Vec::new(),
             chunks,
             conversation: None,
+            record: None,
+            x0ne: None,
         };
         if answer.error.is_some() {
             return Ok((answer, None));
@@ -466,7 +683,7 @@ impl PendingStream {
         // the final chunk hands back, as for a whole answer
         // (`receipt::check_answer_for`).
         asked
-            .check_context(&checked.signed, &last["x0ne"])
+            .check_context_under(&checked.signed, &last["x0ne"], self.across)
             .map_err(|e| E2eError::Receipt(format!("conversation: {e}")))?;
         crate::e2e::strict_check(self.strict_tcb.as_ref(), &checked, now)?;
         answer.conversation = last["x0ne"]
@@ -475,6 +692,31 @@ impl PendingStream {
             .transpose()
             .map_err(|_| E2eError::Receipt("conversation: a malformed handle".into()))?;
         Ok((answer, Some(checked)))
+    }
+}
+
+impl Metered {
+    /// The record, held to `key`, the reference sealed and `model`, then to
+    /// `beside`: the event that carried the receipt, once that checked;
+    /// `None` when the stream ended without one, whose record is the zero
+    /// record, its counts zero with it.
+    fn checked(
+        self,
+        key: &[u8; 32],
+        model: &str,
+        beside: Option<&Value>,
+    ) -> Result<CheckedRecord, String> {
+        let value = self.record.ok_or("record: none came")?;
+        let usage = usage::check(&value, key, &self.reference, Some(model))?;
+        match beside {
+            Some(event) => {
+                let event = serde_json::to_vec(event).map_err(|e| format!("answer: {e}"))?;
+                usage::matches_answer(&usage, &event)?;
+            }
+            None if usage == UsageRecord::zero(usage.model_digest, *key, self.reference) => {}
+            None => return Err("record: not the zero record of a stream without a receipt".into()),
+        }
+        Ok(CheckedRecord { usage, value })
     }
 }
 
@@ -500,7 +742,14 @@ impl PendingStream {
             session_pubkey,
             strict,
             crate::e2e::asked_of(body),
+            false,
         )
+    }
+
+    /// [`Self::for_tests`] of a metered stream asked under `reference`.
+    #[must_use]
+    pub fn metered_for_tests(self, reference: [u8; 32]) -> Self {
+        self.metered(reference)
     }
 }
 

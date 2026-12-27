@@ -274,6 +274,53 @@ fn a_sealed_requests_body_leaves_no_copy_of_its_batch_secret() {
     );
 }
 
+/// SECURITY: what a request with tools holds of its client is wiped: a tool's
+/// name and description, a call's arguments and id, a result, once its prompt
+/// is written and when it is refused. A failure is a tool's result left in a
+/// freed block, where a question is not.
+#[test]
+#[cfg_attr(not(target_os = "linux"), ignore = "memmem is declared for Linux")]
+fn a_request_with_tools_leaves_no_copy_of_them() {
+    use x0ne_infer::openai::request::{parse_chat_request_for, Reads};
+    let _one = one_at_a_time();
+    const NAME: &str = "NAME-WITNESS-77a1";
+    const ARGUMENT: &str = "ARGUMENT-WITNESS-0b52";
+    const ID: &str = "ID-WITNESS-e3f4";
+    const RESULT: &str = "RESULT-WITNESS-5d6c";
+    let body = |choice: &str| {
+        serde_json::json!({"tool_choice": choice,
+            "tools": [{"type": "function", "function": {"name": NAME, "description": NAME,
+                "parameters": {"type": "object", "properties": {ARGUMENT: {"title": NAME}}}}}],
+            "messages": [{"role": "user", "content": RESULT},
+                {"role": "assistant", "content": null, "tool_calls": [{"id": ID,
+                    "type": "function", "function": {"name": NAME,
+                        "arguments": format!("{{\"{ARGUMENT}\": \"{ARGUMENT}\"}}")}}]},
+                {"role": "tool", "tool_call_id": ID, "content": RESULT}]})
+    };
+    let witnesses = [NAME, ARGUMENT, ID, RESULT].map(str::as_bytes);
+    let read = body("auto");
+    let hits = freed_holding(&witnesses, || {
+        let request = parse_chat_request_for(read, Reads::Tools).unwrap();
+        let prompt = request.tools.as_ref().unwrap().prompt();
+        assert!([NAME, ARGUMENT, RESULT]
+            .iter()
+            .all(|w| prompt.as_str().contains(w)));
+    });
+    assert_eq!(hits, [0; 4], "read: a name, an argument, an id, a result");
+    // Refused once its tools and messages are read.
+    let mut thinking = body("auto");
+    thinking["chat_template_kwargs"] = serde_json::json!({"enable_thinking": true});
+    for refused in [body("required"), thinking] {
+        let hits = freed_holding(&witnesses, || {
+            assert!(parse_chat_request_for(refused, Reads::Tools).is_err());
+        });
+        assert_eq!(
+            hits, [0; 4],
+            "refused: a name, an argument, an id, a result"
+        );
+    }
+}
+
 /// A batch secret's text and a question, as witnesses.
 const SECRET_HEX: &str = "5ec7e75ec7e75ec7e75ec7e75ec7e75ec7e75ec7e75ec7e75ec7e75ec7e75ec7";
 const ASKED: &str = "QUESTION-WITNESS-9d04";
@@ -505,6 +552,37 @@ fn a_batch_secret_of_another_shape_is_refused_and_leaves_no_copy() {
     assert_eq!(hits, [0], "freed blocks that held the secret, at take");
 }
 
+/// An answer read for its tool calls, in parts that make the reader grow and
+/// whole: its texts, a call, one of a tool not offered, one left open.
+#[test]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "the scan of freed blocks is the C library's memmem, declared for Linux only"
+)]
+fn an_answer_read_for_tool_calls_leaves_no_copy() {
+    use x0ne_sdk::tool_calls::{read_answer, CallReader};
+    let _one = one_at_a_time();
+    const W: &str = "CALLED-WITNESS-4c3d";
+    let call = |name: &str| {
+        let q = W.repeat(40);
+        format!("<tool_call>{{\"name\":\"{name}\",\"arguments\":{{\"q\":\"{q}\"}}}}</tool_call>")
+    };
+    let answer = format!("{W}\n{}{}{W}<tool_call>{{\"{W}", call("f"), call("g"));
+    let names = || vec!["f".to_string()];
+    let mut calls = 0;
+    let hits = freed_holding(&[W.as_bytes()], || {
+        let mut reader = CallReader::new(names(), "chatcmpl-0");
+        for part in answer.as_bytes().chunks(7) {
+            drop(reader.push(std::str::from_utf8(part).unwrap()));
+        }
+        drop(reader.finish());
+        let whole = read_answer(&answer, names(), "chatcmpl-0");
+        calls = whole.calls.len();
+    });
+    assert_eq!(calls, 1);
+    assert_eq!(hits, [0], "freed blocks that held the answer");
+}
+
 /// SECURITY: the TD reads an opened body once
 /// (`E2e::read_opened`), and right then takes `x0ne.batch_secret` out of it,
 /// wiped, on every gateway: one that batches by secret keys the request by
@@ -570,8 +648,9 @@ fn a_secret_read_by_a_gateway_is_wiped_whatever_it_batches_by() {
 }
 
 /// SECURITY: the body a client seals (`e2e::sealed_body`, what
-/// `Client::seal_chat` puts inside the encryption): the caller's question
-/// read, the session's batch secret added, written once; then every copy it
+/// `Client::seal_chat` puts inside the encryption, and
+/// `e2e::referenced_body` before it for a metered stream): the caller's
+/// question read, the session's batch secret added, written once; then every copy it
 /// made of the question and of the secret is wiped, whether it seals or
 /// refuses (a body that names the field itself). A failure is a client that
 /// leaves its secret or its question in freed memory.
@@ -596,6 +675,14 @@ fn a_clients_sealed_body_leaves_no_copy_of_its_secret_or_its_question() {
             assert!(sealed.windows(64).any(|w| w == secret_hex.as_bytes()));
             drop(sealed);
             drop(e2e::sealed_body(&asked, None).unwrap());
+            // A metered stream's body, its reference added first.
+            let referenced = e2e::referenced_body(&asked, &[0x3c; 32]).unwrap();
+            assert!(referenced
+                .windows(64)
+                .any(|w| w == "3c".repeat(32).as_bytes()));
+            drop(e2e::referenced_body(&referenced, &[0x3c; 32]).unwrap());
+            assert!(e2e::referenced_body(&referenced, &[0x3d; 32]).is_err());
+            drop(referenced);
         }
         assert!(e2e::sealed_body(&named, Some(&secret)).is_err());
         assert!(e2e::sealed_body(&named, None).is_err());

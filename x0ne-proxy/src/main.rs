@@ -8,7 +8,8 @@ const USAGE: &str = "\
 x0ne proxy (x0ne-proxy), preview: an OpenAI-compatible API on your own machine, over x0ne's
 sealed path only. Not end-to-end confidential as a whole: README.md says what is verified.
 
-  x0ne-proxy --gateway <https url> --key-file <file, mode 600> --pins <pins.toml>
+  x0ne-proxy --gateway <https url> --key-file <file, mode 600>
+             <--pins <pins.toml> | --follow <service>>
              [--listen 127.0.0.1:8627] [--log-memory-dir <dir>]
              [--local-token-file <file, mode 600>]
              [--key-max-age-secs <0 to 86400, 300 by default: how long a verified key is
@@ -20,19 +21,32 @@ sealed path only. Not end-to-end confidential as a whole: README.md says what is
               Intel's standard collateral, and each answer names Intel's latest verdict or
               warns that it is missing; strict refuses a node Intel's latest collateral
               does not accept, a forged or withheld one included>]
+             [--accept-across-callers: take a node that computes your requests in the same
+              steps as other callers'; refused without it]
              [--chat: serve the chat page compiled into this binary at / as well]
   x0ne-proxy --version
   x0ne-proxy --help
+
+--pins: the images and the models accepted are those of your own file. --follow: those of the
+last document that x0ne's transparency log names for that service, in the log the proxy read;
+it reads the log at its start and each day at least, and refuses every question once the last
+checkpoint it read is more than three days old. Give it --log-memory-dir too, so that a log
+taken back is seen from one start to the next.
 
 With --chat, once it says READY, the same address serves a chat page from this binary:
 open http://127.0.0.1:8627/ in a browser on this machine. It talks to this proxy only.
 Without --chat, the address serves the API alone.
 ";
 
-const FLAGS: [&str; 9] = [
+const FLAGS: &[&str] = &[
     "gateway",
     "key-file",
     "pins",
+    "follow",
+    // The simulated platform's roots, `root.der` and `gce_root.der` in one directory, for
+    // `--follow` in a build that verifies development nodes; no other build knows the word.
+    #[cfg(feature = "dev-node")]
+    "dev-roots",
     "listen",
     "log-memory-dir",
     "local-token-file",
@@ -42,7 +56,7 @@ const FLAGS: [&str; 9] = [
 ];
 
 /// The options that take no value: given, they are on.
-const SWITCHES: [&str; 1] = ["chat"];
+const SWITCHES: [&str; 2] = ["chat", "accept-across-callers"];
 
 /// `--retry-guard`: on unless `off`; nothing else is taken.
 fn retry_guard(value: Option<&str>) -> Result<bool, String> {
@@ -111,6 +125,37 @@ fn parse(args: &[String]) -> Result<HashMap<String, String>, String> {
     Ok(flags)
 }
 
+/// `--pins` or `--follow`, one of them.
+fn pins_from(flags: &HashMap<String, String>) -> Result<proxy::PinsFrom<'_>, String> {
+    let dev_roots = flags.get("dev-roots").map(Path::new);
+    match (flags.get("pins"), flags.get("follow")) {
+        (Some(_), Some(_)) => Err("--pins and --follow: one of them, not both".into()),
+        (None, None) => Err(format!("--pins or --follow is required\n\n{USAGE}")),
+        (Some(_), None) if dev_roots.is_some() => {
+            Err("--dev-roots goes with --follow: a pins file names its own".into())
+        }
+        (Some(file), None) => Ok(proxy::PinsFrom::File(Path::new(file))),
+        (None, Some(service)) => {
+            let read = |dir: &Path, name| {
+                std::fs::read(dir.join(name)).map_err(|e| format!("--dev-roots: {name}: {e}"))
+            };
+            let roots = dev_roots.map(|dir| {
+                Ok::<_, String>(release::DevAnchors {
+                    root_der: read(dir, "root.der")?,
+                    gce_root_der: read(dir, "gce_root.der")?,
+                })
+            });
+            Ok(proxy::PinsFrom::Service(service, roots.transpose()?))
+        }
+    }
+}
+
+/// Whether a node that computes different callers' requests together is taken: only when the
+/// option is given.
+fn accepts_across_callers(flags: &HashMap<String, String>) -> bool {
+    flags.contains_key("accept-across-callers")
+}
+
 fn version() -> String {
     format!(
         "x0ne-proxy {}{}",
@@ -143,10 +188,8 @@ async fn run(args: Vec<String>) -> Result<(), String> {
             .map(String::as_str)
             .ok_or_else(|| format!("--{k} is required\n\n{USAGE}"))
     };
-    let (key_file, pins_file) = (
-        PathBuf::from(need("key-file")?),
-        PathBuf::from(need("pins")?),
-    );
+    let key_file = PathBuf::from(need("key-file")?);
+    let pins = pins_from(&flags)?;
     // Read before any file: a value that does not read stops here.
     let key_max_age_secs = flags.get("key-max-age-secs").map(String::as_str);
     if key_max_age_secs.is_some() {
@@ -160,7 +203,7 @@ async fn run(args: Vec<String>) -> Result<(), String> {
     proxy::run(proxy::Cli {
         gateway: need("gateway")?,
         key_file: &key_file,
-        pins_file: &pins_file,
+        pins,
         listen: flags
             .get("listen")
             .map_or(proxy::DEFAULT_LISTEN, String::as_str),
@@ -169,6 +212,7 @@ async fn run(args: Vec<String>) -> Result<(), String> {
         key_max_age_secs,
         retry_guard,
         tcb,
+        across_callers: accepts_across_callers(&flags),
         chat: flags.contains_key("chat"),
     })
     .await
@@ -234,6 +278,28 @@ mod tests {
     }
 
     #[test]
+    fn the_pins_are_a_file_or_those_of_a_service_not_both() {
+        let from = |a: &[&str]| parse(&args(a)).map(|flags| format!("{:?}", kind(&flags)));
+        fn kind(flags: &HashMap<String, String>) -> Result<String, String> {
+            pins_from(flags).map(|p| match p {
+                proxy::PinsFrom::File(path) => format!("file {}", path.display()),
+                proxy::PinsFrom::Service(name, _) => format!("service {name}"),
+            })
+        }
+        assert_eq!(from(&["--pins", "p.toml"]).unwrap(), r#"Ok("file p.toml")"#);
+        assert_eq!(from(&["--follow", "x/s"]).unwrap(), r#"Ok("service x/s")"#);
+        let both = from(&["--follow", "x/s", "--pins", "p.toml"]).unwrap();
+        assert!(both.contains("one of them, not both"), "{both}");
+        let neither = from(&["--gateway", "https://g"]).unwrap();
+        assert!(neither.contains("--pins or --follow is required"));
+        assert_eq!(
+            from(&["--dev-roots", "d"]).is_ok(),
+            release::DEV_BUILD,
+            "a word of the builds for development nodes alone"
+        );
+    }
+
+    #[test]
     fn the_chat_page_is_a_switch_off_by_default() {
         assert!(!parse(&args(&["--gateway", "https://g"]))
             .unwrap()
@@ -258,6 +324,16 @@ mod tests {
         }
         let flags = parse(&args(&["--retry-guard", "off"])).unwrap();
         assert_eq!(flags["retry-guard"], "off");
+    }
+
+    /// `--accept-across-callers` is off unless given, and takes no value.
+    #[test]
+    fn a_node_across_callers_is_asked_for_by_name() {
+        let given = |words: &[&str]| parse(&args(words)).map(|f| accepts_across_callers(&f));
+        assert_eq!(given(&["--gateway", "https://g"]), Ok(false));
+        assert_eq!(given(&["--accept-across-callers"]), Ok(true));
+        assert!(given(&["--accept-across-callers", "on"]).is_err());
+        assert!(USAGE.contains("--accept-across-callers"));
     }
 
     #[test]

@@ -1217,6 +1217,7 @@ async fn sealed_out_of_service() {
                 cadence,
                 ends: now() + 3600,
             },
+            None,
         )
         .await
     };

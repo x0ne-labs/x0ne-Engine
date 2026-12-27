@@ -6,7 +6,9 @@
 > and the transparency log `x0ne.co/tlog/engine` since 2026-12-06. No `x0ne-cvm` image is
 > published, and
 > [`x0ne cloud`](cloud.md#building) needs one built with
-> [x0ne OS](https://x0ne.co/x0ne-os/). The runs on real hardware before
+> [x0ne OS](https://x0ne.co/x0ne-os/), whose recipe of image 0.2.17 is public
+> since 2026-12-24
+> ([its repository](https://github.com/x0ne-labs/x0ne-OS)). The runs on real hardware before
 > 2026-12-07 used a relay from before the reference signature check
 > (2026-10-14, 2026-10-17) or one that pinned the TEST archive key (from
 > 2026-10-18); the relay of 2026-12-07 pinned the release archive key and
@@ -30,7 +32,8 @@
 `x0ne cloud` ([`docs/cloud.md`](cloud.md)) rents a
 confidential GPU VM, starts `x0ne-infer --cloud-config` inside it and runs
 `x0ne-engine-proxy` on your machine; it is tested against a fake Compute
-Engine and ran once against Google Cloud, on 2026-10-17 ([hardware runs](hardware-runs.md);
+Engine and has run against Google Cloud since 2026-10-17, in runs up to
+2026-12-23 ([hardware runs](hardware-runs.md);
 the 2026-10-14 run used `scripts/e2e-cloud.sh` and `gcloud`). One model and a chat in the terminal,
 with the same quote, "yes" and deletion at the end:
 
@@ -198,7 +201,7 @@ to the loopback; a request that carries `Origin`, as a browser sends it from a
 web page, refused with 403 before the bearer is read, whatever the origin:
 the CLI, x0ne-sdk run in Node, curl and server-side clients send none). The relay verifies every answer's receipt against the verdict's
 session key and model digest (`x0ne.receipt_verified`), and answers `tools`
-with a 400. A whole answer is returned once its receipt verifies. A streamed
+with a 400 for any model but the five Qwen3 of the catalog. A whole answer is returned once its receipt verifies. A streamed
 one (`stream: true`) passes its text on as it comes, before its receipt
 exists: the final chunk, which carries `x0ne` with `receipt_verified: true`,
 and `[DONE]` come only once the receipt verifies over the text streamed.

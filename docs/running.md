@@ -50,8 +50,9 @@ variable or flag makes it serve outside a verified enclave, and no build
 feature changes that: on a machine with no TEE it refuses before it binds
 anything. A release build exits 87 first when its measurements file names
 no register or has TEST provenance (`"release": false`;
-[Pinning an image](pinning.md)); pinned (with `--expect-measurement`, or
-`--measurements` of a release run), or in a debug build, it exits 64 (no
+[Pinning an image](pinning.md)); pinned (by its own file since
+0.2.0-beta.10, with `--expect-measurement`, or with `--measurements` of a
+release run), or in a debug build, it exits 64 (no
 evidence); a build that links no engine, as a plain `cargo build` without the
 `cuda` feature, exits 80 before that, and a test build with `step-keys`
 serves nowhere (88). Contributors work against the library tests, which need no hardware
@@ -86,7 +87,7 @@ x0ne-infer/scripts/gcp-cvm.sh delete
 ```
 
 The VM is Ubuntu, not an `x0ne-cvm` image, so the measurements a release
-`x0ne-infer` pins by default are not its own; with none given it exits 87.
+`x0ne-infer` pins by default are not its own.
 `run` and `console` therefore refuse to start (exit 2, before ssh) until
 `X0NE_INFER_EXPECT` names the registers to pin, and pass them as
 `--expect-measurement`. `measure` reads them from a fresh quote of the VM
@@ -130,11 +131,10 @@ the network.
 
 What to expect:
 
-- `cargo test` passes 1850 tests and ignores 43 (they need model,
-  tokenizer or firmware files, a GPU or a wasm build, print timings, or
-  write files for another tool), measured on 2026-12-03 on
-  the commit that wrote these two numbers, offline in the CI image (Debian
-  12) on Linux 6.12.115. No TEE, GPU, CUDA toolkit or network is needed:
+- `cargo test` passes. It ignores the tests that need model, tokenizer or
+  firmware files, a GPU or a wasm build, that print timings, or that write
+  files for another tool. `make ci` runs the same tests offline in the CI
+  image (Debian 12). No TEE, GPU, CUDA toolkit or network is needed:
   x0ne Core builds with the `cuda` feature only.
   `perl` with its `Digest::SHA` and `git` are needed
   (`scripts/pin-archive-key.sh` and `scripts/pin-transparency-log.sh` run in

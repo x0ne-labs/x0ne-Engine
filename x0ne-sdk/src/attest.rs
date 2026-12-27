@@ -396,6 +396,11 @@ pub struct Policy {
     /// ([`Self::with_required_nras_ocsp`]) refuses anything short of a
     /// verified, current `good` for the signing leaf.
     pub nras_ocsp: crate::nras_ocsp::NrasOcspPolicy,
+    /// SECURITY: whether a TD whose session config names the scope
+    /// `across_callers` is accepted: its steps may hold this caller's
+    /// requests beside other callers'. False unless asked
+    /// ([`Self::accepting_across_callers`]).
+    pub across_callers: bool,
 }
 
 impl Policy {
@@ -418,7 +423,17 @@ impl Policy {
             tcb_mode: tcb::TcbPolicy::production().mode,
             nras_pins: crate::nras::NVIDIA_NRAS_GPU_INTERMEDIATE_PINS.to_vec(),
             nras_ocsp: crate::nras_ocsp::NrasOcspPolicy::production(),
+            across_callers: false,
         }
+    }
+
+    /// The same policy, taking a TD that computes different callers' requests
+    /// in the same steps ([`Self::across_callers`]). Each answer's receipt
+    /// must then sign it.
+    #[must_use]
+    pub fn accepting_across_callers(mut self) -> Self {
+        self.across_callers = true;
+        self
     }
 
     /// The same policy under `strict`: the platform accepted on Intel's
@@ -886,6 +901,8 @@ pub struct VerifiedKey {
     /// [`Self::batches_by_secret`], from the session config as verified.
     /// Not public: an edit of [`Self::session_config`] does not move it.
     batches_by_secret: bool,
+    /// [`Self::batches_across_callers`], fixed as the field above.
+    batches_across_callers: bool,
     /// Under `transparent`: each of Intel's documents relayed for this key
     /// that is older than one this caller saw before, or than this release
     /// knows ([`crate::collateral_memory`]), named. `strict` refuses them.
@@ -903,12 +920,21 @@ pub struct VerifiedKey {
 
 impl VerifiedKey {
     /// SECURITY: whether the session config this key was
-    /// verified on names the scope `sealed_caller`, the one under which a
-    /// [`crate::e2e::Client`] puts its batch secret in its requests. Fixed
+    /// verified on names the scope `sealed_caller` or `across_callers`, those
+    /// under which a [`crate::e2e::Client`] puts its batch secret in its
+    /// requests. Fixed
     /// by [`verify_key`]: an edit of the public [`Self::session_config`]
     /// does not move it.
     pub fn batches_by_secret(&self) -> bool {
         self.batches_by_secret
+    }
+
+    /// SECURITY: whether that config names the scope `across_callers`, which
+    /// the policy accepted: every receipt under this key must sign a batch
+    /// across clients and within one, and under any other key none may sign
+    /// the first.
+    pub fn batches_across_callers(&self) -> bool {
+        self.batches_across_callers
     }
 
     /// The first second at which the evidence this key was verified on no
@@ -1158,7 +1184,7 @@ pub fn verify_key_remembered(
     let nonce = hex(&gpu_nonce(&config_bytes, client_nonce, &session_pubkey));
     let (gpu_ueids, nras_revocation, nras_until) =
         checked_gpus(doc, &nonce, collateral, policy, now)?;
-    checked_session(&session_config, policy.attest, now)?;
+    checked_session(&session_config, policy.attest, policy.across_callers, now)?;
     // Every check above judged `now`; each says from which second it would
     // refuse the same bytes. The key holds until the first of them.
     let mut deadlines = vec![(
@@ -1226,7 +1252,11 @@ pub fn verify_key_remembered(
         warnings: checked.warnings,
         gpu_ueids,
         nras_revocation,
-        batches_by_secret: matches!(session_config.batch, Some(ScopedBatch::SealedCaller(_))),
+        batches_by_secret: matches!(
+            session_config.batch,
+            Some(ScopedBatch::SealedCaller(_) | ScopedBatch::AcrossCallers(_))
+        ),
+        batches_across_callers: matches!(session_config.batch, Some(ScopedBatch::AcrossCallers(_))),
         session_config,
         evidence_until_unix,
         collateral_rollback,
@@ -1276,17 +1306,31 @@ fn session_and_boot(doc: &KeyDocument) -> Result<(CloudConfig, Boot), String> {
 /// (a step holds the requests of one batch secret, which a
 /// [`crate::e2e::Client`] seals for its caller alone; under `client` the key
 /// is the relay's, every caller's behind a gateway, and a TD that serves
-/// several callers in one step is not chosen behind its caller's back), and
-/// is not about to end: the relay takes no new request within
-/// [`SESSION_EXPIRY_GUARD_SECS`] of `expires_at_unix`.
-fn checked_session(config: &CloudConfig, attest: Attest, now: u64) -> Result<(), Refusal> {
+/// several callers in one step is not chosen behind its caller's back: the
+/// scope `across_callers` only for a policy that accepts it, `across_callers`,
+/// [`Policy::across_callers`]), and is not about to end: the relay takes no
+/// new request within [`SESSION_EXPIRY_GUARD_SECS`] of `expires_at_unix`.
+fn checked_session(
+    config: &CloudConfig,
+    attest: Attest,
+    across_callers: bool,
+    now: u64,
+) -> Result<(), Refusal> {
     match config.batch.map(|b| b.scope()) {
         None | Some(BatchScope::SealedCaller) => {}
+        Some(BatchScope::AcrossCallers) if across_callers => {}
+        Some(BatchScope::AcrossCallers) => {
+            return Err(refuse(
+                "session",
+                "the TD's session config sets `batch` under the scope `across_callers`: its steps \
+                 hold different callers' requests, which this policy does not accept",
+            ));
+        }
         Some(BatchScope::Client) => {
             return Err(refuse(
                 "session",
                 "the TD's session config sets `batch` under the scope `client`, the relay's key: \
-                 this SDK takes a batch under the scope `sealed_caller` alone",
+                 this SDK takes a batch by its callers' sealed secrets only",
             ));
         }
     }
@@ -2031,7 +2075,7 @@ mod tests {
             e2e_stream: None,
             batch: None,
         };
-        assert_eq!(checked_session(&config, Attest::CpuGpu, now), Ok(()));
+        assert_eq!(checked_session(&config, Attest::CpuGpu, false, now), Ok(()));
         let batched = CloudConfig {
             batch: Some(ScopedBatch::Client(Batch {
                 slots: 4,
@@ -2043,10 +2087,41 @@ mod tests {
             })),
             ..config.clone()
         };
-        let e = checked_session(&batched, Attest::CpuGpu, now).unwrap_err();
+        let e = checked_session(&batched, Attest::CpuGpu, false, now).unwrap_err();
         assert_eq!((e.step, e.code), ("session", 88), "{e}");
         assert!(e.reason.contains("`batch`"), "{e}");
         assert!(e.reason.contains("`client`"), "{e}");
+    }
+
+    /// SECURITY: a TD whose steps hold different callers' requests is taken
+    /// only by a policy that says so: refused by default, by the scope's name.
+    #[test]
+    fn a_session_config_across_callers_stops_at_session_unless_accepted() {
+        let shape = crate::cloud_config_types::SessionBatch {
+            lanes: 32,
+            max_ctx: 16384,
+            chunk: 512,
+            pages: 0,
+        };
+        let mut config: CloudConfig = serde_json::from_value(serde_json::json!({
+            "schema": SESSION_CONFIG_SCHEMA, "model": "qwen3:8b",
+            "client_spki_sha256": "52".repeat(32), "client_nonce": "43".repeat(32),
+            "expires_at_unix": 4600, "attest": "cpu+gpu", "listen_port": 443,
+            "max_completion_tokens": 64,
+            "batch": {"scope": "across_callers", "lanes": 32, "max_ctx": 16384,
+                      "chunk": 512, "pages": 0},
+        }))
+        .unwrap();
+        assert_eq!(config.batch, Some(ScopedBatch::AcrossCallers(shape)));
+        let judged = |c: &CloudConfig, accepted| checked_session(c, Attest::CpuGpu, accepted, 1000);
+        let e = judged(&config, false).unwrap_err();
+        assert_eq!((e.step, e.code), ("session", 88), "{e}");
+        assert!(e.reason.contains("`across_callers`"), "{e}");
+        assert_eq!(judged(&config, true), Ok(()));
+        for batch in [None, Some(ScopedBatch::SealedCaller(shape))] {
+            config.batch = batch;
+            assert_eq!(judged(&config, false), Ok(()));
+        }
     }
 
     /// SECURITY (invariant 6): the scope `sealed_caller` is
@@ -2079,18 +2154,18 @@ mod tests {
                 pages: 0,
             })),
         };
-        assert_eq!(checked_session(&config, Attest::CpuGpu, now), Ok(()));
+        assert_eq!(checked_session(&config, Attest::CpuGpu, false, now), Ok(()));
         let ending = CloudConfig {
             expires_at_unix: now + SESSION_EXPIRY_GUARD_SECS,
             ..config.clone()
         };
-        let e = checked_session(&ending, Attest::CpuGpu, now).unwrap_err();
+        let e = checked_session(&ending, Attest::CpuGpu, false, now).unwrap_err();
         assert_eq!(e.step, "session", "{e}");
         let cpu = CloudConfig {
             attest: "cpu".into(),
             ..config.clone()
         };
-        assert!(checked_session(&cpu, Attest::CpuGpu, now).is_err());
+        assert!(checked_session(&cpu, Attest::CpuGpu, false, now).is_err());
         let text = serde_json::to_string(&config).unwrap();
         let client = text.replace(r#""scope":"sealed_caller""#, r#""scope":"client""#);
         assert!(

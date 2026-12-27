@@ -402,6 +402,349 @@ fn a_reference_logged_cosigned_and_proven_passes_the_relays_check() {
     assert_eq!(relay_check(&k, &log, &r1, &relay_state), Ok(0));
 }
 
+const SERVICE: &str = "rehearsal.invalid/service/inference";
+
+fn sha256(bytes: &[u8]) -> String {
+    x0ne_infer::tlog::hex(&Sha256::digest(bytes))
+}
+
+/// `service-pins-<serial>.json` in `dir`, which lists the image of each reference, and its
+/// signature by the TEST archive key beside it, as the tool reads both.
+fn signed_pins(dir: &Path, serial: u64, references: &[&Path]) -> PathBuf {
+    let images = references.iter().map(|r| {
+        let reference = sha256(&std::fs::read(r).unwrap());
+        serde_json::json!({ "version": "0.2.17", "reference_sha256": reference,
+            "machine_types": ["a3-highgpu-1g"] })
+    });
+    let document = serde_json::json!({
+        "schema": "x0ne-engine/service-pins/v1", "service": SERVICE, "serial": serial,
+        "images": images.collect::<Vec<_>>(),
+        "models": [{ "name": "qwen3:8b", "digest_hex": sha256(b"weights") }],
+    });
+    let path = dir.join(format!("service-pins-{serial}.json"));
+    sign(&path, document.to_string().as_bytes());
+    path
+}
+
+/// `bytes` at `path`, and their signature by the TEST archive key beside them.
+fn sign(path: &Path, bytes: &[u8]) {
+    let signature = x0ne_infer::archive_key::test_key::sign(bytes, now() as u32);
+    std::fs::write(path, bytes).unwrap();
+    std::fs::write(path.with_extension("json.sig"), signature).unwrap();
+}
+
+const REFERENCE: &str = include_str!("reference/x0ne-cvm-0.2.17.json");
+
+/// `reference` signed in `dir`, laid out as it is served.
+fn serve(dir: &Path, reference: &str) -> PathBuf {
+    let name = format!("references/{}.json", sha256(reference.as_bytes()));
+    let path = dir.join(name);
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    sign(&path, reference.as_bytes());
+    path
+}
+
+/// A log of one reference, `r`, served signed in `dir`, and what logs a document there.
+fn pins_log(dir: &Path) -> (Keys, PathBuf, PathBuf) {
+    let (k, log, r) = (keys(dir), dir.join("log"), serve(dir, REFERENCE));
+    ok(&["append", p(&log), p(&k.log_secret), p(&r)], "");
+    (k, log, r)
+}
+
+/// Two documents logged and cosigned: a client that reads the log's own files finds the last
+/// one, from nothing or from where it stopped, and takes it. In a debug build, whose archive key
+/// is the TEST one these documents are signed by.
+#[cfg(debug_assertions)]
+#[test]
+fn documents_of_service_pins_are_logged_and_a_client_takes_the_last() {
+    use x0ne_infer::tlog_ops::{Log, PinFile};
+    use x0ne_infer::{archive_key, log_range, service_pins};
+    let t = tempfile::tempdir().unwrap();
+    let (k, log, r) = pins_log(t.path());
+    let policy = PinFile::parse(&pin_text(&k)).unwrap().policy().unwrap();
+    let client = |state: &service_pins::State| {
+        let size = Log::open(&log).unwrap().entries.len() as u64;
+        let served = |(i, w)| std::fs::read(log.join(log_range::bundle_path(i, w))).unwrap();
+        let bundles: Vec<_> = log_range::bundles(state.size(), size).map(served).collect();
+        let note = std::fs::read_to_string(log.join("checkpoint")).unwrap();
+        service_pins::advance(state, &note, &bundles, &policy, now()).unwrap()
+    };
+    let mut state = service_pins::State::first(SERVICE);
+    for serial in 1..=2 {
+        let document = signed_pins(t.path(), serial, &[&r]);
+        let said = ok(&["check-service-pins", p(&log), SERVICE, p(&document)], "");
+        assert!(
+            said.contains(&format!("document {serial} of {SERVICE}")),
+            "{said}"
+        );
+        assert!(said.contains("image 0.2.17 on a3-highgpu-1g") && said.contains("model qwen3:8b"));
+        let before = snapshot(&log);
+        let dir = p(t.path());
+        let args = [
+            "check-signed-service-pins",
+            p(&log),
+            dir,
+            SERVICE,
+            p(&document),
+        ];
+        assert!(ok(&args, "").contains("so is the reference of every image"));
+        assert_eq!(snapshot(&log), before);
+        let args = [
+            "append-service-pins",
+            p(&log),
+            p(&k.log_secret),
+            dir,
+            SERVICE,
+            p(&document),
+        ];
+        let said = ok(&args, "");
+        assert!(said.contains(&format!("index {serial}")), "{said}");
+        cosign_round(
+            &k,
+            &log,
+            &t.path().join("witness-state"),
+            if serial == 1 { 0 } else { 2 },
+        );
+        // What is served, read as a client's first visit reads it: this document, and no
+        // longer the one before.
+        let pin = write(t.path(), "log.pin", &pin_text(&k));
+        let served = |d: &Path| {
+            let args = ["verify-service-pins", p(&pin), p(&log), dir, SERVICE, p(d)];
+            run(&args, "")
+        };
+        let verified = served(&document);
+        assert_eq!(verified.code, 0, "{}", verified.stderr);
+        assert!(verified
+            .stdout
+            .starts_with(&format!("document {serial} of ")));
+        // The document alone is not enough: clients leave out an image whose reference is not
+        // served, or not signed, and the log's owner hears of it here.
+        let digest = sha256(REFERENCE.as_bytes());
+        for lost in [r.clone(), r.with_extension("json.sig")] {
+            let bytes = std::fs::read(&lost).unwrap();
+            std::fs::remove_file(&lost).unwrap();
+            let without = served(&document);
+            assert_eq!(without.code, 1, "{}", without.stdout);
+            let why = format!("the reference {digest} of image 0.2.17: ");
+            assert!(without.stderr.contains(&why), "{}", without.stderr);
+            assert!(without.stderr.contains(p(&lost)), "{}", without.stderr);
+            std::fs::write(&lost, bytes).unwrap();
+        }
+        if serial == 2 {
+            let before = served(&t.path().join("service-pins-1.json"));
+            assert_eq!(before.code, 1);
+            assert!(
+                before.stderr.contains("not the bytes the log names"),
+                "{}",
+                before.stderr
+            );
+        }
+        let bytes = std::fs::read(&document).unwrap();
+        let read = client(&state);
+        assert_eq!(read, client(&service_pins::State::first(SERVICE)));
+        assert_eq!(read.passed_over, [""; 0]);
+        state = read.state;
+        let latest = state.latest().unwrap();
+        assert_eq!(latest.serial, serial);
+        let signature = std::fs::read(document.with_extension("json.sig")).unwrap();
+        let key = archive_key::Anchor::production();
+        let taken = service_pins::read(&bytes, &signature, latest, &key, now()).unwrap();
+        let reference = std::fs::read(&r).unwrap();
+        assert!(taken.image(&reference, "a3-highgpu-1g", now()).is_ok());
+    }
+}
+
+/// SECURITY: a release build logs no document signed by the TEST archive key.
+#[cfg(not(debug_assertions))]
+#[test]
+fn a_release_build_logs_no_document_of_the_test_key() {
+    let t = tempfile::tempdir().unwrap();
+    let (k, log, r) = pins_log(t.path());
+    let document = signed_pins(t.path(), 1, &[&r]);
+    let before = snapshot(&log);
+    let (log, secret, document) = (p(&log), p(&k.log_secret), p(&document));
+    let dir = p(t.path());
+    // What it says is well said: the check is made before the signature, and looks at none.
+    ok(&["check-service-pins", log, SERVICE, document], "");
+    const WHY: &str = "which is not a subkey of the archive key";
+    let args = ["check-signed-service-pins", log, dir, SERVICE, document];
+    refused(&args, "", WHY);
+    let args = ["append-service-pins", log, secret, dir, SERVICE, document];
+    refused(&args, "", WHY);
+    assert_eq!(snapshot(Path::new(log)), before);
+}
+
+/// SECURITY: a document that clients would pass over or refuse is not logged: an entry cannot
+/// be taken back, and a withdrawal they pass over leaves the image accepted without a word.
+#[cfg(debug_assertions)]
+#[test]
+fn a_document_clients_would_not_take_is_not_logged() {
+    let t = tempfile::tempdir().unwrap();
+    let (k, log, r) = pins_log(t.path());
+    let dir = p(t.path());
+    let append = |service, document: &Path, why: &str| {
+        let before = snapshot(&log);
+        let (l, secret, document) = (p(&log), p(&k.log_secret), p(document));
+        let args = ["check-signed-service-pins", l, dir, service, document];
+        refused(&args, "", why);
+        let args = ["append-service-pins", l, secret, dir, service, document];
+        refused(&args, "", why);
+        assert_eq!(snapshot(&log), before, "{why}");
+    };
+    let check = |service, document: &Path, why: &str| {
+        refused(
+            &["check-service-pins", p(&log), service, p(document)],
+            "",
+            why,
+        );
+        append(service, document, why);
+    };
+    let first = signed_pins(t.path(), 1, &[&r]);
+    // What is on its way out says when, to the second.
+    let until = "\"accepted_until_unix\":1798653601,\"machine_types\"";
+    let text = std::fs::read_to_string(&first).unwrap();
+    let out = write(
+        t.path(),
+        "out.json",
+        &text.replacen("\"machine_types\"", until, 1),
+    );
+    let said = ok(&["check-service-pins", p(&log), SERVICE, p(&out)], "");
+    assert!(
+        said.contains("on a3-highgpu-1g, until 2026-12-30 18:00:01 UTC: "),
+        "{said}"
+    );
+    check(
+        "rehearsal.invalid/service/other",
+        &first,
+        "not for rehearsal.invalid/service/other",
+    );
+    check(
+        SERVICE,
+        &signed_pins(t.path(), 2, &[&r]),
+        "its number is 2, not 1",
+    );
+    let unlogged = write(t.path(), "unlogged.json", "{}");
+    check(
+        SERVICE,
+        &signed_pins(t.path(), 1, &[&r, &unlogged]),
+        "is not in the log",
+    );
+    let text = std::fs::read_to_string(signed_pins(t.path(), 1, &[&r])).unwrap();
+    sign(&first, text.replacen("models", "model", 1).as_bytes());
+    check(SERVICE, &first, "unknown field");
+    // A name no entry can carry: said before the document is signed.
+    let odd = SERVICE.replacen('/', " ", 1);
+    sign(&first, text.replace(SERVICE, &odd).as_bytes());
+    check(&odd, &first, "would pass over the entry of document 1");
+    // Good, and not signed: by no one, or over other bytes. It is read before it is signed.
+    sign(&first, format!("{text}\n").as_bytes());
+    std::fs::write(&first, &text).unwrap();
+    ok(&["check-service-pins", p(&log), SERVICE, p(&first)], "");
+    append(SERVICE, &first, "signature");
+    std::fs::remove_file(first.with_extension("json.sig")).unwrap();
+    append(SERVICE, &first, "json.sig");
+    // Logged, then given again: its number is taken.
+    let first = signed_pins(t.path(), 1, &[&r]);
+    let args = [
+        "append-service-pins",
+        p(&log),
+        p(&k.log_secret),
+        dir,
+        SERVICE,
+        p(&first),
+    ];
+    ok(&args, "");
+    check(SERVICE, &first, "its number is 1, not 2");
+}
+
+/// SECURITY: a document is not logged while a client would refuse the reference of one of its
+/// images: that client leaves the image out and tells its user alone. The reference is named by
+/// its SHA-256, and the folder it is read in is always asked for.
+#[cfg(debug_assertions)]
+#[test]
+fn a_document_whose_references_clients_would_refuse_is_not_logged() {
+    let t = tempfile::tempdir().unwrap();
+    let (k, log, _) = pins_log(t.path());
+    let dir = p(t.path());
+    let logged = |reference: &str| {
+        let r = serve(t.path(), reference);
+        ok(&["append", p(&log), p(&k.log_secret), p(&r)], "");
+        r
+    };
+    let refuse = |r: &Path, digest: &str, why: &str| {
+        let document = signed_pins(t.path(), 1, &[r]);
+        let text = std::fs::read_to_string(&document).unwrap();
+        let digest_now = sha256(&std::fs::read(r).unwrap());
+        sign(&document, text.replace(&digest_now, digest).as_bytes());
+        let document = p(&document);
+        // Before it is signed, only what it says is looked at.
+        ok(&["check-service-pins", p(&log), SERVICE, document], "");
+        let before = snapshot(&log);
+        let said = format!("the reference {digest} of image 0.2.17: ");
+        for args in [
+            &["check-signed-service-pins", p(&log), dir, SERVICE, document][..],
+            &[
+                "append-service-pins",
+                p(&log),
+                p(&k.log_secret),
+                dir,
+                SERVICE,
+                document,
+            ],
+        ] {
+            refused(args, "", &said);
+            refused(args, "", why);
+        }
+        assert_eq!(snapshot(&log), before, "{why}");
+    };
+    // A reference that says something else than the document, or that every client refuses.
+    let changed = |from: &str, to: &str| {
+        assert!(REFERENCE.contains(from), "{from}");
+        logged(&REFERENCE.replace(from, to))
+    };
+    let of = |r: &Path| sha256(&std::fs::read(r).unwrap());
+    let r = changed("\"0.2.17\"", "\"0.2.16\"");
+    refuse(&r, &of(&r), "it is the one of image 0.2.16");
+    let r = changed("a3-highgpu-1g", "a3-highgpu-8g");
+    refuse(&r, &of(&r), "it pins no machine type \"a3-highgpu-1g\"");
+    let r = changed("\"0.2.17\"", "\"0.0.9\"");
+    refuse(&r, &of(&r), "below 0.1, the oldest image");
+    let unpinned = include_str!("reference/x0ne-cvm-0.2.4.json");
+    let r = logged(&unpinned.replace("\"0.2.4\"", "\"0.2.17\""));
+    refuse(&r, &of(&r), "RTMR0 not pinned");
+    let r = logged("{\"schema\":\"x0ne-engine/reference/v2\"}");
+    refuse(&r, &of(&r), "missing field");
+    // The right one, but not served, not signed, signed over other bytes, or others in its place.
+    let r = logged(&format!("{REFERENCE}\n"));
+    let (digest, signature) = (of(&r), r.with_extension("json.sig"));
+    let (bytes, signed) = (
+        std::fs::read(&r).unwrap(),
+        std::fs::read(&signature).unwrap(),
+    );
+    std::fs::remove_file(&signature).unwrap();
+    refuse(&r, &digest, p(&signature));
+    let other = t.path().join("other.json");
+    sign(&other, b"other");
+    std::fs::copy(other.with_extension("json.sig"), &signature).unwrap();
+    refuse(&r, &digest, "its signature: ");
+    sign(&r, REFERENCE.as_bytes());
+    refuse(&r, &digest, "other bytes are in its place");
+    std::fs::write(&r, bytes).unwrap();
+    std::fs::write(&signature, signed).unwrap();
+    // Served and signed, it is taken; and a command that is given no folder is not run.
+    let document = signed_pins(t.path(), 1, &[&r]);
+    let (log, secret, document) = (p(&log), p(&k.log_secret), p(&document));
+    for args in [
+        &["check-signed-service-pins", log, SERVICE, document][..],
+        &["append-service-pins", log, secret, SERVICE, document],
+        &["verify-service-pins", "log.pin", log, SERVICE, document],
+    ] {
+        assert_eq!(run(args, "").code, 2, "{args:?}");
+    }
+    let args = ["append-service-pins", log, secret, dir, SERVICE, document];
+    ok(&args, "");
+}
+
 /// The name of a log is the log's alone. A cosignature/v1 key named as the
 /// origin, with a key and an id of its own, is refused wherever a witness
 /// key is taken: by `check-log-pin` on a policy that names it, by `cosign`

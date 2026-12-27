@@ -17,29 +17,32 @@
 //! without the boot key, a caller who holds its secret still cannot compute
 //! the key the TD files its requests under.
 //!
-//! A batch puts in one step the requests of one key only
-//! (`crate::session_batch`): requests share a step only when they carry
-//! the same secret to the same boot. What it promises is that, and not one
-//! account per step: callers who share a secret, on purpose or by reusing
-//! a constant, share steps; length and a byte that is not zero are checked,
-//! the secret's entropy cannot be. Two boots of one config draw two boot
-//! keys and two boot nonces, so one secret gives them two keys.
+//! Under the session scope `sealed_caller`, a batch puts in one step the
+//! requests of one key only (`crate::session_batch`): requests share a step
+//! only when they carry the same secret to the same boot. Under
+//! `across_callers` a step may hold the requests of several keys, and one key
+//! holds a quarter of the lanes at most. A key is not an account: callers who
+//! share a secret, on purpose or by reusing a constant, have one key; length
+//! and a byte that is not zero are checked, the secret's entropy cannot be.
+//! Two boots of one config draw two boot keys and two boot nonces, so one
+//! secret gives them two keys.
 //!
-//! A request with no secret, or one that is not 32 bytes in 64 lowercase
-//! hex digits, or 32 zero bytes, is alone ([`crate::backend::BatchKey::alone`]). The field
-//! leaves the request's body whatever it held, before the chat validator
-//! reads it, and its text and bytes are zeroed once the key is derived; the
-//! key, never the secret, goes on. The MAC's state, which saw the boot key
-//! and the secret, is zeroed as it drops (`sha2` and `hmac` are built with
-//! their `zeroize` feature); what the compression function leaves on the
-//! stack is not.
+//! A request with no secret, or one that is not 32 bytes in 64 lowercase hex
+//! digits, or 32 zero bytes, is alone ([`crate::backend::BatchKey::alone`]),
+//! and refused under `across_callers`. The field leaves the request's body
+//! whatever it held, before the chat validator reads it, and its text and
+//! bytes are zeroed once the key is derived; the key, never the secret, goes
+//! on. The MAC's state, which saw the boot key and the secret, is zeroed as it
+//! drops (`sha2` and `hmac` are built with their `zeroize` feature); what the
+//! compression function leaves on the stack is not.
 //!
 //! Only the sealed path of a gateway that batches by secret takes the field
 //! (`crate::e2e_gateway::E2e::batching_by_secret`), which the TD's start-up
-//! turns on under a session config of the scope `sealed_caller` alone
+//! turns on under a session config of the scope `sealed_caller` or
+//! `across_callers` alone
 //! (`crate::cloud_config::CloudConfig::batches_by_secret`); the relay writes
-//! that scope only when it is asked for a session batch, which no caller of
-//! this tree asks, and every other route refuses the field by its name.
+//! either only when it is asked for a session batch, which no caller of this
+//! tree asks, and every other route refuses the field by its name.
 
 use hmac::{Hmac, KeyInit, Mac as _};
 use sha2::Sha256;
@@ -169,7 +172,7 @@ pub fn scrub(body: &mut serde_json::Value) -> bool {
 }
 
 /// Every string of `value`, keys included, wiped.
-fn wipe(value: &mut serde_json::Value) {
+pub(crate) fn wipe(value: &mut serde_json::Value) {
     match value {
         serde_json::Value::String(text) => text.zeroize(),
         serde_json::Value::Array(items) => items.iter_mut().for_each(wipe),

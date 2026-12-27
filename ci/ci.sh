@@ -402,7 +402,7 @@ run() {
 
 # ---- deb: the installable package of one commit (make deb, deb-repro, deb-check).
 os_image() {
-  [ -n "$X0NE_OS" ] || die "make deb needs X0NE_OS, an x0ne OS checkout (x0ne OS is not public yet)"
+  [ -n "$X0NE_OS" ] || die "make deb needs X0NE_OS, an x0ne OS checkout with its packaging scripts (not public yet: the public x0ne OS holds the image recipe only)"
   local cf=$X0NE_OS/containers/Containerfile.build
   [ -s "$cf" ] || die "no x0ne OS checkout at $X0NE_OS (X0NE_OS=...)"
   OS_IMG=localhost/x0ne-engine-deb:$(sha256sum "$cf" | cut -c1-12)

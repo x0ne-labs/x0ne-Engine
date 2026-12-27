@@ -1,11 +1,15 @@
-//! `x0ne`: the one command of x0ne Engine. It does nothing itself: it replaces its own
-//! process (exec) with the program of the command, `x0ne-engine`, `x0ne-run` or `x0ne-code`,
+//! `x0ne`: the one command of x0ne Engine. It replaces its own process (exec) with the
+//! program of the command, `x0ne-engine`, `x0ne-run`, `x0ne-code` or `x0ne-proxy`,
 //! taken from the directory x0ne is installed in, never from `$PATH`, and only when that
 //! program is an ELF program for the processor x0ne was built for, in a file that no one but
 //! its owner can change, in a directory no one else can write either. One other place, under
 //! the same checks: `x0ne-code`, which x0ne Harness installs, is looked for in `~/.local/bin`
 //! when x0ne is in `~/.local/lib/x0ne/<version>`, as install.sh puts it (`users_bin`).
+//!
+//! For x0ne-proxy alone it does one thing more (`proxy.rs`): it gives it the options it
+//! needs and the user did not give, and asks for the API key the first time.
 
+mod proxy;
 mod sys;
 
 use std::ffi::{OsStr, OsString};
@@ -25,8 +29,9 @@ use std::time::{Duration, Instant};
 const ENGINE: &str = "x0ne-engine";
 const RUN: &str = "x0ne-run";
 const CODE: &str = "x0ne-code";
+const PROXY: &str = "x0ne-proxy";
 /// The siblings, in the order `x0ne --version` lists them.
-const SIBLINGS: [&str; 3] = [ENGINE, RUN, CODE];
+const SIBLINGS: [&str; 4] = [ENGINE, RUN, CODE, PROXY];
 /// The commands of x0ne-engine, which gets the whole command line (`argv[1..]`).
 const ENGINE_COMMANDS: [&str; 8] = [
     "pull", "list", "ls", "catalog", "verify", "rm", "path", "cloud",
@@ -76,6 +81,13 @@ COMMANDS of their own program, which gets the arguments after the command:
   run [arguments]    x0ne-run
   code [arguments]   x0ne-code
 
+COMMANDS of x0ne-proxy, which gets the arguments after the command, after the
+options it needs and you did not give (x0ne chat --help):
+  chat [options]     x0ne-proxy --chat: an OpenAI-compatible API on 127.0.0.1,
+                     over x0ne's sealed path only, and its chat page for a
+                     browser on this machine
+  proxy [options]    x0ne-proxy: that API alone
+
 OPTIONS:
   -h, --help         this text
   --version          the version of x0ne and of each program above
@@ -86,8 +98,9 @@ directory, when either belongs to an account other than yours and root's, or
 when it is x0ne itself.
 
 EXIT CODES:
-  the program's own · 2 unknown or no command · 126 a program refused or that
-  cannot run · 127 a program not installed
+  the program's own · 2 unknown or no command, or no API key given to chat or
+  proxy · 126 a program, pins or a directory refused, or a program that cannot
+  run · 127 a program or pins not installed
 ";
 
 fn main() -> ExitCode {
@@ -101,6 +114,8 @@ fn main() -> ExitCode {
         Some("--version") => return version(),
         Some("run") => (RUN, &args[2..]),
         Some("code") => (CODE, &args[2..]),
+        Some("chat") => return proxy::command(true, &args[2..]),
+        Some("proxy") => return proxy::command(false, &args[2..]),
         Some(c) if ENGINE_COMMANDS.contains(&c) => (ENGINE, &args[1..]),
         _ => {
             eprintln!(

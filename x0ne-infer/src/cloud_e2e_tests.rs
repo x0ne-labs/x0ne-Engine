@@ -437,6 +437,7 @@ impl Lab {
             td_port: 443,
             max_completion_tokens: 64,
             session_batch: None,
+            across_callers: false,
         }
     }
 }
@@ -1222,9 +1223,11 @@ async fn the_relay_verifies_the_td_releases_the_key_and_serves_verified_receipts
     );
     assert_eq!(up.td.state.stats.chat_posts.load(SeqCst), 2);
 
-    // tools: 400 naming them, nothing sent.
+    // A call the model would be held to, which nothing here does: 400 naming
+    // it, nothing sent.
     let mut with_tools = chat_body();
     with_tools["tools"] = json!([{ "type": "function", "function": { "name": "x" } }]);
+    with_tools["tool_choice"] = json!("required");
     let resp = http
         .post(&chat)
         .bearer_auth(&up.bearer)
@@ -1235,7 +1238,10 @@ async fn the_relay_verifies_the_td_releases_the_key_and_serves_verified_receipts
     assert_eq!(resp.status(), 400);
     let body: Value = resp.json().await.unwrap();
     assert!(
-        body["error"]["message"].as_str().unwrap().contains("tools"),
+        body["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("tool_choice"),
         "{body}"
     );
     assert_eq!(up.td.state.stats.chat_posts.load(SeqCst), 2);
@@ -1354,7 +1360,7 @@ async fn the_relay_verifies_the_td_releases_the_key_and_serves_verified_receipts
 /// in the openai-python shape, reach the TD; the answer ends before the stop
 /// sequence and its receipt verifies here. Tool calling is a 400, unsent.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn the_relay_forwards_stop_and_max_completion_tokens_and_refuses_tools_unsent() {
+async fn the_relay_forwards_stop_and_max_completion_tokens_and_refuses_a_forced_tool_unsent() {
     let lab = Lab::new().await.short_tick();
     let up = bring_up(&lab, "cpu+gpu").await;
     let chat = format!("http://{}/v1/chat/completions", up.listen);
@@ -1421,7 +1427,7 @@ async fn the_relay_forwards_stop_and_max_completion_tokens_and_refuses_tools_uns
 
     let mut with_tools = body.clone();
     with_tools["tools"] = json!([{ "type": "function", "function": { "name": "get_weather" } }]);
-    with_tools["tool_choice"] = json!("auto");
+    with_tools["tool_choice"] = json!("required");
     let resp = http()
         .post(&chat)
         .bearer_auth(&up.bearer)
@@ -1435,7 +1441,7 @@ async fn the_relay_forwards_stop_and_max_completion_tokens_and_refuses_tools_uns
         refused["error"]["message"]
             .as_str()
             .unwrap()
-            .contains("not supported yet"),
+            .contains("only auto and none are supported"),
         "{refused}"
     );
     assert_eq!(up.td.state.stats.chat_posts.load(SeqCst), 2);
@@ -2549,6 +2555,46 @@ async fn a_failed_warm_up_is_a_load_failure_before_any_question() {
     assert_eq!(td.state.stats.key_posts.load(SeqCst), 1);
     assert_eq!(td.state.stats.chat_posts.load(SeqCst), 0);
     assert_eq!(td.state.phase_name(), "failed");
+}
+
+/// SECURITY: a model that fails its warm-up with a sentence of its own, which
+/// may quote the key its loader opened the weights with: the relay and
+/// `/v2/ready` say that the warm-up failed, and that the rest is withheld. A
+/// failure is that sentence read by whoever reaches the TD.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_failed_warm_up_is_said_without_the_model_s_words() {
+    const CANARY: &str = "CANARY-5b1e77";
+    struct Quotes;
+    impl LoadedModel for Quotes {
+        fn generate(
+            &self,
+            _: &crate::prompt::Prompt,
+            _: usize,
+        ) -> anyhow::Result<(String, (u32, u32))> {
+            Err(anyhow::anyhow!("opened with {CANARY}").context(format!("no step: {CANARY}")))
+        }
+        fn model_digest_hex(&self) -> String {
+            "00".repeat(32)
+        }
+        fn compute_device(&self) -> String {
+            "cpu".into()
+        }
+        fn isolation(&self) -> crate::backend::Isolation {
+            crate::backend::Isolation::NONE_OF_IT
+        }
+    }
+    let lab = Lab::new().await;
+    let mut s = Scenario::honest(&lab);
+    s.td_opts.model = Some(Box::new(|| -> Box<dyn LoadedModel> { Box::new(Quotes) }));
+    let (event, exit, td) = refusal(&lab, s).await;
+    let said = format!("warm-up generation failed: {}", crate::backend::WITHHELD);
+    assert_eq!((event["code"].as_i64(), exit), (Some(72), 72), "{event}");
+    assert!(event["reason"].as_str().unwrap().contains(&said), "{event}");
+    assert!(!event.to_string().contains(CANARY), "{event}");
+    assert_eq!(td.state.phase_name(), "failed");
+    let (_, ready) = call_td(&td.state, "GET", "/v2/ready", vec![]).await;
+    let ready = ready.to_string();
+    assert!(ready.contains(&said) && !ready.contains(CANARY), "{ready}");
 }
 
 /// A model that bounds its reader, as a session batch does, and answers as
@@ -12750,6 +12796,10 @@ pub(crate) mod session_callers;
 
 #[path = "served_load_tests.rs"]
 pub(crate) mod served_load;
+
+/// The sealed stream a carrier meters, through the relay.
+#[path = "metered_relay_tests.rs"]
+mod metered_relay;
 
 /// The tests of this module held on the host's clock: `make ci` runs them
 /// alone, one at a time, in steps of their own (`test-timing*`,

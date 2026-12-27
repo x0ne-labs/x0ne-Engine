@@ -173,8 +173,8 @@ def toml(source, models, proof=None):
     ]
     if proof:
         lines += [
-            "# For one start only: x0ne-proxy refuses every question on these pins. Stop it at READY,",
-            "# then start it on pins.toml.",
+            "# For one start only: the models kept at the proof's size, no others. Stop x0ne-proxy at",
+            "# READY, then start it on pins.toml.",
         ]
     for model, p in models.items():
         d = directory(model)
@@ -266,9 +266,17 @@ def main(argv):
                 kept = "no checkpoint kept" if sizes[model] is None else f"kept at size {sizes[model]}"
                 print(f"{model}: {kept}: not in pins-once.toml")
         first, then = (shlex.quote(os.path.join(out, f)) for f in ("pins-once.toml", "pins.toml"))
-        print("Two starts, in this order, each with your other options:")
+        others = sorted({sizes[m] for m in models if m not in once and sizes[m] is not None})
+        if others:
+            print("Update each older checkpoint first. Stop at READY after each update. Then start with pins.toml.")
+            print(f"Each start takes your other options. Start 1 below updates the models kept at size {old}.")
+            for size in others:
+                print(f"For size {size}: run proxy-pins.py again with the log's consistency proof from that size, "
+                      "into a new directory, and do its start 1.")
+        else:
+            print("Two starts, in this order, each with your other options:")
         print(f"1. x0ne-proxy --pins {first} --log-memory-dir {shlex.quote(memory)}  # one start only: stop it at "
-              "READY, it refuses every question")
+              "READY")
         print(f"2. x0ne-proxy --pins {then} --log-memory-dir {shlex.quote(memory)}  # this start and every one after")
     return 0
 

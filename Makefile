@@ -29,7 +29,7 @@ deb-check: ## dpkg -i the staged x0ne-engine .deb in a trixie container (no netw
 deb-status: ## Last deb verdict
 	ci/ci.sh deb-status
 
-install-check: ## install.sh against fake releases on local HTTPS, in Debian 13, Ubuntu 24.04, Fedora 43 and Alpine containers (no network), + shellcheck (ci/install-matrix.sh: ENGINE_ARCHIVE, ENGINE_DEB, CI_CGROUP_PARENT)
+install-check: ## install.sh against fake releases on local HTTPS, in Debian 13, Ubuntu 24.04, Fedora 43 and Alpine containers (no network), + shellcheck (ci/install-matrix.sh: ENGINE_ARCHIVE with PROXY_ARCHIVE, ENGINE_DEB, CI_CGROUP_PARENT)
 	ci/install-matrix.sh
 
 repro-compare: ## Two build trees of one commit, from two environments, byte for byte: A=<dir> B=<dir> [JSON=<report>, default out/repro/compare.json]

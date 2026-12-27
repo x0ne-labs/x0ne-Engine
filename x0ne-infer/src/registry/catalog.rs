@@ -1323,7 +1323,7 @@ mod tests {
         );
         assert_eq!(
             crate::core_backend::core_context(&spec),
-            2048,
+            8192,
             "the bound gpt-oss is served with"
         );
     }

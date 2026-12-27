@@ -11,6 +11,11 @@ readme = "README.md"
 rust-version.workspace = true
 publish.workspace = true
 
+# On x0ne-sdk's stream reader without a quote, which only `dev-node` gives.
+[[test]]
+name = "live"
+required-features = ["dev-node"]
+
 [features]
 # x0ne-sdk's TEST anchors (TEST release key, TEST log, simulated CPU-only TDs): what a
 # development node is verified under. A build with it refuses every real node's release.
@@ -38,7 +43,11 @@ toml = "0.8"
 sha2 = "0.11"
 subtle = "2"
 getrandom = "0.3"
+# The batch secrets this proxy holds are wiped as they drop.
+zeroize = "1"
 bytes = "1"
+# The trait of an answer given as it comes (src/proxy.rs, `Events`); axum and reqwest link it already.
+futures-core = "0.3"
 
 [dev-dependencies]
 tempfile.workspace = true

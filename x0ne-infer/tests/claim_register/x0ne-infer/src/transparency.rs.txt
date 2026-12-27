@@ -81,7 +81,7 @@ The TEST log and its TEST witness: keys derived from public strings, so anyone c
 A proof of reference in a TEST log that holds it alone: the checkpoint signed by the TEST log and cosigned by the TEST witness at time, the empty inclusion path. What log_reference writes for a log's first entry, in memory: x0ne-sdk's benches read no file.
 
 -- none key key+log: transparency.rs's test module: the growing test log x0ne-sdk's tests use; no pin changes it: the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
-The TEST log in memory: its leaves, and what it signs at any size. x0ne-sdk's tests grow it, fork it (a second one with other entries, under the same TEST key) and take its consistency proofs.
+The TEST log in memory: its entries, and what it signs at any size. x0ne-sdk's tests grow it, fork it (a second one with other entries, under the same TEST key) and take its consistency proofs.
 
 -- none key key+log: transparency.rs's test module: checkpoint_note; no pin changes it: the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
 The checkpoint of the current size, signed by the TEST log and cosigned by the TEST witness at time.
@@ -188,3 +188,9 @@ Ok while now is at most [Logged::expires_at], that second included; past it, why
 == x0ne-infer/src/transparency.rs
 -- none key key+log: x0ne-sdk/src/attest.rs (verify_key_remembered: each check's deadline, VerifiedKey::evidence_until_unix and evidence_deadlines), x0ne-sdk/src/e2e.rs (Client::check_session), x0ne-sdk/src/abi.rs; tested by e2e_sdk_tests (each_deadline_of_the_evidence_in_turn_ends_the_key, the_key_never_holds_past_any_one_deadline, a_key_seals_nothing_past_the_first_deadline_of_its_evidence, the_c_abi_says_until_when_a_key_holds_and_seals_nothing_after); tcb_disclosure::strict_receipt_check refuses a view judged past nras::CLOCK_SKEW_SECS ahead (tcb_disclosure::tests::a_strict_receipt_judged_past_the_clock_skew_is_refused); no pin changes it: the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
 The first second at which this admission no longer holds: the quorum-th newest of the cosignatures it counted plus max_age_s, plus one ([Logged::expires_at] is the last second accepted). A cosignature dated within the skew ahead of the clock only lasts longer as the clock moves, so the count never drops before then. A verdict built on this admission holds no longer (x0ne-sdk's VerifiedKey::evidence_until_unix).
+
+-- key+log: transparency.rs's Policy::quorum_at, which check_offline and open_at share; held by transparency::tests (the_proof_expires_with_the_oldest_cosignature_of_its_quorum) and service_pins::tests
+A signed checkpoint of this log that a quorum cosigned lately, and the last second at which it is accepted.
+
+-- key+log: transparency.rs's Policy::quorum_at, which check_offline and open_at share; held by transparency::tests (the_proof_expires_with_the_oldest_cosignature_of_its_quorum) and service_pins::tests
+The cosignatures that count at now when they are a quorum, and the last second at which they are one; otherwise why they are not.

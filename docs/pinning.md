@@ -100,19 +100,20 @@ make run-fixtures RUN_ATTESTATION=attestation.json RUN_REFERENCE=x0ne-cvm-<V>.js
 
 It writes `measurements/<version>.json`, the log cut 256 bytes into its 0xFF
 padding, the TD report and the reference under `x0ne-infer/tests/`, only if
-the relay's report says VERIFIED and names this reference's SHA-256, the
-quote verifies again to the pinned Intel root (offline, at this machine's
-clock), the log replays to the quote, the reference passes that log, and
-the release archive key signed the reference (`<reference>.sig`); then it
-compares them with the tree. `RUN_TEST_KEY=1` accepts a reference the
+the relay's report says VERIFIED and names this reference's SHA-256,
+`RUN_DATE` is the day (UTC) on which that relay verified the TD, as the
+document says it, the quote verifies again to the pinned Intel root
+(offline, at this machine's clock), the log replays to the quote, the
+reference passes that log, and the release archive key signed the reference
+(`<reference>.sig`); then it compares them with the tree. `RUN_TEST_KEY=1` accepts a reference the
 release key did not sign: the first note says TEST and the measurements file
 gets `"release": false`. A reference that pins RTMR0 (`gce-endorsed`, below)
 needs both `RUN_FIRMWARE`, Google's firmware binary of the run, and
 `RUN_ENDORSEMENT`, its launch endorsement, saved from Google's bucket: the
 tool opens no network. It verifies the endorsement to the pinned Google root
-on the day of the run, computes the MRTD from the binary it signs, holds
-both to the quote and the binary to the one the relay's report names, then
-RTMR0 to the reference. One of them absent, or given with a reference that
+at the second the relay verified the TD, computes the MRTD from the binary it
+signs, holds both to the quote and the binary to the one the relay's report
+names, then RTMR0 to the reference. One of them absent, or given with a reference that
 reports RTMR0, is refused (2026-12-23). On the document of 2026-10-17 and
 the v2 reference of its image it gave back the four committed files byte for
 byte (measured 2026-10-17, before these checks). `RUN_WRITE=1`
@@ -125,9 +126,12 @@ working. The 2026-10-14 run measured its test image
 (`measurements/0.2.0-beta.2.json`, RTMR1 and RTMR2, matched by the pinned
 probe on that VM). `measurements/0.2.0-beta.5.json` holds the RTMR1 and RTMR2
 of the 2026-10-17 run's quote, x0ne-cvm 0.2 (disk tar sha256 `48180d78…`);
-they equal what x0ne OS (not public yet) `cvm/predict_measurements.py`
-computes for that image from the 2026-10-14 log of attempt 9 (kept in
-x0ne-OS; measured 2026-10-17). The prediction shipped with the image on the
+they equal what `cvm/predict_measurements.py` of
+[x0ne OS](https://github.com/x0ne-labs/x0ne-OS), as it was then,
+computed for that image from the 2026-10-14 log of attempt 9 (kept in
+x0ne-OS; measured 2026-10-17). x0ne OS is public since 2026-12-24 with the
+recipe of image x0ne-cvm 0.2.17 only. The recipe of 0.2, the image of this
+run, is not published. The prediction shipped with the image on the
 day of the run had another RTMR1 (`2bf03587…`). `measurements/0.2.0-beta.7.json`
 holds those of the 2026-10-25 run's quote, x0ne-cvm 0.2.4 (disk tar
 `03d53a41…`), written by `make run-fixtures RUN_TEST_KEY=1 RUN_WRITE=1
@@ -204,7 +208,9 @@ and a local instance serving it over HTTP, plus a log written by Tessera
 reference against the TEST log on disk next to it (index 0 of a log of size
 1). The run of 2026-12-07 checked a proof of
 x0ne's own log, `x0ne.co/tlog/engine`. No public log has been read over the
-network in a recorded run.
+network in a recorded run. With `--pins`, x0ne proxy asks the gateway for the
+log's consistency proof when the log has grown. On 2026-12-24 it took one of
+x0ne's log that way and verified it (`x0ne-proxy/README.md`, "The pins").
 
 ### RTMR0 and Google's firmware
 

@@ -3,7 +3,10 @@
 //! what both ends share (`wire`, `boot`), never the reverse (tests/no_gateway_code.rs).
 
 pub mod boot;
+pub mod calls;
 pub mod deadlines;
+pub mod follow;
+pub mod live;
 pub mod page;
 pub mod proxy;
 pub mod release;

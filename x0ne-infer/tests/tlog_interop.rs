@@ -14,6 +14,7 @@
 
 use std::path::{Path, PathBuf};
 
+use x0ne_infer::log_range::Range;
 use x0ne_infer::tlog::{self, NoteKey, TileSource};
 use x0ne_infer::transparency::{self, DirTiles, Policy, Tiles};
 
@@ -321,4 +322,63 @@ fn write_a_test_log_for_the_go_verifier() {
     )
     .unwrap();
     println!("{}", out.display());
+}
+
+/// The size and the root that the checkpoint `note` names.
+fn named(note: &str) -> (u64, tlog::Hash) {
+    let note = tlog::parse_note(note).unwrap();
+    let cp = tlog::parse_checkpoint(&note.text).unwrap();
+    (cp.size, cp.root)
+}
+
+/// Read to its first checkpoint, kept as text, read on to its second: at both sizes the range
+/// has the root that Go's `sumdb/tlog`, then Tessera, computed for the same entries.
+#[test]
+fn a_range_read_in_two_parts_has_the_roots_go_and_tessera_sign() {
+    let go = |i: u64| match i {
+        300 => transparency::entry(read("reference-300.json").as_bytes()),
+        _ => format!("x0ne interop entry {i}\n").into_bytes(),
+    };
+    let tessera = |i: u64| transparency::entry(format!("{{\"tessera\": {i}}}\n").as_bytes());
+    let logs: [(&dyn Fn(u64) -> Vec<u8>, String, String); 2] = [
+        (&go, read("checkpoint-301"), read("tlog/checkpoint")),
+        (
+            &tessera,
+            tessera_read("checkpoint-100"),
+            tessera_read("log/checkpoint"),
+        ),
+    ];
+    for (entry, first, second) in logs {
+        let mut r = Range::empty();
+        for note in [first, second] {
+            let (size, root) = named(&note);
+            for i in r.size()..size {
+                r.append(&entry(i)).unwrap();
+            }
+            assert_eq!((r.size(), r.root()), (size, root), "{note}");
+            r = Range::from_text(&r.to_text()).unwrap();
+        }
+    }
+}
+
+/// x0ne's own log, at sizes 3 and 5: each image reference is its last entry there, so its
+/// inclusion proof is the range kept before it, and the entry leads to the root signed.
+#[test]
+fn a_reference_read_after_the_range_before_it_has_the_root_x0nes_log_signs() {
+    for (pins, before) in [
+        ("tests/pins/x0ne-cvm-0.2.15", 2),
+        ("pins/x0ne-cvm-0.2.17", 4),
+    ] {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../x0ne-proxy")
+            .join(pins);
+        let file = |name: &str| std::fs::read(dir.join("qwen3_14b").join(name)).unwrap();
+        let proof = String::from_utf8(file("reference.json.tlog-proof")).unwrap();
+        let (head, note) = proof.split_once("\n\n").unwrap();
+        let hash = head.strip_prefix(&format!("{}\nindex {before}\n", tlog::PROOF_HEADER));
+        let mut r = Range::from_text(&format!("{before}\n{}\n", hash.unwrap())).unwrap();
+        r.append(&transparency::entry(&file("reference.json")))
+            .unwrap();
+        assert_eq!((r.size(), r.root()), named(note), "{pins}");
+    }
 }

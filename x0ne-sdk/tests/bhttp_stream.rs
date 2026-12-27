@@ -54,6 +54,41 @@ fn a_response_cut_anywhere_reads_as_the_whole() {
     }
 }
 
+/// The most fields a head may hold (64), and the stream cut in two at every
+/// byte: each cut reads as the whole. A failure: the reader refuses a
+/// permitted answer because a chunk ended right after its last field.
+#[test]
+fn a_full_head_cut_anywhere_reads_as_the_whole() {
+    let names: Vec<String> = (0..MAX_FIELDS).map(|i| format!("x-{i}")).collect();
+    let fields: Vec<(&str, &str)> = names.iter().map(|n| (n.as_str(), "v")).collect();
+    let mut wire = head(200, &fields);
+    chunk(&mut wire, b"hello");
+    wire.extend_from_slice(&END);
+    for cut in 0..=wire.len() {
+        let mut r = ResponseReader::new(64);
+        let mut parts = r
+            .push(&wire[..cut])
+            .unwrap_or_else(|e| panic!("cut at {cut}: {e:?}"));
+        parts.extend(r.push(&wire[cut..]).unwrap());
+        r.finish().unwrap();
+        let (mut heads, mut content) = (0, Vec::new());
+        for part in parts {
+            match part {
+                Part::Head { status, headers } => {
+                    assert_eq!((status, headers.len()), (200, MAX_FIELDS), "cut at {cut}");
+                    heads += 1;
+                }
+                Part::Content(c) => content.extend(c),
+            }
+        }
+        assert_eq!(
+            (heads, content.as_slice()),
+            (1, &b"hello"[..]),
+            "cut at {cut}"
+        );
+    }
+}
+
 /// SECURITY (CVE-2026-48480's class: a cut stream read as whole): a
 /// response that stops before its content and trailers ended is refused at
 /// `finish`, wherever it stops, naming where. A failure: a cut answer

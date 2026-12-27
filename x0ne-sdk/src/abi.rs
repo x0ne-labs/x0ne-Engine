@@ -52,6 +52,19 @@
 //! the stream stays refused at `finish`; [`OP_CLOSE`] frees a stream whose
 //! end never came.
 //!
+//! A stream whose carrier bills ([`crate::metered`]) is asked with
+//! `reference_hex` at [`OP_SEAL_CHAT_STREAM`], 64 lowercase hex digits,
+//! sealed inside the question; the caller sends the same value to its
+//! carrier. Without that field nothing below changes. With it, the stream is
+//! read in its frames and no other way, and [`OP_STREAM_FINISH`] requires
+//! the usage record the TD signed: `usage` is then `prompt_tokens`,
+//! `completion_tokens`, `zero` and `record_b64`, the record as signed, once
+//! it checked against the receipt; or, beside the error of a stream that
+//! ended without a receipt, the zero record. A record that fails is an error
+//! and nothing else. The first [`OP_STREAM_PUSH`] of any stream may name the
+//! answer's content type (`media_type`): another than the one sealed for is
+//! refused, naming both. It chooses nothing.
+//!
 //! What a receipt signs and what it does not are apart. [`OP_OPEN`] and
 //! [`OP_STREAM_FINISH`] return `status`, `text` and `receipt` (a stream:
 //! `final_deltas`, the end of `text`; `chunks`, counted here; `conversation`,
@@ -261,6 +274,10 @@ struct PolicyIn {
     /// judged (`Policy::nras_ocsp`).
     #[serde(default)]
     nras_ocsp: Option<String>,
+    /// True: a TD whose steps hold different callers' requests is accepted
+    /// (`Policy::across_callers`). Absent: refused.
+    #[serde(default)]
+    across_callers: bool,
 }
 
 #[derive(Deserialize)]
@@ -293,9 +310,10 @@ struct VerifyIn<'a> {
     /// 32 bytes the page drew for it, 64 lowercase hex digits
     /// (`js/x0ne-sdk.mjs` draws one per key), decoded straight into memory
     /// wiped as it drops, whatever else the input holds. Sealed in each
-    /// request of this key to a TD of the scope `sealed_caller`, in none to
-    /// another TD, written in no result. Absent: none, each request served
-    /// alone.
+    /// request of this key to a TD of the scope `sealed_caller` or
+    /// `across_callers`, in none to another TD, written in no result. Absent:
+    /// none, each request served alone, or answered 400 under
+    /// `across_callers`.
     #[serde(default)]
     batch_secret_hex: Option<HexSecret>,
 }
@@ -385,6 +403,20 @@ struct SealIn {
     now: u64,
 }
 
+/// [`SealIn`] for a stream.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SealStreamIn {
+    key: u32,
+    body: crate::e2e::Wiped,
+    ikm_hex: String,
+    now: u64,
+    /// The usage reference of a metered stream. Absent, the stream is not
+    /// one; there and malformed, `null` too, the call fails.
+    #[serde(default, deserialize_with = "present")]
+    reference_hex: Option<Value>,
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct OpenIn {
@@ -401,6 +433,9 @@ struct PushIn {
     stream: u32,
     /// One frame of the chunked response, as the transport handed it over.
     bytes_b64: String,
+    /// The response's content type, at the first call or never.
+    #[serde(default, deserialize_with = "present")]
+    media_type: Option<Value>,
 }
 
 #[derive(Deserialize)]
@@ -432,6 +467,8 @@ struct Failure {
     step: Option<&'static str>,
     /// What the TD said about an answer no receipt covers.
     unverified: Option<Value>,
+    /// The zero record of a metered stream that ended without a receipt.
+    usage: Option<Value>,
 }
 
 impl From<String> for Failure {
@@ -441,6 +478,7 @@ impl From<String> for Failure {
             code: None,
             step: None,
             unverified: None,
+            usage: None,
         }
     }
 }
@@ -458,6 +496,7 @@ impl From<attest::Refusal> for Failure {
             code: Some(r.code),
             step: Some(r.step),
             unverified: None,
+            usage: None,
         }
     }
 }
@@ -509,6 +548,7 @@ fn policy(
         Ok(_) => {}
         Err(e) => return Err(format!("nras_ocsp: {e}").into()),
     }
+    policy.across_callers = p.across_callers;
     policy.mrtd_pin = pin("mrtd_hex", p.mrtd_hex.as_ref())?;
     policy.rtmr_pins = [
         pin("rtmr1_hex", p.rtmr1_hex.as_ref())?,
@@ -634,6 +674,9 @@ pub fn call(op: u32, input: &[u8]) -> Value {
             if let Some(unverified) = f.unverified {
                 v["unverified"] = unverified;
             }
+            if let Some(usage) = f.usage {
+                v["usage"] = usage;
+            }
             v
         }
     }
@@ -647,6 +690,7 @@ fn unchecked(error: String, unverified: Value) -> Failure {
         code: None,
         step: None,
         unverified: Some(unverified),
+        usage: None,
     }
 }
 
@@ -798,6 +842,7 @@ fn sealing(e: crate::e2e::E2eError) -> Failure {
             code: Some(CODE_KEY_EXPIRED),
             step: Some("key-expired"),
             unverified: None,
+            usage: None,
         },
         other => other.to_string().into(),
     }
@@ -814,8 +859,28 @@ fn receipt(c: &crate::receipt::Checked) -> Value {
     })
 }
 
+/// An optional text that is a string when it is there.
+fn text<'v>(field: &str, v: Option<&'v Value>) -> Result<Option<&'v str>, String> {
+    v.map(|v| v.as_str().ok_or_else(|| format!("{field}: not a string")))
+        .transpose()
+}
+
+/// The checked record of a metered stream, as op 8 returns it.
+fn usage(r: &crate::sealed_stream::CheckedRecord) -> Value {
+    json!({
+        "prompt_tokens": r.usage.prompt_tokens,
+        "completion_tokens": r.usage.completion_tokens,
+        "zero": r.usage.is_zero(),
+        "record_b64": r.value,
+    })
+}
+
 fn seal_stream(input: &[u8]) -> Result<Value, Failure> {
-    let v: SealIn = serde_json::from_slice(input).map_err(|e| format!("input: {e}"))?;
+    let v: SealStreamIn = serde_json::from_slice(input).map_err(|e| format!("input: {e}"))?;
+    let reference = text("reference_hex", v.reference_hex.as_ref())?
+        .map(crate::usage::parse_reference)
+        .transpose()
+        .map_err(|e| format!("reference_hex: {e}"))?;
     let ikm = crate::unhex::<32>(&v.ikm_hex).map_err(|e| format!("ikm_hex: {e}"))?;
     let body = crate::e2e::to_vec_wiped(&v.body.0).map_err(|e| e.to_string())?;
     with_state(|st| {
@@ -823,10 +888,11 @@ fn seal_stream(input: &[u8]) -> Result<Value, Failure> {
             .keys
             .get(&v.key)
             .ok_or_else(|| format!("no verified key {}", v.key))?;
-        let (request, pending) = key
-            .client
-            .seal_chat_stream(&body, &ikm, v.now)
-            .map_err(sealing)?;
+        let (request, pending) = match &reference {
+            None => key.client.seal_chat_stream(&body, &ikm, v.now),
+            Some(r) => key.client.seal_chat_stream_metered(&body, &ikm, v.now, r),
+        }
+        .map_err(sealing)?;
         let pin = key.model_digest_hex.clone();
         let h = handle(st)?;
         st.streams.insert(h, (pending, pin));
@@ -839,11 +905,15 @@ fn seal_stream(input: &[u8]) -> Result<Value, Failure> {
 fn push(input: &[u8]) -> Result<Value, Failure> {
     let v: PushIn = serde_json::from_slice(input).map_err(|e| format!("input: {e}"))?;
     let bytes = b64d(&v.bytes_b64).map_err(|e| format!("bytes_b64: {e}"))?;
+    let media_type = text("media_type", v.media_type.as_ref())?;
     with_state(|st| {
         let (pending, _) = st
             .streams
             .get_mut(&v.stream)
             .ok_or_else(|| format!("no pending stream {}", v.stream))?;
+        if let Some(media_type) = media_type {
+            pending.answered_as(media_type).map_err(|e| e.to_string())?;
+        }
         let deltas = pending.push(&bytes).map_err(|e| e.to_string())?;
         let deltas: Vec<String> = deltas
             .into_iter()
@@ -854,29 +924,35 @@ fn push(input: &[u8]) -> Result<Value, Failure> {
 }
 
 /// The end of a stream's body: the handle is taken, the receipt of the
-/// final chunk checked over the whole text.
+/// final chunk checked over the whole text, and a metered stream's record
+/// against it. `usage` is there for a metered stream alone.
 fn finish(input: &[u8]) -> Result<Value, Failure> {
     let v: FinishIn = serde_json::from_slice(input).map_err(|e| format!("input: {e}"))?;
     let (pending, pin) = with_state(|st| st.streams.remove(&v.stream))
         .ok_or_else(|| format!("no pending stream {}", v.stream))?;
     let (answer, checked) = pending.finish(&pin, v.now).map_err(|e| e.to_string())?;
+    let counted = answer.record.as_ref().map(usage);
     let Some(c) = checked else {
         // A refusal, or a 200 ended by an error event: its text, the final
         // deltas among it, is unsigned; none of it comes back.
-        return Err(unchecked(
+        let failure = unchecked(
             format!(
                 "no checked receipt: the stream ended with {} and an error, unsigned \
                  (`unverified`); discard the deltas it pushed",
                 answer.status
             ),
             json!({ "status": answer.status, "error": answer.error }),
-        ));
+        );
+        return Err(Failure {
+            usage: counted,
+            ..failure
+        });
     };
     let conversation = answer
         .conversation
         .as_ref()
         .map(|c| json!({ "handle": c.handle.hex() }));
-    Ok(json!({
+    let mut out = json!({
         "status": answer.status,
         "text": c.text,
         "final_deltas": answer.final_deltas,
@@ -885,7 +961,11 @@ fn finish(input: &[u8]) -> Result<Value, Failure> {
         "conversation": conversation,
         // Not under the receipt (`receipt::check_answer_for`).
         "unverified": { "finish_reason": answer.finish_reason, "usage": answer.usage },
-    }))
+    });
+    if let Some(counted) = counted {
+        out["usage"] = counted;
+    }
+    Ok(out)
 }
 
 /// A key, a pending request or a stream the caller is done with, or whose

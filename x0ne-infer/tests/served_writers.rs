@@ -644,6 +644,12 @@ const ALLOWED: &[(&str, &str, &str)] = &[
     ),
     (
         "x0ne-infer/src/session_batch.rs",
+        r#"eprintln!("x0ne-infer: session batch across callers: {late} {what}")"#,
+        "how many since the start, said at 1, 2, 4, 8..., and one of two fixed names \
+         (`&'static str`): no lane, no caller and no length",
+    ),
+    (
+        "x0ne-infer/src/session_batch.rs",
         r#"eprintln!("x0ne-infer: {STOPPED}: {why}")"#,
         SESSION_STOP,
     ),

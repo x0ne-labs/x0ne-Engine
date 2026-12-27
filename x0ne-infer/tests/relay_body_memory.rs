@@ -145,7 +145,7 @@ async fn life_of(body: &[u8], streaming: bool) -> Life {
     let began = std::time::Instant::now();
     let (waiting, asks) = {
         let turn = gate.turn().await;
-        ChatBody::read(&turn, came, streaming).expect("JSON")
+        ChatBody::read(&turn, came, streaming, "").expect("JSON")
     };
     let checked_in = began.elapsed();
     assert!(asks.is_ok(), "the relay refuses this body");
@@ -191,7 +191,7 @@ fn most_held_at_once(body: &[u8], bodies: usize, threads: usize) -> usize {
                 together.wait().await;
                 let (waiting, asks) = {
                     let turn = gate.turn().await;
-                    ChatBody::read(&turn, came, true).expect("JSON")
+                    ChatBody::read(&turn, came, true, "").expect("JSON")
                 };
                 assert!(asks.is_ok());
                 // Every request waits with its body, then all get a turn.
@@ -267,6 +267,10 @@ fn the_relay_holds_a_chat_body_as_its_bytes_and_decodes_one_at_a_time() {
         "small messages decode into {:.1} times their bytes: docs/limitations.md says 23.6",
         multiple(small_decoded, &small)
     );
+
+    // The embedded catalog, read once by a process whatever its requests are:
+    // read here, so that no body's measure holds it.
+    assert!(!x0ne_infer::tools::prompted(""));
 
     // One body through its life: every measure first, then what each must be,
     // the densest shape first.
@@ -363,7 +367,7 @@ fn the_relay_holds_a_chat_body_as_its_bytes_and_decodes_one_at_a_time() {
     let (waiting, asks) = one_thread
         .block_on(async {
             let turn = gate.turn().await;
-            ChatBody::read(&turn, part, false)
+            ChatBody::read(&turn, part, false, "")
         })
         .expect("JSON");
     assert!(asks.is_ok());

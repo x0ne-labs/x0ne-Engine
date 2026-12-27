@@ -21,6 +21,9 @@
 //! and a replayed request. `wasm_*` runs the same path through the wasm32
 //! build in Node (`scripts/sdk-wasm.sh`).
 
+/// The scope `across_callers`.
+mod across_callers;
+
 use crate::attest_v2::fixtures::{
     fresh, synthetic_report, years, FakeIntel, FakeNvidia, NrasLie, QeField,
     OTHER_GPU_SERIAL_BYTES, SIGNED_LEN, STANDARD_EVALUATION,
@@ -4052,28 +4055,68 @@ fn a_gpu_tds_key_verifies_and_names_its_gpu() {
 #[test]
 #[ignore = "writes a record for x0ne-proxy's tests; run by hand"]
 fn write_the_gpu_td_that_the_proxys_tests_read() {
-    let path = std::env::var("X0NE_RECORD_GPU_TD").expect("X0NE_RECORD_GPU_TD=<file>");
     let mut c = gpu_case(GpuLie::None, NrasLie::None);
     let at = now();
     c.verify().expect("the honest GPU TD's key verifies");
+    c.collateral.nras_answer = String::new();
+    c.collateral.nras_jwks = String::new();
+    write_a_record("X0NE_RECORD_GPU_TD", c, at);
+}
+
+/// The same for a TD without a GPU (`x0ne-proxy/src/follow_node_tests.rs`).
+/// `X0NE_RECORD_CPU_TD=<file> cargo test -p x0ne-infer --lib write_the_cpu_td -- --ignored`.
+#[test]
+#[ignore = "writes a record for x0ne-proxy's tests; run by hand"]
+fn write_the_cpu_td_that_the_proxys_tests_read() {
+    write_a_cpu_td("X0NE_RECORD_CPU_TD", &session_config("cpu"));
+}
+
+/// The same, its session config a batch of the scope `sealed_caller`.
+/// `X0NE_RECORD_BATCH_TD=<file> cargo test -p x0ne-infer --lib write_the_batch_td -- --ignored`.
+#[test]
+#[ignore = "writes a record for x0ne-proxy's tests; run by hand"]
+fn write_the_batch_td_that_the_proxys_tests_read() {
+    write_a_cpu_td("X0NE_RECORD_BATCH_TD", &sealed_caller_config());
+}
+
+/// A TD without a GPU booted under `config`, verified, in the file that the variable `to` names.
+fn write_a_cpu_td(to: &str, config: &Loaded) {
+    let (intel, nonce) = (FakeIntel::new(), [0x47; 32]);
+    let identity = SessionIdentity::generate([7; 32], [9; 32]);
+    let e2e = gateway([0x45; 32], &identity, config);
+    let quote = intel.quote(&e2e.report_data(&nonce), &mrtd(), &rtmr(), [0; 8]);
+    let c = GpuCase {
+        doc: e2e.document(&quote, &crate::ccel::encode(&log())),
+        collateral: collateral(&intel, &[]),
+        nonce,
+        policy: policy(&intel),
+    };
+    let at = now();
+    c.verify().expect("the honest CPU TD's key verifies");
+    write_a_record(to, c, at);
+}
+
+/// `c`, verified at `at`, in the file that the variable `to` names.
+fn write_a_record(to: &str, mut c: GpuCase, at: u64) {
+    let path = std::env::var(to).unwrap_or_else(|_| panic!("{to}=<file>"));
     let x0ne_sdk::TrustAnchor::RootDer(intel_root) = &c.policy.anchor else {
         panic!("the bench pins its Intel's root by its DER");
     };
-    c.collateral.nras_answer = String::new();
-    c.collateral.nras_jwks = String::new();
-    // Read as a secret by gitleaks: `KEY_CONFIG` in x0ne-proxy's tests/nvidia_claims.rs, marked.
+    // Read as a secret by gitleaks: `KEY_CONFIG` in the proxy's tests, marked there.
     println!("KEY_CONFIG {}", std::mem::take(&mut c.doc.key_config_b64));
-    let record = json!({
+    let mut record = json!({
         "now_unix": at,
         "nonce_hex": hex(&c.nonce),
         "machine_type": MACHINE,
         "intel_root_der_hex": hex(intel_root),
         "gce_root_der_hex": hex(&c.policy.gce_root_der),
         "reference_json": reference_json(),
-        "gpu_ueid": GPU_SERIAL_DECIMAL,
         "key_document": c.doc,
         "collateral": c.collateral,
     });
+    if c.policy.attest == attest::Attest::CpuGpu {
+        record["gpu_ueid"] = GPU_SERIAL_DECIMAL.into();
+    }
     let mut text = serde_json::to_string_pretty(&record).unwrap();
     text.push('\n');
     std::fs::write(path, text).unwrap();

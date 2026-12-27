@@ -18,7 +18,7 @@ echo "== 2. configfs-tsm present?"
 echo PASS
 
 echo "== 3. GPU CC on?"
-nvidia-smi conf-compute -f 2>/dev/null | grep -qi "CC status: ON" || fail "GPU CC is not ON"
+cc=$(nvidia-smi conf-compute -f 2>/dev/null) && grep -qi "CC status: ON" <<<"$cc" || fail "GPU CC is not ON"
 echo PASS
 
 echo "== 4. x0ne-infer runs the full gate (expects: attested or a NAMED refusal)"

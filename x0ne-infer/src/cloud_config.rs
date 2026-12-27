@@ -30,6 +30,87 @@ pub struct Loaded {
     pub sha256: [u8; 32],
 }
 
+/// A model a step may serve to different callers, and the time of the turns
+/// of its session batch, which holds up to a shape.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AcrossCallersModel {
+    /// Its catalog name.
+    pub name: &'static str,
+    /// The most lanes, positions of one and rows of a chunk `turn` holds for.
+    pub lanes: u32,
+    pub max_ctx: u32,
+    pub chunk: u32,
+    pub turn: crate::session_batch::TurnTime,
+}
+
+/// SECURITY: the models a step may serve to different callers: the one list,
+/// read by the relay before a VM and by the TD at start-up
+/// ([`CloudConfig::validate`]). A model enters it by one entry and its test.
+pub const ACROSS_CALLERS_MODELS: &[AcrossCallersModel] = &[AcrossCallersModel {
+    name: "qwen3:32b",
+    lanes: 4,
+    max_ctx: 8192,
+    chunk: 512,
+    turn: crate::session_batch::TurnTime {
+        read: 59_200,
+        read_per_1000: 5_932,
+        write: 28_100,
+        write_per_1000: 371,
+        page: 100,
+    },
+}];
+
+/// The list [`CloudConfig::validate`] reads: [`ACROSS_CALLERS_MODELS`], in
+/// every build but a test's, which may put another ([`InjectedModels`]).
+fn across_callers_models() -> &'static [AcrossCallersModel] {
+    #[cfg(test)]
+    if let Some(injected) = INJECTED.with(std::cell::Cell::get) {
+        return injected;
+    }
+    ACROSS_CALLERS_MODELS
+}
+
+#[cfg(test)]
+std::thread_local! {
+    static INJECTED: std::cell::Cell<Option<&'static [AcrossCallersModel]>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// The models served across callers on this thread, until dropped.
+#[cfg(test)]
+pub(crate) struct InjectedModels;
+
+#[cfg(test)]
+impl InjectedModels {
+    /// One model, at 4 lanes of 8,192 and chunks of 512 at most, its times a
+    /// test's.
+    pub(crate) const ONE: &'static [AcrossCallersModel] = &[AcrossCallersModel {
+        name: "qwen3:32b",
+        lanes: 4,
+        max_ctx: 8192,
+        chunk: 512,
+        turn: crate::session_batch::TurnTime {
+            read: 5,
+            read_per_1000: 4,
+            write: 3,
+            write_per_1000: 2,
+            page: 1,
+        },
+    }];
+
+    pub(crate) fn of(models: &'static [AcrossCallersModel]) -> Self {
+        INJECTED.with(|i| i.set(Some(models)));
+        Self
+    }
+}
+
+#[cfg(test)]
+impl Drop for InjectedModels {
+    fn drop(&mut self) {
+        INJECTED.with(|i| i.set(None));
+    }
+}
+
 impl CloudConfig {
     pub fn new(
         model: &str,
@@ -69,8 +150,9 @@ impl CloudConfig {
     /// The same session, its requests served in `batch`: the blind batch
     /// of its one client, or the session batch of its sealed callers, by
     /// its scope. The relay calls it under `--session-batch` alone, with the
-    /// scope `sealed_caller`; nothing in this tree passes
-    /// that flag.
+    /// scope `sealed_caller`, which `--across-callers` then changes
+    /// ([`Self::batching_across_callers`]); nothing in this tree passes
+    /// those flags.
     #[must_use]
     pub fn with_batch(mut self, batch: ScopedBatch) -> Self {
         self.batch = Some(batch);
@@ -80,17 +162,70 @@ impl CloudConfig {
     /// SECURITY: whether the TD's sealed route keys each
     /// request by the batch secret its sealed body names
     /// (`crate::e2e_gateway::E2e::batching_by_secret`): under the scope
-    /// `sealed_caller` alone.
+    /// `sealed_caller` or `across_callers` alone.
     pub fn batches_by_secret(&self) -> bool {
-        matches!(self.batch, Some(ScopedBatch::SealedCaller(_)))
+        matches!(
+            self.batch,
+            Some(ScopedBatch::SealedCaller(_) | ScopedBatch::AcrossCallers(_))
+        )
     }
 
-    /// SECURITY (invariant 4): the batch key of every `/v1`
-    /// request (`crate::server::Serving::batch_client`): the one client the
-    /// TD's mutual TLS accepts, except under the scope `sealed_caller`,
-    /// where `/v1` carries no batch secret and the relay's key is every
-    /// caller's behind a gateway: none, so each `/v1` request is a key of
-    /// its own, never beside a sealed request or another `/v1` request.
+    /// SECURITY: the same config, its session batch under the scope
+    /// `across_callers` in place of `sealed_caller`. The relay calls it under
+    /// `--across-callers` alone; refused without a session batch.
+    pub fn batching_across_callers(mut self) -> Result<Self, String> {
+        let Some(ScopedBatch::SealedCaller(shape)) = self.batch else {
+            return Err("--across-callers needs --session-batch".into());
+        };
+        self.batch = Some(ScopedBatch::AcrossCallers(shape));
+        Ok(self)
+    }
+
+    /// The entry of its model in [`ACROSS_CALLERS_MODELS`].
+    pub fn across_callers_model(&self) -> Option<&'static AcrossCallersModel> {
+        across_callers_models()
+            .iter()
+            .find(|m| m.name == self.model)
+    }
+
+    /// SECURITY: under the scope `across_callers`, the model is one of
+    /// [`ACROSS_CALLERS_MODELS`], within the shape its times hold for, from
+    /// the catalog's public weights: a model owner's sealed weights are served
+    /// to its own callers alone.
+    fn across_callers_takes(&self) -> Result<(), String> {
+        let Some(ScopedBatch::AcrossCallers(s)) = self.batch else {
+            return Ok(());
+        };
+        let Some(served) = self.across_callers_model() else {
+            let names: Vec<_> = across_callers_models().iter().map(|m| m.name).collect();
+            return Err(format!(
+                "batch.scope `across_callers` serves {names:?} only, not {}",
+                self.model
+            ));
+        };
+        let most = [served.lanes, served.max_ctx, served.chunk];
+        let asked = [s.lanes, s.max_ctx, s.chunk];
+        if asked.iter().zip(most).any(|(&asked, most)| asked > most) {
+            let [lanes, max_ctx, chunk] = most;
+            return Err(format!(
+                "batch.scope `across_callers` serves {} on {lanes} lanes of {max_ctx} positions \
+                 and in chunks of {chunk} at most",
+                served.name
+            ));
+        }
+        if self.is_sealed() {
+            return Err("batch.scope `across_callers` serves no sealed weights".into());
+        }
+        Ok(())
+    }
+
+    /// SECURITY (invariant 4): the batch key of every `/v1` request
+    /// (`crate::server::Serving::batch_client`): the one client the TD's
+    /// mutual TLS accepts, except under the scopes `sealed_caller` and
+    /// `across_callers`, where `/v1` carries no batch secret and the relay's
+    /// key is every caller's behind a gateway: none, so each `/v1` request is
+    /// a key of its own, never beside a sealed request or another `/v1`
+    /// request, and `across_callers` refuses it.
     pub fn v1_batch_client(&self) -> Option<[u8; 32]> {
         (!self.batches_by_secret()).then(|| self.client_spki())
     }
@@ -132,6 +267,7 @@ impl CloudConfig {
         if let Some(batch) = &self.batch {
             batch.check()?;
         }
+        self.across_callers_takes()?;
         if let Some(s) = &self.sealed {
             unhex32(&s.sealed_sha256).map_err(|e| format!("sealed.sealed_sha256: {e}"))?;
             unhex32(&s.digest_hex).map_err(|e| format!("sealed.digest_hex: {e}"))?;
@@ -416,6 +552,129 @@ mod tests {
             .with_batch(ScopedBatch::Client(tight))
             .validate()
             .unwrap();
+    }
+
+    /// The models served across callers, exactly, each at the shape it is
+    /// served at: the K/V of four callers' whole contexts fits an H100 beside
+    /// its weights. A model added to the list is one line more here, its
+    /// layers and K/V width from its published config.json.
+    #[test]
+    fn the_models_served_across_callers_are_these_and_each_has_room() {
+        // Model, layers, K/V width, lanes, positions.
+        let served = [("qwen3:32b", 64, 8 * 128, 4, 8192)];
+        let listed = |m: &AcrossCallersModel| (m.name, m.lanes, m.max_ctx, m.chunk);
+        let listed: Vec<_> = ACROSS_CALLERS_MODELS.iter().map(listed).collect();
+        assert_eq!(listed, served.map(|m| (m.0, m.3, m.4, 512)));
+        // Whole microseconds, each at least the longest of the runs of
+        // 2026-12-26 on an H100, the engine alone and the whole server.
+        let turns: Vec<_> = ACROSS_CALLERS_MODELS.iter().map(|m| m.turn).collect();
+        let time = crate::session_batch::TurnTime {
+            read: 59_200,
+            read_per_1000: 5_932,
+            write: 28_100,
+            write_per_1000: 371,
+            page: 100,
+        };
+        assert_eq!(turns, [time]);
+        let catalog = crate::registry::Catalog::embedded();
+        for (model, layers, width, lanes, max_ctx) in served {
+            let weights: u64 = catalog
+                .get(model)
+                .unwrap()
+                .files
+                .iter()
+                .map(|f| f.size)
+                .sum();
+            let page_bytes = layers * 2 * crate::session_batch::PAGE as u64 * width * 2;
+            // The card's nominal 80 GB, less 2 GB for x0ne Core's margin
+            // (768 MiB) and the buffers of a step.
+            let pages = (80_000_000_000 - 2_000_000_000 - weights) / page_bytes;
+            let least = crate::session_batch::pages_across(lanes as usize, max_ctx as usize) as u64;
+            assert!(pages >= least, "{model}: {pages} pages, {least} needed");
+        }
+        assert_eq!(crate::session_batch::pages_across(4, 8192), 256);
+        assert_eq!(crate::session_batch::pages_across(32, 16384), 1408);
+    }
+
+    /// SECURITY: the scope `across_callers` takes a listed model, from public
+    /// weights, on 4 lanes at least; every other model of the catalog, sealed
+    /// weights and the blind batch's fields are refused.
+    #[test]
+    fn the_across_callers_scope_takes_the_listed_models_alone() {
+        let injected = InjectedModels::of(InjectedModels::ONE);
+        let shape = SessionBatch {
+            lanes: 4,
+            max_ctx: 8192,
+            chunk: 512,
+            pages: 0,
+        };
+        let of = |model: &str, s: SessionBatch| {
+            let mut config = sample().with_batch(ScopedBatch::AcrossCallers(s));
+            config.model = model.into();
+            config
+        };
+        let ours = of("qwen3:32b", shape);
+        ours.validate().unwrap();
+        assert!(ours.batches_by_secret());
+        assert_eq!(ours.v1_batch_client(), None);
+        let text = String::from_utf8(ours.to_loaded().unwrap().bytes).unwrap();
+        let named =
+            r#""batch":{"scope":"across_callers","lanes":4,"max_ctx":8192,"chunk":512,"pages":0}}"#;
+        assert!(text.ends_with(named), "{text}");
+        assert_eq!(parse(text.as_bytes()).unwrap().config, ours);
+        let mut refused = 0;
+        for entry in &crate::registry::Catalog::embedded().models {
+            if entry.name != "qwen3:32b" {
+                let why = of(&entry.name, shape).validate().unwrap_err();
+                assert!(why.contains("across_callers"), "{}: {why}", entry.name);
+                refused += 1;
+            }
+        }
+        assert!(refused >= 5, "{refused} models refused");
+        // Within the shape its times hold for, and past each of its bounds.
+        let within = SessionBatch {
+            chunk: 256,
+            max_ctx: 4096,
+            ..shape
+        };
+        of("qwen3:32b", within).validate().unwrap();
+        let wide = SessionBatch { lanes: 5, ..shape };
+        let far = SessionBatch {
+            max_ctx: 8192 + 128,
+            ..shape
+        };
+        let long = SessionBatch {
+            chunk: 1024,
+            ..shape
+        };
+        for larger in [wide, far, long] {
+            let why = of("qwen3:32b", larger).validate().unwrap_err();
+            assert!(
+                why.contains("on 4 lanes of 8192 positions and in chunks of 512"),
+                "{why}"
+            );
+        }
+        let few = SessionBatch { lanes: 3, ..shape };
+        assert!(of("qwen3:32b", few)
+            .validate()
+            .unwrap_err()
+            .contains("at least 4"));
+        let sealed = of("qwen3:32b", shape).with_sealed(SealedWeights {
+            sealed_sha256: "ab".repeat(32),
+            digest_hex: "cd".repeat(32),
+            source: None,
+        });
+        assert!(sealed.validate().unwrap_err().contains("sealed weights"));
+        let blind = serde_json::to_string(&sample().with_batch(batch())).unwrap();
+        let blind = blind.replace(r#""scope":"client""#, r#""scope":"across_callers""#);
+        assert!(blind.contains("across_callers") && parse(blind.as_bytes()).is_err());
+        drop(injected);
+        // The list of every other build: the same model, no other.
+        for entry in &crate::registry::Catalog::embedded().models {
+            let taken = of(&entry.name, shape).validate().is_ok();
+            assert_eq!(taken, entry.name == "qwen3:32b", "{}", entry.name);
+        }
+        assert_eq!(across_callers_models(), ACROSS_CALLERS_MODELS);
     }
 
     /// SECURITY (invariant 7): the scope `sealed_caller` names

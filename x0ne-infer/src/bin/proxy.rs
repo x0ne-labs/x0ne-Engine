@@ -97,7 +97,8 @@ USAGE:
                     [--max-collateral-age secs]
                     [--model-key FILE --key-policy FILE]
                     [--owner-key-from-client --key-policy FILE]
-                    [--session-batch LANES,MAX_CTX,CHUNK[,PAGES]] [--quiet]
+                    [--session-batch LANES,MAX_CTX,CHUNK[,PAGES]
+                     [--across-callers]] [--quiet]
 
   --protocol <N>               the control protocol; this build speaks 1
   --provider <name>            the cloud provider the reference must name (gcp)
@@ -160,7 +161,15 @@ USAGE:
                                64 times a power of two up to 4096, PAGES 0 (every
                                page) by default. Qwen3 dense models only: any
                                other is refused before anything is created (96).
-                               Not served yet: no caller of this tree passes it
+                               Off by default
+  --across-callers             with --session-batch, at least 4 lanes: a step may
+                               hold the sealed requests of different callers (the
+                               scope across_callers), which each caller must
+                               accept. A request with no batch secret, /v1
+                               included, is refused, and a batch secret holds a
+                               quarter of the lanes at most. A model that is not
+                               listed for it is refused before anything is
+                               created. Off by default
   --quiet                      the progress, the verdict and the refusals go to the
                                control stream only: the caller prints them, as
                                `x0ne-engine cloud` does; other messages stay on stderr
@@ -252,6 +261,7 @@ fn parse(argv: Vec<String>) -> Result<Option<Parsed>, String> {
     let mut key_policy = None;
     let mut from_client = false;
     let mut session_batch = None;
+    let mut across_callers = false;
     let mut it = argv.into_iter();
     while let Some(a) = it.next() {
         let mut value = |flag: &str| it.next().ok_or_else(|| format!("{flag} needs a value"));
@@ -301,6 +311,7 @@ fn parse(argv: Vec<String>) -> Result<Option<Parsed>, String> {
                     "--session-batch",
                 )?)?)
             }
+            "--across-callers" => across_callers = true,
             "--td-port" => {
                 td_port = value("--td-port")?
                     .parse()
@@ -394,6 +405,7 @@ fn parse(argv: Vec<String>) -> Result<Option<Parsed>, String> {
             td_port,
             max_completion_tokens,
             session_batch,
+            across_callers,
         },
         reference,
         tlog_proof,

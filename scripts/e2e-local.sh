@@ -11,7 +11,9 @@
 #   3. e2e_td_tests::wasm, the wasm32 build in Node through the carrier;
 #   4. with X0NE_E2E_QWEN3_DIR, e2e_td_tests::qwen3: Qwen3-0.6B's
 #      config.json, tokenizer.json and model.safetensors (the catalog's files,
-#      checked by the TD's digest) on CPU, release build. Without it, skipped.
+#      checked by the TD's digest) on CPU, release build. Without it, skipped;
+#   5. with X0NE_E2E_MEASURE=<triplets> as well, the measure of the first text
+#      (e2e_td_tests::measure_first_text), its JSON lines in first-text.jsonl.
 # Writes out/e2e-local/{x0ne_sdk-bench.wasm,test.log,latest.json};
 # exit 0 = green, 1 = red, 2 = setup.
 #
@@ -48,6 +50,13 @@ inside() {
     echo "== e2e_td_tests::qwen3, Qwen3-0.6B on CPU, release"
     X0NE_E2E_QWEN3_DIR=/model \
       cargo test --locked --offline --release -p x0ne-infer --lib -- e2e_td_tests::qwen3 --ignored --nocapture
+    if [ -n "${X0NE_E2E_MEASURE:-}" ]; then
+      echo "== e2e_td_tests::measure_first_text, $X0NE_E2E_MEASURE triplet(s) a length"
+      X0NE_E2E_QWEN3_DIR=/model \
+        cargo test --locked --offline --release -p x0ne-infer --lib -- --ignored --nocapture --test-threads=1 \
+        measure_qwen3_first_text_whole_against_stream | tee /tmp/first-text.log
+      sed -n 's/^measure //p' /tmp/first-text.log > /out/first-text.jsonl
+    fi
   else
     echo "== e2e_td_tests::qwen3: skipped, no X0NE_E2E_QWEN3_DIR"
   fi
@@ -93,6 +102,7 @@ if [ -n "${X0NE_E2E_QWEN3_DIR:-}" ]; then
   done
   model_name=qwen3:0.6b
 fi
+[ -z "${X0NE_E2E_MEASURE:-}" ] || [ "$model_name" != scripted ] || die "X0NE_E2E_MEASURE needs X0NE_E2E_QWEN3_DIR"
 sc=()
 if [ -x "$SCCACHE_BIN" ] && [ -d "$SCCACHE_DISK" ]; then
   sc=(-v "$(readlink -f "$SCCACHE_BIN")":/usr/local/bin/sccache:ro -v "$SCCACHE_DISK":/sccache)
@@ -102,7 +112,7 @@ if ! podman image exists "$WIMG"; then
   podman build --pull=never --build-arg "CI_IMAGE=$IMG" -f "$REPO/ci/Containerfile.wasm" -t "$WIMG" "$REPO/ci" >&2
 fi
 mkdir -p "$OUT" "$TARGET" "$(dirname "$LOCK")"
-rm -f "$OUT"/x0ne_sdk-bench.wasm
+rm -f "$OUT"/x0ne_sdk-bench.wasm "$OUT"/first-text.jsonl
 
 exec 9>"$LOCK"
 t0=$SECONDS
@@ -115,6 +125,7 @@ nice -n 10 $PODMAN_RUN --memory="$CI_MEMORY" --network=none --pids-limit=4096 --
   -v "$REPO":/src:ro -v "$VENDOR":/vendor:ro -v "$TARGET":/target -v "$OUT":/out \
   "${model[@]}" "${sc[@]}" \
   -e CARGO_PROFILE_DEV_DEBUG=line-tables-only -e CARGO_BUILD_JOBS="$CI_JOBS" \
+  -e X0NE_E2E_MEASURE="${X0NE_E2E_MEASURE:-}" \
   "$WIMG" bash /src/scripts/e2e-local.sh inside > "$OUT/test.log" 2>&1
 rc=$?
 set -e

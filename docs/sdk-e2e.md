@@ -10,6 +10,8 @@ relay's signature and log steps. Tested on synthetic TDX evidence, and run
 through the relay on an H100 in a TD on 2026-10-28, 2026-10-30, 2026-10-31,
 2026-11-01 and 2026-11-04 (on x0ne Core), under the TEST
 archive key and log ("Through the relay", [hardware-runs.md](hardware-runs.md)).
+On 2026-12-23 it ran once under the release key and log, from a release
+build of x0ne proxy ([x0ne proxy](../x0ne-proxy/README.md)).
 Since 2026-10-30 a streamed
 answer goes sealed too, as chunked OHTTP at a cadence the session config
 fixes ("Streaming"); since 2026-10-31 the relay carries it frame by frame
@@ -187,7 +189,11 @@ caller                                 carrier(s)                          TD
   session config the quote bound asks for the policy's `attest`, and ends
   more than 60 s after the caller's `now` (`SESSION_EXPIRY_GUARD_SECS`, the
   relay's `local_api::EXPIRY_GUARD_SECS`, tested equal): the relay takes no
-  new request from that edge on, and the caller stops at the same one.
+  new request from that edge on, and the caller stops at the same one. A
+  config that names a `batch` is refused here, except under the scope
+  `sealed_caller`, or `across_callers` when the policy says so
+  (`Policy::across_callers`, `across_callers` in the ABI; false by default):
+  [api.md](api.md#a-batch-of-one-client).
   Refused with 88. `Client::seal_chat` refuses at that edge too, on the
   clock it is given. The verified key returns the config
   (`session_config`: `model`, the catalogue name the TD serves;
@@ -487,7 +493,7 @@ caller                                 carrier(s)                          TD
   `transparent` the quote is accepted on Intel's standard collateral of
   2026-10-22 (evaluation 20) and named on early (22); the other tests run
   under `strict`. Not covered by this test: a key document of a real TD and
-  the NRAS token (verified once, live, on 2026-10-28: "Through the relay"),
+  the NRAS token (first verified live on 2026-10-28: "Through the relay"),
   a revoked PCK, a stale root CA CRL (on the bench only).
 - **Sealing** (`hpke.rs`, `ohttp.rs`, `bhttp.rs`, `e2e.rs`): HPKE base mode,
   DHKEM(X25519, HKDF-SHA256), HKDF-SHA256, AES-128-GCM, the suite of RFC 9180
@@ -580,6 +586,17 @@ caller                                 carrier(s)                          TD
   dropped, reordered or replayed is refused at op 7, and the stream stays
   refused at op 8. `session.chatStream(body, onDelta)` drives the three
   (`js/x0ne-sdk.mjs`); `smoke.mjs` runs it under `X0NE_SMOKE_STREAM=1`.
+  Since 2026-12-25 op 6 takes `reference_hex`, the usage reference of a
+  stream whose carrier bills
+  ([below](#the-usage-record-for-a-carrier-that-bills)): the stream is then
+  read in its frames, and in no other way. The first op 7 of any stream takes
+  `media_type`, the content type of the answer: another than the one the
+  question was sealed for is refused, and the error names both. For a stream
+  asked with a reference, op 8 also returns `usage` (`prompt_tokens`,
+  `completion_tokens`, `zero` and `record_b64`), read from the record the TD
+  signed, once it checked. In a page:
+  `session.chatStream(body, onDelta, { reference })`. Without these fields
+  the three ops answer as before.
   Since 2026-11-02 what a receipt does not sign is apart: ops 3 and 8
   return `status`, `text` and `receipt` (op 8: `final_deltas`, `chunks`,
   `conversation`) and, under `unverified`, the answer's `body` (op 3) or
@@ -917,8 +934,9 @@ on the same route (`e2e_gateway::answer_stream`, `e2e_stream.rs`).
   to within a factor of two, and bounds its length (under L bytes a
   chunk); when the text, not the model, sets the count (a model that
   gives more than one event of L bytes a tick), it tells the length to
-  within a factor of two as well. Not the text, nor its pace, nor success from
-  failure. The host sees one thing more, the model's turn: a stream's
+  within a factor of two as well. It does not see the text, its pace, or
+  whether the answer succeeded. A carrier that asks for a usage record (below)
+  also learns both token counts and whether there is a receipt. The host sees one thing more, the model's turn: a stream's
   turn, and the place it holds (a request that finds it taken is a busy
   503), end on the stream's own clock (`e2e_stream::TurnEnd`), which
   starts with its first chunk, not with the request, and counts the
@@ -1084,8 +1102,35 @@ domain, so a record never verifies as a receipt nor a receipt as a record
   one size, but the carrier reads what it says: the zero record tells it
   that the TD refused the chat or did not seal its answer whole, so that
   there is nothing to bill.
-- A chunked request (`message/ohttp-chunked-req`) with a reference is
-  refused: no record is signed for a sealed stream yet.
+- The TD answers a chunked request (`message/ohttp-chunked-req`) with a
+  reference as `application/vnd.x0ne.sealed-stream.v1` (since 2026-12-23,
+  `x0ne-sdk/src/metered.rs`): the same chunks at the same ticks, each in a
+  frame (a type byte, a length of 4 bytes, the bytes), and a frame of the
+  record, 268 characters, in the write of the last chunk, before it. A
+  stream that ends without a receipt (refused inside its chunks, failed, cut
+  at its cap) carries the zero record, at the same tick and in the same
+  size; the host sees by the sizes, 5 bytes more a chunk and 273 at the end,
+  that the stream is metered, not its outcome. The relay carries it since
+  the same day.
+- x0ne-sdk asks for that stream and reads it since 2026-12-25
+  (`Client::seal_chat_stream_metered`). The caller draws a new reference for
+  each request, because under one reference a carrier cannot tell which record
+  goes with which request. It seals the reference inside the question and gives it to its
+  carrier, which sends it as the header. What the caller will read is decided
+  there, never by the answer: a stream without frames is refused, by its
+  content type or at its first bytes, before any of its text is shown. A
+  caller that sealed no reference refuses a stream in frames the same way.
+- `finish` checks the stream as it does one without a record. Then it checks
+  the record: signed by the attested key, for that reference and that model
+  (`usage::check`), and the one of this answer (`usage::matches_answer`), or
+  the zero record when the stream ended without a receipt. A record that is
+  missing or fails is an error, never a warning: `finish` gives no answer, and
+  the text already shown is to be discarded. A record that checked comes back
+  in `StreamAnswer::record`, with its counts and its signed bytes.
+- `StreamAnswer::x0ne` is the `x0ne` object of the answer as the TD sent it,
+  on any stream whose receipt checked: what a caller hands on for another
+  program to check the receipt again. It holds the handle of the next turn
+  when the question named a conversation, so keep it as a secret.
 - Without the header nothing changes: no record, and a receipt whose signed
   bytes are the ones of before.
 
@@ -1102,7 +1147,10 @@ Tests: `x0ne-sdk` `usage::tests` (7), `e2e_sdk_tests`
 `a_sealed_reference_binds_the_carrier_and_a_refused_chat_gets_the_zero_record`),
 `receipt::tests::a_reference_is_signed_and_its_absence_changes_no_byte`, and
 the four-process session of `system_e2e_tests`, where the relay carries the
-reference and the record. Not run on TDX hardware.
+reference and the record. For a stream: `x0ne-sdk/tests/sealed_stream/metered.rs`
+(each way to bend a frame or a record, refused by the caller) and
+`e2e_td_tests::metered_client` (the Rust client and the C ABI on the TD's own
+routes). Not run on TDX hardware.
 
 ## Through the relay
 
@@ -1114,12 +1162,15 @@ over its attested TLS connection to the TD, as they came, and serves the
 collateral from its own fetches of Intel's PCS, Intel's root CA CRL and
 Google's bucket. It verifies none of it for the caller: x0ne-sdk does, for
 its own nonce. It carries `x0ne-usage-reference` to the TD and the TD's
-`x0ne-usage-record` back as it came, on a whole request only (a reference
-that is not 64 lowercase hex digits, or on a chunked request: 400); it does
-not verify the record.
+`x0ne-usage-record` back as it came, and on a chunked request the TD's
+frames, the record's among them (a reference that is not 64 lowercase hex
+digits: 400). It does not verify the record. It stops the session (65) on a
+stream of the type that was not asked for: frames nobody sent a reference
+for, or a stream without them to a request that carried one.
 
 The relay sends sealed requests to the TD as it sends its other chat
-requests (since 2026-11-23, [api.md](api.md)): one at a time, in the order
+requests (since 2026-11-23, [api.md](api.md)): one at a time, or one per lane
+to a TD that names several (32 at most), in the order
 in which their bodies were fully received, each holding its turn until its
 local answer's body ends or its caller leaves. A sealed request whose body
 comes slowly may see a later request go first; its wait still counts from
@@ -1246,13 +1297,16 @@ the SDK names the GPU, and refuses it at `gpu` under `attest=cpu` (a
 
 Since 2026-10-31 the same endpoint carries the sealed stream ("Streaming"):
 a `message/ohttp-chunked-req` goes to the TD as it came, and the TD's
-`message/ohttp-chunked-res` comes back to the caller frame by frame, as the
-TD writes it, through `relay_sealed_stream` (`local_api.rs`): the relay
+`message/ohttp-chunked-res`, or its `application/vnd.x0ne.sealed-stream.v1`
+to a request sent with a usage reference, comes back to the caller frame by
+frame, as the TD writes it, through `relay_sealed_stream` (`local_api.rs`): the
+relay
 reads a frame, passes it on, and holds nothing back; it opens no chunk and
 parses none. The relay bounds what it carries, and names every cut in
 `/x0ne/v1/status` under `sealed_streams` (`carried`, `cut` by code,
 `last_cut`): over the bytes the session's cadence allows
-(`sealed_stream::max_wire_bytes`, 2 260 751 bytes at the default cadence)
+(`sealed_stream::max_wire_bytes`, 2 260 751 bytes at the default cadence;
+`metered::max_metered_wire_bytes` with a usage reference)
 the stream is cut and the session stopped (65, `sealed_stream_too_large`);
 30 s without a frame (`sealed_stream_silent`), the body broken
 (`sealed_stream_td_broke`) or still open 15 min after the request
@@ -1263,7 +1317,8 @@ short of its end, so the SDK refuses the stream. A request over the
 largest of its kind is refused with 413 and `sealed_request_too_large`
 before the TD; the TD's own refusal (400) is carried whole. What the relay
 still sees of a stream, on top of the whole path's: the count of frames,
-their sizes (the cadence's, the same for every stream) and their timing,
+their sizes (the cadence's, the same for every stream without a usage
+reference; with one, 5 bytes more a chunk and 273 at the end) and their timing,
 so the stream's duration to a factor of two.
 
 `cloud_e2e_tests::the_relay_carries_a_sealed_stream_chunk_by_chunk_and_reads_none_of_it`
@@ -1321,10 +1376,12 @@ relay's path: the relay reads its text, as `docs/cloud.md` says.
 `x0ne_sdk::LIMITATIONS`, returned with every verified key:
 
 - prototype: the TD's e2e routes ran on Intel TDX hardware with one H100
-  (Google Cloud a3-highgpu-1g) on 2026-10-28, 2026-10-30, 2026-10-31 and
-  2026-11-01, one sealed question each time, asked whole and, on 2026-11-01,
-  streamed as well, under the TEST archive key and TEST transparency log;
-  every other test ran on synthetic TDX evidence;
+  (Google Cloud a3-highgpu-1g) on 2026-10-28, 2026-10-30, 2026-10-31,
+  2026-11-01 and 2026-11-04, one sealed question each time, asked whole and, on
+  2026-11-01, streamed as well, under the TEST archive key and TEST
+  transparency log, and on 2026-12-23, one question, under x0ne's own archive
+  key and log; every other test of a whole exchange ran on synthetic TDX
+  evidence;
 - the clock is the caller's: collateral windows, certificates, the
   reference's signature and its log checkpoint are judged against it, not
   against the `Date` of Intel's answers as the relay judges its own;
@@ -1368,9 +1425,9 @@ A caller asks for `attest=cpu+gpu`, the one value a build without
 `test-anchor` takes; under it (`GPU_LIMITATIONS`):
 
 - prototype: the GPU path ran on one H100 in CC mode with NVIDIA's NRAS on
-  2026-10-28, 2026-10-30, 2026-10-31, 2026-11-01 and 2026-11-04, under the TEST archive key
-  and TEST transparency log; every other test ran on a simulated NVIDIA and
-  NRAS;
+  2026-10-28, 2026-10-30, 2026-10-31, 2026-11-01 and 2026-11-04, under the TEST
+  archive key and TEST transparency log, and on 2026-12-23, under x0ne's own;
+  every other test ran on a simulated NVIDIA and NRAS;
 - the H100's report names no TD (TEE.fail: NVIDIA reports "are not bound to
   the identity of a specific CVM"): it is tied to this one by the quote and
   by the nonce, not by NVIDIA's evidence; the nonce is checked by NRAS, and
@@ -1440,7 +1497,7 @@ and its own target directory, builds the wasm32 SDK with `test-anchor`, runs
 `model.safetensors`, `e2e_td_tests::qwen3` in a release build. Result in
 `out/e2e-local/latest.json`, which names the model that ran.
 
-## What is left, in order
+## What is left
 
 1. The real-hardware rehearsal: the TD's routes on a TDX VM, carried by
    the relay, and a key document of theirs verified by the SDK under both
@@ -1496,9 +1553,11 @@ and its own target directory, builds the wasm32 SDK with `test-anchor`, runs
    on the TEST log; it still fetches no checkpoint and no tile, so a grown
    log needs the consistency body from the integrator, and a fork is seen
    only by a caller who met both heads.
-   Until an image reference is published under x0ne's archive key and log,
-   both pinned, a release build of the SDK without `test-anchor` has none to
-   admit: the path runs only under the TEST keys.
+   An image reference is published under x0ne's archive key and log,
+   both pinned: that of x0ne-cvm 0.2.17, in x0ne proxy's pins. A release
+   build of the SDK without `test-anchor`, in x0ne proxy, admitted it and
+   ran the path under the release key once, on 2026-12-23
+   ([hardware-runs.md](hardware-runs.md)).
 8. A third-party relay and anonymous tokens; a log of TD keys.
 9. A hybrid post-quantum KEM, not implemented: the SDK seals with
    DHKEM(X25519, HKDF-SHA256) alone until HPKE's identifiers for one are stable.

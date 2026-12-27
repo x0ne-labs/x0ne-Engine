@@ -1,0 +1,18 @@
+{
+  "schema": "x0ne-engine/service-pins/v1",
+  "service": "rehearsal.invalid/service/inference",
+  "serial": 1,
+  "images": [
+    {
+      "version": "0.2.3",
+      "reference_sha256": "c47957dd3c951781c78c70a529e86cde21c09fbfe417391c76d9115b8747dc1d",
+      "machine_types": ["a3-highgpu-1g"]
+    }
+  ],
+  "models": [
+    {
+      "name": "gpt-oss:20b",
+      "digest_hex": "3d675142eb550fc787556e9c129489bfe0372c4c5786e228b747cc2c817dc2f1"
+    }
+  ]
+}

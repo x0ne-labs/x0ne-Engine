@@ -9,9 +9,14 @@
 #   ci/install-matrix.sh [debian13|ubuntu2404|fedora43|alpine3 ...]     default: all four
 #
 # ENGINE_ARCHIVE=<x0ne-engine-x86_64-unknown-linux-gnu.tar.gz>: the good release serves that
-# archive, so the real binaries are installed and run. ENGINE_DEB=<.deb>: also dpkg -i it as
+# archive, so the real binaries are installed and run; with it,
+# PROXY_ARCHIVE=<x0ne-proxy-x86_64-unknown-linux-musl.tar.gz>, the real x0ne-proxy of that
+# release, which install.sh puts beside them: ENGINE_ARCHIVE without it fails here, in one
+# line, before any container (PROXY_ARCHIVE alone: the real x0ne-proxy beside the fake
+# x0ne of the tests, which runs it). ENGINE_DEB=<.deb>: also dpkg -i it as
 # root in Debian and Ubuntu, run its four binaries (each an ELF program; x0ne --version names
-# x0ne, x0ne-engine's line and the two programs not installed; x0ne list is x0ne-engine list,
+# x0ne, x0ne-engine's line and the three programs not installed, x0ne-proxy last: the package
+# does not ship it; x0ne list is x0ne-engine list,
 # output and exit status), dpkg -r it. CONTAINER: podman (default)
 # or docker (GitHub Actions). CI_CGROUP_PARENT: with podman, the cgroup of every container.
 # The client images (ci/Containerfile.install) are built once per base, with network.
@@ -38,9 +43,16 @@ mounts=(-v "$SRC:/src:ro")
 # The cases that need bash under en_US.UTF-8 fail without them, never skip (Alpine has
 # neither, and stops before them: no glibc loader).
 envs=(-e X0NE_REQUIRE_CI_TOOLS=1)
+if [ -n "${ENGINE_ARCHIVE:-}" ] && [ -z "${PROXY_ARCHIVE:-}" ]; then
+  echo "install-matrix: ENGINE_ARCHIVE is given without PROXY_ARCHIVE: the real x0ne wants the real x0ne-proxy of its release beside it (x0ne-proxy-x86_64-unknown-linux-musl.tar.gz)" >&2; exit 2
+fi
 if [ -n "${ENGINE_ARCHIVE:-}" ]; then
   mounts+=(-v "$(realpath "$ENGINE_ARCHIVE"):/release/archive.tar.gz:ro")
   envs+=(-e ENGINE_ARCHIVE=/release/archive.tar.gz)
+fi
+if [ -n "${PROXY_ARCHIVE:-}" ]; then
+  mounts+=(-v "$(realpath "$PROXY_ARCHIVE"):/release/proxy.tar.gz:ro")
+  envs+=(-e PROXY_ARCHIVE=/release/proxy.tar.gz)
 fi
 if [ -n "${ENGINE_DEB:-}" ]; then
   mounts+=(-v "$(realpath "$ENGINE_DEB"):/release/x0ne-engine.deb:ro")
@@ -85,12 +97,13 @@ for d in "${distros[@]}"; do
         "/usr/bin/$b" --version
       done
       cat /usr/share/x0ne-engine/x0ne-engine.version
-      # x0ne --version: x0ne at the version of x0ne-engine, its line, then the two programs not installed.
+      # x0ne --version: x0ne at the version of x0ne-engine, its line, then the three programs not
+      # installed: the package does not ship x0ne-proxy, which install.sh puts beside x0ne.
       e=$(x0ne-engine --version | head -n 1)
       v=$(x0ne --version)
-      want=$(printf "x0ne %s\n%s\nx0ne-run: not installed\nx0ne-code: not installed" "${e#x0ne-engine }" "$e")
+      want=$(printf "x0ne %s\n%s\nx0ne-run: not installed\nx0ne-code: not installed\nx0ne-proxy: not installed" "${e#x0ne-engine }" "$e")
       [ "$v" = "$want" ] || { printf "x0ne --version printed:\n%s\nnot:\n%s\n" "$v" "$want"; exit 5; }
-      echo "x0ne --version: the 4 lines expected"
+      echo "x0ne --version: the 5 lines expected"
       rc1=0; l1=$(x0ne list 2>&1) || rc1=$?
       rc2=0; l2=$(x0ne-engine list 2>&1) || rc2=$?
       if [ "$l1" != "$l2" ] || [ "$rc1" != "$rc2" ]; then

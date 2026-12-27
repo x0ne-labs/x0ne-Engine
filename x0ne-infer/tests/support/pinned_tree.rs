@@ -327,7 +327,7 @@ pub const PIN_SENTENCES: &[(&[&str], Said, &str)] = &[
     (
         &["docs/sdk-e2e.md"],
         Said::Both,
-        "both pinned, a release build of the sdk without test-anchor has none to admit",
+        "both pinned: that of x0ne-cvm 0.2.17, in x0ne proxy's pins",
     ),
     (&["docs/cloud.md"], Said::NoKey, "no release key is pinned yet"),
     (
@@ -392,7 +392,7 @@ pub const PIN_SENTENCES: &[(&[&str], Said, &str)] = &[
     (
         &["x0ne-infer/THREAT_MODEL.md"],
         Said::Both,
-        "and no public log has been read",
+        "and no public log has been read over the network",
     ),
     (HEADNOTE, Said::NoKey, "no release key is pinned and no external audit"),
     (
@@ -464,7 +464,7 @@ pub const PIN_SENTENCES: &[(&[&str], Said, &str)] = &[
     (
         BOTH_LISTS,
         Said::Both,
-        "docs/pinning.md (no public log has been read)",
+        "docs/pinning.md (no public log has been read over the network)",
     ),
 ];
 
@@ -853,8 +853,8 @@ const LOG_STAYS_TRUE: &[StaysTrue] = &[
             "docs/pinning.md",
             "x0ne-infer/THREAT_MODEL.md",
         ],
-        "no public log has been read",
-        "a pin reads no log, and no run has read a public one",
+        "no public log has been read over the network",
+        "a pin reads no log, and no recorded run has read a public one over the network",
     ),
     (
         &["docs/model-key.md"],

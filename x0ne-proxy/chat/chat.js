@@ -6,8 +6,10 @@
 (() => {
   const MODELS = '/v1/models';
   const CHAT = '/v1/chat/completions';
-  // What the proxy says of an answer it shows: the header `x0ne-proxy` of a 200.
+  // What the proxy says of an answer it gives, in the header `x0ne-proxy` of a 200: checked
+  // before its first word, or at its end. read() gives this page neither before its end.
   const VERIFIED = 'sealed; verified';
+  const AT_THE_END = 'sealed; receipt checked at the end';
   // The code of this proxy's own refusal of a request without its local token. The gateway's
   // refusals come with other codes: the proxy says none of them under this one.
   const ASKS_TOKEN = 'local_token';
@@ -162,8 +164,8 @@
     el.input.focus();
   }
 
-  // The proxy's stream of an answer: whole, or an error. The proxy sends the text once it has
-  // verified it; nothing is shown before the stream's end.
+  // The proxy's stream of an answer: whole, refused, or an error. Its [DONE] and `x0ne_proxy`
+  // follow the last check of the text; nothing is shown before the stream's end.
   async function read(r) {
     const reader = r.body.getReader();
     const decoder = new TextDecoder();
@@ -184,6 +186,10 @@
             continue;
           }
           const chunk = JSON.parse(data);
+          if (chunk.error) {
+            reader.cancel().catch(() => {});
+            return { refused: String(chunk.error.message) };
+          }
           const choice = chunk.choices && chunk.choices[0];
           if (choice && choice.delta && typeof choice.delta.content === 'string') {
             answer.text += choice.delta.content;
@@ -195,7 +201,7 @@
       }
       if (done) break;
     }
-    if (!whole) throw new Error('cut short');
+    if (!whole || !answer.proxy) throw new Error('cut short');
     return answer;
   }
 
@@ -371,12 +377,13 @@
         throw new Error("The connection to x0ne-proxy was lost. Whether this message left is in the proxy's log.");
       }
       if (!r.ok) throw await refusal(r);
-      if (r.headers.get('x0ne-proxy') !== VERIFIED) {
+      if (![VERIFIED, AT_THE_END].includes(r.headers.get('x0ne-proxy'))) {
         throw new Error('This answer does not say that x0ne-proxy verified it. It is not shown.');
       }
       const answer = await read(r).catch(() => {
         throw new Error('The answer did not arrive whole. It is not shown.');
       });
+      if (answer.refused) throw new Error(answer.refused);
       answer.tcb = r.headers.get(TCB_WARNING);
       messages = [...asked, { role: 'assistant', content: answer.text }];
       slot.replaceChildren(rich(answer.text), ...foot(answer));

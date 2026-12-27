@@ -28,7 +28,8 @@ SCRIPT = "ci/features.py"
 RUN_FILES = ["docs/hardware-runs.md"]
 HEADNOTE = (
     "Not end-to-end confidential: the host still sees timing, sizes and the model name; the "
-    "relay of one recorded run, on 2026-12-07, pinned the release key; the relays of the others "
+    "relays of two recorded runs, on 2026-12-07 and 2026-12-23, pinned the release key; the "
+    "relays of the others "
     "predate the reference signature check (2026-10-14, 2026-10-17) or pinned a TEST archive "
     "key, and a TEST transparency log from 2026-10-25; "
     "no VM image is published and no external audit has been "

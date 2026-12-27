@@ -20,6 +20,8 @@
 // A refusal is the response to hand back to the local client.
 #![allow(clippy::result_large_err)]
 
+use crate::follow::{Accepted, Follow, NotHad, Stopped, Watch};
+use crate::live::{Chunks, Reading, Refused, Teller};
 use crate::release::{DevAnchors, Signed};
 use crate::wire::{capped, capped_json, error};
 use crate::wire::{ERROR_BODY_MAX, MAX_PROOF_BYTES, SEALED_MAX, USAGE_MAX};
@@ -30,7 +32,7 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use bytes::Bytes;
 use serde_json::{json, Value};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 use std::net::SocketAddr;
 use std::os::unix::fs::PermissionsExt as _;
@@ -40,9 +42,12 @@ use std::sync::{Arc, PoisonError};
 use std::time::Duration;
 use subtle::ConstantTimeEq as _;
 use x0ne_sdk::e2e::Answer;
-use x0ne_sdk::ohttp::{MEDIA_TYPE_REQUEST, MEDIA_TYPE_RESPONSE};
+use x0ne_sdk::metered::MEDIA_TYPE_METERED;
+use x0ne_sdk::ohttp::{MEDIA_TYPE_CHUNKED_REQUEST, MEDIA_TYPE_REQUEST, MEDIA_TYPE_RESPONSE};
 use x0ne_sdk::receipt::Checked;
-use x0ne_sdk::usage::{RECORD_HEADER, REFERENCE_HEADER};
+use x0ne_sdk::sealed_stream::PendingStream;
+use x0ne_sdk::usage::{UsageRecord, RECORD_HEADER, REFERENCE_HEADER};
+use zeroize::Zeroizing;
 
 /// One line on stderr, through the one place a line leaves by ([`crate::say::err`]).
 macro_rules! say {
@@ -78,6 +83,10 @@ pub const PROOF_TIMEOUT: Duration = Duration::from_secs(10);
 pub const PROOF_ASK_REFUSED_SECS: u64 = 60;
 /// The same while the proof in use still admits it, within [`PROOF_MARGIN_SECS`] of its end.
 pub const PROOF_ASK_AHEAD_SECS: u64 = 3600;
+/// How long before a gateway that said to come back later is asked once more for a proof, and up
+/// to how much longer, drawn each time: its limits count an address's requests by the second.
+const PROOF_BUSY_WAIT_MS: u16 = 1_000;
+const PROOF_BUSY_APART_MS: u16 = 2_000;
 /// The largest request the sealed path pads (x0ne-sdk `MAX_PADDED`).
 const MAX_BODY: usize = x0ne_sdk::e2e::MAX_PADDED;
 
@@ -98,6 +107,11 @@ pub trait TdKey: Send + Sync {
     fn judged_on(&self) -> Option<std::time::Instant> {
         None
     }
+    /// The image it was verified on, by the SHA-256 of its reference, and the machine type.
+    /// `None`: not said, and a proxy that follows a document seals nothing to it.
+    fn runs(&self) -> Option<(&str, &str)> {
+        None
+    }
     /// Seals a chat request body; what comes back opens its answer and no other.
     fn seal(
         &self,
@@ -105,6 +119,22 @@ pub trait TdKey: Send + Sync {
         ikm: &[u8; 32],
         now: u64,
     ) -> Result<(Vec<u8>, Box<dyn Opener>), String>;
+    /// Whether the TD that holds this key signs a usage record inside a stream, said by what was
+    /// verified and never by an answer: a question that asks for a stream is then sealed as one
+    /// ([`Self::seal_stream`]), else as any other. `false` unless said.
+    fn streams(&self) -> bool {
+        false
+    }
+    /// [`Self::seal`] for an answer read as it comes, metered under `reference`.
+    fn seal_stream(
+        &self,
+        _body: &[u8],
+        _ikm: &[u8; 32],
+        _now: u64,
+        _reference: &[u8; 32],
+    ) -> Result<(Vec<u8>, PendingStream), String> {
+        Err("this key seals no stream".into())
+    }
 }
 
 /// One sealed request in flight.
@@ -784,6 +814,7 @@ impl Reuse {
                 Err(refused @ KeyRefusal::Unverified { .. }) => Ok(Err(refused)),
                 Err(KeyRefusal::Gateway(refusal)) => Err(refusal),
                 Err(KeyRefusal::Unreached(said)) => Err(own(502, "gateway_unreachable", &said)),
+                Err(KeyRefusal::Busy) => Err(own(503, "gateway_busy", GATEWAY_BUSY)),
             }
         };
         let refusal = match ahead.cell.get_or_try_init(run).await.cloned() {
@@ -882,6 +913,9 @@ impl Reuse {
                 "no key is held ahead of the first request ({said}); the first request verifies \
                  on its path"
             ),
+            Err(KeyRefusal::Busy) => "no key is held ahead of the first request (the gateway is \
+                 busy); the first request verifies on its path"
+                .to_string(),
         };
         say!(
             "{} proxy model={model} {said}",
@@ -948,6 +982,10 @@ impl Reuse {
             Err(KeyRefusal::Unreached(said)) => format!(
                 "a verification ahead of the key's end was not served ({said}); the key in use \
                  holds until {until}, no further, then the next request verifies again"
+            ),
+            Err(KeyRefusal::Busy) => format!(
+                "a verification ahead of the key's end was not served (the gateway is busy); the \
+                 key in use holds until {until}, no further, then the next request verifies again"
             ),
         };
         say!(
@@ -1097,6 +1135,19 @@ impl Reuse {
         lease.key.seal(body, ikm, now).map_err(Unsealed::Refused)
     }
 
+    /// [`Self::seal`] for an answer read as it comes ([`TdKey::seal_stream`]).
+    pub fn seal_stream(
+        &self,
+        lease: &Lease,
+        body: &[u8],
+        ikm: &[u8; 32],
+        reference: &[u8; 32],
+    ) -> Result<(Vec<u8>, PendingStream), Unsealed> {
+        let now = self.holds(lease)?;
+        let sealed = lease.key.seal_stream(body, ikm, now, reference);
+        sealed.map_err(Unsealed::Refused)
+    }
+
     /// The wall clock's time if the lease's window holds now, by both clocks
     /// ([`Self::seal`]); [`Unsealed::WindowClosed`] if not.
     pub fn holds(&self, lease: &Lease) -> Result<u64, Unsealed> {
@@ -1161,6 +1212,9 @@ pub enum KeyRefusal {
     /// No answer came from the gateway: this proxy's own sentence on it, no word of another
     /// machine's in it.
     Unreached(String),
+    /// The gateway said twice to come back later for a proof the key's verification needs:
+    /// nothing is known against the node, nothing is sealed.
+    Busy,
     /// The key did not verify: nothing is sealed, nothing is sent. `why` is a
     /// sentence for the person who reads the refusal, `next` what to do about it where that is
     /// known, `detail` the verifier's, code included.
@@ -1181,30 +1235,54 @@ impl KeyRefusal {
     }
 
     /// The reference the pins name was not admitted, for a question.
-    fn of_the_reference(e: crate::release::NotAdmitted) -> Self {
+    fn of_the_reference(e: crate::release::NotAdmitted, followed: bool) -> Self {
+        let (why, too_old) = if followed {
+            (
+                "an image x0ne's signed document accepts was refused",
+                ITS_PROOF_TOO_OLD,
+            )
+        } else {
+            ("the reference your pins name was refused", PROOF_TOO_OLD)
+        };
         KeyRefusal::Unverified {
-            why: "the reference your pins name was refused",
-            next: e.lacks_fresh_quorum.then_some(PROOF_TOO_OLD),
+            why,
+            next: e.lacks_fresh_quorum.then_some(too_old),
             detail: e.detail,
         }
     }
 }
 
-/// What to do when the node runs another image than the pinned one: it does at every send, and
-/// the choice of the image is the user's, not the proxy's.
-const ANOTHER_IMAGE: &str = "Sending it again will not help. If x0ne has announced a new image, \
+/// What to do when the node's image did not verify: another image than the pinned one fails at
+/// every send, and the choice of the image is the user's, not the proxy's.
+const ANOTHER_IMAGE: &str =
+    "Sending it again is unlikely to help. If x0ne has announced a new image, \
      write its pins and restart x0ne-proxy. If not, stop here and tell x0ne";
+
+/// What to do when the node runs an image that the document followed does not name, though the
+/// log was read again.
+const NOT_IN_THE_DOCUMENT: &str = "x0ne-proxy reads that document again by itself. If this lasts, \
+     stop here and tell x0ne";
+
+/// What a question or an ask ahead of one is told of [`KeyRefusal::Busy`].
+const GATEWAY_BUSY: &str = "the gateway is too busy to give a proof that x0ne-proxy needs to \
+     check the node; the question was not sent. Send it again in a few seconds";
 
 /// What to do when a question is refused for its log proof alone, too old here: the gateway is
 /// asked for a newer one once a minute at most (`PROOF_ASK_REFUSED_SECS`).
-const PROOF_TOO_OLD: &str = "The log proof in your pins is too old and x0ne-proxy got no newer \
-     one. Wait a minute and send again. If it is refused again, write new pins and restart \
-     x0ne-proxy";
+const PROOF_TOO_OLD: &str = "The log proof in your pins is too old, or this machine's clock is \
+     wrong, and x0ne-proxy could take no newer one from the gateway. Check the clock, wait a \
+     minute and send again. If it is refused again, write new pins and restart x0ne-proxy";
+
+/// The same where a document is followed: there are no pins to write.
+const ITS_PROOF_TOO_OLD: &str = "Its log proof is too old, or this machine's clock is wrong, and \
+     x0ne-proxy could take no newer one from the gateway. Check the clock, wait a minute and \
+     send again. If it is refused again, stop here and tell x0ne";
 
 /// The same at the start, said before the model and the verifier's detail.
-const NOT_STARTED: &str = "x0ne-proxy did not start: the log proof in your pins is too old and \
-     the gateway gave no newer one. Write new pins from the pins.json of x0ne's chat page, then \
-     start x0ne-proxy again.";
+const NOT_STARTED: &str = "x0ne-proxy did not start: the log proof in your pins is too old, or \
+     this machine's clock is wrong, and x0ne-proxy could take no newer one from the gateway. \
+     Check the clock, write new pins from the pins.json of x0ne's chat page, then start \
+     x0ne-proxy again.";
 
 impl From<crate::release::Refused> for KeyRefusal {
     fn from(r: crate::release::Refused) -> Self {
@@ -1238,7 +1316,9 @@ fn claims_of_another_version(detail: &str) -> bool {
 /// person who pinned the node; the step's code stays in the detail.
 fn why_refused(step: &str) -> &'static str {
     match step {
-        "measurement" => "the node does not run the image your pins name",
+        "measurement" => {
+            "x0ne-proxy could not verify that the node runs the image your pins name"
+        }
         "binding" => "the node's proof was not made for this request (old or replayed)",
         "quote" => "the node's proof does not chain to the hardware root this proxy trusts",
         "revocation" => {
@@ -1321,6 +1401,12 @@ pub trait KeySource: Send + Sync {
         None
     }
 
+    /// What says which images and which models are accepted now, for a source that follows a
+    /// signed document: the proxy's own pins name none then.
+    fn follows(&self) -> Option<&Arc<Watch>> {
+        None
+    }
+
     /// What `model`'s pinned reference was last admitted as here, a release or a rehearsal's
     /// ([`crate::release::kind`]). `None`: this source admitted none.
     fn release_kind(&self, _model: &str) -> Option<crate::release::Kind> {
@@ -1328,7 +1414,70 @@ pub trait KeySource: Send + Sync {
     }
 }
 
-/// The proxy's state. `pins`: model id to its digest (hex), the client's own pin.
+/// What a proxy answers for, read once: the pins of its own file, or the document it follows, at
+/// that second (Unix).
+enum PinsNow<'a> {
+    Named(&'a BTreeMap<String, String>),
+    Followed(Arc<Accepted>, crate::follow::Now),
+}
+
+impl PinsNow<'_> {
+    /// Each model with its digest.
+    fn models(&self) -> Vec<(&str, &str)> {
+        match self {
+            PinsNow::Named(pins) => pins.iter().map(|(m, d)| (&**m, &**d)).collect(),
+            PinsNow::Followed(accepted, _) => {
+                let models = accepted.document.models().iter();
+                models.map(|m| (&*m.name, &*m.digest_hex)).collect()
+            }
+        }
+    }
+
+    fn digest(&self, model: &str) -> Option<String> {
+        let models = self.models();
+        let of = models.into_iter().find(|(name, _)| *name == model);
+        of.map(|(_, digest)| digest.to_string())
+    }
+
+    /// Whether `key` was verified on an image accepted. The pins of a file name one per model,
+    /// for as long as the proxy runs: the key's source holds it to that one.
+    fn accept(&self, key: &dyn TdKey) -> bool {
+        match self {
+            PinsNow::Named(_) => true,
+            PinsNow::Followed(accepted, now) => key
+                .runs()
+                .is_some_and(|(reference, machine)| accepted.accepts(reference, machine, *now)),
+        }
+    }
+
+    fn not_pinned(&self) -> Response {
+        let models: Vec<&str> = self.models().into_iter().map(|(name, _)| name).collect();
+        error(
+            StatusCode::NOT_FOUND,
+            "invalid_request_error",
+            "model_not_pinned",
+            format!(
+                "this proxy pins no digest for that model; it pins: {}",
+                models.join(", ")
+            ),
+        )
+    }
+}
+
+/// The refusal while nothing is accepted of the document followed.
+fn pins_not_current(why: &Stopped) -> Response {
+    let why = crate::say::line(&why.to_string(), crate::say::QUOTED_MAX);
+    refused(
+        "pins_not_current",
+        format!(
+            "this proxy cannot tell which images and models x0ne accepts now; the question was \
+             not sent. It reads the log again by itself, once a minute at most ({why})"
+        ),
+    )
+}
+
+/// The proxy's state. `pins`: model id to its digest (hex), the client's own pin; none where
+/// `keys` follows a document ([`KeySource::follows`]).
 pub struct Proxy {
     /// The gateway's base URL, without a trailing slash.
     pub gateway: String,
@@ -1656,17 +1805,71 @@ fn same_secret(a: &[u8], b: &[u8]) -> bool {
 }
 
 impl Proxy {
+    /// The pins, read now.
+    fn pins_now(&self) -> Result<PinsNow<'_>, Stopped> {
+        match self.keys.follows() {
+            None => Ok(PinsNow::Named(&self.pins)),
+            Some(watch) => {
+                let accepted = watch.accepted()?;
+                Ok(PinsNow::Followed(accepted, watch.now()))
+            }
+        }
+    }
+
+    /// Refuses a model that is not pinned now. Before that, a proxy that follows a document has
+    /// the log read again, once a minute at most: a later document may name it.
+    async fn pinned(&self, model: &str) -> Result<(), Response> {
+        let named = |pins: &PinsNow| pins.digest(model).is_some();
+        if self.pins_now().is_ok_and(|pins| named(&pins)) {
+            return Ok(());
+        }
+        if let Some(watch) = self.keys.follows() {
+            watch.look_again().await;
+        }
+        match self.pins_now() {
+            Ok(pins) if named(&pins) => Ok(()),
+            Ok(pins) => Err(pins.not_pinned()),
+            Err(why) => Err(pins_not_current(&why)),
+        }
+    }
+
+    /// `model`'s key, on an image accepted now, and the model's digest: both by one reading of
+    /// the pins, made once the key is there. A key held on an image withdrawn since is forgotten,
+    /// and the node asked for its key once more.
+    pub(crate) async fn key_and_digest(
+        self: &Arc<Self>,
+        model: &str,
+    ) -> Result<(Lease, String), Response> {
+        for _ in 0..2 {
+            let lease = self.verified_key(model).await?;
+            if let Some(watch) = self.keys.follows() {
+                watch.settle().await;
+            }
+            let pins = self.pins_now().map_err(|why| pins_not_current(&why))?;
+            if pins.accept(&*lease.key) {
+                let digest = pins.digest(model).ok_or_else(|| pins.not_pinned())?;
+                return Ok((lease, digest));
+            }
+            self.reuse.forget(model, &lease.verified);
+        }
+        log(model, 502, "the node's image is withdrawn; nothing sealed");
+        Err(refused(
+            "td_key_refused",
+            "the node runs an image that x0ne's signed document no longer accepts; the question \
+             was not sent",
+        ))
+    }
+
     /// What every answer and `/v1/models` warn of: development anchors, else a pinned model
     /// whose reference was admitted as a rehearsal's. `None` under releases alone.
     fn warning(&self) -> Option<&'static str> {
         let rehearsal = Some(crate::release::Kind::Rehearsal);
         if self.dev {
             Some(DEV_WARNING)
-        } else if self
-            .pins
-            .keys()
-            .any(|m| self.keys.release_kind(m) == rehearsal)
-        {
+        } else if self.pins_now().is_ok_and(|pins| {
+            let mut models = pins.models().into_iter();
+            models.any(|(m, _)| self.keys.release_kind(m) == rehearsal)
+        }) {
             Some(REHEARSAL_WARNING)
         } else {
             None
@@ -1736,20 +1939,17 @@ impl Proxy {
     }
 
     /// Has the keys verified ahead of the questions, if [`Reuse::warm_keys`] is set:
-    /// each pinned model's now, then each key held in the lead of its window, by one task that
-    /// ends with the proxy. To call once, on the runtime; it holds up no request.
+    /// each pinned model's now, then each key held in the lead of its window, and the key of
+    /// each model that a document followed adds, by one task that ends with the proxy. To call
+    /// once, on the runtime; it holds up no request.
     pub fn warm_keys(self: &Arc<Self>) {
         let Some((every, within)) = self.reuse.ahead_of_questions else {
             return;
         };
-        let can = |model: &&String| self.keys.key_if_up(model).is_some();
-        let models: Vec<String> = self.pins.keys().filter(can).cloned().collect();
-        if models.is_empty() {
+        let mut begun = BTreeSet::new();
+        let models = self.verify_new_models(&mut begun, within);
+        if models.is_empty() && self.keys.follows().is_none() {
             return;
-        }
-        for model in models.clone() {
-            let p = self.clone();
-            tokio::spawn(async move { p.reuse.verify_at_start(&*p.keys, &model, within).await });
         }
         let proxy = Arc::downgrade(self);
         tokio::spawn(async move {
@@ -1758,6 +1958,7 @@ impl Proxy {
                 let Some(p) = proxy.upgrade() else {
                     return;
                 };
+                let models = p.verify_new_models(&mut begun, within);
                 for ahead in p.reuse.begin_ahead(&models) {
                     let p = p.clone();
                     tokio::spawn(async move {
@@ -1766,6 +1967,28 @@ impl Proxy {
                 }
             }
         });
+    }
+
+    /// The models pinned now whose key can be asked for ahead of a question; for each that is
+    /// not of `begun`, which it joins, that is done.
+    fn verify_new_models(
+        self: &Arc<Self>,
+        begun: &mut BTreeSet<String>,
+        within: Duration,
+    ) -> Vec<String> {
+        let pins = self.pins_now();
+        let models = pins.iter().flat_map(PinsNow::models).map(|(name, _)| name);
+        let can = |model: &&str| self.keys.key_if_up(model).is_some();
+        let models: Vec<String> = models.filter(can).map(str::to_string).collect();
+        for model in &models {
+            if begun.insert(model.clone()) {
+                let (p, model) = (self.clone(), model.clone());
+                tokio::spawn(
+                    async move { p.reuse.verify_at_start(&*p.keys, &model, within).await },
+                );
+            }
+        }
+        models
     }
 
     /// Notes a client's request until the guard is dropped, and has a task keep the connection
@@ -1855,6 +2078,10 @@ impl Proxy {
                     format!("{said}. The question was not sent"),
                 ))
             }
+            Err(KeyRefusal::Busy) => {
+                log(model, 503, "the gateway is busy; nothing sealed");
+                Err(retryable("gateway_busy", GATEWAY_BUSY.to_string()))
+            }
             Err(KeyRefusal::Unverified { why, next, detail }) => {
                 log(model, 502, &format!("{why}; nothing sealed"));
                 // The verifier's detail quotes what the gateway sent: bounded, and cleaned
@@ -1871,27 +2098,18 @@ impl Proxy {
 
     /// One question through the sealed path. `call`: the client's name for this call
     /// ([`idempotency_key`]), if it gave one; `retry`: it says it is a client's automatic retry.
-    /// `Ok`: the TD's answer, verified, in OpenAI's shape. `Err`: the refusal to hand back.
+    /// `stream`: it reads a stream. `Ok`: the TD's answer. `Err`: the refusal to hand back.
     async fn complete(
         self: &Arc<Self>,
         mut asked: Value,
         call: Option<&[u8]>,
         retry: bool,
-    ) -> Result<Value, Response> {
+        stream: Option<Stream>,
+    ) -> Result<Given, Response> {
         let Some(model) = asked["model"].as_str().map(str::to_string) else {
             return Err(bad("model_required", "model: a string"));
         };
-        let Some(digest_hex) = self.pins.get(&model) else {
-            return Err(error(
-                StatusCode::NOT_FOUND,
-                "invalid_request_error",
-                "model_not_pinned",
-                format!(
-                    "this proxy pins no digest for that model; it pins: {}",
-                    self.pins.keys().cloned().collect::<Vec<_>>().join(", ")
-                ),
-            ));
-        };
+        self.pinned(&model).await?;
         let id = crate::wire::key_id(&self.api_key).map_err(|e| refused("api_key", e))?;
 
         // 0. The call's nonce, when the client names its call: every sending of it carries one
@@ -1915,9 +2133,13 @@ impl Proxy {
         }
 
         // 1. The TD's key, verified here: nothing is sealed before this passes.
-        let lease = self.verified_key(&model).await?;
+        let (lease, digest_hex) = self.key_and_digest(&model).await?;
+        // SECURITY: whole or as it comes is said by the client and by the key verified, before
+        // anything is sealed: nothing an answer holds changes it. A TD streams no thinking: that
+        // question is asked whole, as before.
+        let stream = stream.filter(|_| lease.key.streams() && !thinks(&asked));
         let outcome = self
-            .sealed(&model, digest_hex, id, &lease, &mut asked, call)
+            .sealed(&model, &digest_hex, id, &lease, &mut asked, call, stream)
             .await;
         // Once the sealed question left, a refusal says too what its key was accepted on: the
         // question went to that node whatever came back (2026-12-12).
@@ -1938,7 +2160,7 @@ impl Proxy {
             refusal
         };
         match outcome {
-            Ok(answer) => Ok(answer),
+            Ok(given) => Ok(given),
             Err(Unanswered::Unsent(r)) => Err(r),
             Err(Unanswered::Unknown(r)) => Err(warn(r)),
             // The gateway's refusal of a nonce it billed, or holds for a request in flight: with
@@ -2006,7 +2228,9 @@ impl Proxy {
     /// [`call_nonce`]) or one drawn here, and its reference: the answer once every check passed,
     /// or why there is none. The sealing is fresh whatever the nonce: its ephemeral key is drawn
     /// here for this sending alone. Sent again by this proxy, the same bytes, only while none of
-    /// them left: twice at most, after [`UNSENT_RETRIES`].
+    /// them left: twice at most, after [`UNSENT_RETRIES`]. `stream`: sealed for an answer read as
+    /// it comes, which is given from its first words on.
+    #[allow(clippy::too_many_arguments)]
     async fn sealed(
         self: &Arc<Self>,
         model: &str,
@@ -2015,7 +2239,8 @@ impl Proxy {
         lease: &Lease,
         asked: &mut Value,
         call: Option<[u8; 32]>,
-    ) -> Result<Value, Unanswered> {
+        stream: Option<Stream>,
+    ) -> Result<Given, Unanswered> {
         // Where the sealed request goes, made before anything is sealed: a base that is none
         // sends nothing.
         let route = format!("/v2/e2e/chat?model={}", urlencode(model));
@@ -2032,19 +2257,21 @@ impl Proxy {
         let nonce: [u8; 32] = call.unwrap_or_else(crate::random_bytes);
         let reference = crate::wire::reference_of(id, &nonce);
         let reference_hex = crate::hex(&reference);
-        let body = sealed_body(asked, &reference_hex)?;
+        let body = sealed_body(asked, &reference_hex, stream.is_some())?;
         // HPKE's ephemeral key, random for this sending: never derived from the call's nonce.
         let ikm: [u8; 32] = crate::random_bytes();
-        let (sealed, pending) = self
-            .reuse
-            .seal(lease, &body, &ikm)
-            .map_err(|e| unsealed(model, e))?;
+        let (sealed, opens) = match stream {
+            None => (self.reuse.seal(lease, &body, &ikm)).map(|(s, o)| (s, Opens::Whole(o))),
+            Some(stream) => (self.reuse.seal_stream(lease, &body, &ikm, &reference))
+                .map(|(s, p)| (s, Opens::Stream(stream, Box::new(p)))),
+        }
+        .map_err(|e| unsealed(model, e))?;
         drop(body);
         let sealed = Bytes::from(sealed);
         // The connection to the gateway is in use from the first sending to the answer read
         // ([`Reuse::keep_warm`]): a request refused before, by this proxy or on its key, sends
         // nothing and keeps nothing warm.
-        let _in_flight = self.in_flight();
+        let in_flight = self.in_flight();
         // From here the sealed request may have left: every error answer is an outcome this
         // proxy cannot know, logged with its reference and answered so it is not resent.
         let unknown = |status: u16, code: &str, cause: String| {
@@ -2061,16 +2288,36 @@ impl Proxy {
         // 3. Through the gateway, which cannot open it.
         let mut waits = UNSENT_RETRIES.iter();
         let r = loop {
-            let sent = self
+            let ask = self
                 .http
                 .post(to.clone())
                 .bearer_auth(&self.api_key)
-                .header(reqwest::header::CONTENT_TYPE, MEDIA_TYPE_REQUEST)
                 .header(crate::wire::NONCE_HEADER, crate::hex(&nonce))
-                .timeout(ANSWER_TIMEOUT)
-                .body(sealed.clone())
-                .send()
-                .await;
+                .body(sealed.clone());
+            let sent = match &opens {
+                Opens::Whole(_) => {
+                    ask.header(reqwest::header::CONTENT_TYPE, MEDIA_TYPE_REQUEST)
+                        .timeout(ANSWER_TIMEOUT)
+                        .send()
+                        .await
+                }
+                Opens::Stream(..) => {
+                    let ask = ask
+                        .header(reqwest::header::CONTENT_TYPE, MEDIA_TYPE_CHUNKED_REQUEST)
+                        .header(reqwest::header::ACCEPT, MEDIA_TYPE_METERED)
+                        // Past the client's own, which is a whole answer's: a stream's waits are
+                        // the one here and those of [`Reading`].
+                        .timeout(crate::live::HEAD_TIMEOUT + 2 * crate::live::STREAM_TIMEOUT);
+                    match tokio::time::timeout(crate::live::HEAD_TIMEOUT, ask.send()).await {
+                        Ok(sent) => sent,
+                        Err(_) => {
+                            let waited = crate::live::HEAD_TIMEOUT.as_secs();
+                            let cause = format!("the gateway began no answer within {waited} s");
+                            return Err(unknown(502, "gateway_connection_lost", cause));
+                        }
+                    }
+                }
+            };
             match sent {
                 Ok(r) => break r,
                 // No connection, so no byte of the sealed request left (reqwest 0.12.28
@@ -2132,13 +2379,37 @@ impl Proxy {
                 reference_hex,
             });
         }
-        if media.as_deref() != Some(MEDIA_TYPE_RESPONSE) {
+        let kind = match &opens {
+            Opens::Whole(_) => MEDIA_TYPE_RESPONSE,
+            Opens::Stream(..) => MEDIA_TYPE_METERED,
+        };
+        if media.as_deref() != Some(kind) {
             return Err(unknown(
                 502,
                 "not_sealed",
-                "the gateway answered 200 with something else than a sealed answer".into(),
+                "the gateway answered 200 with something else than the sealed answer asked for"
+                    .into(),
             ));
         }
+        let held = Held {
+            model: model.to_string(),
+            digest_hex: digest_hex.to_string(),
+            reference_hex: reference_hex.clone(),
+            keyed,
+            offered: crate::calls::offered(asked),
+            verified: lease.shown(),
+            warning: self.warning(),
+            says: json!({ "node": node, "attestation": attestation }),
+        };
+        let pending = match opens {
+            Opens::Whole(pending) => pending,
+            Opens::Stream(stream, pending) => {
+                if named.as_deref() != Some(reference_hex.as_str()) {
+                    return Err(unknown(502, "reference_refused", ANOTHER_REFERENCE.into()));
+                }
+                return live(r, *pending, held, stream, in_flight).await;
+            }
+        };
         // Within what a TD seals at most: past it, as cut short, nothing of it is opened.
         let bytes = match capped(r, SEALED_MAX).await {
             Ok(bytes) => bytes,
@@ -2151,11 +2422,7 @@ impl Proxy {
             }
         };
         if named.as_deref() != Some(reference_hex.as_str()) {
-            return Err(unknown(
-                502,
-                "reference_refused",
-                "the gateway named another reference than this request's".into(),
-            ));
+            return Err(unknown(502, "reference_refused", ANOTHER_REFERENCE.into()));
         }
 
         // 4. The answer, opened here, and its receipt under the attested key.
@@ -2175,47 +2442,17 @@ impl Proxy {
                     x0ne_sdk::usage::check(h, &session_key, &reference, Some(digest_hex)).ok()
                 })
                 .is_some_and(|rec| rec.is_zero());
-            // Sealed by the TD, so its own word; whether the gateway bills it is the usage
-            // record's, read above. Not resent either: a retry is a new request.
-            log(
-                model,
-                answer.status,
-                &format!(
-                    "refused by the TD, inside the envelope; {}",
-                    not_resent(&reference_hex)
-                ),
-            );
-            let mut resp = relay_after_send(
-                Relayed {
-                    status: answer.status,
-                    retry_after: None,
-                    body: answer.body,
-                },
-                &reference_hex,
-                keyed,
-                FROM_NODE,
-            );
-            resp.headers_mut().insert(
-                "x0ne-proxy-billed",
-                HeaderValue::from_static(if zero { "none" } else { "unverified" }),
-            );
-            return Err(Unanswered::Unknown(resp));
+            return Err(held.refused_by_the_node(answer.status, answer.body, zero));
         };
-        if checked.signed["reference_hex"].as_str() != Some(reference_hex.as_str()) {
-            return Err(unknown(
-                502,
-                "receipt_reference_refused",
-                "the receipt does not sign this request's reference; the answer is not shown"
-                    .into(),
-            ));
-        }
+        held.signed_for(&checked).map_err(|why| held.unshown(why))?;
 
         // 5. What the gateway bills on.
-        let record = record_header
+        let (record, record_b64) = record_header
             .as_deref()
             .ok_or_else(|| "the gateway returned no usage record".to_string())
             .and_then(|h| {
                 crate::wire::check_record(h, &answer.body, &session_key, &reference, digest_hex)
+                    .map(|record| (record, h))
             })
             .map_err(|e| {
                 unknown(
@@ -2227,36 +2464,314 @@ impl Proxy {
 
         let mut out: Value = serde_json::from_slice(&answer.body)
             .map_err(|_| unknown(502, "answer_refused", "the answer is not JSON".into()))?;
-        let (p, c) = (
-            u64::from(record.prompt_tokens),
-            u64::from(record.completion_tokens),
+        held.proven(&mut out, &record, record_b64);
+        held.log_proven(&record);
+        Ok(Given::Whole(out))
+    }
+}
+
+/// A client that asked for a stream.
+#[derive(Clone, Copy)]
+struct Stream {
+    include_usage: bool,
+}
+
+/// What a client is given: its answer once every check passed, or as it comes.
+enum Given {
+    Whole(Value),
+    Live(Live),
+}
+
+/// An answer that began: its events, and its key's warning.
+struct Live {
+    events: crate::live::Events,
+    tcb_warning: Option<HeaderValue>,
+}
+
+/// What opens the answer to one sealed question, and no other.
+enum Opens {
+    Whole(Box<dyn Opener>),
+    Stream(Stream, Box<PendingStream>),
+}
+
+const ANOTHER_REFERENCE: &str = "the gateway named another reference than this request's";
+
+/// Whether the question turns Qwen3's thinking on (docs/api.md).
+fn thinks(asked: &Value) -> bool {
+    asked["chat_template_kwargs"]["enable_thinking"] == true
+}
+
+/// What the answer to one sealed question is held to, and shown with.
+struct Held {
+    model: String,
+    digest_hex: String,
+    reference_hex: String,
+    /// The client named its call ([`IDEMPOTENCY_HEADER`]).
+    keyed: bool,
+    /// The names of the client's tools ([`crate::calls::offered`]).
+    offered: Vec<String>,
+    /// The key ([`Lease::shown`]).
+    verified: Value,
+    warning: Option<&'static str>,
+    /// Unsigned: what the gateway says of itself.
+    says: Value,
+}
+
+impl Held {
+    fn signed_for(&self, checked: &Checked) -> Result<(), Refused> {
+        if checked.signed["reference_hex"].as_str() == Some(self.reference_hex.as_str()) {
+            return Ok(());
+        }
+        Err(Refused {
+            code: "receipt_reference_refused",
+            cause: "the receipt does not sign this request's reference; the answer is not shown"
+                .into(),
+        })
+    }
+
+    /// The TD's refusal, sealed by it, so its own word. `zero`: its signed usage record bills
+    /// nothing. Not resent either: a retry is a new request.
+    fn refused_by_the_node(&self, status: u16, body: Vec<u8>, zero: bool) -> Unanswered {
+        log(
+            &self.model,
+            status,
+            &format!(
+                "refused by the TD, inside the envelope; {}",
+                not_resent(&self.reference_hex)
+            ),
         );
+        let r = Relayed {
+            status,
+            retry_after: None,
+            body,
+        };
+        let mut resp = relay_after_send(r, &self.reference_hex, self.keyed, FROM_NODE);
+        resp.headers_mut().insert(
+            "x0ne-proxy-billed",
+            HeaderValue::from_static(if zero { "none" } else { "unverified" }),
+        );
+        Unanswered::Unknown(resp)
+    }
+
+    /// Puts in `out`, the TD's answer, what was checked of it, then its tool calls.
+    fn proven(&self, out: &mut Value, record: &UsageRecord, record_b64: &str) {
+        let (p, c) = counts(record);
         // The counts the TD signed and the gateway bills, not the unsigned field.
         out["usage"] = json!({ "prompt_tokens": p, "completion_tokens": c, "total_tokens": p + c });
         out["x0ne_proxy"] = json!({
             "sealed": true,
-            "warning": self.warning(),
-            "verified": lease.shown(),
+            "warning": self.warning,
+            "verified": self.verified,
             "receipt": "signed by the attested session key, for the pinned model digest and this request's reference",
             "usage_record": "signed by the same key, for the same receipt, counts and reference",
-            "request_reference_hex": reference_hex,
-            "usage_record_b64": record_header,
-            // Unsigned: what the gateway says of itself.
-            "gateway_says": { "node": node, "attestation": attestation },
+            "request_reference_hex": self.reference_hex,
+            "usage_record_b64": record_b64,
+            "gateway_says": self.says,
         });
         // This block quotes the gateway's headers and the verifier: cleaned as a refusal is.
         // The answer itself is the TD's, signed, and is shown as it was signed.
         crate::say::json(&mut out["x0ne_proxy"]);
+        crate::calls::put(out, self.offered.clone());
+    }
+
+    fn log_proven(&self, record: &UsageRecord) {
+        let (p, c) = counts(record);
         log(
-            model,
+            &self.model,
             200,
             &format!(
                 "sealed, verified, prompt={p} completion={c} ref={}",
-                &reference_hex[..16]
+                &self.reference_hex[..16]
             ),
         );
-        Ok(out)
     }
+
+    /// The refusal of an answer of which nothing was given.
+    fn unshown(&self, why: Refused) -> Unanswered {
+        Unanswered::Unknown(after_send(
+            &self.model,
+            &self.reference_hex,
+            self.keyed,
+            502,
+            why.code,
+            why.cause,
+        ))
+    }
+
+    /// The error that ends an answer whose first words were given.
+    fn broken_off(&self, why: &Refused) -> Value {
+        let told = cause_and_outcome(
+            &self.model,
+            &self.reference_hex,
+            self.keyed,
+            502,
+            &why.cause,
+        );
+        crate::wire::error_body("x0ne_proxy_refusal", why.code, &format!("{DISCARD} {told}"))
+    }
+
+    /// [`Self::broken_off`] when the TD itself says its generation failed.
+    fn broken_off_by_the_node(&self, body: &[u8], zero: bool) -> Value {
+        log(
+            &self.model,
+            502,
+            &format!("failed by the TD; {}", not_resent(&self.reference_hex)),
+        );
+        let billed = if zero {
+            "The node signed that it bills nothing. "
+        } else {
+            ""
+        };
+        let told = format!(
+            "{billed}{}",
+            outcome_unknown(&self.reference_hex, self.keyed)
+        );
+        match in_its_words(body, &told) {
+            Some(mut error) => {
+                let said = error["error"]["message"].as_str().unwrap_or("");
+                error["error"]["message"] = format!("{DISCARD} {said}").into();
+                error
+            }
+            None => {
+                let said = format!("{DISCARD} The node failed it without an error body. {told}");
+                crate::wire::error_body("x0ne_proxy_refusal", "node_error", &said)
+            }
+        }
+    }
+}
+
+/// Said first of an answer refused after its first words: an application may have shown them.
+const DISCARD: &str = "What was given of this answer is not verified: discard it.";
+
+fn counts(record: &UsageRecord) -> (u64, u64) {
+    (record.prompt_tokens.into(), record.completion_tokens.into())
+}
+
+/// What a stream came to, every check of it passed.
+enum Ended {
+    /// The answer, and the end of its text, not given yet.
+    Answer(Value, String),
+    /// The TD's refusal, or its generation's failure. `zero`: its usage record bills nothing.
+    Refused {
+        status: u16,
+        body: Vec<u8>,
+        zero: bool,
+    },
+}
+
+/// The end of `whole`, the verified text, that follows what was `given` of it. What was given was
+/// read piece by piece: it must begin what the whole signed text reads as.
+fn after_given(whole: &str, given: &str) -> Result<String, Refused> {
+    whole
+        .strip_prefix(given)
+        .map(str::to_string)
+        .ok_or_else(|| Refused::unverified("another text than the one given"))
+}
+
+/// The end of `reading`, held to what a whole answer is held to.
+fn ended(reading: Reading, held: &Held, as_: &Chunks) -> Result<Ended, Refused> {
+    let (answer, checked, given) = reading.finish(&held.digest_hex, crate::time::now_unix())?;
+    let record = (answer.record).ok_or_else(|| Refused::unverified("no usage record"))?;
+    let Some(checked) = checked else {
+        let body = if answer.body.is_empty() {
+            json!({ "error": answer.error }).to_string().into_bytes()
+        } else {
+            answer.body
+        };
+        return Ok(Ended::Refused {
+            status: answer.status,
+            body,
+            zero: record.usage.is_zero(),
+        });
+    };
+    held.signed_for(&checked)?;
+    let mut out = json!({
+        "id": as_.id,
+        "object": "chat.completion",
+        "created": as_.created,
+        "model": as_.model,
+        "choices": [{
+            "index": 0,
+            "message": { "role": "assistant", "content": answer.text },
+            "finish_reason": answer.finish_reason,
+        }],
+        "x0ne": answer.x0ne,
+    });
+    held.proven(&mut out, &record.usage, &record.value);
+    let text = out["choices"][0]["message"]["content"].as_str();
+    let rest = after_given(text.unwrap_or(""), &given)?;
+    held.log_proven(&record.usage);
+    Ok(Ended::Answer(out, rest))
+}
+
+/// The answer that `from` streams, from its first words on. Nothing is given before them: an
+/// answer that ends or fails without any is given, or refused, as a whole one is.
+async fn live(
+    from: reqwest::Response,
+    pending: PendingStream,
+    held: Held,
+    stream: Stream,
+    in_flight: InFlight,
+) -> Result<Given, Unanswered> {
+    // The TD's own id of the answer is not signed, and this one leaves before its end.
+    let as_ = Chunks {
+        id: format!("chatcmpl-{}", crate::hex(&crate::random_bytes::<12>())).into(),
+        created: crate::time::now_unix(),
+        model: held.model.as_str().into(),
+    };
+    let mut reading = Reading::new(from, pending, held.offered.clone());
+    let Some(first) = reading.next().await.map_err(|why| held.unshown(why))? else {
+        return match ended(reading, &held, &as_).map_err(|why| held.unshown(why))? {
+            Ended::Answer(answer, _) => Ok(Given::Whole(answer)),
+            Ended::Refused { status, body, zero } => {
+                Err(held.refused_by_the_node(status, body, zero))
+            }
+        };
+    };
+    let tcb_warning = tcb_warning_header(&held.verified);
+    let (teller, events) = crate::live::events();
+    teller.say(as_.begin() + &as_.text(&first));
+    tokio::spawn(async move {
+        // The request is in flight until the last byte ([`Proxy::in_flight`]).
+        let _in_flight = in_flight;
+        tell(teller, reading, &held, &as_, stream).await;
+    });
+    Ok(Given::Live(Live {
+        events,
+        tcb_warning,
+    }))
+}
+
+/// The rest of an answer that began, to its end or its refusal, or until the client leaves.
+async fn tell(teller: Teller, mut reading: Reading, held: &Held, as_: &Chunks, stream: Stream) {
+    let end = loop {
+        let next = tokio::select! {
+            biased;
+            () = teller.left() => {
+                let unknown = not_resent(&held.reference_hex);
+                log(&held.model, 200, &format!("the client left before the end; {unknown}"));
+                return;
+            }
+            next = reading.next() => next,
+        };
+        match next {
+            Ok(Some(words)) => teller.say(as_.text(&words)),
+            Ok(None) => break ended(reading, held, as_),
+            Err(why) => break Err(why),
+        }
+    };
+    let error = match end {
+        Ok(Ended::Answer(answer, rest)) => {
+            if !rest.is_empty() {
+                teller.say(as_.text(&rest));
+            }
+            teller.say(as_.end(&answer, stream.include_usage));
+            return;
+        }
+        Ok(Ended::Refused { body, zero, .. }) => held.broken_off_by_the_node(&body, zero),
+        Err(why) => held.broken_off(&why),
+    };
+    teller.cut(&error).await;
 }
 
 /// Why one sending of a question has no answer to show.
@@ -2350,24 +2865,47 @@ fn after_send(
     code: &str,
     cause: String,
 ) -> Response {
+    let told = cause_and_outcome(model, reference_hex, keyed, status, &cause);
+    let status = StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_GATEWAY);
+    not_to_retry(
+        error(status, "x0ne_proxy_refusal", code, told),
+        reference_hex,
+    )
+}
+
+/// Logs why an answer is refused once the sealed request left, and says it with
+/// [`outcome_unknown`].
+fn cause_and_outcome(
+    model: &str,
+    reference_hex: &str,
+    keyed: bool,
+    status: u16,
+    cause: &str,
+) -> String {
     // A cause may quote the verifier, which quotes the gateway: bounded, so that the
     // reference after it is always in the line.
-    let cause = crate::say::line(&cause, crate::say::QUOTED_MAX);
+    let cause = crate::say::line(cause, crate::say::QUOTED_MAX);
     log(
         model,
         status,
         &format!("{cause}; {}", not_resent(reference_hex)),
     );
-    let status = StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_GATEWAY);
-    not_to_retry(
-        error(
-            status,
-            "x0ne_proxy_refusal",
-            code,
-            format!("{cause}. {}", outcome_unknown(reference_hex, keyed)),
-        ),
-        reference_hex,
-    )
+    format!("{cause}. {}", outcome_unknown(reference_hex, keyed))
+}
+
+/// The error object of `body`, cleaned, `told` after its message; `None` if it holds none.
+fn in_its_words(body: &[u8], told: &str) -> Option<Value> {
+    let mut v = serde_json::from_slice::<Value>(body)
+        .ok()
+        .filter(|v| v["error"].is_object())?;
+    crate::say::refusal(&mut v);
+    let said = v["error"]["message"].as_str().unwrap_or("");
+    v["error"]["message"] = if said.is_empty() {
+        Value::from(told)
+    } else {
+        Value::from(format!("{said}. {told}"))
+    };
+    Some(v)
 }
 
 /// The gateway's error answer, or the TD's inside the envelope, after the sealed request left:
@@ -2380,20 +2918,8 @@ fn relay_after_send(r: Relayed, reference_hex: &str, keyed: bool, from: &'static
         .filter(|s| s.is_client_error() || s.is_server_error())
         .unwrap_or(StatusCode::BAD_GATEWAY);
     let told = outcome_unknown(reference_hex, keyed);
-    let shaped = serde_json::from_slice::<Value>(&r.body)
-        .ok()
-        .filter(|v| v["error"].is_object());
-    let resp = match shaped {
-        Some(mut v) => {
-            crate::say::refusal(&mut v);
-            let said = v["error"]["message"].as_str().unwrap_or("").to_string();
-            v["error"]["message"] = if said.is_empty() {
-                Value::from(told)
-            } else {
-                Value::from(format!("{said}. {told}"))
-            };
-            written_by((status, Json(v)).into_response(), from)
-        }
+    let resp = match in_its_words(&r.body, &told) {
+        Some(v) => written_by((status, Json(v)).into_response(), from),
         None => {
             let (code, who) = match from {
                 FROM_NODE => ("node_error", "the node answered HTTP {}, sealed,"),
@@ -2557,13 +3083,16 @@ fn refused_before_its_answer(r: &Relayed) -> bool {
             .is_ok_and(|v| v == json!({ "error": REFUSED_BEFORE_ITS_ANSWER }))
 }
 
-/// The body that is sealed: the client's, without `stream` (the sealed path
-/// answers whole), with this request's reference inside `x0ne`.
-fn sealed_body(asked: &mut Value, reference_hex: &str) -> Result<Vec<u8>, Response> {
+/// The body that is sealed: the client's, with this request's reference inside `x0ne`, and
+/// `stream` only for an answer read as it comes. Its counts are those of the usage record, so
+/// no `stream_options` asks the TD for them.
+fn sealed_body(asked: &mut Value, reference_hex: &str, live: bool) -> Result<Vec<u8>, Response> {
     let Some(o) = asked.as_object_mut() else {
         return Err(bad("body", "the body is not a JSON object"));
     };
-    o.remove("stream");
+    if !live {
+        o.remove("stream");
+    }
     o.remove("stream_options");
     match o
         .entry("x0ne")
@@ -2643,25 +3172,32 @@ async fn chat(AxState(p): AxState<Arc<Proxy>>, headers: HeaderMap, body: Bytes) 
         _ => return bad("stream", "stream: true or false"),
     };
     let include_usage = asked["stream_options"]["include_usage"] == true;
-    let answer = match p.complete(asked, call, retry).await {
-        Ok(a) => a,
+    let stream = stream.then_some(Stream { include_usage });
+    let given = match p.complete(asked, call, retry, stream).await {
+        Ok(given) => given,
         Err(r) => return r,
     };
-    let tcb_warning = tcb_warning_header(&answer["x0ne_proxy"]["verified"]);
-    let mut resp = if stream {
-        (
-            [
-                (header::CONTENT_TYPE, "text/event-stream"),
-                (header::CACHE_CONTROL, "no-cache"),
-            ],
-            sse(&answer, include_usage),
-        )
-            .into_response()
-    } else {
-        Json(answer).into_response()
+    let as_events = [
+        (header::CONTENT_TYPE, "text/event-stream"),
+        (header::CACHE_CONTROL, "no-cache"),
+    ];
+    let (mut resp, checked, tcb_warning) = match given {
+        Given::Live(live) => {
+            let body = axum::body::Body::from_stream(live.events);
+            let resp = (as_events, body).into_response();
+            (resp, crate::live::AT_THE_END, live.tcb_warning)
+        }
+        Given::Whole(answer) => {
+            let tcb_warning = tcb_warning_header(&answer["x0ne_proxy"]["verified"]);
+            let resp = match stream {
+                Some(stream) => (as_events, sse(&answer, stream.include_usage)).into_response(),
+                None => Json(answer).into_response(),
+            };
+            (resp, "sealed; verified", tcb_warning)
+        }
     };
     let h = resp.headers_mut();
-    h.insert("x0ne-proxy", HeaderValue::from_static("sealed; verified"));
+    h.insert("x0ne-proxy", HeaderValue::from_static(checked));
     if let Some(warning) = p.warning() {
         h.insert("x0ne-warning", HeaderValue::from_static(warning));
     }
@@ -2687,55 +3223,27 @@ fn tcb_warning_header(verified: &Value) -> Option<HeaderValue> {
     )
 }
 
-/// A verified answer as OpenAI's stream of chunks. The sealed path answers
-/// whole, so the text comes in one chunk, after every check passed.
+/// A verified answer as OpenAI's stream of chunks: the text in one chunk and each tool call in
+/// one, after every check passed.
 pub fn sse(answer: &Value, include_usage: bool) -> String {
-    let chunk = |choices: Value| {
-        json!({
-            "id": answer["id"],
-            "object": "chat.completion.chunk",
-            "created": answer["created"].as_u64().unwrap_or_else(crate::time::now_unix),
-            "model": answer["model"],
-            "choices": choices,
-        })
+    let as_ = Chunks {
+        id: answer["id"].clone(),
+        created: (answer["created"].as_u64()).unwrap_or_else(crate::time::now_unix),
+        model: answer["model"].clone(),
     };
-    let choice = &answer["choices"][0];
-    let text = choice["message"]["content"].as_str().unwrap_or("");
-    let mut last = chunk(json!([{
-        "index": 0,
-        "delta": {},
-        "finish_reason": choice["finish_reason"].as_str().unwrap_or("stop"),
-    }]));
-    last["x0ne"] = answer["x0ne"].clone();
-    last["x0ne_proxy"] = answer["x0ne_proxy"].clone();
-    let mut chunks = vec![
-        chunk(
-            json!([{ "index": 0, "delta": { "role": "assistant", "content": "" }, "finish_reason": null }]),
-        ),
-        chunk(json!([{ "index": 0, "delta": { "content": text }, "finish_reason": null }])),
-        last,
-    ];
-    if include_usage {
-        let mut u = chunk(json!([]));
-        u["usage"] = answer["usage"].clone();
-        chunks.push(u);
-    }
-    let mut out = String::new();
-    for c in chunks {
-        out.push_str(&format!("data: {c}\n\n"));
-    }
-    out.push_str("data: [DONE]\n\n");
-    out
+    let text = answer["choices"][0]["message"]["content"].as_str();
+    as_.begin() + &as_.text(text.unwrap_or("")) + &as_.end(answer, include_usage)
 }
 
 async fn models(AxState(p): AxState<Arc<Proxy>>, headers: HeaderMap) -> Response {
     if let Err(r) = p.guard(&headers) {
         return r;
     }
-    // The pinned models, from the client's own file: the gateway is not asked.
-    let data: Vec<Value> = p
-        .pins
-        .iter()
+    // The pinned models, from the client's own file or the document followed, none while nothing
+    // of it is accepted: the gateway is not asked.
+    let pins = p.pins_now();
+    let models = pins.iter().flat_map(PinsNow::models);
+    let data: Vec<Value> = models
         .map(|(id, digest)| {
             // "release" or "rehearsal", as this proxy admitted the model's reference; null when
             // its key source admitted none.
@@ -2834,7 +3342,10 @@ pub struct Attested {
     gateway: String,
     api_key: String,
     http: reqwest::Client,
-    anchors: BTreeMap<String, Anchor>,
+    images: Images,
+    /// The nonce a recorded node answers, in place of one drawn.
+    #[cfg(test)]
+    recorded: Option<[u8; 32]>,
     /// Where the memory of the transparency log is kept between runs.
     memory_dir: Option<PathBuf>,
     /// The log's last checkpoint note per model, read and kept under this mutex, which is never
@@ -2848,8 +3359,55 @@ pub struct Attested {
     proofs: std::sync::Mutex<BTreeMap<String, Refreshed>>,
     /// The TCB policy every key is verified under ([`Attested::with_tcb`]).
     tcb: x0ne_sdk::TcbMode,
+    /// Whether a node of the scope `across_callers` is taken
+    /// ([`Attested::with_across_callers`]).
+    across_callers: bool,
     /// Per model, the provenance of its reference as last admitted here ([`Self::admitted`]).
     admitted: std::sync::Mutex<BTreeMap<String, Value>>,
+    /// Per model, its node's session key and the batch secret sealed to it ([`Self::secret_of`]).
+    secrets: std::sync::Mutex<BTreeMap<String, ([u8; 32], Zeroizing<[u8; 32]>)>>,
+}
+
+/// The images an [`Attested`] holds a node to.
+enum Images {
+    /// Per model, the one its pins name.
+    Named(BTreeMap<String, Arc<Anchor>>),
+    /// Those the document followed accepts, for each of its models; the simulated platform's
+    /// roots for a development node.
+    Followed(Arc<Watch>, Option<DevAnchors>),
+}
+
+/// An image a model's node may run: what its reference is admitted with. Its log memory and the
+/// proof taken from the gateway are kept under `id`: the model, and the reference's SHA-256
+/// where a document names several images.
+struct Candidate {
+    id: String,
+    anchor: Arc<Anchor>,
+}
+
+/// A [`Candidate`] whose reference was admitted before the node was asked, and what it was
+/// admitted with.
+struct Ready {
+    id: String,
+    anchor: Arc<Anchor>,
+    pins: Signed,
+    memory: x0ne_sdk::attest::LogMemory,
+}
+
+/// Why a verification gave no key. `another_image`: the node's measurements are those of none of
+/// the images accepted, and a document read again may name its image.
+struct NoKey {
+    refusal: KeyRefusal,
+    another_image: bool,
+}
+
+impl From<KeyRefusal> for NoKey {
+    fn from(refusal: KeyRefusal) -> Self {
+        NoKey {
+            refusal,
+            another_image: false,
+        }
+    }
 }
 
 /// One model's log proof as asked of the gateway.
@@ -2858,6 +3416,8 @@ struct Refreshed {
     /// The gateway's copy, once verified here as the pins' own is and found to outlast the one in
     /// use: used in its place.
     proof: Option<String>,
+    /// The consistency proof `proof` was verified with, from the size the memory kept then.
+    consistency: Option<String>,
     /// When the gateway was last asked, by the source's clock.
     asked_unix: Option<u64>,
 }
@@ -2866,7 +3426,8 @@ struct Refreshed {
 #[derive(Debug, PartialEq, Eq)]
 enum Refresh {
     /// The proof in use admits the reference now and a margin ahead, or what refuses it is not
-    /// the age or the number of its checkpoint's cosignatures: nothing is asked of the gateway.
+    /// the age or the number of its checkpoint's cosignatures, nor a size of the log that is not
+    /// the memory's: nothing is asked of the gateway.
     NotDue,
     /// Due, and the gateway was asked too lately to be asked again.
     AskedLately,
@@ -2874,6 +3435,8 @@ enum Refresh {
     Taken,
     /// The proof in use stays, and why.
     NotTaken(String),
+    /// The same, for no reason of the proof's: the gateway said twice to come back later.
+    Busy(String),
 }
 
 impl Refresh {
@@ -2886,7 +3449,7 @@ impl Refresh {
                 "proxy model={model} log proof taken from the gateway, verified here against \
                  the pinned reference: used in place of the pins' own, in memory only"
             )),
-            Refresh::NotTaken(why) => {
+            Refresh::NotTaken(why) | Refresh::Busy(why) => {
                 let plain = |c: char| match c {
                     ' ' => c,
                     c if c.is_ascii_graphic() => c,
@@ -2904,8 +3467,13 @@ impl Refresh {
 }
 
 fn memory_file(dir: &Path, model: &str) -> PathBuf {
+    kept_file(dir, "log-memory", model, "note")
+}
+
+/// The file of `dir` that keeps `what` of `name`, which no path in the name leads out of.
+fn kept_file(dir: &Path, what: &str, name: &str, extension: &str) -> PathBuf {
     use sha2::{Digest, Sha256};
-    let slug: String = model
+    let slug: String = name
         .chars()
         .map(|c| {
             if c.is_ascii_alphanumeric() || c == '.' || c == '-' {
@@ -2915,8 +3483,61 @@ fn memory_file(dir: &Path, model: &str) -> PathBuf {
             }
         })
         .collect();
-    let tag = crate::hex(&Sha256::digest(model.as_bytes())[..4]);
-    dir.join(format!("log-memory-{slug}-{tag}.note"))
+    let tag = crate::hex(&Sha256::digest(name.as_bytes())[..4]);
+    dir.join(format!("{what}-{slug}-{tag}.{extension}"))
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    crate::hex(&Sha256::digest(bytes))
+}
+
+/// Public bytes `gateway` serves at `route`: asked without the API key, read under a `200` only,
+/// within `max` bytes and [`PROOF_TIMEOUT`].
+async fn public_bytes(
+    http: &reqwest::Client,
+    gateway: &str,
+    route: &str,
+    max: usize,
+) -> Result<Vec<u8>, NotHad> {
+    use reqwest::StatusCode;
+    let url = gateway_at(gateway, route)?;
+    let read = async {
+        let r = http.get(url).send().await;
+        let r = r.map_err(|e| format!("the gateway is unreachable: {}", e.without_url()))?;
+        let status = r.status();
+        if status != StatusCode::OK {
+            let why = format!("the gateway answered HTTP {}", status.as_u16());
+            let later = [
+                StatusCode::TOO_MANY_REQUESTS,
+                StatusCode::SERVICE_UNAVAILABLE,
+            ];
+            let later = later.contains(&status);
+            return Err(NotHad { why, later });
+        }
+        Ok(Vec::from(capped(r, max).await?))
+    };
+    let whole = tokio::time::timeout(PROOF_TIMEOUT, read).await;
+    whole.unwrap_or_else(|_| {
+        let s = PROOF_TIMEOUT.as_secs();
+        Err(format!("no whole answer within {s} s").into())
+    })
+}
+
+/// The transparency log, the documents it names and their references, as the gateway serves
+/// them. Not trusted here: [`crate::follow`] has them verified.
+pub struct GatewayLog {
+    pub http: reqwest::Client,
+    pub gateway: String,
+}
+
+impl crate::follow::Served for GatewayLog {
+    fn get<'a>(&'a self, path: &'a str, max: usize) -> Fut<'a, Result<Vec<u8>, NotHad>> {
+        Box::pin(async move {
+            let route = format!("/tlog/engine/{path}");
+            public_bytes(&self.http, &self.gateway, &route, max).await
+        })
+    }
 }
 
 impl Attested {
@@ -2927,17 +3548,46 @@ impl Attested {
         anchors: BTreeMap<String, Anchor>,
         memory_dir: Option<PathBuf>,
     ) -> Self {
+        let named = anchors.into_iter().map(|(m, a)| (m, a.into())).collect();
+        Self::over(gateway, api_key, http, Images::Named(named), memory_dir)
+    }
+
+    /// The same source for a proxy that follows a signed document: a node is held to the images
+    /// that `watch` accepts when its key is asked for.
+    pub fn following(
+        gateway: &str,
+        api_key: &str,
+        http: reqwest::Client,
+        watch: Arc<Watch>,
+        dev: Option<DevAnchors>,
+        memory_dir: Option<PathBuf>,
+    ) -> Self {
+        let images = Images::Followed(watch, dev);
+        Self::over(gateway, api_key, http, images, memory_dir)
+    }
+
+    fn over(
+        gateway: &str,
+        api_key: &str,
+        http: reqwest::Client,
+        images: Images,
+        memory_dir: Option<PathBuf>,
+    ) -> Self {
         Attested {
             gateway: gateway.to_string(),
             api_key: api_key.to_string(),
             http,
-            anchors,
+            images,
+            #[cfg(test)]
+            recorded: None,
             memory_dir,
             memory: tokio::sync::Mutex::default(),
             clock: Arc::new(crate::time::now_unix),
             proofs: std::sync::Mutex::default(),
             tcb: x0ne_sdk::TcbMode::Transparent,
+            across_callers: false,
             admitted: std::sync::Mutex::default(),
+            secrets: std::sync::Mutex::default(),
         }
     }
 
@@ -2948,6 +3598,16 @@ impl Attested {
     #[must_use]
     pub fn with_tcb(self, mode: x0ne_sdk::TcbMode) -> Self {
         Attested { tcb: mode, ..self }
+    }
+
+    /// The same source, taking (`accept`) or refusing a node whose steps hold different
+    /// callers' requests (x0ne-sdk `Policy::across_callers`). Refused by default.
+    #[must_use]
+    pub fn with_across_callers(self, accept: bool) -> Self {
+        Attested {
+            across_callers: accept,
+            ..self
+        }
     }
 
     /// The TCB policy every key of this source is verified under.
@@ -2964,10 +3624,14 @@ impl Attested {
         }
     }
 
-    /// Every reference admitted once, before the proxy listens: a reference
-    /// this build refuses fails the start, not every request.
+    /// Every reference the pins name admitted once, before the proxy listens: a reference
+    /// this build refuses fails the start, not every request. Those of a document followed are
+    /// admitted at each verification.
     pub async fn check_references(&self) -> Result<(), String> {
-        for (model, anchor) in &self.anchors {
+        let Images::Named(anchors) = &self.images else {
+            return Ok(());
+        };
+        for (model, anchor) in anchors {
             // As for a key: the memory's mutex is not held while the gateway is asked.
             let mut memory = {
                 let notes = self.memory.lock().await;
@@ -2975,10 +3639,10 @@ impl Attested {
                     .map_err(|e| format!("{model}: {e}"))?
             };
             let looked = (self.clock)();
-            let proof = self.fresh_proof(model, anchor, &memory, looked).await;
+            let (pins, _) = self.fresh_pins(model, model, anchor, &memory, looked).await;
             let policy = crate::release::policy_under(
-                &anchor.release,
-                &proof,
+                &pins,
+                &pins.tlog_proof,
                 anchor.dev.as_ref(),
                 &mut memory,
                 (self.clock)(),
@@ -3011,118 +3675,200 @@ impl Attested {
         admitted.clone()
     }
 
-    /// The log proof a model's reference is admitted with: the gateway's copy once taken, the
-    /// pins' own until then.
-    fn proof_in_use(&self, model: &str, anchor: &Anchor) -> String {
+    /// What a model's reference is admitted with: the pins' own files, and in place of their log
+    /// proof the gateway's copy once taken, with the consistency proof it was taken with.
+    fn pins_in_use(&self, id: &str, anchor: &Anchor) -> Signed {
+        let mut pins = anchor.release.clone();
         let proofs = self.proofs.lock().unwrap_or_else(PoisonError::into_inner);
-        let taken = proofs.get(model).and_then(|r| r.proof.clone());
-        taken.unwrap_or_else(|| anchor.release.tlog_proof.clone())
+        if let Some(r) = proofs.get(id) {
+            if let Some(proof) = &r.proof {
+                pins.tlog_proof.clone_from(proof);
+                pins.consistency.clone_from(&r.consistency);
+            }
+        }
+        pins
     }
 
-    /// [`Self::proof_in_use`], after a look at `now` at the gateway's copy when it is due
-    /// ([`Self::refresh`]), said in one line on stderr when the gateway was asked.
-    async fn fresh_proof(
+    /// [`Self::pins_in_use`], after a look at `now` at the gateway's copy when it is due
+    /// ([`Self::refresh`]), said in one line on stderr when the gateway was asked; and whether it
+    /// was too busy to give it.
+    async fn fresh_pins(
         &self,
         model: &str,
+        id: &str,
         anchor: &Anchor,
         memory: &x0ne_sdk::attest::LogMemory,
         now: u64,
-    ) -> String {
-        if let Some(line) = self.refresh(model, anchor, memory, now).await.said(model) {
+    ) -> (Signed, bool) {
+        let looked = self.refresh(model, id, anchor, memory, now).await;
+        if let Some(line) = looked.said(model) {
             say!("{} {line}", crate::time::rfc3339(crate::time::now_unix()));
         }
-        self.proof_in_use(model, anchor)
+        (
+            self.pins_in_use(id, anchor),
+            matches!(looked, Refresh::Busy(_)),
+        )
     }
 
     /// Asks the gateway for `model`'s log proof when the checkpoint in use lacks a fresh quorum
-    /// at `now` (the caller's reading of the clock) or within [`PROOF_MARGIN_SECS`]; takes it
-    /// only if the same verifier admits it there, against `memory` and the checkpoint in use.
+    /// at `now` (the caller's reading of the clock) or within [`PROOF_MARGIN_SECS`], or shows a
+    /// log grown past `memory`, or one behind it (a copy taken by a run before this one moved the
+    /// memory past the pins), or when there is none yet (an image of a document followed). Takes
+    /// it only if the same verifier admits it there, against `memory` and against the checkpoint
+    /// in use ([`Self::extends`]): a log gone back is refused as before.
     async fn refresh(
         &self,
         model: &str,
+        id: &str,
         anchor: &Anchor,
         memory: &x0ne_sdk::attest::LogMemory,
         now: u64,
     ) -> Refresh {
         use x0ne_sdk::attest::LogMemory;
-        let admits = |memory: &LogMemory, proof: &str, at: u64| {
-            let (pins, dev) = (&anchor.release, anchor.dev.as_ref());
-            crate::release::policy_under(pins, proof, dev, &mut memory.clone(), at).map(drop)
+        let in_use = self.pins_in_use(id, anchor);
+        let admits = |at: u64| {
+            let (dev, mut memory) = (anchor.dev.as_ref(), memory.clone());
+            crate::release::policy_under(&in_use, &in_use.tlog_proof, dev, &mut memory, at)
+                .map(drop)
         };
         let lacks = |r: &Result<(), crate::release::NotAdmitted>| {
             r.as_ref().is_err_and(|r| r.lacks_fresh_quorum)
         };
-        // Where the proof in use lacks its quorum, now or, admitted now, a margin ahead, and
-        // how long since the last ask before the next. Any other refusal is one no proof of
-        // the gateway's lifts: nothing is asked.
-        let in_use = self.proof_in_use(model, anchor);
+        // Where the proof in use lacks its quorum, now or, admitted now, a margin ahead, or a
+        // consistency proof from the memory, or is behind it, and how long since the last ask
+        // before the next.
+        // Any other refusal is one no answer of the gateway's lifts: nothing is asked.
         let ahead = now.saturating_add(PROOF_MARGIN_SECS);
-        let today = admits(memory, &in_use, now);
-        let (lacking_at, wait) = if lacks(&today) {
+        let today = admits(now);
+        let grew = today.as_ref().is_err_and(|r| r.lacks_consistency)
+            && crate::release::grown(memory, &in_use.tlog_proof).is_some();
+        let behind = today.as_ref().is_err_and(|r| r.behind_the_memory);
+        let first = self.follows().is_some() && in_use.tlog_proof.is_empty();
+        let (lacking_at, wait) = if first || lacks(&today) || grew || behind {
             (now, PROOF_ASK_REFUSED_SECS)
-        } else if today.is_ok() && lacks(&admits(memory, &in_use, ahead)) {
+        } else if today.is_ok() && lacks(&admits(ahead)) {
             (ahead, PROOF_ASK_AHEAD_SECS)
         } else {
             return Refresh::NotDue;
         };
         {
             let mut proofs = self.proofs.lock().unwrap_or_else(PoisonError::into_inner);
-            let of = proofs.entry(model.to_string()).or_default();
+            let of = proofs.entry(id.to_string()).or_default();
             // By the wall clock, which may be set back: the distance, not the difference.
             if of.asked_unix.is_some_and(|t| now.abs_diff(t) < wait) {
                 return Refresh::AskedLately;
             }
             of.asked_unix = Some(now);
         }
-        let theirs = match self.gateway_proof(model, &anchor.release.json).await {
+        // Told to come back later with no proof held yet, the next question asks again without the
+        // wait above: nothing was learnt of the proof.
+        let not_had = |e: NotHad| {
+            if !e.later {
+                return Refresh::NotTaken(e.why);
+            }
+            if self.pins_in_use(id, anchor).tlog_proof.is_empty() {
+                let mut proofs = self.proofs.lock().unwrap_or_else(PoisonError::into_inner);
+                proofs.entry(id.to_string()).or_default().asked_unix = None;
+            }
+            Refresh::Busy(e.why)
+        };
+        let mut theirs = anchor.release.clone();
+        theirs.tlog_proof = match self.gateway_proof(model, &anchor.release.json).await {
             Ok(proof) => proof,
-            Err(e) => return Refresh::NotTaken(e),
+            Err(e) => return not_had(e),
         };
         // Admitted where the one in use is not, against this proxy's memory of the log: it
-        // verifies, and it outlasts it. An older proof or the same one fails here.
-        if let Err(r) = admits(memory, &theirs, lacking_at) {
-            return Refresh::NotTaken(r.detail);
+        // verifies, and it outlasts it or leads there from the memory. An older proof fails here,
+        // and the same one too, unless a consistency proof was all it lacked.
+        let dev = anchor.dev.as_ref();
+        if let Err(e) = self.extends(&mut theirs, dev, memory, lacking_at).await {
+            return not_had(e);
         }
         // And now, against the checkpoint the proof in use shows, kept as a memory would be:
-        // the same log, not gone back, grown only by the consistency proof the pins name. A
-        // stale proof was never admitted here, so `memory` alone may hold nothing of its log.
-        let shown = in_use.split_once("\n\n").map_or("", |(_, note)| note);
-        if let Err(r) = admits(&LogMemory::from_note(shown), &theirs, now) {
+        // the same log, not gone back, grown only by a consistency proof. A stale proof was
+        // never admitted here, so `memory` alone may hold nothing of its log.
+        let shown = in_use.tlog_proof.split_once("\n\n");
+        let shown = match shown {
+            Some((_, note)) => LogMemory::from_note(note),
+            None if first => LogMemory::new(),
+            None => LogMemory::from_note(""),
+        };
+        // From no memory the pins' own consistency proof is for no checkpoint kept here.
+        let mut held = theirs.clone();
+        held.consistency = held.consistency.filter(|_| memory.note().is_some());
+        if let Err(e) = self.extends(&mut held, dev, &shown, now).await {
             let held = "now, against the checkpoint of the proof in use";
-            return Refresh::NotTaken(format!("{held}: {}", r.detail));
+            let why = format!("{held}: {}", e.why);
+            return not_had(NotHad { why, ..e });
         }
         let mut proofs = self.proofs.lock().unwrap_or_else(PoisonError::into_inner);
-        proofs.entry(model.to_string()).or_default().proof = Some(theirs);
+        let of = proofs.entry(id.to_string()).or_default();
+        of.proof = Some(theirs.tlog_proof);
+        of.consistency = theirs.consistency;
         Refresh::Taken
     }
 
+    /// Whether the verifier admits `pins` at `at` against `memory`. Where it asks for a
+    /// consistency proof from the size kept there and the one in `pins` is not it, the gateway's
+    /// is put in its place and the verifier asked once more: it alone decides, both times.
+    async fn extends(
+        &self,
+        pins: &mut Signed,
+        dev: Option<&DevAnchors>,
+        memory: &x0ne_sdk::attest::LogMemory,
+        at: u64,
+    ) -> Result<(), NotHad> {
+        let admits = |pins: &Signed| {
+            let mut memory = memory.clone();
+            crate::release::policy_under(pins, &pins.tlog_proof, dev, &mut memory, at).map(drop)
+        };
+        let Err(refused) = admits(pins) else {
+            return Ok(());
+        };
+        let grown = crate::release::grown(memory, &pins.tlog_proof);
+        let Some((kept, _)) = grown.filter(|_| refused.lacks_consistency) else {
+            return Err(refused.detail.into());
+        };
+        match self.gateway_consistency(kept).await {
+            Ok(body) => pins.consistency = Some(body),
+            Err(e) => {
+                let why = format!("{}; asked of the gateway: {}", refused.detail, e.why);
+                return Err(NotHad { why, ..e });
+            }
+        }
+        admits(pins).map_err(|r| r.detail.into())
+    }
+
     /// The gateway's copy of the log proof of `model`'s release of `reference`, named by its
-    /// SHA-256: public bytes, asked without the API key, read under a `200` only, as text within
-    /// `TLOG_PROOF_MAX` and [`PROOF_TIMEOUT`]. Not trusted here: [`Self::refresh`] verifies it.
-    async fn gateway_proof(&self, model: &str, reference: &[u8]) -> Result<String, String> {
-        use sha2::{Digest, Sha256};
+    /// SHA-256. Not trusted here: [`Self::refresh`] verifies it.
+    async fn gateway_proof(&self, model: &str, reference: &[u8]) -> Result<String, NotHad> {
         let route = format!(
             "/v2/e2e/tlog-proof?model={}&reference={}",
             urlencode(model),
-            crate::hex(&Sha256::digest(reference)[..])
+            sha256_hex(reference)
         );
-        let url = gateway_at(&self.gateway, &route)?;
-        let read = async {
-            let r = self.http.get(url).send().await;
-            let r = r.map_err(|e| format!("the gateway is unreachable: {}", e.without_url()))?;
-            if r.status() != reqwest::StatusCode::OK {
-                return Err(format!("the gateway answered HTTP {}", r.status().as_u16()));
-            }
-            let bytes = capped(r, crate::wire::TLOG_PROOF_MAX).await?;
-            String::from_utf8(bytes.into()).map_err(|_| "not UTF-8 text".to_string())
-        };
-        let whole = tokio::time::timeout(PROOF_TIMEOUT, read).await;
-        whole.unwrap_or_else(|_| {
-            Err(format!(
-                "no whole answer within {} s",
-                PROOF_TIMEOUT.as_secs()
-            ))
-        })
+        self.public_text(&route, crate::wire::TLOG_PROOF_MAX).await
+    }
+
+    /// The log's consistency proof from size `kept` to its checkpoint of now, as the gateway
+    /// serves it. Not trusted here: [`Self::extends`] has it verified.
+    async fn gateway_consistency(&self, kept: u64) -> Result<String, NotHad> {
+        let route = format!("/tlog/engine/consistency/{kept}");
+        self.public_text(&route, crate::release::CONSISTENCY_MAX_BYTES as usize)
+            .await
+    }
+
+    /// [`public_bytes`] of this source's gateway, as text; asked once more, a little later, where
+    /// the gateway said to come back later.
+    async fn public_text(&self, route: &str, max: usize) -> Result<String, NotHad> {
+        let ask = || public_bytes(&self.http, &self.gateway, route, max);
+        let mut bytes = ask().await;
+        if bytes.as_ref().is_err_and(|e| e.later) {
+            let drawn = u16::from_le_bytes(crate::random_bytes()) % PROOF_BUSY_APART_MS;
+            tokio::time::sleep(Duration::from_millis((PROOF_BUSY_WAIT_MS + drawn).into())).await;
+            bytes = ask().await;
+        }
+        String::from_utf8(bytes?).map_err(|_| "not UTF-8 text".into())
     }
 
     fn load(
@@ -3267,6 +4013,13 @@ impl KeySource for Attested {
         Some(self.tcb)
     }
 
+    fn follows(&self) -> Option<&Arc<Watch>> {
+        match &self.images {
+            Images::Named(_) => None,
+            Images::Followed(watch, _) => Some(watch),
+        }
+    }
+
     fn release_kind(&self, model: &str) -> Option<crate::release::Kind> {
         let admitted = self.admitted.lock().unwrap_or_else(PoisonError::into_inner);
         admitted.get(model).map(crate::release::kind)
@@ -3274,6 +4027,174 @@ impl KeySource for Attested {
 }
 
 impl Attested {
+    /// The images `model`'s node may run, each on each machine type it is accepted on.
+    fn candidates(&self, model: &str) -> Result<Vec<Candidate>, KeyRefusal> {
+        let not_pinned = || {
+            KeyRefusal::unverified(
+                "this proxy pins no reference for that model",
+                "no anchor for that model",
+            )
+        };
+        let (watch, dev) = match &self.images {
+            Images::Named(anchors) => {
+                return Ok(vec![Candidate {
+                    id: model.to_string(),
+                    anchor: anchors.get(model).ok_or_else(not_pinned)?.clone(),
+                }])
+            }
+            Images::Followed(watch, dev) => (watch, dev),
+        };
+        let accepted = watch.accepted().map_err(|why| {
+            KeyRefusal::unverified("this proxy accepts no image for now", why.to_string())
+        })?;
+        if accepted.document.model(model).is_none() {
+            return Err(not_pinned());
+        }
+        let images = accepted.images(watch.now());
+        let on_each = images.flat_map(|(image, reference)| {
+            image.machine_types.iter().map(move |machine_type| {
+                let release = Signed {
+                    json: reference.json.clone(),
+                    signature: reference.signature.clone(),
+                    tlog_proof: String::new(),
+                    machine_type: machine_type.clone(),
+                    consistency: None,
+                };
+                let dev = dev.clone();
+                Candidate {
+                    id: format!("{model} {}", image.reference_sha256),
+                    anchor: Arc::new(Anchor { release, dev }),
+                }
+            })
+        });
+        Ok(on_each.collect())
+    }
+
+    /// Those of `among` whose reference is admitted now, before `model`'s node is asked for its
+    /// key, and whether one was left out for a busy gateway; the first refusal when none is.
+    async fn ready(
+        &self,
+        model: &str,
+        among: Vec<Candidate>,
+        start: bool,
+    ) -> Result<(Vec<Ready>, bool), KeyRefusal> {
+        let (mut ready, mut refused, mut left_out) = (Vec::new(), None, false);
+        for Candidate { id, anchor } in among {
+            // The log's memory is read under its mutex, and kept under it, never held across the
+            // network: a model whose node is slow to answer holds up no other model's key. The
+            // note stays consistent: each model has its own (its entry, its file), and `Reuse`
+            // runs one verification per model at a time, so the one verification that read a
+            // model's note is the one that keeps it; two models' verifications at once touch
+            // two entries, the mutex only ordering their reads and writes of the map.
+            let memory = self.memory_of(&id, start).await?;
+            // A log proof near its end is asked of the gateway first, without the API key, and
+            // taken only if it verifies as the pins' own (`refresh`). One reading of the clock
+            // for that look and for the admission below.
+            let looked = (self.clock)();
+            let (pins, busy) = self.fresh_pins(model, &id, &anchor, &memory, looked).await;
+            if self.follows().is_some() && pins.tlog_proof.is_empty() {
+                if busy {
+                    left_out = true;
+                    continue;
+                }
+                refused.get_or_insert(KeyRefusal::unverified(
+                    "the gateway gave no log proof of an image x0ne's signed document accepts",
+                    "it gives the one of an image that a node of the model runs",
+                ));
+                continue;
+            }
+            // A reference refused now is refused before the node's key is asked of the gateway.
+            // This admission is on a copy of the memory and decides nothing else: the one that
+            // counts is the one after the fetches.
+            let mut admitted = memory.clone();
+            let dev = anchor.dev.as_ref();
+            let policy =
+                crate::release::policy_under(&pins, &pins.tlog_proof, dev, &mut admitted, looked);
+            if let Err(e) = policy {
+                refused.get_or_insert(KeyRefusal::of_the_reference(e, self.follows().is_some()));
+                continue;
+            }
+            // Asked ahead, a memory to be written is left to a request before the node is asked.
+            if !start {
+                let notes = self.memory.lock().await;
+                self.unless_left(&notes, &id, start, Some(&admitted))?;
+            }
+            ready.push(Ready {
+                id,
+                anchor,
+                pins,
+                memory,
+            });
+        }
+        match refused {
+            _ if ready.is_empty() && left_out => Err(KeyRefusal::Busy),
+            Some(refused) if ready.is_empty() => Err(refused),
+            _ => Ok((ready, left_out)),
+        }
+    }
+
+    /// `model`'s key, held at `now` to the first image of `among` that its node runs, with that
+    /// image and the policy the key was verified under. The next image is looked at only where
+    /// the node's measurements are not this one's: any other refusal is the node's, whatever
+    /// its image, and stands.
+    fn judge(
+        &self,
+        model: &str,
+        among: Vec<Ready>,
+        doc: &Value,
+        collateral: &Value,
+        nonce: &[u8; 32],
+        now: u64,
+    ) -> Result<
+        (
+            Ready,
+            x0ne_sdk::attest::Policy,
+            x0ne_sdk::attest::VerifiedKey,
+        ),
+        NoKey,
+    > {
+        let (mut refused, mut another_image) = (None, None);
+        for mut of in among {
+            let (pins, dev) = (&of.pins, of.anchor.dev.as_ref());
+            let policy =
+                crate::release::policy_under(pins, &pins.tlog_proof, dev, &mut of.memory, now);
+            let policy = match policy {
+                Ok(policy) => policy,
+                Err(e) => {
+                    refused
+                        .get_or_insert(KeyRefusal::of_the_reference(e, self.follows().is_some()));
+                    continue;
+                }
+            };
+            self.admit(model, &policy);
+            let mut policy = crate::tcb::under(policy, self.tcb);
+            policy.across_callers = self.across_callers;
+            match crate::release::verify(doc, collateral, &policy, nonce, now) {
+                Ok(key) => return Ok((of, policy, key)),
+                Err(e) if e.step == "measurement" => another_image = Some(e),
+                Err(e) => return Err(KeyRefusal::from(e).into()),
+            }
+        }
+        Err(match (another_image, refused) {
+            (Some(e), _) => NoKey {
+                refusal: match self.images {
+                    Images::Named(_) => e.into(),
+                    Images::Followed(..) => KeyRefusal::Unverified {
+                        why: "the node runs none of the images x0ne's signed document accepts",
+                        next: Some(NOT_IN_THE_DOCUMENT),
+                        detail: e.detail,
+                    },
+                },
+                another_image: true,
+            },
+            (None, Some(refusal)) => refusal.into(),
+            (None, None) => {
+                KeyRefusal::unverified("this proxy accepts no image for that model now", "none")
+                    .into()
+            }
+        })
+    }
+
     /// One verification of `model`'s key. `start`: asked as a question asks it, where the
     /// gateway may start the node ([`KEY_TIMEOUT`]); else by `/v2/e2e/up/...`, which start
     /// nothing ([`WARM_KEY_TIMEOUT`]), no file read or written. What is verified is the same.
@@ -3282,48 +4203,65 @@ impl Attested {
         model: &'a str,
         start: bool,
     ) -> Fut<'a, Result<Box<dyn TdKey>, KeyRefusal>> {
+        Box::pin(async move {
+            let refused = match self.verify_once(model, start).await {
+                Ok(key) => return Ok(key),
+                Err(refused) => refused,
+            };
+            // A node on an image the document followed does not name: a later one may, and the
+            // log is read again for it, once a minute at most. Not ahead of a question, which
+            // writes no file.
+            if let (Images::Followed(watch, _), true, true) =
+                (&self.images, refused.another_image, start)
+            {
+                if watch.look_again().await {
+                    return self.verify_once(model, start).await.map_err(|e| e.refusal);
+                }
+            }
+            Err(refused.refusal)
+        })
+    }
+
+    /// SECURITY: the batch secret of `model`'s node at the boot whose session key is `boot`:
+    /// drawn once per boot, not per verification, so that this proxy's requests share steps when
+    /// each verifies the key. In memory only, and in no log.
+    fn secret_of(&self, model: &str, boot: &[u8; 32]) -> Zeroizing<[u8; 32]> {
+        let mut secrets = self.secrets.lock().unwrap_or_else(PoisonError::into_inner);
+        match secrets.get(model) {
+            Some((of, secret)) if of == boot => secret.clone(),
+            _ => {
+                let secret = Zeroizing::new(crate::random_bytes());
+                secrets.insert(model.to_string(), (*boot, secret.clone()));
+                secret
+            }
+        }
+    }
+
+    /// This end's own nonce for one verification.
+    fn nonce(&self) -> [u8; 32] {
+        #[cfg(test)]
+        if let Some(recorded) = self.recorded {
+            return recorded;
+        }
+        crate::random_bytes()
+    }
+
+    fn verify_once<'a>(
+        &'a self,
+        model: &'a str,
+        start: bool,
+    ) -> Fut<'a, Result<Box<dyn TdKey>, NoKey>> {
         let (routes, within) = if start {
             ("/v2/e2e", KEY_TIMEOUT)
         } else {
             ("/v2/e2e/up", WARM_KEY_TIMEOUT)
         };
         Box::pin(async move {
-            let anchor = self.anchors.get(model).ok_or_else(|| {
-                KeyRefusal::unverified(
-                    "this proxy pins no reference for that model",
-                    "no anchor for that model",
-                )
-            })?;
-            // The log's memory is read under its mutex, and kept under it, never held across the
-            // network: a model whose node is slow to answer holds up no other model's key. The
-            // note stays consistent: each model has its own (its entry, its file), and `Reuse`
-            // runs one verification per model at a time, so the one verification that read a
-            // model's note is the one that keeps it; two models' verifications at once touch
-            // two entries, the mutex only ordering their reads and writes of the map.
-            let mut memory = self.memory_of(model, start).await?;
-            // A log proof near its end is asked of the gateway first, without the API key, and
-            // taken only if it verifies as the pins' own (`refresh`). One reading of the clock
-            // for that look and for the admission below.
-            let looked = (self.clock)();
-            let proof = self.fresh_proof(model, anchor, &memory, looked).await;
-            // A reference refused now is refused before the node's key is asked of the gateway.
-            // This admission is on a copy of the memory and decides nothing else: the one that
-            // counts is the one after the fetches.
-            let mut admitted = memory.clone();
-            crate::release::policy_under(
-                &anchor.release,
-                &proof,
-                anchor.dev.as_ref(),
-                &mut admitted,
-                looked,
-            )
-            .map_err(KeyRefusal::of_the_reference)?;
-            // Asked ahead, a memory to be written is left to a request before the node is asked.
-            if !start {
-                let notes = self.memory.lock().await;
-                self.unless_left(&notes, model, start, Some(&admitted))?;
+            if let Some(watch) = self.follows() {
+                watch.settle().await;
             }
-            let nonce: [u8; 32] = crate::random_bytes();
+            let (ready, left_out) = self.ready(model, self.candidates(model)?, start).await?;
+            let nonce = self.nonce();
             let m = urlencode(model);
             // Both documents are asked for at once: the collateral does not depend on the
             // nonce. Each is read within its bound and parsed as it arrives; neither is judged
@@ -3342,17 +4280,15 @@ impl Attested {
             // cosignature's age, a certificate's window) is past for both.
             let now = (self.clock)();
             let judged_on = std::time::Instant::now();
-            let policy = crate::release::policy_under(
-                &anchor.release,
-                &proof,
-                anchor.dev.as_ref(),
-                &mut memory,
-                now,
-            )
-            .map_err(KeyRefusal::of_the_reference)?;
-            self.admit(model, &policy);
-            let policy = crate::tcb::under(policy, self.tcb);
-            let key = crate::release::verify(&doc, &collateral, &policy, &nonce, now)?;
+            let judged = self.judge(model, ready, &doc, &collateral, &nonce, now);
+            let (of, policy, key) = judged.map_err(|e| {
+                // The node's image may be the one left out: nothing is known against it.
+                if e.another_image && left_out {
+                    KeyRefusal::Busy.into()
+                } else {
+                    e
+                }
+            })?;
             // The deadlines of what `verify_key` just accepted, read for the reuse. Those that
             // read bound the key. One that does not read, though it verified, is named in a line,
             // by its part only: one `verify_key` holds the evidence to makes the key used for
@@ -3378,7 +4314,7 @@ impl Attested {
                     }
                 );
             }
-            self.kept(model, &memory, start).await?;
+            self.kept(&of.id, &of.memory, start).await?;
             if key.session_config.model != model {
                 return Err(KeyRefusal::unverified(
                     "the node serves another model than the one asked",
@@ -3386,7 +4322,8 @@ impl Attested {
                         "the attested TD serves {}, not {model}",
                         key.session_config.model
                     ),
-                ));
+                )
+                .into());
             }
             // An unknown deadline is not taken to be later than the sealing: nothing allowed a
             // time between a verification and its sealing before keys were reused.
@@ -3404,24 +4341,40 @@ impl Attested {
                          of: {}; the next request verifies again",
                         unknown.join(", ")
                     ),
-                ));
+                )
+                .into());
             }
             // Intel's verdict on the platform, once per key this proxy seals to: the SDK's
             // sentence, and a warning when it stands on no view of Intel's latest collateral.
-            for line in crate::tcb::logged(model, &key.tcb, anchor.dev.is_some()) {
+            for line in crate::tcb::logged(model, &key.tcb, of.anchor.dev.is_some()) {
                 say!("{} {line}", crate::time::rfc3339(crate::time::now_unix()));
             }
+            let Signed {
+                json, machine_type, ..
+            } = &of.anchor.release;
+            let client = if key.batches_by_secret() {
+                let drawn = self.secret_of(model, key.session_pubkey());
+                let secret = x0ne_sdk::e2e::BatchSecret::new(drawn).map_err(|e| {
+                    KeyRefusal::unverified("this machine drew no batch secret", e.to_string())
+                })?;
+                x0ne_sdk::e2e::Client::with_batch_secret(key, secret)
+            } else {
+                x0ne_sdk::e2e::Client::new(key)
+            };
             Ok(Box::new(SdkKey {
+                runs: (sha256_hex(json), machine_type.clone()),
                 nonce_hex: crate::hex(&nonce),
                 evidence,
                 judged_on,
-                client: x0ne_sdk::e2e::Client::new(key),
+                client,
             }) as Box<dyn TdKey>)
         })
     }
 }
 
 struct SdkKey {
+    /// The image it was verified on: its reference's SHA-256 and the machine type.
+    runs: (String, String),
     nonce_hex: String,
     evidence: Evidence,
     /// When `verify_key` judged its evidence, before the log's memory was kept.
@@ -3464,6 +4417,10 @@ impl TdKey for SdkKey {
         Some(self.judged_on)
     }
 
+    fn runs(&self) -> Option<(&str, &str)> {
+        Some((&self.runs.0, &self.runs.1))
+    }
+
     fn seal(
         &self,
         body: &[u8],
@@ -3476,6 +4433,43 @@ impl TdKey for SdkKey {
             .map_err(|e| e.to_string())?;
         Ok((sealed, Box::new(SdkPending(pending))))
     }
+
+    fn streams(&self) -> bool {
+        let k = self.client.key();
+        streams(&k.image, &k.session_config.model, STREAMS_FROM)
+    }
+
+    fn seal_stream(
+        &self,
+        body: &[u8],
+        ikm: &[u8; 32],
+        now: u64,
+        reference: &[u8; 32],
+    ) -> Result<(Vec<u8>, PendingStream), String> {
+        (self
+            .client
+            .seal_chat_stream_metered(body, ikm, now, reference))
+        .map_err(|e| e.to_string())
+    }
+}
+
+/// The first x0ne-cvm whose TD signs the usage record of a sealed stream; `None` until that
+/// image is pinned, so that every question leaves whole. A TD or a gateway older than it
+/// refuses each question sent as a stream.
+const STREAMS_FROM: Option<[u64; 3]> = None;
+
+/// Whether the TD of `image`, as its reference names it, streams what `model` answers with the
+/// record that bills it. gpt-oss is answered whole on every image.
+///
+/// SECURITY: both are what the quote bound, and neither is the gateway's word.
+fn streams(image: &str, model: &str, from: Option<[u64; 3]>) -> bool {
+    let version = image.strip_prefix("x0ne-cvm ").and_then(|v| {
+        let mut parts = v.split('.').map(|n| n.parse::<u64>().ok());
+        let version = [parts.next()??, parts.next()??, parts.next()??];
+        parts.next().is_none().then_some(version)
+    });
+    let known = version.zip(from).is_some_and(|(v, from)| v >= from);
+    known && !model.starts_with("gpt-oss")
 }
 
 struct SdkPending(x0ne_sdk::e2e::Pending);
@@ -3767,10 +4761,19 @@ fn pins_of(
     Ok((pins, anchors))
 }
 
+/// What names the images and the models accepted.
+pub enum PinsFrom<'a> {
+    /// `--pins`: the client's own file.
+    File(&'a Path),
+    /// `--follow`: the documents x0ne signs for this service, and the simulated platform's roots
+    /// for a development node.
+    Service(&'a str, Option<DevAnchors>),
+}
+
 pub struct Cli<'a> {
     pub gateway: &'a str,
     pub key_file: &'a Path,
-    pub pins_file: &'a Path,
+    pub pins: PinsFrom<'a>,
     pub listen: &'a str,
     pub local_token_file: Option<&'a Path>,
     pub log_memory_dir: Option<&'a Path>,
@@ -3780,6 +4783,9 @@ pub struct Cli<'a> {
     pub retry_guard: bool,
     /// `--tcb`: the TCB policy every key is verified under ([`crate::tcb::mode`]).
     pub tcb: x0ne_sdk::TcbMode,
+    /// `--accept-across-callers`: a node that computes different callers' requests in the same
+    /// steps is taken; without it, refused.
+    pub across_callers: bool,
     /// `--chat`: the chat page compiled in is served at `/` too ([`router_with_chat`]).
     /// Without it, the API alone ([`router`]).
     pub chat: bool,
@@ -3878,6 +4884,39 @@ pub fn admitted_line(model: &str, provenance: &Value) -> String {
     }
 }
 
+/// What follows `service`'s documents, once it looked. A log that was read and names nothing to
+/// rely on stops the start; one that was not, or a document the gateway says to come back later
+/// for, is asked for again once the proxy runs, which refuses every question until then.
+async fn followed(
+    gateway: &str,
+    http: &reqwest::Client,
+    service: &str,
+    memory_dir: Option<&Path>,
+) -> Result<Arc<Watch>, String> {
+    let served = GatewayLog {
+        http: http.clone(),
+        gateway: gateway.into(),
+    };
+    let state = memory_dir.map(|dir| kept_file(dir, "service-pins", service, "state"));
+    if state.is_none() {
+        say!(
+            "x0ne-proxy: without --log-memory-dir, what was read of the transparency log is \
+             forgotten when this proxy stops: a start cannot tell a log taken back"
+        );
+    }
+    let follow = Follow::open(served, service, state).map_err(|e| format!("--follow: {e}"))?;
+    let started = std::time::Instant::now();
+    let watch = Arc::new(Watch::new(follow, move || crate::follow::Now {
+        unix: crate::time::now_unix(),
+        mono: started.elapsed(),
+    }));
+    watch.look().await;
+    match watch.accepted() {
+        Ok(_) | Err(Stopped::Unread(_) | Stopped::Later(_)) => Ok(watch),
+        Err(why) => Err(format!("--follow: {why}")),
+    }
+}
+
 pub async fn run(c: Cli<'_>) -> Result<(), String> {
     if !c.retry_guard {
         say!("x0ne-proxy: {RETRY_GUARD_OFF_WARNING}");
@@ -3905,22 +4944,31 @@ pub async fn run(c: Cli<'_>) -> Result<(), String> {
     let api_key = read_secret_file(c.key_file).map_err(|e| format!("--key-file: {e}"))?;
     crate::say::keep_out(&api_key);
     crate::wire::key_id(&api_key)?;
-    let pins_text = std::fs::read_to_string(c.pins_file).map_err(|e| format!("--pins: {e}"))?;
-    let file = parse_pins(c.pins_file, &pins_text)?;
-    let reuse = Reuse::new(key_max_age(c.key_max_age_secs, file.key_max_age_secs)?)
+    let http = gateway_client()?;
+    let memory_dir = c.log_memory_dir.map(Path::to_path_buf);
+    let (pins, keys, watch, file_age, dev) = match c.pins {
+        PinsFrom::File(path) => {
+            let text = std::fs::read_to_string(path).map_err(|e| format!("--pins: {e}"))?;
+            let file = parse_pins(path, &text)?;
+            let age = file.key_max_age_secs;
+            let (pins, anchors) = pins_of(path, file, &read_named)?;
+            let dev = anchors.values().any(|a| a.dev.is_some());
+            let keys = Attested::new(&gateway, &api_key, http.clone(), anchors, memory_dir);
+            (pins, keys, None, age, dev)
+        }
+        PinsFrom::Service(service, roots) => {
+            let watch = followed(&gateway, &http, service, c.log_memory_dir).await?;
+            let (dev, no_pins) = (roots.is_some(), BTreeMap::new());
+            let followed = watch.clone();
+            let http = http.clone();
+            let keys = Attested::following(&gateway, &api_key, http, followed, roots, memory_dir);
+            (no_pins, keys, Some(watch), None, dev)
+        }
+    };
+    let reuse = Reuse::new(key_max_age(c.key_max_age_secs, file_age)?)
         .keep_warm(WARM_EVERY, WARM_FOR)
         .warm_keys(KEYS_EVERY, WARM_KEY_TIMEOUT);
-    let (pins, anchors) = pins_of(c.pins_file, file, &read_named)?;
-    let dev = anchors.values().any(|a| a.dev.is_some());
-    let http = gateway_client()?;
-    let keys = Attested::new(
-        &gateway,
-        &api_key,
-        http.clone(),
-        anchors,
-        c.log_memory_dir.map(Path::to_path_buf),
-    )
-    .with_tcb(c.tcb);
+    let keys = keys.with_tcb(c.tcb).with_across_callers(c.across_callers);
     keys.check_references().await?;
     for (model, provenance) in keys.admitted() {
         say!("{}", admitted_line(&model, &provenance));
@@ -3932,7 +4980,10 @@ pub async fn run(c: Cli<'_>) -> Result<(), String> {
         .await
         .map_err(|e| format!("{addr}: {e}"))?;
     let addr = listener.local_addr().map_err(|e| e.to_string())?;
-    let models = pins.keys().cloned().collect::<Vec<_>>().join(", ");
+    let models = match &watch {
+        None => pins.keys().cloned().collect::<Vec<_>>().join(", "),
+        Some(_) => "the models of the last document the log names".into(),
+    };
     let proxy = Arc::new(Proxy {
         gateway: gateway.clone(),
         api_key,
@@ -3973,6 +5024,9 @@ pub async fn run(c: Cli<'_>) -> Result<(), String> {
     }
     say!("x0ne-proxy: READY http://{addr}/v1");
     proxy.warm_keys();
+    if let Some(watch) = &watch {
+        watch.keep_reading(crate::follow::LOOK_AGAIN);
+    }
     let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
         .map_err(|e| format!("SIGTERM: {e}"))?;
     let shutdown = async move {
@@ -3991,6 +5045,10 @@ pub async fn run(c: Cli<'_>) -> Result<(), String> {
         .await
         .map_err(|e| e.to_string())
 }
+
+#[cfg(all(test, feature = "dev-node"))]
+#[path = "follow_node_tests.rs"]
+mod follow_node;
 
 #[cfg(test)]
 mod tests {
@@ -4022,6 +5080,12 @@ mod tests {
         assert_eq!(
             why_refused("tcb"),
             "the node's platform is not at a security level this proxy accepts"
+        );
+        // 2026-12-24: `measurement` said the node ran another image. A boot log that does not
+        // read, or Google's firmware evidence when it is missing, is refused at that step too.
+        assert_eq!(
+            why_refused("measurement"),
+            "x0ne-proxy could not verify that the node runs the image your pins name"
         );
         // 2026-12-22: `schema` and `key` were told in `document`'s words.
         assert_eq!(
@@ -4380,13 +5444,14 @@ mod tests {
     fn the_sealed_body_drops_stream_and_binds_the_reference() {
         let mut v = json!({ "model": "m", "stream": true, "stream_options": { "include_usage": true },
             "messages": [], "x0ne": { "conversation": "new" } });
-        let body: Value = serde_json::from_slice(&sealed_body(&mut v, "ab").unwrap()).unwrap();
+        let body: Value =
+            serde_json::from_slice(&sealed_body(&mut v, "ab", false).unwrap()).unwrap();
         assert_eq!(
             body,
             json!({ "model": "m", "messages": [], "x0ne": { "conversation": "new", "reference": "ab" } })
         );
-        assert!(sealed_body(&mut json!({ "x0ne": 1 }), "ab").is_err());
-        assert!(sealed_body(&mut json!([1]), "ab").is_err());
+        assert!(sealed_body(&mut json!({ "x0ne": 1 }), "ab", false).is_err());
+        assert!(sealed_body(&mut json!([1]), "ab", false).is_err());
     }
 
     #[test]
@@ -4753,12 +5818,12 @@ mod tests {
     /// Another image than the pinned one is refused the same way at each send: that refusal says
     /// what to do. Every other step's keeps its words, and all of them the detail and its code.
     #[tokio::test]
-    async fn only_the_measurements_refusal_says_that_sending_again_will_not_help() {
+    async fn only_the_measurements_refusal_says_that_sending_again_is_unlikely_to_help() {
         for step in STEPS.into_iter().chain(["a step of a newer SDK"]) {
             let next = match step {
                 "measurement" => {
-                    ". Sending it again will not help. If x0ne has announced a new image, write \
-                     its pins and restart x0ne-proxy. If not, stop here and tell x0ne"
+                    ". Sending it again is unlikely to help. If x0ne has announced a new image, \
+                     write its pins and restart x0ne-proxy. If not, stop here and tell x0ne"
                 }
                 _ => "",
             };
@@ -4825,8 +5890,52 @@ mod tests {
         );
     }
 
+    /// A failure is an answer said verified whose words, as the client got them, are not the
+    /// signed ones.
+    #[test]
+    fn words_given_that_do_not_begin_the_signed_text_refuse_the_answer() {
+        let rest = |given| after_given("The quorum is seventeen.", given).ok();
+        assert_eq!(rest("").as_deref(), Some("The quorum is seventeen."));
+        assert_eq!(rest("The quorum").as_deref(), Some(" is seventeen."));
+        assert_eq!(rest("The quorum is seventeen.").as_deref(), Some(""));
+        for given in ["The forum", "the quorum", "The quorum is seventeen. No."] {
+            assert_eq!(rest(given), None, "{given}");
+        }
+        let refused = after_given("a", "b").unwrap_err();
+        assert_eq!(refused.code, "answer_refused");
+    }
+
     /// The local token is struck out of every line and of every relayed string: a short one
     /// would strike words of the verification out with it, and is soon guessed.
+    /// SECURITY: a question leaves as a stream for the images from the first that bills one on,
+    /// by the name their signed reference gives, and never for gpt-oss. A failure is a question
+    /// each TD of today refuses, or a name taken for a version it does not say.
+    #[test]
+    fn a_key_streams_from_the_first_image_that_bills_a_stream_on() {
+        let from = Some([0, 2, 18]);
+        for (image, does) in [
+            ("x0ne-cvm 0.2.17", false),
+            ("x0ne-cvm 0.2.9", false),
+            ("x0ne-cvm 0.2.18", true),
+            ("x0ne-cvm 0.3.0", true),
+            ("x0ne-cvm 1.0.0", true),
+            ("x0ne-cvm 0.2", false),
+            ("x0ne-cvm 0.2.18.1", false),
+            ("x0ne-cvm 0.2.18-rc1", false),
+            ("x0ne-cvm  0.2.18", false),
+            ("another 0.2.18", false),
+            ("0.2.18", false),
+            ("", false),
+        ] {
+            assert_eq!(streams(image, "qwen3:8b", from), does, "{image}");
+            assert!(!streams(image, "gpt-oss:20b", from), "{image}");
+            assert!(!streams(image, "gpt-oss:120b", from), "{image}");
+            assert!(!streams(image, "qwen3:8b", None), "{image}");
+        }
+        // The image pinned today signs no record of a stream.
+        assert!(!streams("x0ne-cvm 0.2.17", "qwen3:8b", STREAMS_FROM));
+    }
+
     #[test]
     fn a_local_token_is_sixteen_plain_characters_at_least() {
         for (token, taken) in [
@@ -4960,6 +6069,18 @@ mod tests {
     const STATUSES: [u16; 13] = [
         200, 201, 203, 204, 206, 301, 302, 304, 400, 401, 404, 500, 503,
     ];
+
+    /// How many times a public proof is asked for where the gateway answers `code`: once more
+    /// where it says to come back later.
+    fn asks(code: u16) -> usize {
+        1 + usize::from([429, 503].contains(&code))
+    }
+
+    /// Why a proof is not had where the gateway answers `code`.
+    fn answered(code: u16) -> NotHad {
+        let (why, later) = (format!("the gateway answered HTTP {code}"), asks(code) == 2);
+        NotHad { why, later }
+    }
 
     /// What the local client is handed for the gateway's `code`: an error's status as it came,
     /// a 502 for any other.
@@ -5210,12 +6331,17 @@ mod tests {
 
     // ── The log proof asked of the gateway ───────────────────────────────────────
 
-    /// A gateway double. `GET /v2/e2e/tlog-proof` answers what the test set, any other path an
-    /// empty JSON object, and every request is noted as `METHOD path?query`, ` +key` after it
-    /// when an Authorization came with it.
+    /// Where the gateway serves the log's consistency proof from a size, which follows.
+    const CONSISTENCY_ROUTE: &str = "/tlog/engine/consistency/";
+
+    /// A gateway double. `GET /v2/e2e/tlog-proof` answers what the test set, the log's
+    /// consistency proof from a size what the test set for that size (404 for any other), any
+    /// other path an empty JSON object, and every request is noted as `METHOD path?query`,
+    /// ` +key` after it when an Authorization came with it.
     struct ProofGateway {
         url: String,
         answer: Arc<std::sync::Mutex<(u16, Vec<u8>)>>,
+        bodies: Arc<std::sync::Mutex<BTreeMap<String, (u16, Vec<u8>)>>>,
         seen: Arc<std::sync::Mutex<Vec<String>>>,
     }
 
@@ -5223,10 +6349,11 @@ mod tests {
         async fn answering(code: u16, body: impl Into<Vec<u8>>) -> Self {
             let answer = Arc::new(std::sync::Mutex::new((code, body.into())));
             let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let bodies = Arc::new(std::sync::Mutex::new(BTreeMap::new()));
             let app = Router::new().fallback({
-                let (answer, seen) = (answer.clone(), seen.clone());
+                let (answer, seen, bodies) = (answer.clone(), seen.clone(), bodies.clone());
                 move |method: axum::http::Method, uri: axum::http::Uri, headers: HeaderMap| {
-                    let (answer, seen) = (answer.clone(), seen.clone());
+                    let (answer, seen, bodies) = (answer.clone(), seen.clone(), bodies.clone());
                     async move {
                         let key = if headers.contains_key(header::AUTHORIZATION) {
                             " +key"
@@ -5234,10 +6361,14 @@ mod tests {
                             ""
                         };
                         seen.lock().unwrap().push(format!("{method} {uri}{key}"));
-                        if uri.path() != "/v2/e2e/tlog-proof" {
-                            return (StatusCode::OK, Bytes::from_static(b"{}"));
-                        }
-                        let (code, body) = answer.lock().unwrap().clone();
+                        let (code, body) = if uri.path() == "/v2/e2e/tlog-proof" {
+                            answer.lock().unwrap().clone()
+                        } else if let Some(k) = uri.path().strip_prefix(CONSISTENCY_ROUTE) {
+                            let set = bodies.lock().unwrap().get(k).cloned();
+                            set.unwrap_or_else(|| (404, b"not found".to_vec()))
+                        } else {
+                            (200, b"{}".to_vec())
+                        };
                         (StatusCode::from_u16(code).unwrap(), Bytes::from(body))
                     }
                 }
@@ -5245,7 +6376,18 @@ mod tests {
             let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let url = format!("http://{}", l.local_addr().unwrap());
             tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
-            ProofGateway { url, answer, seen }
+            ProofGateway {
+                url,
+                answer,
+                bodies,
+                seen,
+            }
+        }
+
+        /// The answer to the log's consistency proof from size `old`.
+        fn body(&self, old: u64, code: u16, body: impl Into<Vec<u8>>) {
+            let mut bodies = self.bodies.lock().unwrap();
+            bodies.insert(old.to_string(), (code, body.into()));
         }
 
         fn answer(&self, code: u16, body: impl Into<Vec<u8>>) {
@@ -5277,14 +6419,10 @@ mod tests {
             // sha256sum of "a reference", 2026-12-03.
             let asked = "GET /v2/e2e/tlog-proof?model=org%2Fm%201&reference=\
                          e80dede84293310c5a157d7bf7fa176a94d42b6c6df9a3a3bcfc823ccbdfca9d";
-            assert_eq!(g.seen(), [asked], "HTTP {code}");
+            assert_eq!(g.seen(), vec![asked; asks(code)], "HTTP {code}");
             match code {
                 200 => assert_eq!(got.as_deref(), Ok("a proof")),
-                _ => assert_eq!(
-                    got,
-                    Err(format!("the gateway answered HTTP {code}")),
-                    "HTTP {code}"
-                ),
+                _ => assert_eq!(got, Err(answered(code)), "HTTP {code}"),
             }
         }
     }
@@ -5306,15 +6444,41 @@ mod tests {
             g.answer(200, "x".repeat(len));
             assert_eq!(
                 attested(&g.url).gateway_proof("m", b"r").await,
-                Err(format!("over {TLOG_PROOF_MAX} bytes")),
+                Err(format!("over {TLOG_PROOF_MAX} bytes").into()),
                 "{len}"
             );
         }
         g.answer(200, vec![b'a', 0xff, b'b']);
         assert_eq!(
             attested(&g.url).gateway_proof("m", b"r").await,
-            Err("not UTF-8 text".to_string())
+            Err("not UTF-8 text".into())
         );
+    }
+
+    /// The log's consistency proof is asked in the same way: by the size kept, without the API
+    /// key, read under a 200 only, within the most the verifier reads of one, and as text.
+    #[tokio::test]
+    async fn the_consistency_proof_is_asked_without_the_api_key_and_read_within_its_bound() {
+        const MAX: usize = crate::release::CONSISTENCY_MAX_BYTES as usize;
+        for code in STATUSES {
+            let g = ProofGateway::answering(200, "no log proof is asked").await;
+            g.body(5, code, "a consistency proof");
+            let got = attested(&g.url).gateway_consistency(5).await;
+            let asked = vec!["GET /tlog/engine/consistency/5"; asks(code)];
+            assert_eq!(g.seen(), asked, "HTTP {code}");
+            match code {
+                200 => assert_eq!(got.as_deref(), Ok("a consistency proof")),
+                _ => assert_eq!(got, Err(answered(code))),
+            }
+        }
+        let g = ProofGateway::answering(200, "").await;
+        g.body(1, 200, "x".repeat(MAX));
+        g.body(2, 200, "x".repeat(MAX + 1));
+        g.body(3, 200, vec![b'a', 0xff, b'b']);
+        let of = async |old| attested(&g.url).gateway_consistency(old).await;
+        assert_eq!(of(1).await.map(|b| b.len()), Ok(MAX));
+        assert_eq!(of(2).await, Err(format!("over {MAX} bytes").into()));
+        assert_eq!(of(3).await, Err("not UTF-8 text".into()));
     }
 
     /// A gateway that answers a redirection is not followed to where it points: the status is
@@ -5339,7 +6503,7 @@ mod tests {
             tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
             assert_eq!(
                 attested(&url).gateway_proof("m", b"r").await,
-                Err(format!("the gateway answered HTTP {code}"))
+                Err(answered(code))
             );
         }
         assert_eq!(elsewhere.seen(), Vec::<String>::new());
@@ -5377,11 +6541,19 @@ mod tests {
             let got = got.await.unwrap();
             let took = began.elapsed();
             tokio::time::resume();
-            assert_eq!(got, Err("no whole answer within 10 s".to_string()));
+            assert_eq!(got, Err("no whole answer within 10 s".into()));
             assert!(
                 took >= PROOF_TIMEOUT && took < PROOF_TIMEOUT + Duration::from_secs(1),
                 "{took:?}"
             );
+        }
+    }
+
+    /// The anchors of a source whose pins name one image per model.
+    fn named(of: &Attested) -> &BTreeMap<String, Arc<Anchor>> {
+        match &of.images {
+            Images::Named(anchors) => anchors,
+            Images::Followed(..) => panic!("it follows a document"),
         }
     }
 
@@ -5403,7 +6575,7 @@ mod tests {
         let anchors = BTreeMap::from([("m".to_string(), anchor)]);
         let a = Attested::new(&g.url, "x0ne-sk-k1.secret", http, anchors, None);
         let memory = x0ne_sdk::attest::LogMemory::new();
-        let looked = a.refresh("m", &a.anchors["m"], &memory, (a.clock)());
+        let looked = a.refresh("m", "m", &named(&a)["m"], &memory, (a.clock)());
         assert_eq!(looked.await, Refresh::NotDue);
         assert!(a.check_references().await.is_err());
         assert!(a.key("m").await.is_err());
@@ -5543,11 +6715,12 @@ mod tests {
                 let notes = a.memory.lock().await;
                 a.load(&notes, "m").unwrap()
             };
-            a.refresh("m", &a.anchors["m"], &memory, (a.clock)()).await
+            a.refresh("m", "m", &named(a)["m"], &memory, (a.clock)())
+                .await
         }
 
         fn in_use(a: &Attested) -> String {
-            a.proof_in_use("m", &a.anchors["m"])
+            a.pins_in_use("m", &named(a)["m"]).tlog_proof
         }
 
         /// What the verifier says of the pins with `proof` at `now`, from no memory: the refusal
@@ -5561,7 +6734,7 @@ mod tests {
         /// The refusal a look gave for the gateway's proof, the proof in use kept.
         fn not_taken(r: Refresh) -> String {
             match r {
-                Refresh::NotTaken(why) => why,
+                Refresh::NotTaken(why) | Refresh::Busy(why) => why,
                 other => panic!("{other:?}"),
             }
         }
@@ -5580,12 +6753,14 @@ mod tests {
         /// What a start says before the model and the verifier's detail, where the proof alone
         /// is too old.
         const NOT_STARTED: &str = "x0ne-proxy did not start: the log proof in your pins is too \
-             old and the gateway gave no newer one. Write new pins from the pins.json of x0ne's \
-             chat page, then start x0ne-proxy again. ";
+             old, or this machine's clock is wrong, and x0ne-proxy could take no newer one from \
+             the gateway. Check the clock, write new pins from the pins.json of x0ne's chat \
+             page, then start x0ne-proxy again. ";
         /// What a question's refusal says there, between its first clause and the detail.
-        const PROOF_TOO_OLD: &str = ". The log proof in your pins is too old and x0ne-proxy got \
-             no newer one. Wait a minute and send again. If it is refused again, write new pins \
-             and restart x0ne-proxy";
+        const PROOF_TOO_OLD: &str = ". The log proof in your pins is too old, or this machine's \
+             clock is wrong, and x0ne-proxy could take no newer one from the gateway. Check the \
+             clock, wait a minute and send again. If it is refused again, write new pins and \
+             restart x0ne-proxy";
 
         /// A question refused for its reference is told what to do where a newer proof would
         /// lift the refusal, before the node is asked and after its documents came; a reference
@@ -5665,7 +6840,7 @@ mod tests {
             assert!(seen[1..].iter().all(|s| s.ends_with(" +key")), "{seen:?}");
             assert_eq!(in_use(&a), proof_at(NOW - 60));
             // The pins are as they were read, and nothing but the log's memory is written.
-            assert_eq!(a.anchors["m"].release.tlog_proof, stale);
+            assert_eq!(named(&a)["m"].release.tlog_proof, stale);
             let kept = log_of(&[&reference()]).checkpoint_note(NOW - 60);
             let files: Vec<_> = std::fs::read_dir(tmp.path())
                 .unwrap()
@@ -5682,7 +6857,7 @@ mod tests {
         async fn a_gateway_that_serves_no_proof_leaves_the_refusal_of_before() {
             let stale = proof_at(NOW - HOLDS - 1);
             let refusal = today(&stale, NOW).unwrap_err();
-            for code in [404u16, 403, 500, 503, 301, 204] {
+            for code in [404u16, 403, 500, 503, 429, 301, 204] {
                 // A proof that would be taken under a 200.
                 let g = ProofGateway::answering(code, proof_at(NOW)).await;
                 let (a, _) = source(&g.url, &stale);
@@ -5703,7 +6878,8 @@ mod tests {
                     format!("the gateway answered HTTP {code}")
                 );
                 assert_eq!(in_use(&a), stale);
-                assert_eq!(g.seen(), [request().as_str(); 3], "HTTP {code}");
+                let asked = vec![request(); 3 * asks(code)];
+                assert_eq!(g.seen(), asked, "HTTP {code}");
             }
         }
 
@@ -5886,17 +7062,46 @@ mod tests {
 
         /// The gateway's proof is held to the log's memory as the pins' own is: a fork of the
         /// log remembered, a log gone back, and a log grown without its consistency proof are
-        /// refused. Grown with the consistency proof the pins name, it is taken.
+        /// refused. Grown with the consistency proof the pins name, it is taken. That proof left in
+        /// the pins once the log is at its size stands in no fresher proof's way, and lifts none
+        /// of these refusals.
         #[tokio::test]
         async fn a_proof_that_contradicts_the_logs_memory_is_not_taken() {
             let (r, other, third) = (reference(), reference_of("1.0.1"), reference_of("1.0.2"));
             let one = log_of(&[&r]);
             let two = log_of(&[&r, &other]);
             let fork = log_of(&[&r, &third]);
+            let three = log_of(&[&r, &other, &third]);
+            let spent = || Some(two.consistency(1, NOW));
             let cases = [
                 ("a fork", &two, &two, &fork, None, Some("log-fork: ")),
                 ("the log's own", &two, &two, &two, None, None),
                 ("gone back", &two, &two, &one, None, Some("log-rollback: ")),
+                ("its own, a proof left", &two, &two, &two, spent(), None),
+                (
+                    "a fork, a proof left",
+                    &two,
+                    &two,
+                    &fork,
+                    spent(),
+                    Some("log-fork: "),
+                ),
+                (
+                    "gone back, a proof left",
+                    &two,
+                    &two,
+                    &one,
+                    spent(),
+                    Some("log-rollback: "),
+                ),
+                (
+                    "grown again, the proof of before",
+                    &two,
+                    &two,
+                    &three,
+                    spent(),
+                    Some("a proof from size 1, the last checkpoint verified here has size 2"),
+                ),
                 (
                     "grown",
                     &one,
@@ -5942,7 +7147,7 @@ mod tests {
                     Some(why) => {
                         let said = not_taken(look(&a).await);
                         assert!(
-                            said.contains(why) && said.ends_with("(code 100)"),
+                            said.contains(why) && said.contains("(code 100)"),
                             "{what}: {said}"
                         );
                         assert_eq!(in_use(&a), pinned, "{what}");
@@ -5997,9 +7202,7 @@ mod tests {
                     let said = not_taken(look(&a).await);
                     let held = "now, against the checkpoint of the proof in use: release";
                     assert!(
-                        said.starts_with(held)
-                            && said.contains(why)
-                            && said.ends_with("(code 100)"),
+                        said.starts_with(held) && said.contains(why) && said.contains("(code 100)"),
                         "{what}: {said}"
                     );
                     assert_eq!(in_use(&a), pinned, "{what}");
@@ -6012,26 +7215,319 @@ mod tests {
                 assert_eq!(look(&a).await, Refresh::Taken);
                 assert_eq!(in_use(&a), two.proof(0, NOW));
             }
-            // From no memory the verifier takes no consistency proof: a grown log is not taken
-            // with the one the pins name either. It takes new pins, whose proof shows it.
+            // From no memory a grown log is not taken with the consistency proof the pins name
+            // either: that proof is for a memory. It takes new pins, whose proof shows it.
             let g = ProofGateway::answering(200, two.proof(0, NOW)).await;
             let pinned = one.proof(0, NOW - HOLDS - 1);
             let (a, _) = source_of(&g.url, anchor(&pinned, Some(two.consistency(1, NOW))));
             let said = not_taken(look(&a).await);
+            let held = "now, against the checkpoint of the proof in use: release";
             assert!(
-                said.starts_with("release") && said.ends_with("(code 100)"),
+                said.starts_with(held)
+                    && said.contains("a consistency proof from 1 is required")
+                    && said.contains("(code 100)"),
                 "{said}"
             );
             assert_eq!(in_use(&a), pinned);
+            // The same log cosigned anew is taken with a consistency proof named, too.
+            let pinned = two.proof(0, NOW - HOLDS - 1);
+            let (a, _) = source_of(&g.url, anchor(&pinned, Some(two.consistency(1, NOW))));
+            assert_eq!(look(&a).await, Refresh::Taken);
+        }
+
+        /// The log grew past the size remembered, or past the one a stale proof shows: the gateway
+        /// is asked for the consistency proof from that size, without the API key, and what the
+        /// verifier admits with it is taken. The start and every key are then admitted, and the
+        /// memory moves to the log's size.
+        #[tokio::test]
+        async fn a_log_that_grew_is_taken_with_the_gateways_consistency_proof() {
+            let (r, other, third) = (reference(), reference_of("1.0.1"), reference_of("1.0.2"));
+            let one = log_of(&[&r]);
+            let two = log_of(&[&r, &other]);
+            let three = log_of(&[&r, &other, &third]);
+            let stale = NOW - HOLDS - 1;
+            type Case<'a> = (
+                &'a str,
+                Option<&'a TestLog>,
+                &'a TestLog,
+                u64,
+                Option<u64>,
+                &'a TestLog,
+                &'a [u64],
+            );
+            let cases: [Case; 9] = [
+                (
+                    "the pins of a later image",
+                    Some(&one),
+                    &two,
+                    NOW,
+                    None,
+                    &two,
+                    &[1],
+                ),
+                ("a stale proof", Some(&one), &one, stale, None, &two, &[1]),
+                (
+                    "a log past the new pins",
+                    Some(&one),
+                    &two,
+                    NOW,
+                    None,
+                    &three,
+                    &[1, 2],
+                ),
+                (
+                    "the same, stale",
+                    Some(&one),
+                    &two,
+                    stale,
+                    None,
+                    &three,
+                    &[1, 2],
+                ),
+                // The pins name a consistency proof, which leads to their own proof's size only.
+                (
+                    "the same, one named",
+                    Some(&one),
+                    &two,
+                    stale,
+                    Some(1),
+                    &three,
+                    &[1, 2],
+                ),
+                (
+                    "one named from another size",
+                    Some(&one),
+                    &three,
+                    NOW,
+                    Some(2),
+                    &three,
+                    &[1],
+                ),
+                (
+                    "no memory, a stale proof",
+                    None,
+                    &one,
+                    stale,
+                    None,
+                    &two,
+                    &[1],
+                ),
+                (
+                    "no memory, two behind",
+                    None,
+                    &one,
+                    stale,
+                    None,
+                    &three,
+                    &[1],
+                ),
+                (
+                    "no memory, one named",
+                    None,
+                    &two,
+                    stale,
+                    Some(1),
+                    &three,
+                    &[2],
+                ),
+            ];
+            for (what, remembered, pinned, cosigned, named, log, sizes) in cases {
+                let g = ProofGateway::answering(200, log.proof(0, NOW)).await;
+                for old in 1..log.size() {
+                    g.body(old, 200, log.consistency(old, NOW));
+                }
+                let named = named.map(|old| pinned.consistency(old, NOW));
+                let (a, _) = source_of(&g.url, anchor(&pinned.proof(0, cosigned), named));
+                if let Some(log) = remembered {
+                    let note = log.checkpoint_note(stale);
+                    a.memory.lock().await.insert("m".into(), Some(note));
+                }
+                assert_eq!(look(&a).await, Refresh::Taken, "{what}");
+                assert_eq!(in_use(&a), log.proof(0, NOW), "{what}");
+                let seen = g.seen();
+                assert!(seen[0].starts_with("GET /v2/e2e/tlog-proof?"), "{what}");
+                let asked: Vec<String> = sizes
+                    .iter()
+                    .map(|old| format!("GET {CONSISTENCY_ROUTE}{old}"))
+                    .collect();
+                assert_eq!(seen[1..], asked, "{what}");
+                assert_eq!(a.check_references().await, Ok(()), "{what}");
+                assert_eq!(key_refusal(&a).await.0, ADMITTED, "{what}");
+                let kept = a.memory.lock().await.get("m").cloned().flatten();
+                assert_eq!(kept, Some(log.checkpoint_note(NOW)), "{what}");
+                assert_eq!((g.asked(), look(&a).await), (1, Refresh::NotDue), "{what}");
+            }
+        }
+
+        /// Started with the pins of a later image on the memory a run before it left on disk:
+        /// it starts, keeps the new size there, and starts again asking nothing.
+        #[tokio::test]
+        async fn a_start_on_the_pins_of_a_later_image_keeps_its_memory() {
+            let (r, other) = (reference(), reference_of("1.0.1"));
+            let two = log_of(&[&r, &other]);
+            let g = ProofGateway::answering(200, two.proof(0, NOW)).await;
+            g.body(1, 200, two.consistency(1, NOW));
+            let dir = std::env::temp_dir().join(format!("x0ne-asked-{}", std::process::id()));
+            std::fs::create_dir(&dir).unwrap();
+            let started = |proof: String| {
+                let anchors = BTreeMap::from([("m".to_string(), anchor(&proof, None))]);
+                let http = gateway_client().unwrap();
+                let kept = Some(dir.clone());
+                Attested::new(&g.url, "x0ne-sk-k1.secret", http, anchors, kept).with_clock(|| NOW)
+            };
+            let on_disk = || std::fs::read_to_string(memory_file(&dir, "m")).unwrap();
+            let one = log_of(&[&r]);
+            assert_eq!(started(one.proof(0, NOW)).check_references().await, Ok(()));
+            assert_eq!(on_disk(), one.checkpoint_note(NOW));
+            assert_eq!(g.seen().len(), 0);
+            assert_eq!(started(two.proof(0, NOW)).check_references().await, Ok(()));
+            assert_eq!(on_disk(), two.checkpoint_note(NOW));
+            assert_eq!(g.seen().len(), 2);
+            assert_eq!(started(two.proof(0, NOW)).check_references().await, Ok(()));
+            assert_eq!(g.seen().len(), 2);
+            // Back on the older pins: started on the gateway's copy, shown to extend their log.
+            // Without one, refused. The memory stays as it was both times.
+            assert_eq!(started(one.proof(0, NOW)).check_references().await, Ok(()));
+            assert_eq!((g.seen().len(), on_disk()), (4, two.checkpoint_note(NOW)));
+            g.answer(404, "");
+            let e = started(one.proof(0, NOW)).check_references().await;
+            assert!(e.unwrap_err().contains("log-rollback: "));
+            assert_eq!((g.seen().len(), on_disk()), (5, two.checkpoint_note(NOW)));
+            std::fs::remove_file(memory_file(&dir, "m")).unwrap();
+            std::fs::remove_dir(&dir).unwrap();
+        }
+
+        /// A run that took the gateway's copy, of a log grown past the pins, leaves a memory
+        /// past them. The next start on the same pins starts too: from a memory behind them, and
+        /// from none with their proof an hour from its end.
+        #[tokio::test]
+        async fn a_second_start_on_the_same_pins_starts_once_the_log_has_grown_past_them() {
+            let (r, other, third) = (reference(), reference_of("1.0.1"), reference_of("1.0.2"));
+            let one = log_of(&[&r]);
+            let two = log_of(&[&r, &other]);
+            let three = log_of(&[&r, &other, &third]);
+            let cases = [
+                ("behind", Some(one.checkpoint_note(NOW)), NOW),
+                ("none", None, NOW - HOLDS + 3600),
+            ];
+            for (what, kept, cosigned) in cases {
+                let g = ProofGateway::answering(200, three.proof(0, NOW)).await;
+                g.body(1, 200, three.consistency(1, NOW));
+                g.body(2, 200, three.consistency(2, NOW));
+                let name = format!("x0ne-second-{what}-{}", std::process::id());
+                let dir = std::env::temp_dir().join(name);
+                std::fs::create_dir(&dir).unwrap();
+                let file = memory_file(&dir, "m");
+                if let Some(note) = kept {
+                    std::fs::write(&file, note).unwrap();
+                }
+                for start in ["first", "second", "third"] {
+                    let pins = anchor(&two.proof(0, cosigned), None);
+                    let anchors = BTreeMap::from([("m".to_string(), pins)]);
+                    let http = gateway_client().unwrap();
+                    let memory = Some(dir.clone());
+                    let a = Attested::new(&g.url, "x0ne-sk-k1.secret", http, anchors, memory)
+                        .with_clock(|| NOW);
+                    assert_eq!(a.check_references().await, Ok(()), "{what}, {start} start");
+                    let on_disk = std::fs::read_to_string(&file).unwrap();
+                    assert_eq!(on_disk, three.checkpoint_note(NOW), "{what}, {start} start");
+                }
+                std::fs::remove_file(&file).unwrap();
+                std::fs::remove_dir(&dir).unwrap();
+            }
+        }
+
+        /// The gateway is trusted for none of it: a consistency proof absent, of another log,
+        /// from another size, altered, over its bound or not text leaves the refusal of before,
+        /// the proof in use and the memory as they were. So does a fork that extends the memory
+        /// and not the log the pins show. Asked again a minute later at the soonest.
+        #[tokio::test]
+        async fn a_consistency_proof_that_does_not_verify_is_not_taken() {
+            let (r, other, third) = (reference(), reference_of("1.0.1"), reference_of("1.0.2"));
+            let one = log_of(&[&r]);
+            let two = log_of(&[&r, &other]);
+            let three = log_of(&[&r, &other, &third]);
+            let fork = log_of(&[&r, &third]);
+            let good = two.consistency(1, NOW);
+            let hash = good.lines().nth(1).unwrap().to_string();
+            let altered = good.replacen(&hash, one.checkpoint_note(NOW).lines().nth(2).unwrap(), 1);
+            assert_ne!(altered, good);
+            let long = "A".repeat(crate::release::CONSISTENCY_MAX_BYTES as usize + 1);
+            let grew = "the log grew from 1 to 2: a consistency proof from 1 is required";
+            let cases = [
+                ("none", 404, Vec::new(), &two, "HTTP 404"),
+                ("an error", 500, good.clone().into(), &two, "HTTP 500"),
+                (
+                    "of a fork",
+                    200,
+                    fork.consistency(1, NOW).into(),
+                    &two,
+                    "a proof to size 2",
+                ),
+                (
+                    "to a later size",
+                    200,
+                    three.consistency(1, NOW).into(),
+                    &two,
+                    "a proof to size 3",
+                ),
+                (
+                    "from another size",
+                    200,
+                    three.consistency(2, NOW).into(),
+                    &two,
+                    "a proof from size 2",
+                ),
+                ("altered", 200, altered.into(), &two, "log-consistency: "),
+                ("empty", 200, Vec::new(), &two, "log-consistency: "),
+                ("too long", 200, long.into(), &two, "bytes"),
+                ("not text", 200, vec![0xff, 0xfe], &two, "not UTF-8 text"),
+                (
+                    "a fork of the pins' log",
+                    200,
+                    fork.consistency(1, NOW).into(),
+                    &fork,
+                    "log-fork: ",
+                ),
+            ];
+            for (what, code, body, answered, why) in cases {
+                let pinned = two.proof(0, NOW);
+                let g = ProofGateway::answering(200, answered.proof(0, NOW)).await;
+                g.body(1, code, body);
+                let (a, clock) = source(&g.url, &pinned);
+                let note = one.checkpoint_note(NOW);
+                a.memory.lock().await.insert("m".into(), Some(note.clone()));
+                let said = not_taken(look(&a).await);
+                assert!(said.contains(why), "{what}: {said}");
+                assert_eq!(in_use(&a), pinned, "{what}");
+                assert_eq!(look(&a).await, Refresh::AskedLately, "{what}");
+                let e = a.check_references().await.unwrap_err();
+                assert!(e.contains(grew) && e.ends_with("(code 100)"), "{what}: {e}");
+                assert_eq!(key_refusal(&a).await.0, REFUSED, "{what}");
+                let kept = a.memory.lock().await.get("m").cloned().flatten();
+                assert_eq!(kept, Some(note), "{what}");
+                assert_eq!(g.asked(), 1, "{what}");
+                clock.fetch_add(PROOF_ASK_REFUSED_SECS, Ordering::SeqCst);
+                not_taken(look(&a).await);
+                assert_eq!(g.asked(), 2, "{what}");
+            }
+            // The gateway's log proof is itself too old: refused for that, no other thing asked.
+            let g = ProofGateway::answering(200, two.proof(0, NOW - HOLDS - 1)).await;
+            g.body(1, 200, good);
+            let (a, _) = source(&g.url, &two.proof(0, NOW));
+            let note = one.checkpoint_note(NOW);
+            a.memory.lock().await.insert("m".into(), Some(note));
+            not_taken(look(&a).await);
+            assert_eq!((g.asked(), g.seen().len()), (1, 1));
         }
 
         /// The gateway is asked only where the verifier says the proof lacks a fresh quorum, as
-        /// x0ne Engine's online check reads the log there alone. Another entry, no proof, or a
-        /// memory that contradicts it: the refusal of before, nothing sent, no file mended.
+        /// x0ne Engine's online check reads the log there alone, or that it shows another size
+        /// of the log than the memory. Another entry, no proof, or a fork of the log remembered:
+        /// the refusal of before, nothing sent, no file mended.
         #[tokio::test]
         async fn a_proof_refused_for_more_than_its_age_asks_nothing_of_the_gateway() {
             let (r, other, third) = (reference(), reference_of("1.0.1"), reference_of("1.0.2"));
-            let one = log_of(&[&r]);
             let two = log_of(&[&r, &other]);
             let fork = log_of(&[&r, &third]);
             let cases = [
@@ -6060,18 +7556,6 @@ mod tests {
                     Some(two.checkpoint_note(NOW)),
                     "log-fork: ",
                 ),
-                (
-                    "of a log gone back",
-                    one.proof(0, NOW),
-                    Some(two.checkpoint_note(NOW)),
-                    "log-rollback: ",
-                ),
-                (
-                    "of a log grown, without its consistency proof",
-                    two.proof(0, NOW),
-                    Some(one.checkpoint_note(NOW)),
-                    "the log grew from 1 to 2",
-                ),
             ];
             // What the gateway holds would be taken in place of a stale proof.
             let g = ProofGateway::answering(200, two.proof(0, NOW)).await;
@@ -6092,6 +7576,69 @@ mod tests {
                 );
             }
             assert_eq!(g.seen(), Vec::<String>::new());
+        }
+
+        /// A proof behind the memory is asked for again, and a log gone back stays refused: a
+        /// copy absent, as far behind, of a fork of the log remembered, or of a log that does not
+        /// hold what the pins show changes neither the refusal, the proof in use nor the memory.
+        #[tokio::test]
+        async fn a_log_gone_back_is_refused_whatever_the_gateway_gives() {
+            let (r, other, third) = (reference(), reference_of("1.0.1"), reference_of("1.0.2"));
+            let one = log_of(&[&r]);
+            let two = log_of(&[&r, &other]);
+            let three = log_of(&[&r, &other, &third]);
+            let fork = log_of(&[&r, &third]);
+            let cases = [
+                ("none", &one, &two, 404, String::new(), "HTTP 404", 1),
+                (
+                    "as far behind",
+                    &one,
+                    &two,
+                    200,
+                    one.proof(0, NOW),
+                    "log-rollback: ",
+                    1,
+                ),
+                (
+                    "a fork of the log remembered",
+                    &one,
+                    &two,
+                    200,
+                    fork.proof(0, NOW),
+                    "log-fork: ",
+                    1,
+                ),
+                (
+                    "a log without what the pins show",
+                    &fork,
+                    &three,
+                    200,
+                    three.proof(0, NOW),
+                    "log-consistency: ",
+                    2,
+                ),
+            ];
+            for (what, shown, remembered, code, answered, why, sent) in cases {
+                let pinned = shown.proof(0, NOW);
+                let g = ProofGateway::answering(code, answered).await;
+                g.body(1, 200, two.consistency(1, NOW));
+                g.body(2, 200, three.consistency(2, NOW));
+                let (a, _) = source(&g.url, &pinned);
+                let note = remembered.checkpoint_note(NOW);
+                a.memory.lock().await.insert("m".into(), Some(note.clone()));
+                let said = not_taken(look(&a).await);
+                assert!(said.contains(why), "{what}: {said}");
+                let e = a.check_references().await.unwrap_err();
+                assert!(
+                    e.contains("log-rollback: ") && e.ends_with("(code 100)"),
+                    "{what}: {e}"
+                );
+                assert_eq!(key_refusal(&a).await.0, REFUSED, "{what}");
+                assert_eq!(in_use(&a), pinned, "{what}");
+                let kept = a.memory.lock().await.get("m").cloned().flatten();
+                assert_eq!(kept, Some(note), "{what}");
+                assert_eq!(g.seen().len(), sent, "{what}");
+            }
         }
 
         /// A proof whose checkpoint lacks a witness's cosignature is short of its quorum as a
@@ -6323,6 +7870,7 @@ mod tests {
                 }
                 Err(KeyRefusal::Unverified { why, .. }) => why.to_string(),
                 Err(KeyRefusal::Unreached(said)) => said,
+                Err(KeyRefusal::Busy) => "gateway_busy".to_string(),
                 Ok(()) => "a key".to_string(),
             }
         }

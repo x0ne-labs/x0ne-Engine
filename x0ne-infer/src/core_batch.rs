@@ -1353,6 +1353,8 @@ mod tests {
         left: std::sync::atomic::AtomicBool,
         /// Its request has returned.
         over: std::sync::atomic::AtomicBool,
+        /// The most requests the relay passed on at once: one drain took them.
+        together: std::sync::atomic::AtomicUsize,
     }
 
     impl Followed {
@@ -1566,7 +1568,10 @@ mod tests {
                 },
                 || closed.get(),
             );
-            for message in held.into_inner() {
+            let held = held.into_inner();
+            let joins = held.iter().filter(|m| matches!(m, In::Join { .. }));
+            caller.together.fetch_max(joins.count(), Ordering::SeqCst);
+            for message in held {
                 let _ = to.send(message);
             }
             // The model is gone: the step thread's channel closes with it.
@@ -2303,10 +2308,12 @@ mod tests {
     /// of the slot and of the neighbour's answer, `alone` the one it gets by
     /// itself. The steps follow the leaving caller's thread if `follow`; else
     /// they go on as the served engine's do, whatever that thread does, but
-    /// for one wait, for the second caller's thread to sleep, on its answer: a
-    /// request sent later, its thread asleep before, would not have its prompt
-    /// read right after the first one's, which is asserted. [`First::Both`]
-    /// needs `follow`: the relay holds what the callers send.
+    /// for one wait, for the second caller's thread to sleep, on its answer. A
+    /// thread asleep before it sent its request is seen by what is asserted of
+    /// its prompt, read right after the first one's: where the first is read
+    /// in one chunk, the leaving caller second; in two, a step or two late is
+    /// in time. [`First::Both`] needs `follow`: the relay holds what the
+    /// callers send.
     fn left_beside_a_neighbour(
         run: usize,
         window: Duration,
@@ -2428,7 +2435,10 @@ mod tests {
         let (per_step, firsts) = served(&steps, &requests);
         let stayer = firsts[1].expect("the neighbour's first chunk");
         let leaver_first = began < stayer;
-        if first != First::Both {
+        if first == First::Both {
+            let together = caller.together.load(Ordering::SeqCst);
+            assert_eq!(together, 2, "run {run}: one drain is to take both requests");
+        } else {
             assert_eq!(leaver_first, first == First::Leaver, "run {run}: the order");
         }
         assert_eq!(
@@ -2995,7 +3005,7 @@ mod tests {
     /// and grid were last reviewed: the model's code (its functions, impls,
     /// attributes, imports and items) and these tests, comments and strings
     /// in, this hash itself written as 64 zeros.
-    const REVIEWED: &str = "79574fca35f4fce5f2144f77f2ea23128bde74fba5c8aafe33e79c16bfb9b40e";
+    const REVIEWED: &str = "3dcee3ca18e42085c4157366d021d01e629694e39b55ec6a8d030b1f4b70c14c";
 
     /// What a failure of `the_step_thread_runs_the_code_reviewed` asks.
     const RE_REVIEW: &str = "core_batch.rs changed: re-review the step thread's waits and \

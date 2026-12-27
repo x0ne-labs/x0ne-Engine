@@ -109,14 +109,22 @@ byte for byte, the only one they are served with
 - **One answer at a time.** Engine's decode loop drives x0ne Core's gpt-oss
   session (`core_backend::gpt_oss`); the blind batch and the session batch
   refuse the family.
-- **The context served is 2048 tokens**, the prompt and the completion
+- **The context served is 8192 tokens**, the prompt and the completion
   together, of the 131,072 the configs state (`core_backend::GPT_OSS_CONTEXT`):
   x0ne Core's gpt-oss engine feeds a prompt in passes of 128 positions, or of
   the n the server is started with (`--gpt-oss-prefill-chunk <n>`, 1 to
-  2048), each position with the bits one position per step gives, the same
-  pass length for every request. A prompt of 2048 tokens or more gets a
+  8192), each position with the bits one position per step gives, the same
+  pass length for every request. A prompt of 8192 tokens or more gets a
   413, as past any model's context, and a completion stops where the two
-  fill 2048: a prompt of 2047 tokens gets one token.
+  fill 8192, or before at the server's ceiling for one answer (4096 tokens by
+  default): a prompt of 8191 tokens gets one token. The bound was 2048 up to
+  0.2.0-beta.10. On 2026-12-25 an H100 in confidential computing mode ran the
+  120b at that length, driven by Engine's own tests: the context filled to its
+  last position, and every client region read back zero after each answer.
+  Prompts of up to 8191 tokens went through the server's HTTP path there, each
+  answered with one token. Not run there at that length: the sealed path, and a
+  long answer to a long prompt through HTTP. The longer the conversation, the
+  later the first word: the whole conversation is read again at each question.
 - **harmony, not a chat template.** The TD's server writes the prompt and
   splits the answer by channel, whole answers only
   ([api.md](api.md#gpt-oss-harmony-its-channels-and-its-reasoning-effort)).
@@ -145,7 +153,7 @@ image, its files fetched and checked by a test kit rather than by
 - **Engine's served path**, in x0ne-infer's GPU tests
   (`gpt_oss_core_tests`) built from the gpt-oss work this release merges:
   the model loaded as a server loads it, behind the
-  TD's server over HTTP on 127.0.0.1, within the 2048 tokens served. A
+  TD's server over HTTP on 127.0.0.1, within the 2048 tokens served then. A
   request of 1,000 prompt tokens answered with one token took 7.69 s with
   the prompt fed one position per step and 1.81 s with
   `--gpt-oss-prefill-chunk 128`, the default since 2026-12-22, the median of

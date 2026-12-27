@@ -1,8 +1,9 @@
 //! Reference measurements published with a release: `measurements/<version>.json`
 //! at the repository root, embedded at compile time for the binary's own
-//! version. Server and clients pin them by default; `--expect-measurement`
-//! is an explicit override, `--measurements <file>` another file for the
-//! same version (an image rebuilt before the next release).
+//! version. The server pins them by default outside cloud mode;
+//! `--expect-measurement` is an explicit override, `--measurements <file>`
+//! another file for the same version (an image rebuilt before the next
+//! release).
 //!
 //! ```json
 //! {
@@ -24,9 +25,9 @@
 //! reserved for a detached signature by the release key: this version checks
 //! that it is absent and refuses a file that claims one it cannot verify.
 //!
-//! A release build with nothing pinned refuses to serve, and a release
-//! client refuses to verify: "verified" would otherwise mean genuine
-//! hardware running an unknown image. A debug build warns instead.
+//! A release build with nothing pinned refuses to serve: "verified" would
+//! otherwise mean genuine hardware running an unknown image. A debug build
+//! warns instead. In cloud mode the client pins the signed image reference.
 
 use std::collections::BTreeMap;
 use std::path::Path;

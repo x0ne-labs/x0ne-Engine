@@ -1,7 +1,8 @@
 //! What x0ne needs from the C library and std does not offer: run the very file it checked
-//! (`fexecve`), signal a process group, and end the probe of `x0ne --version` with x0ne when a
-//! signal ends x0ne. The constants are those of Linux on x86_64 and aarch64, 64-bit and
-//! little-endian; any other target fails to build.
+//! (`fexecve`), signal a process group, end the probe of `x0ne --version` with x0ne when a
+//! signal ends x0ne, read one line from a terminal that does not show it, and hand a
+//! descriptor on to the program it becomes. The constants are those of Linux on x86_64 and
+//! aarch64, 64-bit and little-endian; any other target fails to build.
 //!
 //! x0ne hands its caller's signal state on to a sibling and to a probe as std's Command does
 //! since Rust 1.66 (rust-lang/rust#101077): the signal mask unchanged, SIGPIPE back to its
@@ -9,17 +10,20 @@
 //! but SIGCHLD, at its default for a probe (`Probing`). No signal is blocked around a spawn or
 //! an exec; `Probing::start` blocks four for an instant, before any probe exists, and
 //! `without_ending` blocks them on the main thread for an instant, once the probe is spawned,
-//! around the start of the thread that reads it, which keeps them blocked.
+//! around the start of the thread that reads it, which keeps them blocked, and while x0ne
+//! saves a key, before it becomes x0ne-proxy.
 
 use std::ffi::{c_char, CString, OsString};
 use std::fs::File;
-use std::io;
+use std::io::{self, BufRead, Read, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 use std::process::{Child, Command, ExitStatus};
 use std::ptr;
-use std::sync::atomic::{AtomicI32, Ordering::SeqCst};
+use std::sync::atomic::{
+    AtomicBool, AtomicI32, AtomicPtr, AtomicU32, AtomicUsize, Ordering::SeqCst,
+};
 
 #[cfg(not(all(
     target_os = "linux",
@@ -53,15 +57,58 @@ const SIGKILL: i32 = 9;
 const SIGPIPE: i32 = 13;
 const SIGTERM: i32 = 15;
 const SIGCHLD: i32 = 17;
+const SIGCONT: i32 = 18;
+const SIGTSTP: i32 = 20;
 /// Dispositions of signal(2).
 const SIG_DFL: usize = 0;
 const SIG_IGN: usize = 1;
 /// Operations of pthread_sigmask(3).
 const SIG_BLOCK: i32 = 0;
+const SIG_UNBLOCK: i32 = 1;
 const SIG_SETMASK: i32 = 2;
 
 /// The signals that end x0ne, by a terminal (Ctrl-C, Ctrl-\, hangup) or a supervisor.
 const ENDING: [i32; 4] = [SIGHUP, SIGINT, SIGQUIT, SIGTERM];
+/// The signals `hidden_line` handles: those, a stop by the terminal (Ctrl-Z), and the
+/// signal that continues x0ne after any stop.
+const ASKING: [i32; 6] = [SIGHUP, SIGINT, SIGQUIT, SIGTERM, SIGTSTP, SIGCONT];
+
+/// c_lflag of termios(3): show what is typed; show a line feed even so.
+const ECHO: u32 = 0o10;
+const ECHONL: u32 = 0o100;
+/// When tcsetattr(3) applies: now; or once what was written is sent, what was typed and not
+/// read dropped.
+const TCSANOW: i32 = 0;
+const TCSAFLUSH: i32 = 2;
+
+/// glibc's struct termios on Linux: four flag words, the line discipline, 32 control
+/// characters, two speeds.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct Termios {
+    iflag: u32,
+    oflag: u32,
+    cflag: u32,
+    lflag: u32,
+    line: u8,
+    cc: [u8; 32],
+    ispeed: u32,
+    ospeed: u32,
+}
+
+impl Termios {
+    /// What tcgetattr(3) fills.
+    const BLANK: Termios = Termios {
+        iflag: 0,
+        oflag: 0,
+        cflag: 0,
+        lflag: 0,
+        line: 0,
+        cc: [0; 32],
+        ispeed: 0,
+        ospeed: 0,
+    };
+}
 
 /// glibc's sigset_t: 1024 bits.
 #[repr(C)]
@@ -71,12 +118,18 @@ unsafe extern "C" {
     safe fn geteuid() -> u32;
     safe fn kill(pid: i32, sig: i32) -> i32;
     safe fn raise(sig: i32) -> i32;
+    safe fn dup(fd: i32) -> i32;
+    safe fn close(fd: i32) -> i32;
     // These take a pointer, or a handler: each call says why it is sound.
     fn signal(sig: i32, handler: usize) -> usize;
     fn sigemptyset(set: *mut SigSet) -> i32;
     fn sigaddset(set: *mut SigSet, sig: i32) -> i32;
     fn pthread_sigmask(how: i32, set: *const SigSet, old: *mut SigSet) -> i32;
     fn fexecve(fd: i32, argv: *const *const c_char, envp: *const *const c_char) -> i32;
+    fn tcgetattr(fd: i32, termios: *mut Termios) -> i32;
+    fn tcsetattr(fd: i32, when: i32, termios: *const Termios) -> i32;
+    fn write(fd: i32, from: *const u8, len: usize) -> isize;
+    safe fn __errno_location() -> *mut i32;
     // Mutable: glibc's setenv may replace it (nothing in x0ne calls it).
     static mut environ: *const *const c_char;
 }
@@ -289,4 +342,179 @@ pub fn kill_probe(child: &mut Child) {
     let _ = child.kill();
     PROBE.store(NONE, SeqCst);
     let _ = child.wait();
+}
+
+/// A descriptor of what `file` is open on that the program x0ne becomes inherits: a
+/// duplicate, which is not closed on exec as `file` is (dup(2)). The program then reaches
+/// what x0ne checked through `/proc/self/fd/<n>`, and no path is looked up again.
+pub fn inherited(file: &File) -> io::Result<i32> {
+    match dup(file.as_raw_fd()) {
+        fd if fd >= 0 => Ok(fd),
+        _ => Err(io::Error::last_os_error()),
+    }
+}
+
+/// Closes a descriptor of `inherited` that no program inherited.
+pub fn not_inherited(fd: i32) {
+    close(fd);
+}
+
+/// Whether the terminal of descriptor 0 has its echo off by `hidden_line`, and the c_lflag
+/// to give it back: what `shown_again` reads, in a handler too.
+static HIDDEN: AtomicBool = AtomicBool::new(false);
+static SHOWN_LFLAG: AtomicU32 = AtomicU32::new(0);
+
+/// Gives the terminal of descriptor 0 the c_lflag it had before `hidden_line`, once.
+/// Async-signal-safe: atomics, tcgetattr and tcsetattr (POSIX lists both).
+fn shown_again(when: i32) {
+    if HIDDEN.swap(false, SeqCst) {
+        let mut t = Termios::BLANK;
+        // SAFETY: `t` is a termios that outlives both calls.
+        unsafe {
+            if tcgetattr(0, &mut t) == 0 {
+                t.lflag = SHOWN_LFLAG.load(SeqCst);
+                tcsetattr(0, when, &t);
+            }
+        }
+    }
+}
+
+/// The handler of ENDING while x0ne waits for a hidden line: the terminal shows what is
+/// typed again, then x0ne ends by `sig`, as its caller expects of that signal.
+extern "C" fn on_signal_hidden(sig: i32) {
+    shown_again(TCSANOW);
+    // SAFETY: SIG_DFL is a disposition any of ENDING may take.
+    unsafe { signal(sig, SIG_DFL) };
+    // `sig` is blocked until the handler returns, then delivered.
+    raise(sig);
+}
+
+/// Turns the echo of the terminal of descriptor 0 off, what was typed and not read dropped.
+/// Marked hidden first, so that a signal of ENDING in between gives the echo back.
+/// Async-signal-safe, as `shown_again`.
+fn hide() -> io::Result<()> {
+    HIDDEN.store(true, SeqCst);
+    let mut t = Termios::BLANK;
+    // SAFETY: `t` is a termios that outlives both calls.
+    let set = unsafe {
+        tcgetattr(0, &mut t) == 0 && {
+            t.lflag = (t.lflag & !ECHO) | ECHONL;
+            tcsetattr(0, TCSAFLUSH, &t) == 0
+        }
+    };
+    if set {
+        return Ok(());
+    }
+    let e = io::Error::last_os_error();
+    HIDDEN.store(false, SeqCst);
+    Err(e)
+}
+
+/// The question `hidden_line` waits on an answer to, for a handler to write it again.
+static QUESTION: AtomicPtr<u8> = AtomicPtr::new(ptr::null_mut());
+static QUESTION_LEN: AtomicUsize = AtomicUsize::new(0);
+
+/// In a handler: hides what is typed and writes the question again.
+fn ask_again() {
+    if hide().is_ok() {
+        // SAFETY: `hidden_line` handles a signal only while the question it was given, which
+        // these two describe, is borrowed.
+        unsafe { write(2, QUESTION.load(SeqCst), QUESTION_LEN.load(SeqCst)) };
+    }
+}
+
+/// Runs `f` in a handler that returns, and leaves errno as the code it interrupted had it.
+fn errno_kept(f: impl FnOnce()) {
+    let errno = __errno_location();
+    // SAFETY: errno's address is valid for as long as the thread is.
+    let before = unsafe { *errno };
+    f();
+    // SAFETY: the same.
+    unsafe { *errno = before };
+}
+
+/// The handler of SIGTSTP while x0ne waits for a hidden line: the terminal shows what is
+/// typed again, then x0ne stops. Continued, or not stopped at all (the kernel stops no
+/// process of an orphaned group), it hides and asks again, unless on_continue just did.
+extern "C" fn on_stop(sig: i32) {
+    errno_kept(|| {
+        shown_again(TCSANOW);
+        // SAFETY: SIG_DFL is a disposition SIGTSTP may take.
+        unsafe { signal(sig, SIG_DFL) };
+        raise(sig);
+        // `sig` is blocked in its handler: x0ne stops here, once it no longer is.
+        mask(SIG_UNBLOCK, &SigSet::of(&[sig]));
+        // SAFETY: on_stop is an extern "C" fn(i32) that calls async-signal-safe functions
+        // only.
+        unsafe { signal(sig, on_stop as extern "C" fn(i32) as usize) };
+        if !HIDDEN.load(SeqCst) {
+            ask_again();
+        }
+    });
+}
+
+/// The handler of SIGCONT while x0ne waits for a hidden line. Whatever stopped x0ne, SIGSTOP
+/// too, the shell may have put the echo back before it continued it.
+extern "C" fn on_continue(_: i32) {
+    errno_kept(ask_again);
+}
+
+/// Writes `question` on stderr, then reads one line from descriptor 0, a terminal, which
+/// does not show it: the line without its line feed, or its first `max` + 2 bytes if it is
+/// longer than `max`, which the caller tells by that length. The
+/// echo is off before the question is written and back on before this returns, and when a
+/// signal of ENDING ends x0ne in between (one its caller ignores stays ignored), or a stop
+/// suspends it: continued, x0ne hides and asks again. What was typed ahead of the question,
+/// or after the line, is dropped, never left for a shell.
+/// An error if descriptor 0 is no terminal.
+pub fn hidden_line(question: &str, max: usize) -> io::Result<Vec<u8>> {
+    let mut t = Termios::BLANK;
+    // SAFETY: `t` is a termios that outlives the call.
+    if unsafe { tcgetattr(0, &mut t) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    SHOWN_LFLAG.store(t.lflag, SeqCst);
+    QUESTION.store(question.as_ptr().cast_mut(), SeqCst);
+    QUESTION_LEN.store(question.len(), SeqCst);
+    // Blocked while the handlers and the terminal change: a signal finds both or neither.
+    let callers = mask(SIG_BLOCK, &SigSet::of(&ASKING));
+    let previous = ASKING.map(|sig| {
+        let handler: extern "C" fn(i32) = match sig {
+            SIGTSTP => on_stop,
+            SIGCONT => on_continue,
+            _ => on_signal_hidden,
+        };
+        // SAFETY: each handler is an extern "C" fn(i32) that calls async-signal-safe
+        // functions only.
+        let old = unsafe { signal(sig, handler as usize) };
+        if old == SIG_IGN {
+            // SAFETY: SIG_IGN is a disposition any of ASKING may take.
+            unsafe { signal(sig, SIG_IGN) };
+        }
+        old
+    });
+    let hidden = hide();
+    mask(SIG_SETMASK, &callers);
+    let line = hidden.and_then(|()| {
+        let _ = io::stderr().write_all(question.as_bytes());
+        let mut line = Vec::new();
+        io::stdin()
+            .lock()
+            .take(max as u64 + 2)
+            .read_until(b'\n', &mut line)
+            .map(|_| {
+                if line.last() == Some(&b'\n') {
+                    line.pop();
+                }
+                line
+            })
+    });
+    let callers = mask(SIG_BLOCK, &SigSet::of(&ASKING));
+    shown_again(TCSAFLUSH);
+    for (sig, old) in ASKING.into_iter().zip(previous) {
+        // SAFETY: `old` is the disposition signal() returned for `sig`.
+        unsafe { signal(sig, old) };
+    }
+    mask(SIG_SETMASK, &callers);
+    line
 }

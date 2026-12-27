@@ -109,11 +109,14 @@ nothing, whatever it prints.
 
 ## Run it
 
-You need three things:
+If you started it with `x0ne chat` or `x0ne proxy`, this is done: once it says
+READY, go to the first question below. To run the binary of the archive by
+hand, you need three things:
 
 - your x0ne API key in a file of mode 600, which its owner alone reads;
 - a pins file: per model, the model's digest and the signed image reference
-  of the node's image, with its signature and its log proof ("The pins");
+  of the node's image, with its signature and its log proof ("The pins"). The
+  archive holds one for the service: `pins/x0ne-cvm-0.2.17/pins.toml`;
 - the gateway's URL, `https://inference.x0ne.co`.
 
 ```bash
@@ -131,8 +134,9 @@ mkdir -p -m 700 ~/.x0ne-proxy
 
 `install` puts a new, empty file of mode 600 in the place of `x0ne.key`. If it
 cannot, `&&` stops there and the key is written nowhere. The key stays out of
-the shell history. With `umask 077` alone, a file of that name that others could read stays readable by them
-when the key is written into it (measured on 2026-12-22 and 2026-12-24).
+the shell history. With `umask 077` alone, a file of that name that others
+could read stays readable by them when the key is written into it (measured on
+2026-12-22 and 2026-12-24).
 
 The proxy verifies every pinned reference, says what each was admitted as,
 then prints `x0ne-proxy: READY http://127.0.0.1:8627/v1`. If a reference is
@@ -173,13 +177,15 @@ node.
 | Option | |
 |---|---|
 | `--key-file <file>` | The API key. A regular file that only its owner may read or write (`chmod 600`); a group or world permission is refused. The mode is read on the file once opened, and the key from that same opening. The key is never an argument. |
-| `--pins <file>` | The pins file. Paths in it are relative to it. Unknown fields are refused. |
+| `--pins <file>` | The pins file. Paths in it are relative to it. Unknown fields are refused. This or `--follow`, not both. |
+| `--follow <service>` | Takes the images and the models of this service's last document in x0ne's log, as of the proxy's last reading. See "Following a service". |
 | `--gateway <url>` | `https://`, the certificate checked against the public roots compiled in; no option turns that check off. `http://` is taken for an address of `127.0.0.0/8`, `[::1]` or `localhost` only, a development gateway; `localhost` is connected to as this machine, whatever a resolver says. A URL with a user, a password, a query or a fragment is refused. |
 | `--listen <ip:port>` | `127.0.0.1:8627` by default. A loopback address only, with no exception: another machine comes in through an SSH tunnel or a reverse proxy of its own. |
-| `--log-memory-dir <dir>` | Keeps the last transparency log checkpoint between runs. Without it, a log rolled back between two runs is not noticed. The proxy does not create the directory: make it first, mode 700 (`mkdir -p -m 700`). |
+| `--log-memory-dir <dir>` | Keeps the last transparency log checkpoint between runs. Without it, a log rolled back between two runs is not noticed. With `--follow`, it also keeps how far the log was read and which document it named. The proxy does not create the directory: make it first, mode 700 (`mkdir -p -m 700`). |
 | `--local-token-file <file>` | Local clients must send this token as their API key; the chat page asks you for it. 16 characters at least, without a space (`openssl rand -hex 16` makes one). Same mode rule as the key file. |
 | `--key-max-age-secs <s>` | How long, at most, a verified node key is reused: 300 by default, 86400 at most, `0` verifies the node for every request. It comes before `key_max_age_secs` in the pins file. See "What it does for every request". |
 | `--retry-guard on\|off` | `on` by default: an OpenAI client's automatic retry that carries no `Idempotency-Key` is refused ("One Idempotency-Key per call"). `off` lets it through as a new request, which may be billed again. |
+| `--accept-across-callers` | Takes a node that computes your requests in the same steps as other callers'. Off by default. It takes no value. See "A node that serves several requests at once". |
 | `--tcb transparent\|strict` | `transparent` by default: a node is accepted on Intel's `standard` collateral, and every answer names Intel's latest (`early`) verdict (`x0ne_proxy.verified.tcb`) or warns that it is missing (`x0ne_proxy.verified.tcb_warning`, the `x0ne-tcb-warning` header). `strict` refuses a node Intel's latest collateral does not accept, a forged or withheld one included. |
 
 ### The pins
@@ -187,24 +193,24 @@ node.
 `pins/x0ne-cvm-0.2.17/pins.toml` pins `gpt-oss:120b`, `ministral3:14b`,
 `qwen3:14b`, `qwen3:32b` and `qwen3:8b` on image x0ne-cvm 0.2.17 and machine
 type `a3-highgpu-1g`: the reference, its signature and its log proof as x0ne's
-chat page served them on 2026-12-23
-(`https://inference.x0ne.co/chat/seal/pins.json`, sha256 `8776d207...573a`).
-For another image, write the same files from the `pins.json` served at that
-address, with `proxy-pins.py`. It is beside this file in the release archive,
-and in `x0ne-proxy/scripts/` in the repository; it needs Python 3.6 or later
-and nothing else:
+chat page served them on 2026-12-23 (`pins.json`, sha256 `8776d207...573a`).
+For another image, write the same files from the `pins.json` the page serves
+now, with `proxy-pins.py`. It is beside this file in the release archive, and
+in `x0ne-proxy/scripts/` in the repository; it needs Python 3.6 or later and
+nothing else:
 
 ```bash
-curl -fsS -o pins.json https://inference.x0ne.co/chat/seal/pins.json
+curl -fsS -o pins.json https://x0ne.ai/chat/seal/pins.json
 python3 -I proxy-pins.py pins.json my-pins     # a new directory
 ```
 
-With `--log-memory-dir`, a new image takes one more step. The proxy remembers
-the last state of the log it verified. When the log has grown, it starts only
-with a proof that the earlier entries did not change. Until then it refuses,
-say with `the log grew from 5 to 6: a consistency proof from 5 is required, none
-was given`. Take the proof from the first number of that sentence, 5 here,
-and write the pins with it:
+With `--log-memory-dir`, the proxy remembers the last state of the log it
+verified. When the log has grown, it starts only with a proof that the earlier
+entries did not change. It asks the gateway for that proof, without your API
+key, and verifies it. If the gateway gives none, or one that does not verify,
+the proxy refuses, say with `the log grew from 5 to 6: a consistency proof from
+5 is required, none was given`. To give it the proof yourself, take the one
+from the first number of that sentence, 5 here, and write the pins with it:
 
 ```bash
 curl -fsS -o log-from-5 https://inference.x0ne.co/tlog/engine/consistency/5
@@ -212,13 +218,14 @@ python3 -I proxy-pins.py pins.json new-pins \
   --consistency log-from-5 --log-memory-dir ~/.x0ne-proxy
 ```
 
-Then start the proxy twice, in this order, with your other options. If
-`proxy-pins.py` says that some models are kept at another, older size, repeat
-the first start for each older size with its own proof, then do the second.
+Then start the proxy twice, in this order, with your other options. If some
+models are kept at another size, `proxy-pins.py` says `Update each
+older checkpoint first` in the place of `Two starts`: repeat the first start
+for each older size with its own proof, then do the second.
 
 1. With `--pins new-pins/pins-once.toml`, for one start only. At READY the
-   proxy has kept the log's new checkpoint: stop it. Left on these pins it
-   refuses every question, and sends nothing.
+   proxy has kept the log's new checkpoint: stop it. These pins may not name
+   all your models.
 2. With `--pins new-pins/pins.toml`, this time and from then on.
 
 Emptying the directory would work too, but the proxy would then not notice a
@@ -239,8 +246,85 @@ For any pins:
   reference and verifies it as it does the pinned one. Past that end and
   without one, it refuses to start or, when it runs, refuses the question,
   with `(code 100)`, and says to write new pins. That refresh is tested
-  against a gateway double only, never against `inference.x0ne.co`.
+  against a gateway double only, never against `inference.x0ne.co`. If the log
+  has grown since the pinned proof, the fresher one is taken only with the
+  log's consistency proof, asked and verified in the same way: tried once
+  against `inference.x0ne.co`, on 2026-12-24, by a proxy that had run on the
+  pins of x0ne-cvm 0.2.15.
 - `pins.example.toml` shows every field.
+
+### Following a service
+
+`--follow <service>`, in the place of `--pins`, takes the images and the
+models from a document that x0ne signs for that service and names in its log,
+and from the next one once the log names it: a new image or a new model then
+asks nothing of you.
+**On 2026-12-24 x0ne's log holds no such document: until it does, use
+`--pins`.**
+
+```bash
+service=x0ne.co/service/inference
+./x0ne-proxy --gateway https://inference.x0ne.co --key-file x0ne.key \
+  --follow "$service" --log-memory-dir ~/.x0ne-proxy
+```
+
+What the proxy does with it:
+
+- At its start, then each day at least, it reads the transparency log from
+  where it stopped, every entry, up to a checkpoint that the log's two
+  witnesses cosigned in the last three days. The last entry of the service
+  names the document it goes by. The gateway serves the log, the document and
+  the references; it is asked for them without your API key.
+- It checks the document's signature, under the archive key compiled in, and
+  that it is the one the log names, for this service and under this number.
+  Each image's reference is then verified as a pinned one is: its signature
+  and its log proof.
+- It accepts a node on any image the document lists, on the machine types it
+  lists for it. An image that the next document no longer lists is withdrawn:
+  the key of its node is forgotten and nothing more is sealed to it.
+- A node on an image, or a question for a model, that the document does not
+  name has the log read again, once a minute at most.
+- It says on stderr which document it follows, with its images, then a line
+  for each model with the start of its digest. A later document may give a
+  model other weights under the same name: a new line shows it.
+
+When it does not answer:
+
+- No checkpoint of the last three days: every question is refused with the
+  code `pins_not_current`, before the node is asked for a key, until the log
+  is read again. A proxy started while the gateway is away starts, and
+  refuses the same way.
+- The gateway says to come back later (HTTP 429 or 503): this stops no start.
+  The proxy asks again by itself after 60 to 90 seconds, a time drawn each
+  time. Until then it accepts nothing without the document that the log it
+  read names last, and no image whose reference it lacks. An image's log proof
+  is asked for once more, one to three seconds later. A question that still
+  lacks it is refused with HTTP 503 and the code `gateway_busy`, before the
+  node is asked for a key, and the next question asks for it again.
+- A log gone back behind what was read, or that no longer holds it, is one the
+  proxy does not read: while it runs, the document it has stays good until
+  those three days end; at a start, every question is refused. From one start
+  to the next, only `--log-memory-dir` tells: without it the proxy says at its
+  start that it cannot.
+- The log names no document for the service, or names one that the gateway
+  otherwise does not give or that does not verify: the proxy does not start.
+  While it runs, it refuses every question with `pins_not_current`.
+
+What it leaves to trust:
+
+- **x0ne chooses, not you.** With `--pins` you name the image and the digest;
+  with `--follow` whoever holds the archive key does. The log keeps the hash of
+  each choice, in order: it does not judge it.
+- **A withdrawal is not seen at once**: an image that x0ne withdraws is still
+  accepted until the proxy reads the log again, a day later at most. A gateway
+  that keeps serving the log as it was holds the proxy on the document before
+  for three days at most after the witnesses cosigned that log.
+- The log's two witnesses are run by x0ne, which could show one user another
+  history than the rest.
+
+This is tested against a gateway double, on a log and with documents signed
+by TEST keys, and with the evidence of one recorded node of a simulated
+platform. It has not been run against `inference.x0ne.co`.
 
 ## Use it from the openai Python package
 
@@ -256,13 +340,12 @@ Elsewhere, install the `openai` package in a virtual environment: Debian 13's
 ```python
 from uuid import uuid4
 
-import httpx
-from openai import OpenAI
+from openai import DefaultHttpxClient, OpenAI
 
 client = OpenAI(
     base_url="http://127.0.0.1:8627/v1",
     api_key="unused",
-    http_client=httpx.Client(trust_env=False),  # no proxy taken from the environment
+    http_client=DefaultHttpxClient(trust_env=False),  # no proxy taken from the environment
 )
 answer = client.chat.completions.create(
     model="qwen3:8b",
@@ -281,9 +364,11 @@ Between your client and the proxy the question is clear text. An HTTP client
 that takes `HTTP_PROXY`, `ALL_PROXY` or their lowercase forms from the
 environment sends a request for `127.0.0.1` to that proxy, the question with
 it, unless `NO_PROXY` exempts the address: curl 7.88.1 did, measured on
-2026-12-22. `trust_env=False` (httpx) and `--noproxy '*'` (curl) turn that off
-for the client that carries them. The curl form was run; the Python form was
-not run here.
+2026-12-22. `trust_env=False` (the openai package) and `--noproxy '*'` (curl) turn that off
+for the client that carries them. The curl form was run. The Python form was
+run on 2026-12-24 with openai 3.26.1, against a development build of the proxy
+and a simulated node, not a real model: it answered, and what it does with a
+proxy of the environment was not measured.
 
 ### One Idempotency-Key per call
 
@@ -328,7 +413,7 @@ retry of a refusal from before anything was sent (`503 node_starting`, for
 instance), which was sent again before: with `max_retries=0` your client gets
 that first error itself and asks again when it chooses.
 
-Debian's openai 1.69.0 was not read. A client that does not mark its retries
+Whether Debian's openai 1.69.0 marks its retries was not checked. A client that does not mark its retries
 (curl, other SDKs, LiteLLM's `num_retries`, a router's fallbacks, your own
 loop) and sends no `Idempotency-Key` is not protected: each resending is a new
 request and may be billed beside the first. Give such a caller its own key per
@@ -428,7 +513,7 @@ one sentence, then gives the detail and its code. Two refusals say what to do
 before the detail: the one below, and the one of a log proof that is too old.
 
 ```
-the node does not run the image your pins name; the question was not sent. Sending it again will not help. If x0ne has announced a new image, write its pins and restart x0ne-proxy. If not, stop here and tell x0ne (verify_key: measurement: … (code 65))
+x0ne-proxy could not verify that the node runs the image your pins name; the question was not sent. Sending it again is unlikely to help. If x0ne has announced a new image, write its pins and restart x0ne-proxy. If not, stop here and tell x0ne (verify_key: measurement: … (code 65))
 ```
 
 The proxy says this each time the check of the node's measurements fails
@@ -503,6 +588,37 @@ and usage-record check, and `x0ne_proxy.verified` says when its key was
 verified (`verified_at_unix`), until when it is reused (`valid_until_unix`)
 and until when its evidence holds (`evidence_until_unix`).
 
+### A node that serves several requests at once
+
+A node may compute several requests in one step. By default x0ne-proxy takes
+such a node only if the node groups requests by a secret sealed inside them,
+and refuses any other kind of batch. x0ne-proxy draws that secret: 32 random
+bytes for each start of a node, kept in memory, never written or logged. Your
+requests can then run together, and none runs with a request that carries
+another secret.
+
+People who share one x0ne-proxy share its secret, so their requests can run
+together. No one gets another's text, but the time an answer takes can tell
+one of them that others are asking too. To keep them apart, run one
+x0ne-proxy for each person.
+
+With `--accept-across-callers`, x0ne-proxy also takes a node that computes
+your requests in the same steps as other people's. Each request and each
+answer is sealed apart. Inside the node, the separation between people is
+software, not hardware. The time your answer takes can tell you that other
+requests run and, in part, how long their texts are; theirs can tell them the
+same of yours. One x0ne-proxy has one of the node's four lanes at most, its
+waiting requests included: one more gets a 503, which x0ne-proxy does not send
+again. The node also has few places for streams, and one that is turned down
+holds its place for a moment: someone who opens them without end can leave you
+none. Every answer's receipt must say that the node works this
+way.
+
+Once x0ne serves image x0ne-cvm 0.2.19, the node of the free trial on
+https://x0ne.ai may compute the requests of up to four people in the same
+steps. For now, this is for the free trial only. Requests from paying
+customers are never computed together: they take turns.
+
 The proxy sends a question again only when none of it left: a connection to
 the gateway that fails before any byte is sent (a name that does not resolve,
 a connection refused, a TLS handshake refused) is tried twice more at most,
@@ -535,7 +651,7 @@ client may retry it.
   evidence) is x0ne Engine's threat model, unchanged by this proxy.
 - **Metadata is visible.** The gateway receives your API key whole, its secret
   included (the bearer of the sealed requests, of the key and collateral reads
-  and of `/v1/usage`; `GET /healthz` and the log proofs go without it: a
+  and of `/v1/usage`; `GET /healthz`, the log, its proofs and the signed documents go without it: a
   gateway that keeps it can spend your allowance), and sees the model, the times, the sizes of the sealed
   messages (in buckets) and the token counts.
 - **Your machine is not protected.** Between your client and the proxy the
@@ -556,7 +672,8 @@ client may retry it.
   stops, another program of this machine can take the address, receive what
   an open tab sends and be shown as verified ("Chat in your browser", "A tab
   outlives the proxy"). A local token does not protect against that.
-- **The pins are yours.** A wrong reference refuses every request. A reference
+- **The pins are yours**, unless you follow a service ("Following a service").
+  A wrong reference refuses every request. A reference
   of another image signed under the release key and present in the log would
   be accepted: the proxy checks that a node runs the image you pinned, not
   that the image is the right one.
@@ -567,7 +684,13 @@ client may retry it.
   record before the proxy opens the answer.
 - **Three routes.** Chat completions, the list of pinned models, and your
   usage as the gateway gives it. No embeddings, no Responses API, no files,
-  no audio. Tool calls are not tested. The chat page sends text only.
+  no audio. The chat page sends text only.
+- **Tool calls** are read for the Qwen3 models, in an answer that verified. This
+  engine has not run tools with a model's weights yet, and Qwen3-8B loses some
+  calls whose code holds an apostrophe
+  ([docs/limitations.md](https://github.com/x0ne-labs/x0ne-Engine/blob/main/docs/limitations.md#qwen3-8b-often-breaks-an-apostrophe-in-code)). The proxy runs no tool, and does
+  not check a call's arguments against the tool's schema: your program does
+  ([docs/api.md](https://github.com/x0ne-labs/x0ne-Engine/blob/main/docs/api.md#tool-calls)).
 - **Intel's latest verdict can be withheld.** By default (`--tcb transparent`)
   a node is accepted on Intel's `standard` collateral. The gateway relays
   Intel's latest (`early`) collateral too, and whoever relays it can withhold
@@ -603,10 +726,11 @@ client may retry it.
   whose key was verified: one that reaches another node is refused, answered
   with a `502` your client does not resend, and not resent. A limit of this
   version.
-- **No update.** When the node's image changes, each request that verifies
+- **No update of a pins file.** When the node's image changes, each request that verifies
   the node is refused, and that question is neither sealed nor sent. When the
-  verifier's refusal is the measurement's, the `502` says `the node does not
-  run the image your pins name; the question was not sent` (held by tests
+  verifier's refusal is the measurement's, the `502` says `x0ne-proxy could
+  not verify that the node runs the image your pins name; the question was
+  not sent` (held by tests
   against a double and against a node of another image on the simulated
   platform), then what to do; a verification or a transport that fails
   otherwise says its own sentence. If x0ne has announced a new image, write

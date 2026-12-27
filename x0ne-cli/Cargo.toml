@@ -1,6 +1,6 @@
 [package]
 name = "x0ne-cli"
-description = "The x0ne command: it replaces itself with x0ne-engine, x0ne-run or x0ne-code, taken from the directory it is installed in."
+description = "The x0ne command: it replaces itself with x0ne-engine, x0ne-run, x0ne-code or x0ne-proxy, taken from the directory it is installed in."
 version.workspace = true
 edition.workspace = true
 license = "AGPL-3.0-only"

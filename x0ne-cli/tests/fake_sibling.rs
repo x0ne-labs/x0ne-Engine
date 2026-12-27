@@ -18,7 +18,10 @@
 //! - `act=sleep`: sleeps 60 s;
 //! - `act=fork-sleep`: starts `sleep 60`, writes its PID to `<prefix>.child`, waits for it;
 //! - `act=leave-group`: joins the process group of its parent, then sleeps 60 s;
-//! - `act=wait-go`: waits up to 20 s for the file `<prefix>.go` to exist, then answers.
+//! - `act=wait-go`: waits up to 20 s for the file `<prefix>.go` to exist, then answers;
+//! - `act=read-pins`: reads the file its `--pins` argument names, and `m/reference.json` next
+//!   to it, as x0ne-proxy reads a pins file and the files it names; writes them as
+//!   `<prefix>.pins` and `<prefix>.pinned`, then answers.
 #![no_main]
 
 use std::ffi::{c_char, c_int, OsString};
@@ -48,6 +51,8 @@ unsafe extern "C" {
     safe fn getppid() -> i32;
     safe fn getpgid(pid: i32) -> i32;
     safe fn setpgid(pid: i32, pgid: i32) -> i32;
+    // The launcher's `umask=<octal>`. No pointer.
+    safe fn umask(mask: u32) -> u32;
     // These take a handler or a pointer: unsafe.
     fn signal(sig: i32, handler: usize) -> usize;
     fn sigemptyset(set: *mut SigSet) -> i32;
@@ -148,6 +153,20 @@ fn fake(status: &str) -> c_int {
         fs::write(format!("{prefix}.child"), format!("{}\n", child.id())).expect("child");
         let _ = child.wait();
         0
+    } else if act == "read-pins" {
+        let prefix = record.expect("read-pins needs record=");
+        let mut args = std::env::args_os().skip(1);
+        let pins = args
+            .by_ref()
+            .skip_while(|a| a != "--pins")
+            .nth(1)
+            .expect("read-pins: no --pins");
+        let pins = Path::new(&pins);
+        let read = |p: &Path| fs::read(p).unwrap_or_else(|e| panic!("{}: {e}", p.display()));
+        fs::write(format!("{prefix}.pins"), read(pins)).expect("pins");
+        let named = pins.parent().expect("a directory").join("m/reference.json");
+        fs::write(format!("{prefix}.pinned"), read(&named)).expect("pinned");
+        answer()
     } else if act == "wait-go" {
         let go = format!("{}.go", record.expect("wait-go needs record="));
         let t0 = Instant::now();
@@ -160,9 +179,9 @@ fn fake(status: &str) -> c_int {
     }
 }
 
-/// `x0ne-test-launch [ignore=<n>|block=<n>]... -- <program> [args]`: every signal at its
-/// default and none blocked, the state of a shell started from a terminal; then the signals
-/// named ignored, and blocked; then an exec of `program` (which keeps both, as std's exec
+/// `x0ne-test-launch [ignore=<n>|block=<n>|umask=<octal>]... -- <program> [args]`: every
+/// signal at its default and none blocked, the state of a shell started from a terminal; then
+/// the signals named ignored, and blocked, and the file mode mask set; then an exec of `program` (which keeps both, as std's exec
 /// keeps the signal mask and an ignored signal stays ignored across execve). The tests then do
 /// not depend on how they were started (nohup, `&`, a CI runner).
 fn launch(mut args: impl Iterator<Item = OsString>) -> ! {
@@ -174,6 +193,10 @@ fn launch(mut args: impl Iterator<Item = OsString>) -> ! {
             break;
         }
         let (key, n) = a.split_once('=').expect("launch: ignore=<n> or block=<n>");
+        if key == "umask" {
+            umask(u32::from_str_radix(n, 8).expect("launch: an octal mask"));
+            continue;
+        }
         let n: i32 = n.parse().expect("launch: a signal number");
         match key {
             "ignore" => ignore.push(n),

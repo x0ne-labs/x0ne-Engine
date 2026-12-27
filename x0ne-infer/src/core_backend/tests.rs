@@ -668,22 +668,23 @@ fn gpt_oss_is_served_one_answer_at_a_time_and_refused_by_both_batches() {
     );
 }
 
-/// gpt-oss is served with a bounded context (decided on 2026-12-20): the
-/// context served is `GPT_OSS_CONTEXT`, 2048 tokens of the 20B's and the
-/// 120B's 131 072, and never more than the model's own. A context counts the prompt and the completion together. A
-/// prompt of that many tokens or more is a 413, as past any model's context.
+/// gpt-oss is served with a bounded context: the context served is
+/// `GPT_OSS_CONTEXT`, 8192 tokens of the 20B's and the 120B's 131 072, and
+/// never more than the model's own. A context counts the prompt and the
+/// completion together. A prompt of that many tokens or more is a 413, as
+/// past any model's context.
 /// A failure means a longer prompt reaches the engine, or the bound moved
 /// without this test.
 #[test]
 fn gpt_oss_is_served_with_a_bounded_context() {
-    assert_eq!(GPT_OSS_CONTEXT, 2048);
+    assert_eq!(GPT_OSS_CONTEXT, 8192);
     // The default pass fits the context: a start without the flag loads.
     assert!((1..=GPT_OSS_CONTEXT).contains(&GPT_OSS_PREFILL_CHUNK));
     let spec = |c: &[u8]| ModelSpec::parse(c).unwrap();
     for config in [GPT_OSS_20B, GPT_OSS_120B] {
         let g = spec(config);
         assert_eq!(g.decoder.max_position_embeddings, 131_072);
-        assert_eq!(core_context(&g), 2048);
+        assert_eq!(core_context(&g), 8192);
         let mut short: serde_json::Value = serde_json::from_slice(config).unwrap();
         short["max_position_embeddings"] = 1024.into();
         assert_eq!(
@@ -694,10 +695,10 @@ fn gpt_oss_is_served_with_a_bounded_context() {
         // The budget at the bound: a prompt one token under it gets one token,
         // a prompt of the bound none (crate::backend::generation_budget).
         assert_eq!(
-            crate::backend::generation_budget(2047, 64, core_context(&g)).unwrap(),
+            crate::backend::generation_budget(8191, 64, core_context(&g)).unwrap(),
             1
         );
-        assert!(crate::backend::generation_budget(2048, 64, core_context(&g)).is_err());
+        assert!(crate::backend::generation_budget(8192, 64, core_context(&g)).is_err());
     }
 }
 
@@ -705,15 +706,15 @@ fn gpt_oss_is_served_with_a_bounded_context() {
 /// request's ids as `GptOssModel` prepares them (`stepped::prepare`, with the
 /// context `core_context` gives the 20B's and the 120B's configs): Engine's
 /// decode loop (`stepped::run`) and harmony's (`harmony::generate`). A prompt
-/// of 2047 tokens is answered with one token, 2048 in all; one of 2048 is
+/// of 8191 tokens is answered with one token, 8192 in all; one of 8192 is
 /// refused before any session opens (`PromptTooLong`, the 413); a shorter
 /// prompt that asks for more stops where the prompt and the completion fill
-/// 2048. The positions the engine is fed, the prompt's and one per token
-/// stepped, stay under 2048, where x0ne Core's session would refuse a step
+/// 8192. The positions the engine is fed, the prompt's and one per token
+/// stepped, stay under 8192, where x0ne Core's session would refuse a step
 /// (`GptOssCursor::step`, max_ctx the same context). A failure means a
-/// gpt-oss answer runs past 2048 tokens or stops short of them.
+/// gpt-oss answer runs past 8192 tokens or stops short of them.
 #[test]
-fn gpt_oss_answers_within_2048_tokens_prompt_and_completion_together() {
+fn gpt_oss_answers_within_8192_tokens_prompt_and_completion_together() {
     use crate::backend::{GenerationParams, NoSink, PromptTooLong};
     use std::cell::Cell;
 
@@ -739,7 +740,7 @@ fn gpt_oss_answers_within_2048_tokens_prompt_and_completion_together() {
     let words = |n: usize| vec!["t1"; n].join(" ");
     for config in [GPT_OSS_20B, GPT_OSS_120B] {
         let context = core_context(&ModelSpec::parse(config).unwrap());
-        assert_eq!(context, 2048);
+        assert_eq!(context, 8192);
         let answer = |prompt: usize, max_tokens: usize| {
             let req = crate::stepped::prepare(&tk, &words(prompt).into(), max_tokens, context)?;
             let fed = Cell::new(0);
@@ -759,28 +760,30 @@ fn gpt_oss_answers_within_2048_tokens_prompt_and_completion_together() {
             anyhow::Ok((c.prompt_tokens, c.completion_tokens, c.length, fed.get()))
         };
         // One token under the bound: answered with one token, nothing stepped.
-        assert_eq!(answer(2047, 64).unwrap(), (2047, 1, true, 2047));
+        assert_eq!(answer(8191, 64).unwrap(), (8191, 1, true, 8191));
         // At the bound and past it: refused before any session opens.
-        for prompt in [2048, 2049] {
+        for prompt in [8192, 8193] {
             let refused = answer(prompt, 64).expect_err("at or past the bound");
             assert_eq!(
                 refused.downcast_ref::<PromptTooLong>(),
                 Some(&PromptTooLong {
                     prompt_tokens: prompt,
-                    context_tokens: 2048
+                    context_tokens: 8192
                 }),
                 "{refused:#}"
             );
         }
         // Asked for more than is left: the completion fills the context, the
-        // engine fed at most 2047 positions.
-        assert_eq!(answer(1000, 4096).unwrap(), (1000, 1048, true, 2047));
-        assert_eq!(answer(1, 4096).unwrap(), (1, 2047, true, 2047));
+        // engine fed at most 8191 positions.
+        assert_eq!(answer(1000, 16_384).unwrap(), (1000, 7192, true, 8191));
+        assert_eq!(answer(1, 16_384).unwrap(), (1, 8191, true, 8191));
+        // The context this one replaces is no edge any more.
+        assert_eq!(answer(2048, 64).unwrap(), (2048, 64, true, 2111));
         assert_eq!(answer(1000, 16).unwrap(), (1000, 16, true, 1015));
     }
 
-    // harmony's path: the same rule on a harmony prompt of exactly 2047 and
-    // 2048 tokens.
+    // harmony's path: the same rule on a harmony prompt of exactly 8191 and
+    // 8192 tokens.
     use crate::harmony::{scripted, Day, Effort, Ending};
     let tok = scripted::tokenizer();
     let today = Day::parse("2026-12-20").unwrap();
@@ -795,10 +798,10 @@ fn gpt_oss_answers_within_2048_tokens_prompt_and_completion_together() {
     let count = |p: &crate::prompt::Prompt| crate::prompt::encode(&tok, p).unwrap().len();
     let frame = count(&asked(1)) - 1;
     let of = |tokens: usize| asked(tokens - frame);
-    assert_eq!(count(&of(2047)), 2047);
-    assert_eq!(count(&of(2048)), 2048);
+    assert_eq!(count(&of(8191)), 8191);
+    assert_eq!(count(&of(8192)), 8192);
     let context = core_context(&ModelSpec::parse(GPT_OSS_120B).unwrap());
-    let req = crate::stepped::prepare(&tok, &of(2047), 64, context).unwrap();
+    let req = crate::stepped::prepare(&tok, &of(8191), 64, context).unwrap();
     assert_eq!(req.max_tokens, 1);
     let a = crate::harmony::generate(
         &tok,
@@ -816,16 +819,16 @@ fn gpt_oss_answers_within_2048_tokens_prompt_and_completion_together() {
     .unwrap();
     assert_eq!(
         (a.tokens(), a.channels().ending()),
-        ((2047, 1), Ending::Length)
+        ((8191, 1), Ending::Length)
     );
-    let Err(refused) = crate::stepped::prepare(&tok, &of(2048), 64, context) else {
-        panic!("a harmony prompt of 2048 tokens was prepared");
+    let Err(refused) = crate::stepped::prepare(&tok, &of(8192), 64, context) else {
+        panic!("a harmony prompt of 8192 tokens was prepared");
     };
     assert_eq!(
         refused.downcast_ref::<PromptTooLong>(),
         Some(&PromptTooLong {
-            prompt_tokens: 2048,
-            context_tokens: 2048
+            prompt_tokens: 8192,
+            context_tokens: 8192
         })
     );
 }
@@ -941,7 +944,7 @@ fn the_copy_of_core_is_the_one_provenance_fingerprints() {
     }
     let fingerprint = hex(&Sha256::digest(lines.as_bytes()));
     assert_eq!(
-        fingerprint, "7b33bc0e19fa9d953032573e33a41333d6084b2c9de26355213aef258726b85b",
+        fingerprint, "cdfdb656feab3c630c7818807837aef4bdf01e0f8c941802728c140733aefdf4",
         "the files are not x0ne Core's gpt-oss engine with a prefill in passes"
     );
     assert_eq!(fingerprint, CORE_COPY_SHA256);
@@ -1671,5 +1674,55 @@ fn the_gpt_oss_loader_asks_the_catalogs_pin_before_any_weight() {
             .join(file);
         let other = std::fs::read_to_string(path).unwrap();
         assert!(!other.contains(at), "{file} loads the engine itself");
+    }
+}
+
+/// SECURITY: the scope `across_callers` is an engine of its own: it serves the
+/// model that declares it and no other, no other engine serves that model, and
+/// it takes no family but Qwen3 dense.
+#[test]
+fn the_engine_across_callers_and_its_model_go_together() {
+    use crate::backend::Isolation;
+    let shape = crate::cloud_config::SessionBatch {
+        lanes: 32,
+        max_ctx: 16384,
+        chunk: 512,
+        pages: 0,
+    };
+    let of = |b| CoreEngine::of(Some(&b));
+    let across = of(crate::cloud_config::ScopedBatch::AcrossCallers(shape));
+    let within = of(crate::cloud_config::ScopedBatch::SealedCaller(shape));
+    assert!(matches!(across, CoreEngine::SessionAcross { .. }));
+    assert_eq!(across.lanes(), Some(32));
+    assert_eq!(across.serves(Isolation::ACROSS_CLIENTS), Ok(()));
+    // The time of its turns is its model's, or none, and no other
+    // engine has one.
+    let injected =
+        crate::cloud_config::InjectedModels::of(crate::cloud_config::InjectedModels::ONE);
+    let mut config =
+        crate::cloud_config::CloudConfig::new("qwen3:32b", [1; 32], [2; 32], 1, "cpu+gpu", 1, 1);
+    let timed = |e: CoreEngine, c: &crate::cloud_config::CloudConfig| match e.timed(c) {
+        CoreEngine::SessionAcross { turn, .. } => turn,
+        _ => None,
+    };
+    let its = crate::cloud_config::InjectedModels::ONE[0].turn;
+    assert_eq!(timed(across, &config), Some(its));
+    assert_eq!(within.timed(&config), within);
+    config.model = "qwen3:8b".into();
+    assert_eq!(timed(across, &config), None);
+    drop(injected);
+    for other in [Isolation::NONE_OF_IT, Isolation::WITHIN_ONE_CLIENT] {
+        assert!(across.serves(other).is_err());
+    }
+    for engine in [CoreEngine::One, within] {
+        assert!(engine.serves(Isolation::ACROSS_CLIENTS).is_err());
+    }
+    assert_eq!(across.admits(Architecture::Qwen3), Ok(()));
+    for arch in [
+        Architecture::Qwen3Moe,
+        Architecture::Ministral3,
+        Architecture::GptOss,
+    ] {
+        assert!(across.admits(arch).is_err(), "{arch:?}");
     }
 }

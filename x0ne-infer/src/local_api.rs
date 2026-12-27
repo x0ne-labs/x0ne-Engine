@@ -55,6 +55,7 @@ use std::time::Duration;
 use tokio::sync::{mpsc, watch};
 use tokio::time::Instant;
 use x0ne_sdk::attest::E2eStream;
+use x0ne_sdk::tool_calls::{finish_reason, read_answer, CallReader, Piece, ToolCall};
 
 pub const DEFAULT_LISTEN: &str = "127.0.0.1:8478";
 pub const KEY_FILE_NAME: &str = "local.key";
@@ -1226,19 +1227,18 @@ async fn e2e_chat(
     if chunked && st.session.is_gpt_oss() {
         return error(StatusCode::BAD_REQUEST, crate::harmony::WHOLE_ONLY);
     }
-    // The carrier's reference, for a signed usage record next to the sealed
-    // answer (`x0ne_sdk::usage`): whole answers only.
+    // The carrier's reference, for a signed usage record next to a whole
+    // sealed answer (`x0ne_sdk::usage`) or in a stream (`x0ne_sdk::metered`).
     let reference = match headers.get(x0ne_sdk::usage::REFERENCE_HEADER) {
         None => None,
         Some(v) => match v.to_str() {
-            Ok(r) if !chunked && x0ne_sdk::usage::parse_reference(r).is_ok() => Some(r.to_string()),
+            Ok(r) if x0ne_sdk::usage::parse_reference(r).is_ok() => Some(r.to_string()),
             _ => {
                 return error(
                     StatusCode::BAD_REQUEST,
                     format!(
-                        "{} is 64 lowercase hex digits, on a whole sealed request ({})",
-                        x0ne_sdk::usage::REFERENCE_HEADER,
-                        x0ne_sdk::ohttp::MEDIA_TYPE_REQUEST
+                        "{} is 64 lowercase hex digits",
+                        x0ne_sdk::usage::REFERENCE_HEADER
                     ),
                 )
             }
@@ -1247,10 +1247,11 @@ async fn e2e_chat(
     let caller = caller.map(|axum::Extension(caller)| caller);
     let by = HandOver::before(Arrived::at(arrived) + st.sealed_busy_wait_at_most)
         .asked_by(caller.as_ref());
+    let reference = reference.as_deref();
     if chunked {
-        return e2e_chat_streamed(st, &place, body, by).await;
+        return e2e_chat_streamed(st, &place, body, reference, by).await;
     }
-    let (client, reference) = (&st.session.client, reference.as_deref());
+    let client = &st.session.client;
     let (turn, answered) = match in_turn(
         &st,
         &place,
@@ -1321,14 +1322,16 @@ async fn e2e_whole(
     }
 }
 
-/// A chunked sealed request to the TD, in its turn ([`in_turn`]): the 200
-/// once the TD's is in, with its content type, then its frames as they
-/// come, by [`relay_sealed_stream`]. The TD's refusal is carried whole, as
-/// it came. The body goes as the bytes that came, never copied.
+/// A chunked sealed request to the TD, with the carrier's `reference` when
+/// it gave one, in its turn ([`in_turn`]): the 200 once the TD's is in, with
+/// its content type, then its frames as they come, by
+/// [`relay_sealed_stream`]. The TD's refusal is carried whole, as it came.
+/// The body goes as the bytes that came, never copied.
 async fn e2e_chat_streamed(
     st: Arc<LocalState>,
     place: &Place,
     sealed: Bytes,
+    reference: Option<&str>,
     by: HandOver<'_>,
 ) -> Response {
     let (client, sent) = (&st.session.client, &sealed);
@@ -1337,7 +1340,7 @@ async fn e2e_chat_streamed(
         place,
         by,
         || sealed.len(),
-        move |by| client.e2e_chat_stream(sent.clone(), CHAT_TIMEOUT, Some(by)),
+        move |by| client.e2e_chat_stream(sent.clone(), reference, CHAT_TIMEOUT, Some(by)),
         |answered| {
             td_again(answered, |s| {
                 matches!(s, SealedStream::Refused { status, body, .. } if busy_bytes(*status, body))
@@ -1349,25 +1352,33 @@ async fn e2e_chat_streamed(
         Ok(in_turn) => in_turn,
         Err(refused) => return refused,
     };
-    turn.holds(sealed_stream_reply(st, answered))
+    turn.holds(sealed_stream_reply(st, answered, reference.is_some()))
 }
 
-/// The local answer to a chunked sealed request once the TD answered it.
+/// The local answer to a chunked sealed request once the TD answered it,
+/// `metered` when the request carried a usage reference.
+///
+/// SECURITY: a TD's stream of the type that was not asked for, metered or
+/// not, reaches no caller, and the session stops (65). The type alone is
+/// read here: the frames and their record are the carrier's to check.
+///
 /// Its time, [`CHAT_TIMEOUT`] in all, counts from the instant its request
 /// had its connection (`TdStream::since`), not from the wait for one.
-fn sealed_stream_reply(st: Arc<LocalState>, answered: Result<SealedStream, TdError>) -> Response {
+fn sealed_stream_reply(
+    st: Arc<LocalState>,
+    answered: Result<SealedStream, TdError>,
+    metered: bool,
+) -> Response {
+    let media = crate::remote_verify::sealed_stream_type(metered);
     let source = match answered {
         Ok(SealedStream::Open {
-            chunked: true,
+            as_asked: true,
             body,
         }) => body,
         Ok(SealedStream::Open { .. }) => {
             st.fail(
                 65,
-                format!(
-                    "sealed stream protocol: a 200 that is not {}",
-                    x0ne_sdk::ohttp::MEDIA_TYPE_CHUNKED_RESPONSE
-                ),
+                format!("sealed stream protocol: a 200 that is not {media}"),
             );
             return error_coded(
                 StatusCode::BAD_GATEWAY,
@@ -1403,14 +1414,12 @@ fn sealed_stream_reply(st: Arc<LocalState>, answered: Result<SealedStream, TdErr
         tx,
         Arc::new(TokioClock),
         started,
+        metered,
     ));
     (
         StatusCode::OK,
         [
-            (
-                axum::http::header::CONTENT_TYPE,
-                x0ne_sdk::ohttp::MEDIA_TYPE_CHUNKED_RESPONSE,
-            ),
+            (axum::http::header::CONTENT_TYPE, media),
             (axum::http::header::CACHE_CONTROL, "no-cache"),
         ],
         Body::new(RelayBody {
@@ -1574,7 +1583,8 @@ fn verify_answer(
 
 /// The TD's whole answer as the local client reads it, rebuilt from what was verified as
 /// [`Reading`] rebuilds a stream. Until 2026-11-02 the TD's JSON went out as written, marked
-/// verified: a field added in the receipt, a second choice, a usage of its own.
+/// verified: a field added in the receipt, a second choice, a usage of its own. The calls of the
+/// tools offered are read in the text that verified, given whole as `x0ne.signed_text`.
 fn whole_answer(st: &LocalState, answer: &Value, asked: &HeldAsk) -> Result<Value, String> {
     let [choice] = answer["choices"]
         .as_array()
@@ -1635,6 +1645,10 @@ fn whole_answer(st: &LocalState, answer: &Value, asked: &HeldAsk) -> Result<Valu
     {
         x0ne["conversation"] = json!(issued);
     }
+    let read = read_answer(text, asked.tools.clone(), id);
+    if !read.calls.is_empty() {
+        x0ne["signed_text"] = json!(text);
+    }
     Ok(json!({
         "id": id,
         "object": "chat.completion",
@@ -1642,8 +1656,8 @@ fn whole_answer(st: &LocalState, answer: &Value, asked: &HeldAsk) -> Result<Valu
         "model": model,
         "choices": [{
             "index": 0,
-            "message": { "role": "assistant", "content": text },
-            "finish_reason": finish,
+            "message": read.message(),
+            "finish_reason": finish_reason(finish, &read.calls),
         }],
         "usage": { "prompt_tokens": p, "completion_tokens": c, "total_tokens": p + c },
         "x0ne": x0ne,
@@ -1660,7 +1674,9 @@ fn sse(answer: &Value, include_usage: bool, created: u64) -> Response {
             .unwrap_or("0")
     );
     let model = answer["model"].clone();
-    let text = answer["choices"][0]["message"]["content"].clone();
+    let message = &answer["choices"][0]["message"];
+    let text = message["content"].as_str().unwrap_or("");
+    let calls = message["tool_calls"].as_array();
     let finish = answer["choices"][0]["finish_reason"].clone();
     let chunk = |choices: Value, usage: Option<Value>| {
         let mut c = json!({
@@ -1677,6 +1693,14 @@ fn sse(answer: &Value, include_usage: bool, created: u64) -> Response {
         json!([{ "index": 0, "delta": { "role": "assistant", "content": text }, "finish_reason": null }]),
         None,
     ));
+    for (place, call) in calls.into_iter().flatten().enumerate() {
+        let mut call = call.clone();
+        call["index"] = place.into();
+        body.push_str(&chunk(
+            json!([{ "index": 0, "delta": { "tool_calls": [call] }, "finish_reason": null }]),
+            None,
+        ));
+    }
     body.push_str(&chunk(
         json!([{ "index": 0, "delta": {}, "finish_reason": finish }]),
         None,
@@ -2260,6 +2284,10 @@ pub struct HeldAsk {
     sampling: Option<crate::decoding::AskedSampling>,
     schema: Option<Box<[u8]>>,
     conversation: crate::context::AskedConversation,
+    /// The names a call of the answer may have: those of the tools it offers,
+    /// at most [`crate::tools::MAX_TOOLS`] of [`crate::tools::MAX_TOOL_NAME`]
+    /// bytes.
+    tools: Vec<String>,
 }
 
 impl HeldAsk {
@@ -2357,13 +2385,15 @@ impl ChatBody {
     /// rejection; (3) the bytes for the TD are made from it, `stream` and
     /// `stream_options` taken out or, when `streaming` (the TD streams) and
     /// it asks a stream, set as the relay asks them of the TD; (4) the
-    /// server's own rules judge it (`server::parse_chat_request`), which
-    /// takes the decoded form and drops it. What is kept: the bytes for the
-    /// TD, and what it asks ([`ChatAsks`]), or the rules' refusal.
+    /// server's own rules judge it for the session's model
+    /// (`openai::request::parse_chat_request_for`), which takes the decoded
+    /// form and drops it. What is kept: the bytes for the TD, and what it
+    /// asks ([`ChatAsks`]), or the rules' refusal.
     pub fn read(
         _turn: &DecodeTurn<'_>,
         bytes: Bytes,
         streaming: bool,
+        model_digest_hex: &str,
     ) -> Result<(Self, Result<ChatAsks, (StatusCode, String)>), NotRead> {
         charge(&bytes)?;
         let decoded = decoded(&bytes).map_err(NotRead::Json)?;
@@ -2378,7 +2408,7 @@ impl ChatBody {
             .pointer("/response_format/json_schema/schema")
             .filter(|schema| crate::json_schema::compact_len(schema) <= MAX_SCHEMA_BYTES)
             .map(crate::json_schema::canonical);
-        let asks = asks(decoded, schema);
+        let asks = asks(decoded, schema, model_digest_hex);
         match (written, asks) {
             (Some(for_td), asks) => Ok((Self { for_td, streamed }, asks)),
             // Not written whole: the rules' refusal is its answer, and
@@ -2692,18 +2722,29 @@ pub const RELAY_NO_GPT_OSS: &str = "gpt-oss: not yet through the relay's /v1 rou
     apart; seal the request whole (x0ne-sdk, POST /v2/e2e/chat); refused rather than ignored";
 
 /// What the chat request `decoded` asks, by the server's own rules, which
-/// take it whole: an invalid request never leaves. Tool calling is one of
-/// them (`server::TOOL_FIELDS`), stream's types too. The request they
-/// read, its messages in it, is dropped here; the schema it asks is kept
-/// as `schema`, its canonical bytes, when the rules compiled it.
-fn asks(decoded: Value, schema: Option<Vec<u8>>) -> Result<ChatAsks, (StatusCode, String)> {
-    let request = crate::server::parse_chat_request(decoded)?;
+/// take it whole: an invalid request never leaves. Tools are read for a
+/// session whose model is prompted with them, refused for any other. The
+/// request they read, its messages in it, is dropped here; the schema it
+/// asks is kept as `schema`, its canonical bytes, when the rules compiled it.
+fn asks(
+    decoded: Value,
+    schema: Option<Vec<u8>>,
+    model_digest_hex: &str,
+) -> Result<ChatAsks, (StatusCode, String)> {
+    let request = crate::openai::request::parse_chat_request_for(
+        decoded,
+        crate::openai::request::Reads::of_session(model_digest_hex),
+    )?;
     // The relay checks each answer's text against its receipt as one
     // `content`: thinking is refused here until it checks the split too.
     if request.thinking {
         return Err((StatusCode::BAD_REQUEST, RELAY_NO_THINKING.into()));
     }
     let asked = request.asked();
+    let tools = request.tools.as_ref();
+    let tools = tools
+        .map(crate::tools::Conversation::names)
+        .unwrap_or_default();
     let crate::openai::request::ChatRequest {
         model,
         stream,
@@ -2718,6 +2759,7 @@ fn asks(decoded: Value, schema: Option<Vec<u8>>) -> Result<ChatAsks, (StatusCode
             sampling: asked.sampling,
             schema: asked.json_schema.and(schema).map(Vec::into_boxed_slice),
             conversation: asked.conversation,
+            tools,
         },
     })
 }
@@ -2920,7 +2962,12 @@ async fn chat(
     let by =
         HandOver::before(Arrived::at(arrived) + st.busy_wait_at_most).asked_by(caller.as_ref());
     let read = match st.session.client.awaits(Some(by), st.decoding.turn()).await {
-        Ok(turn) => ChatBody::read(&turn, bytes, st.session.limits().streaming),
+        Ok(turn) => ChatBody::read(
+            &turn,
+            bytes,
+            st.session.limits().streaming,
+            &st.session.report.model_digest_hex,
+        ),
         Err(ended) => return waited_out(&st, ended),
     };
     let (body, asks) = match read {
@@ -3408,6 +3455,10 @@ struct Reading {
     /// The client's chunks, of the shape the first chunk gave.
     chunks: Option<Chunks>,
     text: String,
+    /// Reads the calls of the tools the request offers, set with the first chunk.
+    reader: Option<CallReader>,
+    /// Held until the receipt verified: nothing of a call leaves before.
+    calls: Vec<ToolCall>,
     receipt: Option<InferenceReceipt>,
     /// Final, usage and `[DONE]` for the client, written once all is checked.
     last: String,
@@ -3426,6 +3477,8 @@ impl Reading {
             shape: None,
             chunks: None,
             text: String::new(),
+            reader: None,
+            calls: Vec::new(),
             receipt: None,
             last: String::new(),
             error_last: false,
@@ -3487,6 +3540,8 @@ impl Reading {
                     &shape.model,
                     self.include_usage,
                 ));
+                let tools = std::mem::take(&mut self.asked.tools);
+                self.reader = (!tools.is_empty()).then(|| CallReader::new(tools, &shape.id));
                 self.shape = Some(shape);
             }
             Some(first) if *first == shape => {}
@@ -3528,7 +3583,7 @@ impl Reading {
             }
             (Phase::Content, None) => {
                 only(map, NON_FINAL)?;
-                self.delta(delta).map(Some)
+                self.delta(delta)
             }
             (Phase::Content, Some(reason)) => {
                 only(map, FINAL)?;
@@ -3548,21 +3603,41 @@ impl Reading {
             Some(Value::String(s)) => s.as_str(),
             Some(_) => return protocol("content that is not a string"),
         };
-        self.text.push_str(content);
+        let now = self.passed_on(content);
         self.phase = Phase::Content;
-        Ok(Bytes::from(self.chunks()?.role(content, None)))
+        Ok(Bytes::from(self.chunks()?.role(&now, None)))
     }
 
-    fn delta(&mut self, delta: &Map) -> Result<Bytes, Exit> {
+    /// What of `text`, the next of the answer, passes on now: all of it, but what may be a call.
+    fn passed_on(&mut self, text: &str) -> String {
+        self.text.push_str(text);
+        let Some(reader) = &mut self.reader else {
+            return text.to_string();
+        };
+        let mut now = String::new();
+        for piece in reader.push(text) {
+            match piece {
+                Piece::Text(text) => now.push_str(&text),
+                Piece::Call(call) => self.calls.push(call),
+            }
+        }
+        now
+    }
+
+    fn delta(&mut self, delta: &Map) -> Result<Option<Bytes>, Exit> {
         only(delta, &["content"])?;
         let Some(Value::String(text)) = delta.get("content") else {
             return protocol("a delta without its text");
         };
-        self.text.push_str(text);
-        Ok(Bytes::from(self.chunks()?.content(text)))
+        let now = self.passed_on(text);
+        if now.is_empty() && self.reader.is_some() {
+            return Ok(None);
+        }
+        Ok(Some(Bytes::from(self.chunks()?.content(&now))))
     }
 
-    /// The final chunk: its receipt verified over the text read so far, held.
+    /// The final chunk: its receipt verified over the text read so far, held
+    /// after the calls of that text.
     fn fin(
         &mut self,
         st: &LocalState,
@@ -3602,8 +3677,20 @@ impl Reading {
         {
             x0ne["conversation"] = json!(issued);
         }
-        let final_chunk = self.chunks()?.finish(reason, x0ne);
-        self.last.push_str(&final_chunk);
+        let rest = self.reader.take().map(CallReader::finish);
+        let chunks = self.chunks()?;
+        let mut last = String::new();
+        if let Some(rest) = rest.filter(|rest| !rest.is_empty()) {
+            last.push_str(&chunks.content(&rest));
+        }
+        for (place, call) in self.calls.iter().enumerate() {
+            last.push_str(&chunks.tool_call(place, call));
+        }
+        if !self.calls.is_empty() {
+            x0ne["signed_text"] = json!(self.text);
+        }
+        last.push_str(&chunks.finish(finish_reason(reason, &self.calls), x0ne));
+        self.last.push_str(&last);
         self.receipt = Some(receipt);
         self.phase = Phase::Usage;
         Ok(())
@@ -3857,7 +3944,8 @@ async fn relay_stream<S: FrameSource>(
 
 /// One sealed stream, from the TD's body to the local client's, frame by
 /// frame and opened by neither. The relay holds it to the bytes the
-/// session's cadence allows (`sealed_stream::max_wire_bytes`), to
+/// session's cadence allows (`sealed_stream::max_wire_bytes`, or
+/// `metered::max_metered_wire_bytes` when `metered`), to
 /// [`FRAME_SILENCE`] between frames and to [`CHAT_TIMEOUT`] in all. A body
 /// ended clean is passed on whole and its connection kept; every other end
 /// breaks the client's body, so the SDK refuses the stream, and is counted
@@ -3869,6 +3957,7 @@ async fn relay_sealed_stream<S: FrameSource>(
     out: mpsc::Sender<Out>,
     clock: Arc<dyn StreamClock>,
     started: Instant,
+    metered: bool,
 ) {
     let deadline = started + CHAT_TIMEOUT;
     let cadence = st
@@ -3876,7 +3965,11 @@ async fn relay_sealed_stream<S: FrameSource>(
         .e2e
         .as_ref()
         .map_or(E2eStream::DEFAULT, |c| c.cadence);
-    let bound = x0ne_sdk::sealed_stream::max_wire_bytes(&cadence);
+    let bound = if metered {
+        x0ne_sdk::metered::max_metered_wire_bytes(&cadence)
+    } else {
+        x0ne_sdk::sealed_stream::max_wire_bytes(&cadence)
+    };
     match read_sealed(&st, &mut source, &out, &*clock, deadline, bound).await {
         Ok(()) => {
             source.keep();
@@ -5114,6 +5207,7 @@ mod tests {
                 sampling: asked.sampling,
                 schema: schema.map(|s| crate::json_schema::canonical(s).into_boxed_slice()),
                 conversation: asked.conversation,
+                tools: Vec::new(),
             }
         }
 
@@ -5687,6 +5781,41 @@ mod tests {
                 let sealed = SealedBytes(Bytes::from_static(&[7; 64]));
                 let r = e2e_chat(State(st), None, None, None, headers, Ok(sealed)).await;
                 assert_eq!(r.status(), status, "{model}, {media}");
+                if status == 400 {
+                    let said = axum::body::to_bytes(r.into_body(), 1 << 20).await.unwrap();
+                    let said: Value = serde_json::from_slice(&said).unwrap();
+                    assert_eq!(said["error"]["message"], crate::harmony::WHOLE_ONLY);
+                }
+            }
+        }
+
+        /// SECURITY: a referenced stream asked of a gpt-oss session is refused
+        /// as one without a reference, by name and before anything leaves
+        /// (the TD here is a port nobody listens on: what is sent answers
+        /// 502); of another model's it leaves. A failure: a reference that
+        /// opens a stream gpt-oss does not have, or one refused to all.
+        #[tokio::test]
+        async fn a_referenced_stream_of_gpt_oss_never_leaves_the_relay() {
+            use x0ne_sdk::ohttp::MEDIA_TYPE_CHUNKED_REQUEST;
+            for (model, files, status) in [
+                ("gpt-oss:20b", None, 400),
+                ("m", Some("gpt-oss:20b"), 400),
+                ("m", Some("gpt-oss:120b"), 400),
+                ("qwen3:0.6b", None, 502),
+                ("m", Some("qwen3:0.6b"), 502),
+            ] {
+                MODEL_NAME.with(|m| m.set(Some(model)));
+                MODEL_FILES.with(|m| m.set(files));
+                let (st, _fatal) = state_with(&identity(), Some(no_collateral()));
+                MODEL_NAME.with(|m| m.set(None));
+                MODEL_FILES.with(|m| m.set(None));
+                let mut headers = HeaderMap::new();
+                headers.insert("content-type", MEDIA_TYPE_CHUNKED_REQUEST.parse().unwrap());
+                let reference = "3c".repeat(32).parse().unwrap();
+                headers.insert(x0ne_sdk::usage::REFERENCE_HEADER, reference);
+                let sealed = SealedBytes(Bytes::from_static(&[7; 64]));
+                let r = e2e_chat(State(st), None, None, None, headers, Ok(sealed)).await;
+                assert_eq!(r.status(), status, "{model}, {files:?}");
                 if status == 400 {
                     let said = axum::body::to_bytes(r.into_body(), 1 << 20).await.unwrap();
                     let said: Value = serde_json::from_slice(&said).unwrap();
@@ -6288,6 +6417,200 @@ mod tests {
                 *td.pointer_mut(at).unwrap() = value;
                 let e = whole_answer(&st, &td, &asked).unwrap_err();
                 assert!(!e.contains("SECRET"), "{at}: {e}");
+            }
+        }
+
+        /// A call as Qwen3 writes it after a text.
+        const CALL: &str = "\n<tool_call>\n{\"name\": \"weather\", \"arguments\": {\"city\": \"Paris\"}}\n</tool_call>";
+
+        /// A request that offers the tool `weather`.
+        fn offering_weather() -> HeldAsk {
+            HeldAsk {
+                tools: vec!["weather".into()],
+                ..HeldAsk::default()
+            }
+        }
+
+        /// [`CALL`] as OpenAI's API gives it, the first of the answer `id`.
+        fn paris(id: &str) -> Value {
+            let digits = id.strip_prefix("chatcmpl-").unwrap();
+            json!({"id": format!("call_{digits}00"), "type": "function",
+                "function": {"name": "weather", "arguments": "{\"city\": \"Paris\"}"}})
+        }
+
+        /// The calls of a whole answer that verified come as OpenAI's, the text the receipt
+        /// signs beside them; without a tool offered, or without a call, the text is the answer.
+        #[test]
+        fn the_calls_of_a_whole_answer_are_openais() {
+            let id = identity();
+            let (st, _) = state(&id);
+            let text = format!("I look.{CALL}");
+            let td = td_whole(&id, &text, (3, 1));
+            let out = whole_answer(&st, &td, &offering_weather()).unwrap();
+            assert_eq!(
+                out["choices"],
+                json!([{"index": 0, "finish_reason": "tool_calls", "message": {
+                    "role": "assistant", "content": "I look.",
+                    "tool_calls": [paris(td["id"].as_str().unwrap())]}}])
+            );
+            assert_eq!(out["x0ne"]["signed_text"], text);
+            assert_eq!(out["x0ne"]["receipt"], td["x0ne"]["receipt"]);
+
+            let mut cut = td.clone();
+            cut["choices"][0]["finish_reason"] = json!("length");
+            let out = whole_answer(&st, &cut, &offering_weather()).unwrap();
+            assert_eq!(out["choices"][0]["finish_reason"], "length");
+
+            assert_eq!(whole_answer(&st, &td, &HeldAsk::default()).unwrap(), td);
+            let plain = td_whole(&id, "Sunny.", (3, 1));
+            let out = whole_answer(&st, &plain, &offering_weather()).unwrap();
+            assert_eq!(out, plain);
+        }
+
+        /// SECURITY: no call is read in an answer that does not verify, nor quoted in why.
+        #[test]
+        fn no_call_is_read_in_a_whole_answer_that_does_not_verify() {
+            let id = identity();
+            let (st, _) = state(&id);
+            let mut td = td_whole(&id, "I look.", (3, 1));
+            td["choices"][0]["message"]["content"] = json!(format!("I look.{CALL}"));
+            let e = whole_answer(&st, &td, &offering_weather()).unwrap_err();
+            assert!(e.contains("commitment") && !e.contains("Paris"), "{e}");
+        }
+
+        /// A whole answer given as a stream has its calls too.
+        #[tokio::test]
+        async fn a_whole_answer_given_as_a_stream_has_its_calls() {
+            let id = identity();
+            let (st, _fatal) = state(&id);
+            let text = CALL.trim_start();
+            let td = td_whole(&id, text, (3, 1));
+            let answered = Ok(TdAnswer {
+                status: StatusCode::OK,
+                body: td.clone(),
+                retry_after: None,
+            });
+            let r = whole_reply(&st, answered, &offering_weather(), true, false, 1_000);
+            assert_eq!(r.status(), StatusCode::OK);
+            let body = axum::body::to_bytes(r.into_body(), 1 << 20).await.unwrap();
+            let read = Read {
+                items: vec![String::from_utf8(body.to_vec()).unwrap()],
+                last: true,
+                failed: false,
+            };
+            let events = read.events();
+            let mut call = paris(td["id"].as_str().unwrap());
+            call["index"] = json!(0);
+            assert_eq!(events[0]["choices"][0]["delta"]["content"], "");
+            assert_eq!(
+                events[1]["choices"],
+                json!([{"index": 0, "delta": {"tool_calls": [call]}, "finish_reason": null}])
+            );
+            assert_eq!(events[2]["choices"][0]["finish_reason"], "tool_calls");
+            assert_eq!(events[2]["x0ne"]["signed_text"], text);
+        }
+
+        /// SECURITY: a stream's text passes on as it comes, a call only with the end of the
+        /// stream, once its receipt verified. A failure: a client that runs a tool on words
+        /// nothing signs.
+        #[tokio::test]
+        async fn a_streams_call_is_held_until_its_receipt_verified() {
+            let id = identity();
+            let text = format!("I look.{CALL}");
+            let pieces: Vec<&str> = text
+                .as_bytes()
+                .chunks(5)
+                .map(|c| std::str::from_utf8(c).unwrap())
+                .collect();
+            for honest in [true, false] {
+                let (st, _fatal) = state(&id);
+                let signed = if honest { text.as_str() } else { "I look." };
+                let steps = td_stream(&pieces, x0ne_block(&id, signed, (3, 7)), (3, 7));
+                let clock = FakeClock::new();
+                let mut run = launch_asking(&st, &clock, steps, true, offering_weather());
+                let read = read_all(&mut run).await;
+                run.task.await.unwrap();
+                let (last, before) = read.items.split_last().unwrap();
+                assert!(before.concat().contains("I loo"), "{before:?}");
+                for held in ["tool_call", "weather", "Paris"] {
+                    assert!(!before.concat().contains(held), "{held}: {before:?}");
+                }
+                if !honest {
+                    assert_eq!(read.error().0, "receipt_verification_failed");
+                    assert!(!last.contains("Paris"), "{last}");
+                    continue;
+                }
+                assert!(read.last);
+                let events = read.events();
+                let choice = |e: &Value| e["choices"][0].clone();
+                let content: String = events
+                    .iter()
+                    .filter_map(|e| choice(e)["delta"]["content"].as_str().map(str::to_string))
+                    .collect();
+                assert_eq!(content, "I look.");
+                let at = events
+                    .iter()
+                    .position(|e| choice(e)["delta"].get("tool_calls").is_some())
+                    .expect("the call");
+                let mut call = paris(ID);
+                call["index"] = json!(0);
+                assert_eq!(
+                    choice(&events[at]),
+                    json!({"index": 0, "delta": {"tool_calls": [call]}, "finish_reason": null})
+                );
+                let fin = &events[at + 1];
+                assert_eq!(choice(fin)["finish_reason"], "tool_calls");
+                assert_eq!(fin["x0ne"]["receipt_verified"], true);
+                assert_eq!(fin["x0ne"]["signed_text"], text);
+                assert_eq!(events[at + 2]["usage"]["total_tokens"], 10);
+                assert_eq!(events[at + 3], "[DONE]");
+            }
+        }
+
+        /// What is held as a call and is none is text, given before the stream's end.
+        #[tokio::test]
+        async fn a_call_begun_and_never_ended_is_given_as_text() {
+            let id = identity();
+            let (st, _fatal) = state(&id);
+            let pieces = ["I look.", "\n<tool_call>\n{\"na", "me\": \"wea"];
+            let text = pieces.concat();
+            let steps = td_stream(&pieces, x0ne_block(&id, &text, (3, 7)), (3, 7));
+            let clock = FakeClock::new();
+            let mut run = launch_asking(&st, &clock, steps, false, offering_weather());
+            let read = read_all(&mut run).await;
+            run.task.await.unwrap();
+            assert!(read.last);
+            let events = read.events();
+            let content: String = events
+                .iter()
+                .filter_map(|e| e["choices"][0]["delta"]["content"].as_str())
+                .collect();
+            assert_eq!(content, text);
+            let fin = &events[events.len() - 2];
+            assert_eq!(fin["choices"][0]["finish_reason"], "stop");
+            assert!(fin["x0ne"].get("signed_text").is_none());
+            assert!(!read.text().contains("tool_calls"));
+        }
+
+        /// Tools leave for a TD whose model is prompted with them. For any other the relay
+        /// refuses them before anything leaves: nobody listens at the TD's address here, so
+        /// what is sent answers 502.
+        #[tokio::test]
+        async fn tools_leave_only_for_a_model_prompted_with_them() {
+            for (files, status) in [
+                (Some("qwen3:0.6b"), StatusCode::BAD_GATEWAY),
+                (Some("qwen3:14b"), StatusCode::BAD_GATEWAY),
+                (Some("ministral3:14b"), StatusCode::BAD_REQUEST),
+                (None, StatusCode::BAD_REQUEST),
+            ] {
+                MODEL_FILES.with(|m| m.set(files));
+                let (st, _fatal) = state(&identity());
+                MODEL_FILES.with(|m| m.set(None));
+                let mut body = chat_body();
+                body["tools"] = json!([{"type": "function", "function": {"name": "weather"}}]);
+                let body = JsonBytes(Bytes::from(serde_json::to_vec(&body).unwrap()));
+                let r = chat(State(st), None, None, None, Ok(body)).await;
+                assert_eq!(r.status(), status, "{files:?}");
             }
         }
 
@@ -8301,7 +8624,7 @@ mod tests {
                 for streaming in [false, true] {
                     let came = Bytes::copy_from_slice(raw.as_bytes());
                     let turn = gate.turn().await;
-                    let (body, asks) = ChatBody::read(&turn, came, streaming).expect("JSON");
+                    let (body, asks) = ChatBody::read(&turn, came, streaming, "").expect("JSON");
                     drop(turn);
                     let asks = match asks {
                         Ok(asks) => asks,
@@ -8965,7 +9288,7 @@ mod tests {
                         "json_schema": {"name": "a", "schema": schema}}})
                 .to_string();
                 let turn = gate.turn().await;
-                let (_, asks) = ChatBody::read(&turn, Bytes::from(body), false).expect("JSON");
+                let (_, asks) = ChatBody::read(&turn, Bytes::from(body), false, "").expect("JSON");
                 drop(turn);
                 let held = asks.expect("a valid request").asked;
                 let canonical = held.schema.clone().expect("its schema kept");
@@ -8975,6 +9298,32 @@ mod tests {
                 let again = again.json_schema.expect("a schema");
                 assert_eq!(again.sha256_hex(), first.sha256_hex(), "{schema}");
                 assert_eq!(again, first, "{schema}");
+            }
+        }
+
+        /// The names a call may have are those of the tools the request offers, and the TD gets
+        /// the tools as they came. A failure: a call that no client gets, or one it did not
+        /// offer the tool of.
+        #[tokio::test]
+        async fn a_request_keeps_the_names_of_the_tools_it_offers() {
+            let digest = crate::harmony::scripted::pinned("qwen3:8b");
+            let gate = Decoding::new();
+            let tool = |name: &str| json!({"type": "function", "function": {"name": name}});
+            let tools = json!([tool("weather"), tool("clock")]);
+            for (tools, choice, want) in [
+                (tools.clone(), json!("auto"), &["weather", "clock"][..]),
+                (tools, json!("none"), &[]),
+                (json!([]), json!(null), &[]),
+            ] {
+                let body = json!({"messages": [{"role": "user", "content": "hi"}],
+                    "tools": tools, "tool_choice": choice});
+                let turn = gate.turn().await;
+                let came = Bytes::from(body.to_string());
+                let (sent, asks) = ChatBody::read(&turn, came, false, &digest).expect("JSON");
+                drop(turn);
+                let sent: Value = serde_json::from_slice(&sent.bytes()).unwrap();
+                assert_eq!(sent, body);
+                assert_eq!(asks.expect("a valid request").asked.tools, want);
             }
         }
 
@@ -10651,7 +11000,7 @@ mod tests {
             assert!(body.len() <= MAX_CHAT_REQUEST && body.len() + 8 > MAX_CHAT_REQUEST);
             let gate = Decoding::new();
             let turn = gate.turn().await;
-            let (written, asks) = ChatBody::read(&turn, Bytes::from(body.clone()), true)
+            let (written, asks) = ChatBody::read(&turn, Bytes::from(body.clone()), true, "")
                 .unwrap_or_else(|not_read| panic!("not read: {not_read:?}"));
             let Err((status, why)) = asks else {
                 panic!("a field the rules do not take was taken");
@@ -11873,6 +12222,7 @@ mod tests {
                     tx,
                     clock.clone(),
                     clock.now(),
+                    false,
                 ));
                 Sealed { rx, task, seen }
             }
@@ -12258,6 +12608,7 @@ mod thinking_tests {
                 json!({"messages": [{"role": "user", "content": "hi"}],
                     "chat_template_kwargs": {"enable_thinking": on}}),
                 None,
+                "",
             )
         };
         match ask(true) {
@@ -12281,6 +12632,7 @@ mod thinking_tests {
                 json!({"messages": [{"role": "user", "content": "hi"}],
                     "reasoning_effort": effort}),
                 None,
+                "",
             );
             match asked {
                 Err((status, said)) => {

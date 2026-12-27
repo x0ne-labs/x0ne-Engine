@@ -3362,8 +3362,19 @@ pub enum SealedStream {
         retry_after: Option<u32>,
         body: hyper::body::Bytes,
     },
-    /// 2xx, and whether its content type is `message/ohttp-chunked-res`.
-    Open { chunked: bool, body: TdStream },
+    /// 2xx, and whether its content type is the one its request asked for
+    /// ([`sealed_stream_type`]).
+    Open { as_asked: bool, body: TdStream },
+}
+
+/// The content type of the TD's stream to a chunked sealed request:
+/// `metered` when that request carries a usage reference, and only then.
+pub fn sealed_stream_type(metered: bool) -> &'static str {
+    if metered {
+        x0ne_sdk::metered::MEDIA_TYPE_METERED
+    } else {
+        x0ne_sdk::ohttp::MEDIA_TYPE_CHUNKED_RESPONSE
+    }
 }
 
 /// A TD answer read whole.
@@ -3956,8 +3967,9 @@ impl TdClient {
     }
 
     /// `POST /v2/e2e/chat` for an SDK's chunked request
-    /// (`message/ohttp-chunked-req`), carried as it came, on a checked
-    /// connection, handed to it only as `by` lets it when given
+    /// (`message/ohttp-chunked-req`), carried as it came, with the carrier's
+    /// usage `reference` when it gave one (`x0ne-usage-reference`), on a
+    /// checked connection, handed to it only as `by` lets it when given
     /// (`Conn::send_by`); the TD's head `within` that long of the instant
     /// the connection is in hand ([`TdStream::since`]), not of the instant
     /// the request asked for one: the wait for a connection has its own
@@ -3967,6 +3979,7 @@ impl TdClient {
     pub async fn e2e_chat_stream(
         &self,
         sealed: hyper::body::Bytes,
+        reference: Option<&str>,
         within: std::time::Duration,
         by: Option<HandOver<'_>>,
     ) -> Result<SealedStream, TdError> {
@@ -3974,14 +3987,18 @@ impl TdClient {
         let mut conn = self.checked_by(by).await?;
         let since = tokio::time::Instant::now();
         let deadline = since + within;
-        let req = axum::http::Request::builder()
+        let mut req = axum::http::Request::builder()
             .method(axum::http::Method::POST)
             .uri("/v2/e2e/chat")
             .header(axum::http::header::HOST, &self.endpoint)
             .header(
                 axum::http::header::CONTENT_TYPE,
                 x0ne_sdk::ohttp::MEDIA_TYPE_CHUNKED_REQUEST,
-            )
+            );
+        if let Some(reference) = reference {
+            req = req.header(x0ne_sdk::usage::REFERENCE_HEADER, reference);
+        }
+        let req = req
             .body(axum::body::Body::from(sealed))
             .map_err(|e| format!("{what}: {e}"))?;
         let sent = tokio::time::timeout_at(deadline, conn.send_by(req, by, what)).await;
@@ -4010,13 +4027,13 @@ impl TdClient {
                 body,
             });
         }
-        let chunked = resp
+        let as_asked = resp
             .headers()
             .get(axum::http::header::CONTENT_TYPE)
             .and_then(|v| v.to_str().ok())
-            .is_some_and(|v| v == x0ne_sdk::ohttp::MEDIA_TYPE_CHUNKED_RESPONSE);
+            .is_some_and(|v| v == sealed_stream_type(reference.is_some()));
         Ok(SealedStream::Open {
-            chunked,
+            as_asked,
             body: TdStream {
                 body: Box::pin(resp.into_body()),
                 conn,
@@ -5917,7 +5934,10 @@ pub(crate) mod tests {
                             .e2e_chat_referenced(sealed, &"ab".repeat(32), by)
                             .await
                             .map(|_| ()),
-                        _ => client.e2e_chat_stream(sealed, LONG, by).await.map(|_| ()),
+                        _ => client
+                            .e2e_chat_stream(sealed, None, LONG, by)
+                            .await
+                            .map(|_| ()),
                     }
                 })
             };
@@ -9597,7 +9617,7 @@ pub(crate) mod tests {
             assert_eq!(kept(), 1, "the connection is kept");
             let got = timeout(
                 in_time,
-                client.e2e_chat_stream(sealed, far, Some(HandOver::before(Instant::now()))),
+                client.e2e_chat_stream(sealed, None, far, Some(HandOver::before(Instant::now()))),
             )
             .await
             .expect("chunked sealed chat, past its deadline: Late");
@@ -9685,7 +9705,7 @@ pub(crate) mod tests {
             .expect("referenced sealed chat, its caller gone: Left");
             assert_eq!(got.as_ref().err(), left);
             assert_eq!(kept(), 1, "the connection is kept");
-            let got = timeout(in_time, client.e2e_chat_stream(sealed, in_all, by()))
+            let got = timeout(in_time, client.e2e_chat_stream(sealed, None, in_all, by()))
                 .await
                 .expect("chunked sealed chat, its caller gone: Left");
             assert_eq!(got.as_ref().err(), left);

@@ -46,6 +46,7 @@
 use std::io::Read as _;
 use std::os::unix::fs::DirBuilderExt as _;
 use std::path::Path;
+use x0ne_infer::service_pins;
 use x0ne_infer::tlog::{KeyKind, NoteKey};
 use x0ne_infer::tlog_ops::{self, Consistency, Log, PinFile, Secret};
 use x0ne_infer::transparency;
@@ -63,6 +64,30 @@ USAGE:
   x0ne-engine-tlog append <log-dir> <log-secret-file> <reference>...
       Logs each reference (its SHA-256, x0ne-engine/image-reference/v1),
       writes the tiles, then the checkpoint signed by the log alone.
+  x0ne-engine-tlog check-service-pins <log-dir> <service> <document>
+      For the images and models <service> may answer with, one JSON document
+      (x0ne-engine/service-pins/v1) its clients follow: what it says, a line
+      each, to read before it is signed. Refused: what its clients would
+      refuse, a number that is not the next one in the log, an image whose
+      reference is not logged.
+  x0ne-engine-tlog check-signed-service-pins <log-dir> <signed-dir> <service> <document>
+      The same once it is signed, and nothing is logged: <document>.sig is
+      the pinned archive key's, and so is the signature of each image's
+      reference, read in <signed-dir> as it is served: references/<its
+      SHA-256>.json and .json.sig. Refused too: a reference of another
+      version, or that pins none of a machine type the document gives it.
+  x0ne-engine-tlog append-service-pins <log-dir> <log-secret-file> <signed-dir> <service> <document>
+      Logs that document (its number and its SHA-256), as append does, once
+      check-signed-service-pins passes on it. Serve the references, the
+      document and their signatures before this: a client that reads the
+      entry asks for them, and stops without them.
+  x0ne-engine-tlog verify-service-pins <log.pin> <log-dir> <signed-dir> <service> <document>
+      What a client's first visit to the log served from <log-dir> takes, on
+      its cosigned checkpoint and every entry: <document> as the last one
+      named, <document>.sig, what it says, and the entries passed over; then
+      the reference of each image, in <signed-dir> as above. Refused if
+      clients would not take the document or an image of it. Run it on what
+      is served.
   x0ne-engine-tlog witness-request <log-dir> <old-size>
       Prints the tlog-witness add-checkpoint body, from the size the witness
       last cosigned (0 the first time). POST it to <witness>/add-checkpoint.
@@ -197,6 +222,65 @@ fn reference_entry(path: &str) -> Result<Vec<u8>, String> {
     Ok(transparency::entry(&bytes))
 }
 
+fn pin_file(path: &str) -> Result<PinFile, String> {
+    let text = x0ne_infer::fsread::read_capped(Path::new(path), 64 * 1024)
+        .map_err(|e| format!("{path}: {e}"))?;
+    PinFile::parse(&String::from_utf8_lossy(&text))
+}
+
+/// `<path>` and its signature, `<path>.sig`.
+fn signed_file(path: &Path, cap: u64) -> Result<(Vec<u8>, Vec<u8>), String> {
+    let read = |path: &Path, cap| {
+        let bytes = x0ne_infer::fsread::read_capped(path, cap);
+        bytes.map_err(|e| format!("{}: {e}", path.display()))
+    };
+    let signature = x0ne_infer::reference::signature_path(path);
+    let signature = read(&signature, x0ne_infer::openpgp::MAX_SIGNATURE_BYTES)?;
+    Ok((read(path, cap)?, signature))
+}
+
+fn signed_service_pins(path: &str) -> Result<(Vec<u8>, Vec<u8>), String> {
+    signed_file(Path::new(path), service_pins::MAX_DOCUMENT_BYTES as u64)
+}
+
+/// The references of `<signed-dir>`, by SHA-256, laid out as clients ask for them.
+fn references(signed_dir: &str) -> impl Fn(&str) -> Result<(Vec<u8>, Vec<u8>), String> + '_ {
+    move |digest| {
+        let path = Path::new(signed_dir).join(format!("references/{digest}.json"));
+        signed_file(&path, x0ne_infer::reference::MAX_BYTES)
+    }
+}
+
+/// The last line of a document whose signatures were looked at.
+const SIGNED: &str = "signed by the pinned archive key, and so is the reference of every image\n";
+
+fn service_pins_file(path: &str) -> Result<Vec<u8>, String> {
+    x0ne_infer::fsread::read_capped(Path::new(path), service_pins::MAX_DOCUMENT_BYTES as u64)
+        .map_err(|e| format!("{path}: {e}"))
+}
+
+/// All that a document of service pins says, a line each: what is read before it is signed.
+fn said_of(document: &service_pins::Document, service: &str) -> String {
+    let mut out = format!("document {} of {service}\n", document.serial());
+    for i in document.images() {
+        let on = i.machine_types.join(", ");
+        let until = i.accepted_until_unix.map_or_else(String::new, |t| {
+            let (day, s) = (x0ne_infer::openpgp::utc_date(t), t % 86_400);
+            let (h, m, s) = (s / 3600, s / 60 % 60, s % 60);
+            format!(", until {day} {h:02}:{m:02}:{s:02} UTC")
+        });
+        out.push_str(&format!(
+            "image {} on {on}{until}: reference {}\n",
+            i.version, i.reference_sha256
+        ));
+    }
+    for m in document.models() {
+        out.push_str(&format!("model {}: digest {}\n", m.name, m.digest_hex));
+    }
+    out.push_str("no other image is accepted, no other model is served\n");
+    out
+}
+
 /// The commit this binary says it was built from (X0NE_GIT_SHA at build
 /// time), as the end of a verdict line.
 fn built() -> String {
@@ -244,6 +328,51 @@ fn run(args: &[&str]) -> Result<String, Fail> {
                 out.push_str(&format!("{r}: index {i}\n"));
             }
             out.push_str(&format!("checkpoint, signed by the log alone:\n{note}"));
+            Ok(out)
+        }
+        ["check-service-pins", dir, service, document] => {
+            let bytes = service_pins_file(document)?;
+            let log = Log::open(Path::new(dir))?;
+            let read = log
+                .check_service_pins(service, &bytes)
+                .map_err(|e| format!("{document}: {e}"))?;
+            Ok(said_of(&read, service) + "the reference of every image is in the log\n")
+        }
+        ["check-signed-service-pins", dir, signed_dir, service, document] => {
+            let (bytes, signature) = signed_service_pins(document)?;
+            let log = Log::open(Path::new(dir))?;
+            let key = x0ne_infer::archive_key::Anchor::production();
+            let (signed, references) = ((&bytes[..], &signature[..]), references(signed_dir));
+            let read = log
+                .check_signed_service_pins(service, signed, &references, &key, now())
+                .map_err(|e| format!("{document}: {e}"))?;
+            Ok(said_of(&read, service) + SIGNED)
+        }
+        ["append-service-pins", dir, secret, signed_dir, service, document] => {
+            let (bytes, signature) = signed_service_pins(document)?;
+            let secret = Secret::read(Path::new(secret))?;
+            let mut log = Log::open(Path::new(dir))?;
+            let key = x0ne_infer::archive_key::Anchor::production();
+            let (signed, references) = ((&bytes[..], &signature[..]), references(signed_dir));
+            let (at, note) = log
+                .append_service_pins(&secret, service, signed, &references, &key, now())
+                .map_err(|e| format!("{document}: {e}"))?;
+            Ok(format!(
+                "{document}: index {at}\ncheckpoint, signed by the log alone:\n{note}"
+            ))
+        }
+        ["verify-service-pins", pin, dir, signed_dir, service, document] => {
+            let (bytes, signature) = signed_service_pins(document)?;
+            let key = x0ne_infer::archive_key::Anchor::production();
+            let (signed, references) = ((&bytes[..], &signature[..]), references(signed_dir));
+            let (pin, log) = (pin_file(pin)?, Path::new(dir));
+            let (read, reading) =
+                tlog_ops::verify_service_pins(&pin, log, service, signed, &references, &key, now())
+                    .map_err(|e| format!("{document}: {e}"))?;
+            let mut out = said_of(&read, service) + SIGNED;
+            for entry in reading.passed_over {
+                out.push_str(&format!("passed over: {entry}\n"));
+            }
             Ok(out)
         }
         ["witness-request", dir, old] => {
@@ -375,9 +504,7 @@ fn run(args: &[&str]) -> Result<String, Fail> {
             if rest.len() > 1 || rest.iter().any(|a| a.starts_with("--")) {
                 return Err(Fail::Usage);
             }
-            let text = x0ne_infer::fsread::read_capped(Path::new(pin), 64 * 1024)
-                .map_err(|e| format!("{pin}: {e}"))?;
-            let pin = PinFile::parse(&String::from_utf8_lossy(&text))?;
+            let pin = pin_file(pin)?;
             // A new private directory: the relay's last-seen state, empty.
             let state = std::env::temp_dir().join(format!(
                 "x0ne-engine-tlog-verify.{}.{}",

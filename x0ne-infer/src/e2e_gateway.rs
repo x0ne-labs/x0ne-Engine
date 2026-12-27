@@ -38,6 +38,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use x0ne_sdk::attest::{GpuEvidence, KeyDocument, KEY_SCHEMA, MAX_GPU_EVIDENCE_BYTES};
 use x0ne_sdk::e2e::{self, Gateway, Opened, ReplayGuard, Responder, StreamResponder};
+use x0ne_sdk::metered::MEDIA_TYPE_METERED;
 use x0ne_sdk::ohttp::{MEDIA_TYPE_CHUNKED_RESPONSE, MEDIA_TYPE_RESPONSE, RESPONSE_NONCE_LEN};
 
 /// The body of every sealed request refused before its answer.
@@ -141,15 +142,16 @@ impl E2e {
     /// SECURITY: this gateway, giving each opened request the batch key its
     /// sealed body names (`x0ne.batch_secret`), a MAC under a key this boot
     /// draws now and keeps to itself, and over this boot's binding
-    /// (`crate::batch_secret`): requests share a step of a
-    /// session batch only when they carry one secret to this boot, and no
-    /// one outside it computes their key. The field leaves the body before
-    /// the chat handler reads it; a body with no valid secret is a key of
-    /// its own. Without it, every sealed request is a key of its own and the
-    /// chat validator refuses the field by its name. The TD's start-up calls
-    /// it under a session config of the scope `sealed_caller` alone
-    /// (`crate::cloud_config::CloudConfig::batches_by_secret`), which no
-    /// served writer of a config names yet.
+    /// (`crate::batch_secret`): requests that carry one secret to this boot
+    /// have one key, and no one outside it computes that key. The session
+    /// batch decides which keys share a step, by its scope. The field leaves
+    /// the body before the chat handler reads it; a body with no valid secret
+    /// is a key of its own. Without it, every sealed request is a key of its
+    /// own and the chat validator refuses the field by its name. The TD's
+    /// start-up calls it under a session config of the scope `sealed_caller`
+    /// or `across_callers` alone
+    /// (`crate::cloud_config::CloudConfig::batches_by_secret`), which the
+    /// relay writes only when asked.
     ///
     /// # Errors
     /// The boot key cannot be drawn or held
@@ -431,18 +433,31 @@ impl Usage {
     /// record. One size either way. `None` only if the model's digest is not
     /// 32 bytes of hex: no record is better than one that names another model.
     fn record(&self, status: u16, answer: &[u8]) -> Option<axum::http::HeaderValue> {
+        let value = self.signed((status == 200).then_some(answer))?;
+        axum::http::HeaderValue::from_str(&value).ok()
+    }
+
+    /// [`Self::record`]'s value for a stream whose last chunk carries the
+    /// `x0ne` block `x0ne`, or no receipt.
+    fn of_stream(&self, x0ne: Option<&str>) -> Option<String> {
+        let answer = x0ne.map(|x0ne| format!("{{\"x0ne\":{x0ne}}}"));
+        self.signed(answer.as_ref().map(String::as_bytes))
+    }
+
+    /// The record of `answer`, by the `x0ne` block it holds, signed: the
+    /// zero record for none, and for one without a receipt of this model.
+    fn signed(&self, answer: Option<&[u8]>) -> Option<String> {
         use x0ne_sdk::usage::UsageRecord;
         let key = self.server.identity.public_key().to_bytes();
         let digest =
             crate::cloud_config::hex_array::<32>(&self.server.model.model_digest_hex()).ok()?;
-        let record = (status == 200)
-            .then(|| UsageRecord::of_answer(answer, key, self.reference))
-            .flatten()
+        let record = answer
+            .and_then(|answer| UsageRecord::of_answer(answer, key, self.reference))
             .filter(|r| r.model_digest == digest)
             .unwrap_or_else(|| UsageRecord::zero(digest, key, self.reference));
         let body = record.body();
         let signature = self.server.identity.sign_usage(&body).to_bytes();
-        axum::http::HeaderValue::from_str(&x0ne_sdk::usage::header_value(&body, &signature)).ok()
+        Some(x0ne_sdk::usage::header_value(&body, &signature))
     }
 }
 
@@ -689,6 +704,12 @@ pub struct StreamTerms {
 /// stream that could end past `terms.ends` less the relay's guard is refused
 /// [`SESSION_ENDS`] inside one, the model not run; a panic of the start is a
 /// sealed 500.
+///
+/// `reference`, the carrier's, as [`answer`] takes it: the receipt signs it,
+/// and the stream leaves as [`MEDIA_TYPE_METERED`], the same chunks at the
+/// same ticks in frames, its usage record before the last, the zero record
+/// for a stream that ends without a receipt. The two busy 503s, out of
+/// service and the 400 are what they are without it, and carry none.
 #[allow(clippy::too_many_arguments)]
 pub async fn answer_stream(
     e2e: &E2e,
@@ -700,6 +721,7 @@ pub async fn answer_stream(
     now: u64,
     asked: tokio::time::Instant,
     terms: StreamTerms,
+    reference: Option<[u8; 32]>,
 ) -> Response {
     crate::server::withhold_at_entry();
     use crate::e2e_stream::{SealedStream, Start, TurnEnd};
@@ -742,11 +764,21 @@ pub async fn answer_stream(
         return refused(server.lease.refusal_at(asked)).await;
     };
     // Its batch secret out of it at once, as for a whole answer ([`answer`]).
-    let Some((body, key)) = e2e.read_opened(opened) else {
+    let Some((mut body, key)) = e2e.read_opened(opened) else {
         drop(place);
         e2e.counts.refused_open.fetch_add(1, Ordering::SeqCst);
         return refused(server.lease.refusal_at(asked)).await;
     };
+    let named = reference.as_ref();
+    if !named.is_none_or(|reference| referenced(&mut body, reference)) {
+        drop(place);
+        e2e.counts.refused_open.fetch_add(1, Ordering::SeqCst);
+        return refused(server.lease.refusal_at(asked)).await;
+    }
+    let usage = reference.map(|reference| Usage {
+        server: server.clone(),
+        reference,
+    });
     let slot = match key {
         Some(key) => slot.sealed_as(key),
         None => slot,
@@ -830,9 +862,14 @@ pub async fn answer_stream(
     }
     e2e.counts.streams.fetch_add(1, Ordering::SeqCst);
     let clock = crate::stream::Clock::every(first, tick);
-    let body = SealedStream::new(start, terms.cadence, chunks, writer, clock)
+    let mut body = SealedStream::new(start, terms.cadence, chunks, writer, clock)
         .holding(place)
         .ending(turn_end);
+    let mut media_type = MEDIA_TYPE_CHUNKED_RESPONSE;
+    if let Some(usage) = usage {
+        media_type = MEDIA_TYPE_METERED;
+        body = body.metered(Box::new(move |x0ne| usage.of_stream(x0ne)));
+    }
     // The head leaves with the first chunk, not before: its time says
     // nothing, but, over a model that keeps a line, how long the request
     // waited for the model's decision, to within a tick.
@@ -840,10 +877,7 @@ pub async fn answer_stream(
     (
         StatusCode::OK,
         [
-            (
-                axum::http::header::CONTENT_TYPE,
-                MEDIA_TYPE_CHUNKED_RESPONSE,
-            ),
+            (axum::http::header::CONTENT_TYPE, media_type),
             (
                 axum::http::HeaderName::from_static(x0ne_sdk::ohttp::INCREMENTAL.0),
                 x0ne_sdk::ohttp::INCREMENTAL.1,

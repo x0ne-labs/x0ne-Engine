@@ -483,22 +483,23 @@ fn rows() -> Vec<Row> {
             cloud: api_error(400, "n: only 1 is supported").padded(),
             relay: api_error(400, "n: only 1 is supported"),
         },
-        // Tools are refused by every router, streamed or not.
+        // Tools are read by the cloud TD, which serves a Qwen3 of the catalog
+        // here, and by its relay; refused by a TD of any other model.
         Row {
             name: "tools",
             when: When::Ready,
             asked: chat(json!({"tools": weather_tool()})),
             td: api_error(400, TOOLS).padded(),
-            cloud: api_error(400, TOOLS).padded(),
-            relay: api_error(400, TOOLS),
+            cloud: td_ok,
+            relay: relay_ok,
         },
         Row {
             name: "tools, streamed",
             when: When::Ready,
             asked: chat(json!({"tools": weather_tool(), "stream": true})),
             td: api_error(400, TOOLS).padded(),
-            cloud: api_error(400, TOOLS).padded(),
-            relay: api_error(400, TOOLS),
+            cloud: chunks(true, Usage::None),
+            relay: chunks(false, Usage::None),
         },
         Row {
             name: "a tool result in the messages",
@@ -506,8 +507,8 @@ fn rows() -> Vec<Row> {
             asked: chat(json!({"messages": [{"role": "user", "content": "weather?"},
                 {"role": "tool", "tool_call_id": "call_1", "content": "18 C"}]})),
             td: api_error(400, "messages[].tool_call_id").padded(),
-            cloud: api_error(400, "messages[].tool_call_id").padded(),
-            relay: api_error(400, "messages[].tool_call_id"),
+            cloud: api_error(400, "messages[1].tool_call_id: names no call").padded(),
+            relay: api_error(400, "messages[1].tool_call_id: names no call"),
         },
         // What axum's JSON extractor rejects, as JSON on every router, padded on
         // the TD: its sentence names where the JSON broke.

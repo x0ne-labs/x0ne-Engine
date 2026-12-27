@@ -453,7 +453,7 @@ fn https_only(upstream: &Upstream) -> anyhow::Result<bool> {
             reqwest::Url::parse(url).map_err(|e| anyhow::anyhow!("upstream URL {url:?}: {e}"))?;
         match parsed.scheme() {
             "https" => https += 1,
-            "http" if on_loopback(&parsed) => {}
+            "http" if crate::nras_http::on_loopback(&parsed) => {}
             _ => anyhow::bail!("upstream URL {url:?}: https, or plain http to a loopback address"),
         }
     }
@@ -462,14 +462,6 @@ fn https_only(upstream: &Upstream) -> anyhow::Result<bool> {
         4 => Ok(true),
         _ => anyhow::bail!("upstream URLs: all https, or all plain http to a loopback address"),
     }
-}
-
-/// The URL's host is a loopback address, written as one: no name is resolved.
-fn on_loopback(url: &reqwest::Url) -> bool {
-    url.host_str()
-        .map(|h| h.trim_start_matches('[').trim_end_matches(']'))
-        .and_then(|h| h.parse::<std::net::IpAddr>().ok())
-        .is_some_and(|ip| ip.is_loopback())
 }
 
 /// The routes of the table in front of `upstream`, the key held if given.

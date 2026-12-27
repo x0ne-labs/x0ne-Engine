@@ -233,13 +233,36 @@ fn unanswered(method: &str, url: &str, e: &reqwest::Error, egress: &Egress) -> a
     }
 }
 
-/// POST the attest request; return (overall JWT, per-GPU JWTs).
+/// The URL's host is a loopback address, written as one: no name is resolved.
+pub(crate) fn on_loopback(url: &reqwest::Url) -> bool {
+    url.host_str()
+        .map(|h| h.trim_start_matches('[').trim_end_matches(']'))
+        .and_then(|h| h.parse::<std::net::IpAddr>().ok())
+        .is_some_and(|ip| ip.is_loopback())
+}
+
+/// Whether a key may be sent to `url`: https, or plain http to a loopback
+/// address.
+fn takes_a_key(url: &str) -> bool {
+    reqwest::Url::parse(url).is_ok_and(|u| match u.scheme() {
+        "https" => true,
+        "http" => on_loopback(&u),
+        _ => false,
+    })
+}
+
+/// POST the attest request; return (overall JWT, per-GPU JWTs). A direct call
+/// with a key goes over https, or to a loopback address: any other is refused
+/// before anything is sent.
 pub async fn attest_gpu(
     url: &str,
     req: &AttestRequest,
     key: Option<&NrasKey>,
     egress: &Egress,
 ) -> anyhow::Result<(String, Vec<(String, String)>)> {
+    if key.is_some() && !egress.is_socket() && !takes_a_key(url) {
+        anyhow::bail!("NRAS's URL is not https: an NVIDIA key is not sent to it");
+    }
     let mut post = client(egress)?.post(url).json(req);
     if let Some(key) = key {
         post = key.bearer(post);
@@ -356,6 +379,7 @@ fn percent_decode(s: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::nras_client::NRAS_URL;
     use axum::routing::{get, post};
 
     /// A local mock speaking NRAS's unified-EAT shape. This tests OUR
@@ -569,6 +593,57 @@ mod tests {
             *seen.lock().unwrap(),
             vec![Some(format!("Bearer {KEY}")), None]
         );
+    }
+
+    /// SECURITY: a key goes over https, or to a loopback address written as
+    /// one; to any other address nothing is sent, not even the evidence.
+    /// Without a key the call is the one of before. A failure is a key read
+    /// by whoever is on the path.
+    #[tokio::test]
+    async fn a_key_is_not_sent_over_plain_http() {
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let base = nras_requiring(seen.clone()).await;
+        let key = NrasKey::parse(KEY.as_bytes()).unwrap();
+        let port = base.rsplit(':').next().unwrap();
+        let named = format!("http://localhost:{port}/v4/attest/gpu");
+        let err = attest_gpu(&named, &one_gpu_request(), Some(&key), &Egress::Direct)
+            .await
+            .unwrap_err();
+        let text = format!("{err:?}");
+        assert!(text.contains("not https"), "{text}");
+        assert!(!text.contains("nvapi-"), "{text}");
+        assert_eq!(*seen.lock().unwrap(), vec![], "nothing reached the server");
+
+        let err = attest_gpu(&named, &one_gpu_request(), None, &Egress::Direct)
+            .await
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("401"), "{err:#}");
+        assert_eq!(*seen.lock().unwrap(), vec![None]);
+    }
+
+    #[test]
+    fn a_key_goes_over_https_or_to_a_loopback_address() {
+        for url in [
+            NRAS_URL,
+            "https://nras.example/v4/attest/gpu",
+            "http://127.0.0.1:8080/v4/attest/gpu",
+            "http://[::1]:8080/v4/attest/gpu",
+        ] {
+            assert!(takes_a_key(url), "{url}");
+        }
+        for url in [
+            "http://nras.attestation.nvidia.com/v4/attest/gpu",
+            "http://localhost:8080/v4/attest/gpu",
+            "http://127.0.0.1.nras.example/v4/attest/gpu",
+            "http://127.0.0.1@nras.example/v4/attest/gpu",
+            "http://192.0.2.1/v4/attest/gpu",
+            "http://[fd00::1]/v4/attest/gpu",
+            "ftp://127.0.0.1/v4/attest/gpu",
+            "nras.attestation.nvidia.com",
+            "",
+        ] {
+            assert!(!takes_a_key(url), "{url}");
+        }
     }
 
     /// A refusal carries NRAS's status and words, never the key, even when

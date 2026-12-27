@@ -67,7 +67,7 @@ pub fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-fn b64(bytes: &[u8]) -> String {
+pub(crate) fn b64(bytes: &[u8]) -> String {
     base64::engine::general_purpose::STANDARD.encode(bytes)
 }
 
@@ -83,7 +83,7 @@ pub fn b64_canonical(s: &str) -> Result<Vec<u8>, String> {
     Ok(v)
 }
 
-fn hash_of(s: &str) -> Result<Hash, String> {
+pub(crate) fn hash_of(s: &str) -> Result<Hash, String> {
     let v = b64_canonical(s)?;
     v.as_slice()
         .try_into()

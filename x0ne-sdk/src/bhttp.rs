@@ -442,7 +442,8 @@ impl ResponseReader {
                 }
                 ReadAt::FieldName | ReadAt::FieldValue => {
                     let name = self.at == ReadAt::FieldName;
-                    if name && self.headers.len() == MAX_FIELDS {
+                    // Nothing read yet: the byte to come may end the head.
+                    if name && !rest.is_empty() && self.headers.len() == MAX_FIELDS {
                         return Err(BhttpError::Fields(MAX_FIELDS));
                     }
                     let what = if name { "field name" } else { "field value" };

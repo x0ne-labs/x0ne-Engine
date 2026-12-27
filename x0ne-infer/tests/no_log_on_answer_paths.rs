@@ -12,12 +12,16 @@ const CLAIM: &str = "No log macro in this file";
 
 /// The files that must carry it: the streamed body, its SSE encoding, the
 /// local OpenAI-compatible API and the e2e gateway, which all hold the
-/// answer's text (the gateway the question's too).
+/// answer's text (the gateway the question's too); the readers of a caller's
+/// tools, their arguments and their results.
 const MUST_CLAIM: &[&str] = &[
     "src/stream.rs",
     "src/sse.rs",
     "src/local_api.rs",
     "src/e2e_gateway.rs",
+    "src/tools.rs",
+    "src/tools/calls.rs",
+    "src/tools/qwen3.rs",
 ];
 
 /// What a log line looks like: `tracing` and `log` macros, the standard

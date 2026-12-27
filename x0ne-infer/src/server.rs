@@ -518,7 +518,7 @@ fn admit_chat(
     ),
     (StatusCode, String),
 > {
-    if req.messages.is_empty() {
+    if req.messages.is_empty() && req.tools.is_none() {
         return Err((StatusCode::BAD_REQUEST, "messages is empty".into()));
     }
     // SECURITY: this server has ONE model, the one its digest and its
@@ -552,7 +552,11 @@ fn admit_chat(
                 crate::harmony::NO_REASONING_EFFORT.into(),
             ));
         }
-        let prompt = if req.thinking {
+        // Tools: read only for a model of that template (`Reads::of`), whose
+        // prompt is written here, tools and calls in its text.
+        let prompt = if let Some(asked) = &req.tools {
+            Ok(asked.prompt())
+        } else if req.thinking {
             state.model.try_thinking_prompt(&req.messages)
         } else {
             state.model.try_chat_prompt(&req.messages)
@@ -687,8 +691,8 @@ async fn chat_whole(
         // The caller is the sink: gone, the generation stops at its next
         // step; so it does once the lease has ended (`ServingLease::run_live`).
         let mut caller = caller;
-        // A batching model serves the request in steps of its key's requests
-        // only; a model of one request at a time computes it as before.
+        // A batching model serves the request in steps it may share; a model
+        // of one request at a time computes it as before.
         let batched = state.model.isolation().requests_batched_within_client;
         let harmony = effort.is_some();
         #[cfg(any(test, feature = "step-keys"))]
@@ -1483,6 +1487,9 @@ pub fn generate_error(e: anyhow::Error) -> (StatusCode, String) {
     if let Some(too_long) = e.downcast_ref::<crate::backend::PromptTooLong>() {
         return (StatusCode::PAYLOAD_TOO_LARGE, too_long.to_string());
     }
+    if let Some(why) = e.downcast_ref::<crate::session_batch::SecretRequired>() {
+        return (StatusCode::BAD_REQUEST, why.to_string());
+    }
     if let Some(over) = e.downcast_ref::<crate::backend::OverClass>() {
         return (StatusCode::PAYLOAD_TOO_LARGE, over.to_string());
     }
@@ -2148,7 +2155,8 @@ impl AdmissionSlot {
     /// batches by secret (`AdmissionSlot::sealed_as`), else, as a request to a
     /// server that pins no client, a key of its own
     /// ([`crate::backend::BatchKey::alone`]). A batch never puts two keys in
-    /// one step (`core_batch`, `session_batch`).
+    /// one step (`core_batch`, `session_batch`), except two sealed ones under
+    /// the session scope `across_callers`.
     pub fn batch_key(&self, route: Route) -> crate::backend::BatchKey {
         match (route, self.batch_client, self.sealed_key) {
             (Route::Chat, Some(spki), _) => crate::backend::BatchKey::Client(spki),
@@ -6041,7 +6049,9 @@ pub(crate) mod tests {
                 let body = &rest[rest.find("{\n").unwrap() + 2..];
                 let first = body.lines().next().unwrap().trim();
                 let name = format!("{file} {name}");
-                if first.ends_with("withhold_at_entry();") {
+                // The whole line: a call commented out ends the same way.
+                let call = first.strip_prefix("crate::server::").unwrap_or(first);
+                if call == "withhold_at_entry();" {
                     held.push(name);
                 } else {
                     open.push(name);
@@ -9230,26 +9240,87 @@ pub(crate) mod tests {
 
     /// A gpt-oss prompt past the served context is a 413 whose words name that
     /// context, before its model is opened, though the adapter prepares for a
-    /// longer one; one within it is answered. A failure: a computation, and a
-    /// receipt, past what the service says it serves.
+    /// longer one; one within it is answered, the longest, 8191 tokens, with
+    /// its one token; at 8192 and 8193 the 413. `GET /v1/models` lists the
+    /// same bound. A failure: a computation, and a receipt, past what the
+    /// service says it serves.
     #[tokio::test]
     async fn a_gpt_oss_prompt_past_the_served_context_is_a_413() {
         let model = GptOss::new(ANSWERED);
         let opened = model.opened.clone();
         let addr = spawn_serving_under(Box::new(model), short_tick(), 64).await;
-        for (words, expected) in [(3000, 413), (1000, 200)] {
+        let asked = |words: usize| {
             let text = vec!["river"; words].join(" ");
-            let body = serde_json::json!({"messages": [{"role": "user", "content": text}],
-                "max_completion_tokens": 64});
-            let (status, v) = post_json(addr, &body).await;
+            serde_json::json!({"messages": [{"role": "user", "content": text}],
+                "max_completion_tokens": 64})
+        };
+        for (words, expected) in [(9000, 413), (3000, 200), (1000, 200)] {
+            let (status, v) = post_json(addr, &asked(words)).await;
             assert_eq!(status, expected, "{words}: {v}");
             if expected == 413 {
                 let said = v["error"]["message"].as_str().unwrap();
-                assert!(said.contains("2048"), "{said}");
+                assert!(said.contains("8192"), "{said}");
                 assert!(opened.lock().unwrap().is_empty(), "the model was opened");
             }
         }
-        assert_eq!(opened.lock().unwrap().len(), 1);
+        let frame = {
+            let opened = opened.lock().unwrap();
+            assert_eq!(opened.len(), 2);
+            opened[1].len() - 1000
+        };
+        for (tokens, expected) in [(8191, 200), (8192, 413), (8193, 413)] {
+            let (status, v) = post_json(addr, &asked(tokens - frame)).await;
+            assert_eq!(status, expected, "{tokens}: {v}");
+            if expected == 200 {
+                let counted = (
+                    &v["usage"]["prompt_tokens"],
+                    &v["usage"]["completion_tokens"],
+                );
+                assert_eq!(counted, (&8191.into(), &1.into()), "{v}");
+                assert_eq!(v["choices"][0]["finish_reason"], "length", "{v}");
+            }
+        }
+        let opened = opened.lock().unwrap();
+        assert_eq!((opened.len(), opened[2].len()), (3, 8191));
+        let listed = reqwest::get(format!("http://{addr}/v1/models"));
+        let listed: serde_json::Value = listed.await.unwrap().json().await.unwrap();
+        assert_eq!(listed["data"][0]["context_length"], 8192, "{listed}");
+    }
+
+    /// A gpt-oss answer that fills the served context, asked for more, stops at 8192 tokens, the
+    /// prompt's among them, with `length`; the receipt signs both counts and both channels, and
+    /// x0ne-sdk checks them. The question after it gets its own whole answer. A failure: a long
+    /// answer cut short, unsigned, or one that changes the next.
+    #[tokio::test]
+    async fn a_gpt_oss_answer_that_fills_the_context_is_signed_and_checks() {
+        let said = |words: usize| vec!["Paris"; words].join(" ");
+        let long = format!(
+            "<|channel|> analysis <|message|> {} <|end|> <|start|> assistant \
+             <|channel|> final <|message|> {} <|return|>",
+            said(5000),
+            said(5000)
+        );
+        let model = GptOss::new(&long);
+        let addr = spawn_serving_under(Box::new(model), short_tick(), 16_384).await;
+        let mut texts = Vec::new();
+        for _ in 0..2 {
+            let extra = serde_json::json!({"max_completion_tokens": 16_384});
+            let (status, v) = post_json(addr, &gpt_oss_asked(extra)).await;
+            assert_eq!(status, 200, "{}", v["error"]);
+            assert_eq!(v["choices"][0]["finish_reason"], "length");
+            let (rcpt, _) = receipt_of(&v);
+            assert_eq!(rcpt.prompt_tokens + rcpt.completion_tokens, 8192);
+            assert_eq!(v["usage"]["total_tokens"], 8192);
+            let whole = serde_json::to_vec(&v).unwrap();
+            let checked = x0ne_sdk::receipt::check_answer(&whole, &key_of(&v), None)
+                .expect("the SDK checks an answer of the whole context");
+            assert_eq!(checked.reasoning, Some(said(5000)));
+            // Beside the two texts, the 9 markers and names the script writes around them.
+            let written = rcpt.completion_tokens as usize - 5000 - 9;
+            assert_eq!(checked.text, said(written));
+            texts.push(checked.text);
+        }
+        assert_eq!(texts[0], texts[1]);
     }
 
     /// The tests of this module held on the host's clock: `make ci` runs them
@@ -9834,4 +9905,7 @@ pub(crate) mod tests {
             assert!(took < std::time::Duration::from_secs(6), "{took:?}");
         }
     }
+
+    /// Tool calling, on the served path.
+    mod tools_served;
 }

@@ -3,9 +3,13 @@ PATH=/usr/sbin:/usr/bin:/sbin:/bin
 export PATH
 unset TMPDIR CDPATH TAR_OPTIONS GZIP POSIXLY_CORRECT
 # x0ne Engine installer, for Linux x86_64 with glibc. It downloads a release of
-# x0ne-Engine, verifies it, puts its binaries in ~/.local/lib/x0ne/<tag>/ and
-# the commands x0ne, x0ne-engine and x0ne-engine-proxy, links to them, in
-# ~/.local/bin. There only: elsewhere, the Debian package (docs/install.md).
+# x0ne-Engine, verifies it, puts its binaries in ~/.local/lib/x0ne/<tag>/,
+# x0ne-proxy beside them and what comes with x0ne-proxy (its documents, its
+# pins, and proxy-pins.py, which writes the pins of another image: its
+# README says how) in ~/.local/lib/x0ne/<tag>/proxy/, and the commands x0ne, x0ne-engine
+# and x0ne-engine-proxy, links to them, in ~/.local/bin (x0ne runs the
+# x0ne-proxy beside it: no command of that name is made). There only:
+# elsewhere, the Debian package (docs/install.md).
 #
 #   sh install.sh [--version VERSION] [--replace-x0ne] | --uninstall | --help
 #
@@ -46,30 +50,54 @@ unset TMPDIR CDPATH TAR_OPTIONS GZIP POSIXLY_CORRECT
 # seen private, each file it writes there checked to be private too. Each
 # download is one transfer (curl -q: no .curlrc; no URL pattern, no retry),
 # capped in size (it reaches the disk through head -c) and in time (curl's
-# limits, and timeout around curl). The signature of SHA256SUMS (ssh-keygen
-# -Y verify, the release key below), then the archive's checksum, are
-# verified before anything is extracted; the archive must hold its top
-# directory and the eight regular files the release workflow packs, each
-# once, and nothing else. Every program whose output decides a check has its
-# status checked: none is lost in a pipeline. The new x0ne --version runs
-# before anything is replaced, and the names of the commands are read again,
-# as they were once the lock was held. Then a receipt, the SHA-256 and the name of
-# each of the eight files and the text of the three links, and each of the
-# eight files, get their names in ~/.local/lib/x0ne/<tag>/ by a hard link
-# made there, renamed in that directory: never by a copy (no hard link
-# crosses a mount point: refused); the x0ne now there runs again, from
-# there; and each command's link, once it is seen to lead to its program,
-# is put onto its name by one rename. A name that ls -ldn cannot examine is
-# never taken for one that is not there: it stops the run. Nothing is
-# removed but by its name: no rm -r, here or in --uninstall, which takes no
-# --version (X0NE_ENGINE_VERSION is not read for it) and goes by the
-# receipts: in each directory of ~/.local/lib/x0ne with the name of a
-# release, held as the four above, it removes the files whose name and
-# SHA-256 are a line of the receipt, then the commands that are links whose
-# text is one, each only once the program it leads to is gone (a command
-# whose program stays, stays with it, and is named), then the receipt and
-# that directory if it holds nothing else (rmdir), and nothing else: what
-# no receipt lists is kept, and named, a command too. An install made by 0.2.0-beta.8 (~/.local/lib/x0ne/bin) left
+# limits, and timeout around curl). Four downloads, no other request:
+# SHA256SUMS, its signature, then two archives, x0ne Engine's and
+# x0ne-proxy's, which that one list must name both (a release that lacks
+# the second is refused: never x0ne Engine alone). The signature of
+# SHA256SUMS (ssh-keygen -Y verify, the release key below), then the
+# checksum of each archive, are verified before either is listed or
+# extracted, and both are listed before either is extracted. The first must
+# hold its top directory and the eight regular files the release workflow
+# packs, each once, and nothing else. The second, its top directory,
+# x0ne-proxy and the nine regular files ci/proxy-pack.sh packs with it,
+# each once, and under pins/ directories and regular files alone, three
+# names deep at most, each name a letter or a digit then letters, digits,
+# dots, underscores and hyphens (no link, hard link, device or pipe, no
+# name twice, no . or .., no path from /), one pins/<image>/pins.toml at
+# least, no directory without a file, MAX_PROXY_ENTRIES entries at most.
+# The modes are set here, each (0755 a binary, 0644 any other file, 0755 a
+# directory of the install), never the archive's. Every program whose
+# output decides a check has its status checked: none is lost in a
+# pipeline. The new x0ne --version runs before anything is replaced, the
+# new x0ne-proxy given a second name beside it (a hard link), and must
+# print the line of x0ne-engine and the line "x0ne-proxy <version>", whole;
+# and the names of the commands are read again, as they were once the lock
+# was held. Then a receipt, the SHA-256 and the name of each file installed
+# (the eight, x0ne-proxy, proxy/<path> for each other file of its archive)
+# and the text of the three links, and each of those files, get their names
+# in ~/.local/lib/x0ne/<tag>/, or in the directory under its proxy/ that
+# the archive gives the file, by a hard link made in the directory of that
+# name, renamed there: never by a copy (no hard link crosses a mount point:
+# refused); each directory under proxy/ that is there is held as the four
+# above before any file is put in place, and each is made 0755, and held,
+# before the first file that goes under proxy/; the x0ne now there runs again,
+# from there; and each command's link, once it is seen to lead to its
+# program, is put onto its name by one rename. A name that ls -ldn cannot
+# examine is never taken for one that is not there: it stops the run.
+# Nothing is removed but by its name: no rm -r, here or in --uninstall,
+# which takes no --version (X0NE_ENGINE_VERSION is not read for it) and
+# goes by the receipts: in each directory of ~/.local/lib/x0ne with the
+# name of a release, held as the four above, it removes the files whose
+# name and SHA-256 are a line of the receipt (of the eight names, and of
+# x0ne-proxy and the proxy/<path> the receipt lists, a path of the names
+# above, under directories held the same way), then the commands that are
+# links whose text is one, each only once the program it leads to is gone
+# (a command whose program stays, stays with it, and is named), then each
+# directory under proxy/ that holds nothing more (rmdir, the deeper first),
+# then the receipt and that directory if it holds nothing else (rmdir), and
+# nothing else: what no receipt lists is kept, and named, a command too. A
+# receipt of the eight files alone, as an install before x0ne-proxy left,
+# is gone by as it was. An install made by 0.2.0-beta.8 (~/.local/lib/x0ne/bin) left
 # no receipt: the SHA-256 of its four binaries and the text of its three
 # links are written below, and it is removed by them, the same way. All of
 # it is examined before anything is removed; what it set out to remove and
@@ -92,6 +120,14 @@ ASSET="${TOP}.tar.gz"
 BINS="x0ne x0ne-engine x0ne-engine-cloud x0ne-engine-proxy"
 DOCS="LICENSE LICENSING.md NOTICE THIRD_PARTY_LICENSES.html"
 LINKS="x0ne x0ne-engine x0ne-engine-proxy"
+# x0ne-proxy's archive, of the same release and in the same SHA256SUMS: what
+# it holds in PTOP/, regular files all, beside pins/ (ci/proxy-pack.sh).
+PTOP="x0ne-proxy-x86_64-unknown-linux-musl"
+PASSET="${PTOP}.tar.gz"
+PBIN="x0ne-proxy"
+PDOCS="README.md SECURITY.md LICENSE LICENSING.md NOTICE THIRD_PARTY_LICENSES.html RELEASE_NOTES.md pins.example.toml proxy-pins.py"
+# The most entries that archive may list. That of 2026-12-24 lists 34.
+MAX_PROXY_ENTRIES=1024
 # The receipt an install leaves in a release's directory: what --uninstall goes by.
 RECEIPT=".x0ne-receipt"
 # What stands for the receipt of an install made by 0.2.0-beta.8, which left
@@ -150,7 +186,8 @@ x0ne Engine installer
   sh install.sh --uninstall         remove what this script installed, every version
   sh install.sh --help              this help
 
-The binaries go to ~/.local/lib/x0ne/v<version>/; the commands x0ne,
+The binaries go to ~/.local/lib/x0ne/v<version>/, x0ne-proxy with them
+(its documents, its pins and proxy-pins.py under proxy/ there); the commands x0ne,
 x0ne-engine and x0ne-engine-proxy, links to them, to ~/.local/bin.
 Elsewhere: the Debian package (docs/install.md).
 Environment: X0NE_ENGINE_VERSION (default: ${VERSION}),
@@ -328,27 +365,42 @@ verify_signature() {
         die "the signed SHA256SUMS is not the list of ${TAG}: its first line is '${first}', not '# x0ne-Engine ${TAG}'. ${NOTHING}"
 }
 
+# download_archive <asset>: one of the two archives, each under the same caps
+# of size and of time. x0ne-proxy's, which the signed list names, and which
+# is not served, is refused as any that is missing: nothing is installed.
 download_archive() {
-    say "Downloading $(release_url "$ASSET")"
-    if ! fetched "$(release_url "$ASSET")" "${WORK}/${ASSET}" "$MAX_ARCHIVE_BYTES" "$MAX_ARCHIVE_SECONDS"; then
+    say "Downloading $(release_url "$1")"
+    if ! fetched "$(release_url "$1")" "${WORK}/$1" "$MAX_ARCHIVE_BYTES" "$MAX_ARCHIVE_SECONDS"; then
+        if [ "$status" = 404 ] && [ "$1" = "$PASSET" ]; then
+            die "no ${PASSET} in ${TAG}, though its SHA256SUMS lists it: x0ne-proxy is installed with x0ne Engine, never one without the other. ${NOTHING}"
+        fi
         if [ "$status" = 404 ]; then
             die "no release archive for this platform in ${TAG}. ${NOTHING} Build from source instead: README.md in https://github.com/${REPO}"
         fi
-        die "download of ${ASSET} failed: ${why}. ${NOTHING}"
+        die "download of $1 failed: ${why}. ${NOTHING}"
     fi
 }
 
-verify_checksum() {
-    expected=$(awk -v f="$ASSET" '$2 == f || $2 == "*" f { print $1 }' "${WORK}/SHA256SUMS") ||
+# sum_of <asset>: expected, the SHA-256 the signed list gives that name, or
+# the refusal. Asked of x0ne-proxy's archive before either archive is
+# requested: a release whose list does not name it is not installed, x0ne
+# Engine alone neither.
+sum_of() {
+    expected=$(awk -v f="$1" '$2 == f || $2 == "*" f { print $1 }' "${WORK}/SHA256SUMS") ||
         die "SHA256SUMS could not be read (awk). ${NOTHING}"
-    [ -n "$expected" ] || die "${ASSET} is not listed in SHA256SUMS: refusing to install. ${NOTHING}"
+    [ -n "$expected" ] || die "$1 is not listed in SHA256SUMS: refusing to install. ${NOTHING}"
+}
+
+# verify_checksum <asset>: the archive downloaded is the one the list names.
+verify_checksum() {
+    sum_of "$1"
     # From its input: sha256sum puts a \ before the sum of a name it escapes (a
     # \ or a line feed in HOME's path), which the list does not have.
-    actual=$(sha256sum <"${WORK}/${ASSET}") || die "the SHA-256 of ${ASSET} could not be computed (sha256sum). ${NOTHING}"
+    actual=$(sha256sum <"${WORK}/$1") || die "the SHA-256 of $1 could not be computed (sha256sum). ${NOTHING}"
     actual=${actual%% *}
     [ "$expected" = "$actual" ] ||
-        die "checksum MISMATCH for ${ASSET}: expected ${expected}, got ${actual}. ${NOTHING}"
-    say "Checksum verified (SHA-256)"
+        die "checksum MISMATCH for $1: expected ${expected}, got ${actual}. ${NOTHING}"
+    say "Checksum verified (SHA-256): $1"
 }
 
 # unpack: the verified archive, listed before tar extracts it, each listing
@@ -357,10 +409,13 @@ verify_checksum() {
 # entries (tar -tv), as many and in that order: a directory for TOP/, a
 # regular file for each of the eight (no directory under a program's name, no
 # link, hard link, device or pipe). awk says ok, or the first that is not, and
-# anything but ok refuses. Extracted in the work directory, owned by whoever
-# runs this; the modes set, each (0755 the binaries, 0644 the license files:
-# no setuid, no write but yours); then the new x0ne must run there (runs).
-# Nothing is replaced before.
+# anything but ok refuses. Then x0ne-proxy's archive, listed and held to its
+# own rule (proxy_listed): neither is extracted before both passed. Extracted
+# in the work directory, owned by whoever runs this; the modes set, each
+# (0755 the binaries, 0644 the license files: no setuid, no write but yours);
+# x0ne-proxy's alike, its binary given a second name beside the new x0ne
+# (proxy_extracted); then the new x0ne must run there (runs). Nothing is
+# replaced before.
 unpack() {
     a=${WORK}/${ASSET}
     { tar -tzf "$a" >"${WORK}/names" && tar -tvzf "$a" >"${WORK}/entries"; } ||
@@ -385,16 +440,117 @@ unpack() {
             print "ok"
         }' "${WORK}/names" "${WORK}/entries") || bad=
     [ "$bad" = ok ] || die "${ASSET} holds ${bad:-what awk could not read}. ${NOTHING}"
+    proxy_listed
     tar -xzf "$a" -C "$WORK" --no-same-owner || die "cannot extract ${ASSET}. ${NOTHING}"
     t=${WORK}/${TOP}
     chmod 0700 "$t" || die "cannot set the mode of ${t}. ${NOTHING}"
     for f in $BINS; do chmod 0755 "${t}/${f}" || die "cannot set the mode of ${t}/${f}. ${NOTHING}"; done
     for f in $DOCS; do chmod 0644 "${t}/${f}" || die "cannot set the mode of ${t}/${f}. ${NOTHING}"; done
+    proxy_extracted
     runs "$t" || die "the downloaded x0ne ${why}. ${NOTHING}"
 }
 
+# proxy_listed: x0ne-proxy's archive, verified, listed as the other is, its
+# two listings written to files of the work directory. The names: PTOP/;
+# PTOP/<PBIN and each of PDOCS>, each once; under PTOP/pins/, one to three
+# names deep (pins/<image>/pins.toml, pins/<image>/<model>/<file>), each
+# name a letter or a digit, then letters, digits, dots, underscores and
+# hyphens, every one of them written out (a range would follow the locale):
+# no name is . or .., none starts at /, none holds a \ that tar wrote for
+# another character; a final / for a directory, two names deep at most. No
+# other name, none twice, MAX_PROXY_ENTRIES at most. The entries, as many and
+# in that order: a directory where the name ends with /, a regular file
+# elsewhere (no link, hard link, device or pipe). Then: PTOP/ and the ten
+# files there, one pins/<image>/pins.toml at least, no file that is also a
+# directory of another, no directory without a file under it. awk says ok,
+# then the files under pins/ on one line and their directories on the next,
+# the shallower first, or the first thing that is not so; anything else
+# refuses. PPINS and PDIRS are given those two lines here, and only here:
+# the names put in place, and the names the clean-up removes, each by its own.
+proxy_listed() {
+    pa=${WORK}/${PASSET}
+    { tar -tzf "$pa" >"${WORK}/pnames" && tar -tvzf "$pa" >"${WORK}/pentries"; } ||
+        die "cannot list ${PASSET} (tar). ${NOTHING}"
+    mine "${WORK}/pnames"
+    mine "${WORK}/pentries"
+    bad=$(awk -v top="$PTOP" -v names="$PBIN $PDOCS" -v max="$MAX_PROXY_ENTRIES" '
+        BEGIN {
+            al = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
+            c = "[" al "][" al "._-]*"
+            pre = top "/"
+            k = split(names, f, " ")
+            for (i = 1; i <= k; i++) fixed[f[i]] = 1
+        }
+        b { next }
+        FILENAME == ARGV[1] {
+            m = FNR
+            r = substr($0, length(pre) + 1)
+            if (FNR > max) { print "more than " max " entries"; b = 1 }
+            else if (seen[$0]++) { print "the name " $0 " twice"; b = 1 }
+            else if (substr($0, 1, length(pre)) != pre) { print "the name " $0 ", which the release does not pack"; b = 1 }
+            else if (r == "" || r == "pins/") kind[FNR] = "d"
+            else if (r in fixed) kind[FNR] = "-"
+            else if (r ~ ("^pins/" c "/$") || r ~ ("^pins/" c "/" c "/$")) { kind[FNR] = "d"; dirs[++nd] = substr(r, 1, length(r) - 1) }
+            else if (r ~ ("^pins/" c "$") || r ~ ("^pins/" c "/" c "$") || r ~ ("^pins/" c "/" c "/" c "$")) {
+                kind[FNR] = "-"; file[++nf] = r; isfile[r] = 1
+                if (r ~ ("^pins/" c "/pins[.]toml$")) toml++
+            }
+            else { print "the name " $0 ", which the release does not pack"; b = 1 }
+            next
+        }
+        { n++ }
+        FNR <= m && substr($0, 1, 1) != kind[FNR] { print "an entry that is not " (kind[FNR] == "d" ? "a directory" : "a regular file") ", as the release packs it: " $0; b = 1 }
+        END {
+            if (b) exit
+            if (!(pre in seen)) { print "no entry " pre; exit }
+            for (i = 1; i <= k; i++) if (!((pre f[i]) in seen)) { print "no entry " pre f[i]; exit }
+            if (n != m) { print "a detailed listing of " n + 0 " lines, not " m + 0; exit }
+            if (!toml) { print "no entry " pre "pins/<image>/pins.toml"; exit }
+            for (i = 1; i <= nf; i++) {
+                q = split(file[i], p, "/")
+                d = ""
+                for (j = 1; j < q; j++) {
+                    d = (j == 1) ? p[1] : d "/" p[j]
+                    if (d in isfile) { print "the name " pre d ", a file with another under it"; exit }
+                    if (!(d in under)) { under[d] = 1; lv[j] = lv[j] " " d }
+                }
+            }
+            for (i = 1; i <= nd; i++) if (!(dirs[i] in under)) { print "the directory " pre dirs[i] "/, with no file under it"; exit }
+            print "ok"
+            for (i = 1; i <= nf; i++) printf "%s%s", (i > 1 ? " " : ""), file[i]
+            printf "\n"
+            print substr(lv[1] lv[2] lv[3], 2)
+        }' "${WORK}/pnames" "${WORK}/pentries") || bad=
+    case $bad in
+        "ok${NL}"*"${NL}"*) ;;
+        *) die "${PASSET} holds ${bad:-what awk could not read}. ${NOTHING}" ;;
+    esac
+    bad=${bad#"ok${NL}"}
+    PPINS=${bad%%"${NL}"*}
+    PDIRS=${bad#*"${NL}"}
+}
+
+# proxy_extracted: x0ne-proxy's archive, listed and held to its rule,
+# extracted in the work directory as the other, owned by whoever runs this;
+# the modes set, each (0700 its directories there, 0755 its binary, 0644
+# every other file), never the archive's. Then its binary given a second
+# name beside the new x0ne, a hard link in the work directory, which copies
+# nothing: x0ne --version looks for x0ne-proxy next to itself.
+proxy_extracted() {
+    tar -xzf "${WORK}/${PASSET}" -C "$WORK" --no-same-owner || die "cannot extract ${PASSET}. ${NOTHING}"
+    p=${WORK}/${PTOP}
+    chmod 0700 "$p" || die "cannot set the mode of ${p}. ${NOTHING}"
+    for f in $PDIRS; do chmod 0700 "${p}/${f}" || die "cannot set the mode of ${p}/${f}. ${NOTHING}"; done
+    chmod 0755 "${p}/${PBIN}" || die "cannot set the mode of ${p}/${PBIN}. ${NOTHING}"
+    for f in $PDOCS $PPINS; do chmod 0644 "${p}/${f}" || die "cannot set the mode of ${p}/${f}. ${NOTHING}"; done
+    why=$(ln -T -- "${p}/${PBIN}" "${WORK}/${TOP}/${PBIN}" 2>&1) ||
+        die "cannot give ${PBIN} a second name beside the downloaded x0ne (${why:-ln failed}): a hard link in the work directory, which a filesystem without hard links refuses (then ${ELSEWHERE}). ${NOTHING}"
+}
+
 # runs <dir>: true when <dir>/x0ne --version exits 0 and prints the version
-# line of x0ne-engine; else false, what it did in $why.
+# line of x0ne-engine, and the line of the x0ne-proxy beside it, whole:
+# "x0ne-proxy <version>" and nothing after (a build that says more of itself
+# is not a release's); else false, what it did in $why.
 runs() {
     want="x0ne-engine ${TAG#v}"
     if ! out=$("$1/x0ne" --version 2>&1); then
@@ -402,7 +558,15 @@ runs() {
         return 1
     fi
     case "$NL$out$NL" in
-        *"$NL$want$NL"* | *"$NL$want "*) return 0 ;;
+        *"$NL$want$NL"* | *"$NL$want "*) ;;
+        *)
+            why="--version printed no line \"${want}\": ${out:-no output}"
+            return 1
+            ;;
+    esac
+    want="${PBIN} ${TAG#v}"
+    case "$NL$out$NL" in
+        *"$NL$want$NL"*) return 0 ;;
     esac
     why="--version printed no line \"${want}\": ${out:-no output}"
     return 1
@@ -671,18 +835,38 @@ LOCK=
 FAILED=
 REPLACE=
 OTHER=
+PPINS=
+PDIRS=
 # rm_release <dir>: for the clean-up, what this run extracted or wrote in
-# <dir>, the eight files and the receipt, each removed by its name (rm, never
-# -r), then <dir> if nothing else is in it (rmdir). A name that rm could not
-# remove is added to FAILED. False when <dir> stays, rmdir's own words in $why.
+# <dir>, the eight files, the receipt and the second name of x0ne-proxy, each
+# removed by its name (rm, never -r), then <dir> if nothing else is in it
+# (rmdir). A name that rm could not remove is added to FAILED. False when
+# <dir> stays, rmdir's own words in $why.
 rm_release() {
-    for f in $RECEIPT $BINS $DOCS; do rm -f -- "$1/$f" || FAILED="${FAILED}${NL}  $1/$f"; done
+    for f in $RECEIPT $BINS $DOCS $PBIN; do rm -f -- "$1/$f" || FAILED="${FAILED}${NL}  $1/$f"; done
+    why=$(rmdir -- "$1" 2>&1)
+}
+
+# rm_proxy <dir>: for the clean-up, what this run extracted of x0ne-proxy's
+# archive in <dir>: its binary, the files packed with it and those under
+# pins/, each removed by its name (rm, never -r); then the directories under
+# pins/ that are there, the deeper first, and <dir> (rmdir). PPINS and PDIRS
+# hold those names, which proxy_listed checked before anything was
+# extracted. What rm or rmdir leaves is added to FAILED. False when <dir>
+# stays, rmdir's own words in $why.
+rm_proxy() {
+    for f in $PBIN $PDOCS $PPINS; do rm -f -- "$1/$f" || FAILED="${FAILED}${NL}  $1/$f"; done
+    deep=''
+    for f in $PDIRS; do deep="${f} ${deep}"; done
+    for f in $deep; do [ ! -d "$1/$f" ] || why=$(rmdir -- "$1/$f" 2>&1) || FAILED="${FAILED}${NL}  $1/$f (${why})"; done
     why=$(rmdir -- "$1" 2>&1)
 }
 
 # receipt <tag>: R, the lines of the receipt an install left in LIB/<tag>: the
 # SHA-256 and the name of each of the eight files it put there, as a line of
-# SHA256SUMS has them, then the text of the three links it makes. Read only
+# SHA256SUMS has them, of x0ne-proxy and of each file under proxy/ alike
+# (proxy/<path>; none of those in the receipt of an install made before
+# x0ne-proxy came with it), then the text of the three links it makes. Read only
 # from a directory that is there (a link is not followed) and held as the
 # install's own, like the four above (yours; chmod go-w when its group or
 # others can write it), and only when the receipt is a regular file of yours
@@ -708,6 +892,96 @@ receipt() {
 # listed <line>: true when the receipt R holds that line, whole.
 listed() {
     case "${NL}${R}${NL}" in *"${NL}$1${NL}"*) ;; *) return 1 ;; esac
+}
+
+# sub_ok <path>: a path under proxy/ as an install of this script makes
+# them: one to four names with a / between, each a letter or a digit, then
+# letters, digits, dots, underscores and hyphens, each listed as in tag_ok.
+# So none is empty, none is . or .., and the path leads nowhere else.
+sub_ok() {
+    case $1 in
+        '' | *[!0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz._/-]*) return 1 ;;
+        /* | */ | *//* | */*/*/*/*) return 1 ;;
+        [._-]* | */[._-]*) return 1 ;;
+    esac
+}
+
+# proxied: MORE, the names the receipt R lists beyond the eight: x0ne-proxy,
+# and proxy/<path> for each path that sub_ok takes, each from a line that is
+# 64 hexadecimal digits, two spaces and that name, whole. Any other line
+# names nothing here. R is split at line feeds alone, in the shell.
+proxied() {
+    MORE=''
+    IFS=$NL
+    for l in $R; do
+        s=${l%%  *} f=${l#*  }
+        case $s in *[!0123456789abcdef]* | '') continue ;; esac
+        [ "${#s}" = 64 ] || continue
+        case $f in
+            "$PBIN") MORE="${MORE} ${f}" ;;
+            proxy/*) ! sub_ok "${f#proxy/}" || MORE="${MORE} ${f}" ;;
+        esac
+    done
+    unset IFS
+}
+
+# inside <release> <proxy/path>: true when each directory from
+# LIB/<release>/proxy down to the one that holds that file is there and held
+# as the install's own (check: a directory, not a link, yours; chmod go-w
+# when its group or others can write it). Each is examined once (HELD_SUBS)
+# and noted by its depth (SUB1 to SUB4, as s:<release>/<directory>), for
+# --uninstall to remove once it holds nothing, the deeper first. False when
+# one is not there: nothing under it is. False, in_kept set, when one is no
+# directory: a link is not followed, and what is under that name is not
+# looked at; why says so the first time (NOT_SUBS), and is empty after. One
+# that is not yours stops the run (check).
+inside() {
+    why='' in_kept='' in_at=$1 in_rest=${2%/*} in_depth=0
+    while [ -n "$in_rest" ]; do
+        in_at=${in_at}/${in_rest%%/*} in_depth=$((in_depth + 1))
+        case $in_rest in
+            */*) in_rest=${in_rest#*/} ;;
+            *) in_rest= ;;
+        esac
+        case " ${HELD_SUBS} " in *" ${in_at} "*) continue ;; esac
+        there "${LIB}/${in_at}" || return 1
+        case $di_mode in
+            d*)
+                check "${LIB}/${in_at}" own
+                why=''
+                ;;
+            *)
+                in_kept=1
+                case " ${NOT_SUBS} " in *" ${in_at} "*) return 1 ;; esac
+                NOT_SUBS="${NOT_SUBS} ${in_at}"
+                why="${LIB}/${in_at}: it is not a directory (a link is not followed)"
+                return 1
+                ;;
+        esac
+        HELD_SUBS="${HELD_SUBS} ${in_at}"
+        case $in_depth in
+            1) SUB1="${SUB1} s:${in_at}" ;;
+            2) SUB2="${SUB2} s:${in_at}" ;;
+            3) SUB3="${SUB3} s:${in_at}" ;;
+            *) SUB4="${SUB4} s:${in_at}" ;;
+        esac
+    done
+}
+
+# emptied <dir>: for --uninstall, a directory under a release's proxy/, once
+# the files its receipt lists there are removed: removed if it holds nothing
+# (rmdir), and true. One that holds anything else is kept, which is said,
+# and is no failure; one that rmdir leaves is added to FAILED, with its
+# words. False for both: what is above it stays too. One that cannot be
+# listed is tried all the same, as in gone.
+emptied() {
+    if held=$(QUOTING_STYLE=literal ls -A -- "$1" 2>/dev/null && echo .) && [ "$held" != . ]; then
+        say "Kept $1: it is not empty."
+        return 1
+    fi
+    why=$(rmdir -- "$1" 2>&1) && return 0
+    FAILED="${FAILED}${NL}  $1 (${why})"
+    return 1
 }
 
 # gone <dir> [<receipt>]: <dir> removed if it is empty (rmdir), its receipt
@@ -762,8 +1036,9 @@ cleanup() {
     FAILED=
     [ -z "$LINK_NEW" ] || rm -f -- "$LINK_NEW" || FAILED="${NL}  ${LINK_NEW}"
     if [ -n "$WORK" ]; then
-        for f in SHA256SUMS SHA256SUMS.sig allowed_signers "$ASSET" names entries; do rm -f -- "${WORK}/${f}" || FAILED="${FAILED}${NL}  ${WORK}/${f}"; done
+        for f in SHA256SUMS SHA256SUMS.sig allowed_signers "$ASSET" names entries "$PASSET" pnames pentries; do rm -f -- "${WORK}/${f}" || FAILED="${FAILED}${NL}  ${WORK}/${f}"; done
         [ ! -d "${WORK}/${TOP}" ] || rm_release "${WORK}/${TOP}" || FAILED="${FAILED}${NL}  ${WORK}/${TOP} (${why})"
+        [ ! -d "${WORK}/${PTOP}" ] || rm_proxy "${WORK}/${PTOP}" || FAILED="${FAILED}${NL}  ${WORK}/${PTOP} (${why})"
         why=$(rmdir -- "$WORK" 2>&1) || FAILED="${FAILED}${NL}  ${WORK} (${why})"
     fi
     [ -z "$LOCK" ] || why=$(rmdir -- "$LOCK" 2>&1) || FAILED="${FAILED}${NL}  ${LOCK} (${why}): the lock, and no install or uninstall runs while it is there"
@@ -780,16 +1055,24 @@ old_layout() {
     fi
 }
 
-# put_in_place: LIB/TAG held as the install's own (made 0755 when missing).
-# Then the receipt, written in the work directory (R: the SHA-256 and the
-# name of each verified file, the text of each link; 0600), and after it
-# each of the eight verified files, given a second name there, a hard
-# link (ln: link(2) fails across a mount point, whatever is mounted, and
-# copies nothing), renamed onto its own name in that same directory, which
-# replaces the file or link of that name and nothing else: no file is ever
-# copied there, a release installed before is never away, and what else its
-# directory holds stays. Then the x0ne now there must run, from there
-# (runs), before any link moves. Then each command's link made beside its
+# put_in_place: LIB/TAG held as the install's own (made 0755 when missing),
+# then LIB/TAG/proxy and each directory of PDIRS under it that is there, the
+# shallower first, each held the same way before any file gets a name: a
+# link or a file at one of those names is refused there, with nothing put in
+# place. Those that are missing are made, 0755, and held, when the first
+# file under proxy/ is reached, after the eight files and x0ne-proxy: a
+# release's directory that takes no hard link is refused at its first file,
+# with nothing made in it. Then the receipt, written in the work directory
+# (R: the SHA-256 and the name of each verified file, the text of each link;
+# 0600), and after it each of the eight verified files, then x0ne-proxy,
+# then each other file of its archive under proxy/, given a second name in
+# the directory of its name, a hard link (ln: link(2) fails across a mount
+# point, whatever is mounted, and copies nothing), renamed onto its own name
+# in that same directory, which replaces the file or link of that name and
+# nothing else: no file is ever copied there, a release installed before is
+# never away, and what else its directory holds stays. Then the x0ne now
+# there must run, from there (runs), before any link moves. Then each
+# command's link made beside its
 # name, ../lib/x0ne/TAG/<name>, seen to lead to that program, a regular file
 # that can run (under a mount that follows no link it does not: refused),
 # and renamed onto its name, which names just found to be the install's to
@@ -798,24 +1081,39 @@ old_layout() {
 # What ln or mv says of a failure is given, and what to do: no file
 # that works is said to be in the way.
 put_in_place() {
-    v=${LIB}/${TAG} R=''
+    v=${LIB}/${TAG} R='' under='' subs='proxy' made=''
     here "$v" install
-    for f in $BINS $DOCS; do s=$(sha256sum <"${WORK}/${TOP}/${f}") || die "the SHA-256 of ${f} could not be computed (sha256sum). ${NOTHING}"; R="${R}${s%% *}  ${f}${NL}"; done
+    for f in $PDIRS; do subs="${subs} proxy/${f}"; done
+    for f in $subs; do ! there "${v}/${f}" || check "${v}/${f}" own; done
+    for f in $BINS $DOCS $PBIN; do s=$(sha256sum <"${WORK}/${TOP}/${f}") || die "the SHA-256 of ${f} could not be computed (sha256sum). ${NOTHING}"; R="${R}${s%% *}  ${f}${NL}"; done
+    for f in $PDOCS $PPINS; do s=$(sha256sum <"${WORK}/${PTOP}/${f}") || die "the SHA-256 of ${f} could not be computed (sha256sum). ${NOTHING}"; R="${R}${s%% *}  proxy/${f}${NL}" under="${under} proxy/${f}"; done
     for n in $LINKS; do R="${R}../lib/x0ne/${TAG}/${n}${NL}"; done
     printf '%s' "$R" >"${WORK}/${TOP}/${RECEIPT}" || die "cannot write ${WORK}/${TOP}/${RECEIPT}. ${NOTHING}"
     mine "${WORK}/${TOP}/${RECEIPT}"
-    for f in $RECEIPT $BINS $DOCS; do
+    for f in $RECEIPT $BINS $DOCS $PBIN $under; do
+        from=${WORK}/${TOP}/${f} into=$v
+        case $f in
+            proxy/*)
+                from=${WORK}/${PTOP}/${f#proxy/} into=${v}/${f%/*}
+                # The directories under proxy/, made at its first file, once
+                # the files before it have their names: what stops the run
+                # from here on did not find the release's directory untouched.
+                [ -n "$made" ] || NOTHING="The install stopped there: the files before it are renamed in ${v} already, and no link of a command was changed."
+                [ -n "$made" ] || for n in $subs; do here "${v}/${n}" install; done
+                made=1
+                ;;
+        esac
         trap '' HUP INT QUIT PIPE TERM
-        why=$(ln -T -- "${WORK}/${TOP}/${f}" "${v}/.x0ne-new.$$" 2>&1) ||
-            die "cannot link ${f} into ${v} (${why:-ln failed}): the install stopped at that file; those before it are renamed there already, and no link of a command was changed. A file gets its name there by a hard link and a rename, never by a copy: that link is refused across a mount point or a subvolume, and by a filesystem without hard links (then ${ELSEWHERE}). Else resolve ln's error (a name .x0ne-new.$$ left there: remove it), then run this script again."
-        LINK_NEW=${v}/.x0ne-new.$$
+        why=$(ln -T -- "$from" "${into}/.x0ne-new.$$" 2>&1) ||
+            die "cannot link ${f} into ${v} (${why:-ln failed}): the install stopped at that file; those before it are renamed there already, and no link of a command was changed. A file gets its name there by a hard link and a rename, never by a copy: that link is refused across a mount point or a subvolume, and by a filesystem without hard links (then ${ELSEWHERE}). Else resolve ln's error (a name .x0ne-new.$$ left where that file goes: remove it), then run this script again."
+        LINK_NEW=${into}/.x0ne-new.$$
         trap 'exit 130' HUP INT QUIT PIPE TERM
         mv -fT -- "$LINK_NEW" "${v}/${f}" ||
             die "cannot rename ${f} into ${v} (mv's error is above): the install stopped at that file. Those before it are renamed there already, and no link was changed: a command that led to ${TAG} runs what that directory holds now. Resolve that error (a directory at that name: remove it), then run this script again."
         LINK_NEW=
     done
     runs "$v" ||
-        die "the x0ne now in ${v} ${why}. The eight files are renamed there, and no link was changed: a command that led to ${TAG} runs them. Is that directory where programs cannot run (a mount with noexec)?"
+        die "the x0ne now in ${v} ${why}. Its files are renamed there, and no link was changed: a command that led to ${TAG} runs them. Is that directory where programs cannot run (a mount with noexec)?"
     say "Installed ${v}"
     for n in $LINKS; do
         trap '' HUP INT QUIT PIPE TERM
@@ -860,9 +1158,14 @@ put_in_place() {
 # nothing is removed yet. First, for LIB/bin (an install made by
 # 0.2.0-beta.8) and each directory of LIB with the name of a release (RELS:
 # the list home_dirs took, by a command whose status is checked) that has a
-# receipt (bin's is BETA8): each of the eight names there that is a regular
-# file whose SHA-256 the receipt lists under that name (f:<dir>/<name>); one
-# that is anything else is kept, named, and noted (stay); and the directory
+# receipt (bin's is BETA8): each of the eight names there, and of the names
+# the receipt lists for x0ne-proxy (proxied: x0ne-proxy, proxy/<path>; none
+# in a receipt of the eight alone), that is a regular file whose SHA-256 the
+# receipt lists under that name (f:<dir>/<name>); one that is anything else
+# is kept, named, and noted (stay); a file under proxy/ only below
+# directories that are there and held as the release's (inside), each noted
+# (s:<dir>/<directory>, the deeper first), and one under a name that is no
+# directory is kept, that name said once; and the directory
 # itself when none was kept (d:<dir>). A directory without a receipt, or a
 # link or a file under such a name, is kept, and named, with all it holds.
 # Then each command x0ne, x0ne-engine and x0ne-engine-proxy in BIN that is a
@@ -879,25 +1182,38 @@ put_in_place() {
 # whose program rm just left is kept, and named, as one whose program was
 # kept is; one that rm leaves is added to FAILED, and its directory noted;
 # then each directory none of whose files, and no command into which, rm
-# left (gone, with its receipt but for bin, which has none in it): a
+# left: one under proxy/ if it holds nothing more (emptied; one that stays
+# keeps those above it, the release's too), then the release's (gone, with
+# its receipt but for bin, which has none in it): a
 # receipt stays as long as something it lists does, and the next run goes
 # by it; then LIB (gone). rm removes a link, never what it leads to, and no
 # directory; rmdir, an empty directory. What is in FAILED is named at the
 # end, and the uninstall fails.
 uninstall() {
-    files='' cmds='' dirs='' stay=''
+    files='' cmds='' dirs='' stay='' HELD_SUBS='' NOT_SUBS=''
     for n in bin $RELS; do
         d=${LIB}/${n}
         if ! receipt "$n"; then
             [ -z "$why" ] || say "Kept ${d}: ${why}; nothing in it is removed (docs/install.md says how, by hand)."
             continue
         fi
-        whole=1
-        for f in $BINS $DOCS; do
+        whole=1 SUB1='' SUB2='' SUB3='' SUB4=''
+        proxied
+        for f in $BINS $DOCS $MORE; do
+            case $f in
+                */*)
+                    if ! inside "$n" "$f"; then
+                        [ -z "$in_kept" ] || whole='' stay="${stay} ${n}/${f}"
+                        [ -z "$why" ] || say "Kept ${why}; what its receipt lists under that name is not looked at."
+                        continue
+                    fi
+                    ;;
+            esac
             there "${d}/${f}" || continue
             case $di_mode in -*) s=$(sha256sum <"${d}/${f}") || die "${d}/${f} cannot be read (sha256sum). ${NOTHING}" ;; *) s=none ;; esac
             if listed "${s%% *}  ${f}"; then files="${files} f:${n}/${f}"; else whole='' stay="${stay} ${n}/${f}" && say "Kept ${d}/${f}: it is not the file its receipt lists (another SHA-256, or no regular file)."; fi
         done
+        dirs="${dirs}${SUB4}${SUB3}${SUB2}${SUB1}"
         [ -z "$whole" ] || dirs="${dirs} d:${n}"
     done
     for n in $LINKS; do
@@ -919,11 +1235,12 @@ uninstall() {
                     *) if rm -f -- "${BIN}/${t#*/}"; then say "Removed ${BIN}/${t#*/}"; else FAILED="${FAILED}${NL}  ${BIN}/${t#*/}" stay="${stay} ${t%/*}/"; fi ;;
                 esac
                 ;;
+            s:*) case " ${stay}" in *" ${t}/"*) ;; *) emptied "${LIB}/${t}" || stay="${stay} ${t}/" ;; esac ;;
             *) case " ${stay}" in *" ${t}/"*) ;; *) gone "${LIB}/${t}" "$r" ;; esac ;;
         esac
     done
     [ -z "$LIB_OK" ] || gone "$LIB"
-    say "Kept the model cache (\$X0NE_ENGINE_HOME, default ~/.cache/x0ne-engine) and the${NL}session logs (~/.local/state/x0ne-engine); remove them by hand if you wish."
+    say "Kept the model cache (\$X0NE_ENGINE_HOME, default ~/.cache/x0ne-engine), the${NL}session logs (\$XDG_STATE_HOME/x0ne-engine, default ~/.local/state/x0ne-engine)${NL}and your x0ne API key (\$XDG_CONFIG_HOME/x0ne/key, default ~/.config/x0ne/key),${NL}to remove by hand if you wish, and x0ne-proxy's memory of x0ne's log${NL}(\$XDG_STATE_HOME/x0ne/log-memory, default ~/.local/state/x0ne/log-memory), by${NL}which it notices a log that went back."
     [ -z "$FAILED" ] || die "these could not be removed:${FAILED}"
 }
 
@@ -999,8 +1316,12 @@ main() {
     trap 'exit 130' HUP INT QUIT PIPE TERM
     download_sums
     verify_signature
-    download_archive
-    verify_checksum
+    # The signed list names x0ne-proxy's archive, or no archive is asked for.
+    sum_of "$PASSET"
+    download_archive "$ASSET"
+    verify_checksum "$ASSET"
+    download_archive "$PASSET"
+    verify_checksum "$PASSET"
     unpack
     # Another installer does not take this lock: read once more, after the
     # downloads, while no version is put in place yet.

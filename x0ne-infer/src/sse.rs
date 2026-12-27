@@ -174,6 +174,16 @@ impl Chunks {
         )
     }
 
+    /// The call `call`, the `place`th of the answer.
+    pub fn tool_call(&self, place: usize, call: &x0ne_sdk::tool_calls::ToolCall) -> String {
+        let mut call = call.to_openai();
+        call["index"] = place.into();
+        self.chunk(
+            json!([{ "index": 0, "delta": { "tool_calls": [call] }, "finish_reason": null }]),
+            None,
+        )
+    }
+
     /// The final chunk: an empty delta, why the answer ended, the `x0ne` block.
     pub fn finish(&self, reason: &str, x0ne: Value) -> String {
         self.chunk(

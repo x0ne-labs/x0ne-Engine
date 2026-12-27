@@ -30,13 +30,13 @@
 /// the completion together, as Engine counts every model's context
 /// ([`crate::backend::generation_budget`]). A prompt of this many tokens or
 /// more is refused before the engine (a 413), and a completion stops where
-/// the two fill it: a prompt of 2047 tokens gets one token. Decided on
-/// 2026-12-20, when x0ne Core fed a gpt-oss prompt one position per step;
-/// kept with passes of [`GPT_OSS_PREFILL_CHUNK`]. 2048 of the 20B's and
+/// the two fill it, or before at the server's ceiling for one answer: a prompt
+/// of 8191 tokens gets one token. 2048 up to 0.2.0-beta.10, of the 20B's and
 /// the 120B's 131 072; a model whose own context is smaller keeps its own
-/// ([`super::core_context`]). The engine is loaded for this context
-/// (`GptOssOptions::new`): the positions it holds are the ones served.
-pub const GPT_OSS_CONTEXT: usize = 2048;
+/// ([`super::core_context`]).
+/// The engine is loaded for this context (`GptOssOptions::new`): the
+/// positions it holds are the ones served.
+pub const GPT_OSS_CONTEXT: usize = 8192;
 
 /// The prompt positions x0ne Core's gpt-oss engine feeds in one prefill pass
 /// when the server is not told otherwise (`--gpt-oss-prefill-chunk`, 1 to

@@ -103,14 +103,27 @@ Every completion returns a receipt signed by the attested session key:
   text. Each is signed, so it is a statement you can hold us to later. They
   are a constant written in the code (`Isolation::NONE_OF_IT`), not a
   measurement taken per request; the KV-cache and logging claims are guarded
-  by tests that read this crate's own source, not its dependencies,
+  by tests that read this crate's own source, not its dependencies. The third
+  is signed the other way under the scope `across_callers` (below),
 - **a batch of your own requests** (since 0.2.0-beta.9): a TD whose session
   config names a batch signs `requests_batched_within_client: true`, the
   requests of its one client served in steps together, never another
-  client's (`Isolation::WITHIN_ONE_CLIENT`); a receipt that signs
-  `requests_batched_across_clients: true` is refused by the relay and by
-  x0ne-sdk,
-- **on a turn of a conversation** (`x0ne.conversation`, since 2026-10-30),
+  client's (`Isolation::WITHIN_ONE_CLIENT`); under the scope `sealed_caller`,
+  off by default, the requests that carry one sealed secret. A receipt that
+  signs `requests_batched_across_clients: true` is refused by the relay on its
+  `/v1` route, and by x0ne-sdk except in the next case. The relay carries the
+  answers of the sealed route without reading their receipts: there x0ne-sdk
+  checks them,
+- **a batch of several callers' requests**: the scope `across_callers`, off by
+  default, allowed for Qwen3 32B only in this version. The session config,
+  which the quote binds, names the scope. Every receipt of such a TD signs
+  both `requests_batched_across_clients: true` and
+  `requests_batched_within_client: true`, even for a request that ran alone:
+  it says what is allowed, not what happened. x0ne-sdk refuses the TD unless
+  its policy takes it, and then refuses an answer whose receipt does not sign
+  both,
+- **on a turn of a conversation** (`x0ne.conversation`, since 2026-10-30,
+  on the engine before x0ne Core; x0ne Core answers a 400),
   the first of those flags is `true`: the turn's keys and values stay in
   the TD for its conversation's next turn. Beside it, a signed `context`
   block: the turn's number in the conversation, the exact number of prompt

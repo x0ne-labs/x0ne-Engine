@@ -635,6 +635,32 @@ pub fn admit_offline(
     })
 }
 
+/// `bytes` held to what [`admit_offline`] holds a reference to but for the log, and to pin each
+/// machine type of `on`: what x0ne looks at in the images of a document of service pins before
+/// the clients that follow it do.
+#[cfg(not(x0ne_sdk))]
+pub(crate) fn check_signed(
+    bytes: &[u8],
+    signature: &[u8],
+    on: &[String],
+    key: &crate::archive_key::Anchor,
+    now_unix: u64,
+) -> Result<Reference, String> {
+    key.verify(bytes, signature, now_unix)
+        .map_err(|e| format!("its signature: {e}"))?;
+    let reference = parse(bytes)?;
+    require_not_retired(&reference.image.version, key.min_image_version())?;
+    require_rtmr0_pinned(&reference).map_err(|e| e.to_string())?;
+    let pinned = |machine: &&String| {
+        reference.mrtd.ram_gib.contains_key(*machine)
+            && reference.rtmr0.events_sha384.contains_key(*machine)
+    };
+    match on.iter().find(|machine| !pinned(machine)) {
+        Some(machine) => Err(format!("it pins no machine type {machine:?}")),
+        None => Ok(reference),
+    }
+}
+
 #[cfg(not(x0ne_sdk))]
 fn read(path: &Path, explicit: bool) -> Result<Vec<u8>, String> {
     read_as(path, explicit, 0, || {})
@@ -2653,6 +2679,49 @@ pub(crate) mod tests {
             mrtd,
             cfv_sha384: crate::tdvf::tests::unhex48(CFV_53C558FE),
             tdx_svn: 2,
+        }
+    }
+
+    /// The boot of x0ne-cvm 0.2.17 on 2026-12-23 passes the reference that x0ne proxy's pins
+    /// name, whole: RTMR0 under Google's firmware 0ab78da0, whose CFV digest is the one
+    /// `tests/tdvf/tdvf_reference.py` prints for the binary. A digest changed in the
+    /// reference, in any register, is refused.
+    #[test]
+    fn the_real_boot_of_2026_12_23_passes_the_reference_of_0_2_17_and_no_other() {
+        const LOG: &[u8] = include_bytes!("../tests/ccel/gce-a3-tdx-2026-12-23.bin");
+        const TDREPORT: &[u8] = include_bytes!("../tests/ccel/tdreport-gce-a3-tdx-2026-12-23.bin");
+        const PINNED: &[u8] =
+            include_bytes!("../../x0ne-proxy/pins/x0ne-cvm-0.2.17/qwen3_8b/reference.json");
+        const CFV: &str = "ff46b9e8ffb8ef8657e2004db29aba1364edcb33beddf4ac43fd6eb938019473aa887f83b28bae688fa796031bafdeb7";
+        let mut quote = crate::pcs::tests::td_quote_header_and_body();
+        quote.truncate(48);
+        quote.extend_from_slice(TDREPORT);
+        let quote = x0ne_confidential::tdx_quote::parse(&quote).expect("TD report body");
+        let log = ccel::parse(LOG).expect("the real log");
+        let firmware = crate::tdvf::EndorsedFirmware {
+            sha384_hex: "0ab78da00e5151d57f7c06be9f39c9f3bb6727fc91ff98db84c8436daf89b34b8046cff496954428fea880eecf9af9fa".into(),
+            mrtd: quote.mr_td,
+            cfv_sha384: crate::tdvf::tests::unhex48(CFV),
+            tdx_svn: 2,
+        };
+        let check = |r: &Reference| check_image_with(r, MACHINE, &quote, &log, &firmware);
+        let r = parse(PINNED).expect("the reference in the pins");
+        assert!(check(&r).expect("the real boot").rtmr0_pinned);
+
+        let text = std::str::from_utf8(PINNED).unwrap();
+        let of = |digest: &str| {
+            let other = format!("{:0>96}", "1");
+            assert_eq!(text.matches(digest).count(), 1, "{digest}");
+            parse(text.replace(digest, &other).as_bytes()).expect("a reference of the same shape")
+        };
+        let rtmr0 = r.rtmr0.events_sha384[MACHINE].iter();
+        let mut digests: Vec<&String> = rtmr0.filter(|d| *d != FIRMWARE_CFV_SLOT).collect();
+        digests.extend(r.rtmr1.boot_applications_sha384.iter());
+        digests.push(&r.rtmr1.gpt_event_sha384);
+        digests.extend(r.rtmr2.events_sha384.values());
+        assert_eq!(digests.len(), 32);
+        for digest in digests {
+            assert!(check(&of(digest)).is_err(), "{digest} is not checked");
         }
     }
 

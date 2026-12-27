@@ -168,7 +168,18 @@ impl Asked {
     /// conversation asked implies, and the answer's `x0ne` block hands back
     /// the handle it commits to ([`crate::context::AskedConversation::check_signed`]).
     pub fn check_context(&self, signed: &Value, x0ne: &Value) -> Result<(), String> {
-        self.conversation.check_signed(signed, x0ne)
+        self.check_context_under(signed, x0ne, false)
+    }
+
+    /// [`Self::check_context`], for a session whose verified config names the
+    /// scope `across_callers` (`across`): the receipt must sign it.
+    pub fn check_context_under(
+        &self,
+        signed: &Value,
+        x0ne: &Value,
+        across: bool,
+    ) -> Result<(), String> {
+        self.conversation.check_signed_under(signed, x0ne, across)
     }
 
     /// Whether `signed`, a receipt's signed payload, says the decoding asked

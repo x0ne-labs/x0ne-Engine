@@ -6,6 +6,13 @@ gives too, and a one-line command that does not. This page says what they
 check, what the script does, how to remove it, the Debian package, and how
 to verify a release by hand.
 
+You need Linux on x86_64, and an x0ne API key to ask x0ne's hosted models.
+With 0.2.0-beta.10, ask them through
+[x0ne-proxy](../x0ne-proxy/README.md#verify-the-download), a program of its own.
+From the version after it, `x0ne chat` serves a chat page that you open in your
+browser, and `x0ne proxy` an API that OpenAI clients speak:
+[Chat and API on this machine](#chat-and-api-on-this-machine).
+
 Both need curl, and `ssh-keygen` from OpenSSH 8.1 or later (Debian, Ubuntu,
 as root: `apt-get update && apt-get install curl openssh-client`; Fedora:
 `dnf install openssh`). The slim Debian 13 and Ubuntu 24.04 images have
@@ -152,15 +159,17 @@ Fedora 43 and Alpine 3 containers. What the script does, and nothing else:
   option of the shell about patterns (`failglob`, `nullglob`, `-f`)
   changes nothing;
 - downloads `SHA256SUMS` and `SHA256SUMS.sig` from the release, then
-  `x0ne-engine-x86_64-unknown-linux-gnu.tar.gz`, with curl, over https
+  `x0ne-engine-x86_64-unknown-linux-gnu.tar.gz` and
+  `x0ne-proxy-x86_64-unknown-linux-musl.tar.gz`, the archive of x0ne-proxy
+  of that same release, with curl, over https
   only: an http mirror is refused before any request, a redirect to http
-  by curl. It makes no other request. Each download is one transfer: curl
+  by curl. It asks for these four files and no other. Each download is one transfer: curl
   reads no configuration file (`-q`: no `.curlrc`), every option it uses
   is given, it expands no pattern in the URL (`--globoff`) and makes no
   second attempt (`--retry 0`). Each download has a cap, checked before
   anything reads it: 64 KiB for `SHA256SUMS` and for its signature (775
-  and 314 bytes in v0.2.0-beta.8), 128 MiB for the archive (9,606,440
-  bytes in v0.2.0-beta.8). curl refuses a larger size announced, and from
+  and 314 bytes in v0.2.0-beta.8), 128 MiB for each archive (9,606,440
+  bytes for x0ne Engine's in v0.2.0-beta.8). curl refuses a larger size announced, and from
   curl 8.4.0 stops a transfer that reaches the cap. Whatever its version,
   curl writes to no file: what it receives passes through `head -c`, which
   writes one byte past the cap at most, then closes, so no download grows
@@ -168,7 +177,7 @@ Fedora 43 and Alpine 3 containers. What the script does, and nothing else:
   a time limit as well: curl gives up on a connection not made within 60
   seconds, on a transfer that brings less than 1000 bytes a second for 60
   seconds, and in any case after 120 seconds for `SHA256SUMS` and for its
-  signature, 3600 for the archive (the 9,606,440 bytes of v0.2.0-beta.8's
+  signature, 3600 for each archive (the 9,606,440 bytes of v0.2.0-beta.8's
   take 23 minutes at 7000 bytes a second, a 56 kbit/s line); `timeout`
   stops curl 10 seconds later if it has not stopped by itself, and kills it
   10 seconds after that. A download that fails says how: its HTTP status,
@@ -188,11 +197,20 @@ Fedora 43 and Alpine 3 containers. What the script does, and nothing else:
   mirror could serve the older one and the script would take it: by that
   policy there is no such list, and the script does not guard against
   one;
-- refuses to install if the archive is not listed in `SHA256SUMS`, or if
-  its SHA-256 differs;
+- refuses to install if either archive is not listed in `SHA256SUMS`, or if
+  its SHA-256 differs. x0ne-proxy comes with x0ne Engine, never one
+  without the other: a list that does not name x0ne-proxy's archive is
+  refused before either archive is asked for, and an archive it names that
+  the release does not serve, once the four files were asked for. Both
+  checksums are verified before either archive is listed or extracted;
 - installs in two places only, under `HOME`: the binaries in
-  `~/.local/lib/x0ne/v<version>/`, the commands `x0ne`, `x0ne-engine` and
-  `x0ne-engine-proxy` in `~/.local/bin`, as links to them. Before any
+  `~/.local/lib/x0ne/v<version>/`, `x0ne-proxy` with them and, under
+  `proxy/` there, the other files of its archive (its README, its
+  security policy, its licenses, its release notes, its pins, an example
+  of a pins file and `proxy-pins.py`, which writes the pins of another
+  image as that README says); the commands `x0ne`, `x0ne-engine` and
+  `x0ne-engine-proxy` in `~/.local/bin`, as links to them, and no command
+  for x0ne-proxy. Before any
   request it has the system resolve `HOME` (`cd -P`, then `pwd -P`: every
   link on its path is followed by the system, none is read by the
   script), and names every directory by that path from then on. It does
@@ -303,14 +321,34 @@ Fedora 43 and Alpine 3 containers. What the script does, and nothing else:
   0644 for the license files: no setuid bit, no write but yours, no binary
   without `x`. A release without `x0ne` (v0.2.0-beta.7 and those before
   it) is refused;
-- runs the new `x0ne --version` there, before it replaces anything, and
-  refuses unless it prints the version line of `x0ne-engine`: a binary
+- lists x0ne-proxy's archive the same way, before either archive is
+  extracted, and refuses it unless it holds
+  `x0ne-proxy-x86_64-unknown-linux-musl/`, a directory, and, in it,
+  `x0ne-proxy` and the nine regular files packed with it (`README.md`,
+  `SECURITY.md`, `LICENSE`, `LICENSING.md`, `NOTICE`,
+  `THIRD_PARTY_LICENSES.html`, its release notes, `pins.example.toml`,
+  `proxy-pins.py`), each once, and, under `pins/`, directories and regular
+  files alone, three names deep at most (`pins/<image>/pins.toml`,
+  `pins/<image>/<model>/<file>`), each name a letter or a digit, then
+  letters, digits, dots, underscores and hyphens: no link, hard link,
+  device or pipe, no name twice, no `.` or `..`, no path from `/`, one
+  `pins/<image>/pins.toml` at least, no directory without a file, 1024
+  entries at most. A release whose archive of x0ne-proxy holds anything
+  else, or lacks one of those files, is refused, with the previous install
+  as it was. Its modes are set here too: 0755 for `x0ne-proxy`, 0644 for
+  every other file, 0755 for the directories of the install;
+- runs the new `x0ne --version` there, before it replaces anything, with
+  the new `x0ne-proxy` given a second name beside it (a hard link in the
+  work directory), and refuses unless it prints the version line of
+  `x0ne-engine` and the line `x0ne-proxy <version>`, whole (an x0ne-proxy
+  that says more of itself after its version is not a release's): a binary
   this machine cannot run (glibc too old) leaves the previous install as
   it was;
 - makes `~/.local/lib/x0ne/v<version>` (`mkdir -m 0755`; one that is there
   is held as the four directories above), and writes the release's
   receipt, `.x0ne-receipt`: the SHA-256 and the name of each of the eight
-  verified files, as a line of `SHA256SUMS` has them, then the text of
+  verified files, as a line of `SHA256SUMS` has them, of `x0ne-proxy` and
+  of each other file of its archive alike (`proxy/<path>`), then the text of
   each of the three links it is about to make. The receipt is a file of
   the work directory, of mode 0600, and gets its name in the release's
   directory as the eight files do, before them: `--uninstall` removes
@@ -318,7 +356,13 @@ Fedora 43 and Alpine 3 containers. What the script does, and nothing else:
   files its name there in two steps, neither of which copies: a hard link
   to the verified file, made in that directory under the name
   `.x0ne-new.<process ID>` (`ln`), then the rename of that link onto the
-  file's name, in that same directory (`mv`). A hard link does not cross
+  file's name, in that same directory (`mv`). `x0ne-proxy` follows them,
+  then each other file of its archive, in the directory under `proxy/`
+  that the archive gives it: `proxy` and each directory under it that is
+  there is held as the four directories above before any file is put in
+  place (a link or a file at one of those names is refused, with nothing
+  put there), and each one missing is made (`mkdir -m 0755`) and held
+  when the first file under `proxy/` is reached. A hard link does not cross
   a mount point: a release's directory that is one (another filesystem,
   or a directory of the same filesystem bound there) is refused at the
   first file, before anything is put in it, and so is a filesystem
@@ -329,11 +373,16 @@ Fedora 43 and Alpine 3 containers. What the script does, and nothing else:
   the new one, whole (and the new receipt: the two list the same files
   for a tag signed once), and says which file it stopped at, with `ln`'s or
   `mv`'s own error: once that is resolved, run the script again (it
-  does not tell to remove a file that works);
+  does not tell to remove a file that works). An install removes nothing
+  from a release's directory: a file under `proxy/` that an install of
+  that same version put there and that this archive does not hold (pins
+  under another name, which a tag signed once never has) stays, with no
+  receipt that lists it any more;
 - runs the `x0ne` now in that directory, from there, before any link
   moves, and stops unless it prints the version line again: an `x0ne`
   that does not run where it is installed leaves every command as it
-  was, on the version it led to. The eight files are in the release's
+  was, on the version it led to. The eight files, `x0ne-proxy` and what
+  goes under `proxy/` are in the release's
   directory then, which the message says: a command that already led to
   that same version runs them;
 - makes each command's link beside its name in
@@ -366,6 +415,54 @@ Read the script before it runs, if you wish: in the block, put
 read the file it names, then run it with `sh`; or run the one-line
 command without its last `&& sh "$f"`, read the file `$f` names, then
 run `sh "$f"`.
+
+## Chat and API on this machine
+
+`install.sh` puts x0ne-proxy next to `x0ne`. On your machine, it checks the
+server's hardware proof, encrypts each question for that server and verifies
+the receipt of each answer. By default, it uses the key of a server it has
+verified for 300 seconds at most. Two commands start it. To chat in your browser:
+
+```sh
+x0ne chat
+```
+
+Once it says READY, open `http://127.0.0.1:8627/` in a browser on this
+machine. The API is served too. To have the API alone:
+
+```sh
+x0ne proxy
+```
+
+On first use, `x0ne` asks for your x0ne API key on the terminal, does not show
+it, and saves it with mode 600 in `$XDG_CONFIG_HOME/x0ne/key`, normally
+`~/.config/x0ne/key`. Where there is no terminal, write the key in a file of
+mode 600 yourself and give it with `--key-file <file>`.
+
+Once it says READY, ask a first question from another terminal:
+
+```sh
+curl --noproxy '*' http://127.0.0.1:8627/v1/chat/completions -H 'Content-Type: application/json' \
+  -d '{"model": "qwen3:8b", "messages": [{"role": "user", "content": "Say hello."}]}'
+```
+
+The answer's `x0ne_proxy` field says what was verified. In your OpenAI client,
+set `base_url` to `http://127.0.0.1:8627/v1`
+([Python](../x0ne-proxy/README.md#use-it-from-the-openai-python-package)).
+
+The release comes with the pins of one VM image, and any other image is
+refused. If x0ne announced a new one, install the release that names it, or
+[write its pins](../x0ne-proxy/README.md#the-pins) and give them with
+`--pins <file>`. If x0ne announced nothing, stop there and
+[tell us](../SECURITY.md#reporting).
+
+Know its limits before your first question. The model reads your text inside
+the confidential VM. The gateway receives your API key and sees the model's
+name, the times, the sizes and the token counts. Any program on this machine
+can use your quota. `--local-token-file` makes them send a token first; that
+does not protect a machine that is already compromised.
+[What it does not do](../x0ne-proxy/README.md#what-it-does-not-do) says the
+rest. The Debian package does not carry x0ne-proxy.
 
 ## Another x0ne in ~/.local/bin
 
@@ -405,18 +502,30 @@ are: yours, and given `chmod go-w`, which is said, when its group or
 others can write it; one that is not yours stops the uninstall, nothing
 removed. Its receipt, `.x0ne-receipt`, must be a regular file of yours
 that no other account can write. A file of that directory is removed
-only when its name and its SHA-256 are a line of the receipt; a command
+only when its name and its SHA-256 are a line of the receipt: one of the
+eight names, `x0ne-proxy`, or a file under `proxy/` that the receipt
+lists (`proxy/<path>`, one to four names of a letter or a digit, then
+letters, digits, dots, underscores and hyphens: a line that leads
+anywhere else names nothing), below directories that are there and held
+as the release's is (a link or a file under the name of one is not
+followed: what the receipt lists under it is kept, which is said once); a command
 of `~/.local/bin`, only when it is a link whose text, read whole, is
 `../lib/x0ne/v<version>/<name>` and a line of that release's receipt,
 and the program it leads to is not one that is kept: a command goes with
 its program, never without it.
-Then the receipt and the directory go (`rmdir`), when the directory
+Then each directory under `proxy/` that holds nothing more goes
+(`rmdir`, the deeper first; one that holds anything else is kept, which
+is said, and keeps those above it), then the receipt and the release's
+directory (`rmdir`), when that directory
 holds nothing else; then `~/.local/lib/x0ne` if it is empty; and nothing
-else. It never removes a directory with what it holds.
+else. It never removes a directory with what it holds. A receipt of the
+eight files alone, left by an install from before x0ne-proxy came with x0ne
+Engine, is still taken.
 
 What no receipt lists is kept, and named, which is no failure: a file
 changed since the install (another SHA-256), a link or a directory under
-one of the eight names; a command that is there and is not this script's
+one of the eight names, an `x0ne-proxy` or a file under `proxy/` that the
+receipt does not list; a command that is there and is not this script's
 link, each with its reason (a file or a directory of that name, a link
 with another text, a link that names a release without a receipt that
 lists it, a link whose program is kept); and a release's directory
@@ -453,7 +562,13 @@ lock. It checks the directories as the install
 does (the mode of the four given `chmod go-w` alike), takes the same
 lock at the same point, and uses no directory that was missing when it
 checked: with no `~/.local` there is nothing to remove, and no lock is
-taken. It keeps the model cache and the session logs.
+taken. It keeps the model cache, the session logs
+(`$XDG_STATE_HOME/x0ne-engine`, by default `~/.local/state/x0ne-engine`),
+your x0ne API key (`$XDG_CONFIG_HOME/x0ne/key`, by default
+`~/.config/x0ne/key`) and x0ne-proxy's memory of x0ne's log
+(`$XDG_STATE_HOME/x0ne/log-memory`, by default
+`~/.local/state/x0ne/log-memory`), by which x0ne-proxy notices a log that
+went back: it opens neither the key nor that memory.
 
 A release's directory kept for want of a receipt (one made by hand or by
 another program: no released version of this script made one without)
@@ -505,7 +620,9 @@ otherwise was replaced since, is not that install's, and stays.
 
 The release also carries `x0ne-engine_amd64.deb`: the same binaries in
 `/usr/bin`, byte for byte (the release workflow checks it), three in
-v0.2.0-beta.7, and `x0ne` with them from v0.2.0-beta.8. It installs
+v0.2.0-beta.7, and `x0ne` with them from v0.2.0-beta.8. It does not
+carry x0ne-proxy, which `install.sh` alone puts beside `x0ne`: `x0ne
+--version` there says `x0ne-proxy: not installed`. It installs
 with `dpkg -i`, runs and removes in Debian 13 and Ubuntu 24.04 containers
 (`ENGINE_DEB=<file> make install-check`). It needs `libc6`, `libstdc++6`,
 `libgcc-s1` and `ca-certificates`.

@@ -28,8 +28,8 @@ use sha2::{Digest, Sha256};
 pub const RECEIPT_DOMAIN: &[u8] = b"x0ne-infer/receipt/v1\0";
 /// The label of the output commitment (x0ne-infer `receipt.rs`).
 pub const OUTPUT_LABEL: &[u8] = b"x0ne-infer/commit/output/v1\0";
-/// The label of the prompt commitment. The caller cannot recompute it: the
-/// TD commits to the prompt after its chat template.
+/// The label of the prompt commitment: the TD commits to the prompt after its
+/// chat template, tools included ([`Checked::opens_prompt`]).
 pub const PROMPT_LABEL: &[u8] = b"x0ne-infer/commit/prompt/v1\0";
 
 /// The label of the reasoning commitment, on an answer that asked for
@@ -50,6 +50,21 @@ pub struct Checked {
     /// (one text when both are shown), opened on the signed reasoning
     /// commitment; `None` when the receipt signs none.
     pub reasoning: Option<String>,
+    /// The salt of the answer's commitments, as its opening shows it.
+    salt: [u8; 32],
+}
+
+impl Checked {
+    /// Whether the receipt commits to `prompt`: the text the model read, whole,
+    /// after its chat template, byte for byte. False too when the receipt
+    /// commits to no prompt.
+    pub fn opens_prompt(&self, prompt: &str) -> bool {
+        let mut h = Sha256::new();
+        h.update(PROMPT_LABEL);
+        h.update(self.salt);
+        h.update(prompt.as_bytes());
+        str_at(&self.signed, &["prompt_commitment_hex"]).is_ok_and(|c| c == hex(&h.finalize()))
+    }
 }
 
 fn hex(b: &[u8]) -> String {
@@ -203,6 +218,7 @@ fn opened(
         compute_device,
         signed,
         reasoning,
+        salt,
     })
 }
 
@@ -216,6 +232,21 @@ pub fn check_answer_for(
     model_pin: Option<&str>,
     asked: &crate::decoding::Asked,
 ) -> Result<Checked, String> {
+    check_answer_under(answer, attested_key, model_pin, asked, false)
+}
+
+/// [`check_answer_for`] under a key whose session config names the scope
+/// `across_callers` (`across`,
+/// [`crate::attest::VerifiedKey::batches_across_callers`]) or not: the receipt
+/// signs a batch across clients exactly when the config names one, and a
+/// batch within one client with it.
+pub fn check_answer_under(
+    answer: &[u8],
+    attested_key: &[u8; 32],
+    model_pin: Option<&str>,
+    asked: &crate::decoding::Asked,
+    across: bool,
+) -> Result<Checked, String> {
     let checked = check_answer(answer, attested_key, model_pin)?;
     // finish_reason is not signed: `length` admits a begun document, never
     // another one, and the text is the committed one.
@@ -226,7 +257,7 @@ pub fn check_answer_for(
         .map_err(|e| format!("decoding: {e}"))?;
     // The context a conversation's turn reused: signed, and only when asked.
     asked
-        .check_context(&checked.signed, &shown["x0ne"])
+        .check_context_under(&checked.signed, &shown["x0ne"], across)
         .map_err(|e| format!("conversation: {e}"))?;
     Ok(checked)
 }

@@ -5,6 +5,175 @@ the first non-beta tag will freeze the receipt protocol below.
 
 ## Unreleased
 
+### Added
+
+- Tool calls for the five Qwen3 models (2026-12-24): the TD reads OpenAI's
+  `tools`, and the relay and x0ne-proxy give OpenAI's `tool_calls`. The TD signs
+  the text the model wrote; the calls are read in it once its receipt verified,
+  by one reader, `x0ne_sdk::tool_calls`. Nothing here runs a tool. Tested on a
+  simulated TD with scripted answers, and the reader on answers that Qwen3-8B
+  wrote outside this engine. It loses some calls whose code holds an apostrophe
+  ([docs/limitations.md](docs/limitations.md#qwen3-8b-often-breaks-an-apostrophe-in-code)).
+  See [docs/api.md](docs/api.md#tool-calls).
+- `x0ne_sdk::receipt::Checked::opens_prompt` says whether an answer's receipt,
+  whole or streamed, commits to a given prompt (2026-12-25): the text the model
+  read, after its chat template, tools included. The SDK does not write that
+  text from a request yet.
+- The TD signs a usage record for a sealed stream too (2026-12-23). A chunked
+  request sent with `x0ne-usage-reference` was refused. It now gets the same
+  chunks at the same times, each in a frame, and the signed record in a frame
+  just before the last chunk (`application/vnd.x0ne.sealed-stream.v1`,
+  `x0ne-sdk/src/metered.rs`). A stream that ends without a receipt carries a
+  zero record of the same size. Without the header, a stream does not change
+  by a byte
+  (`e2e_stream::tests::a_stream_without_a_reference_is_byte_for_byte_the_one_of_2026_12_23`).
+  The relay carries the header and the frames as they come, stops the
+  session (65) on a stream of the type that was not asked for, and bounds a
+  metered one by its frames.
+- `x0ne-sdk` asks for that stream and reads it (2026-12-25).
+  `Client::seal_chat_stream_metered` seals the caller's usage reference inside
+  the question. `PendingStream::finish` then gives the answer only with the
+  usage record of that answer, checked, and returns its token counts in
+  `StreamAnswer::record`. A record that is missing or does not check is an
+  error, not a warning. The C ABI takes `reference_hex` at op 6 and
+  `media_type` at op 7, and gives `usage` at op 8; in JavaScript,
+  `chatStream(body, onDelta, { reference })`. A stream asked without a
+  reference is read as before. In Rust, `StreamAnswer` has two new fields,
+  `record` and `x0ne` (the receipt as the TD sent it, once checked), and
+  `E2eError` a new variant, `Usage`. Tested on a simulated TD, not on TDX
+  hardware. See
+  [docs/sdk-e2e.md](docs/sdk-e2e.md#the-usage-record-for-a-carrier-that-bills).
+- x0ne-proxy can read that stream and give an answer as it is written
+  (2026-12-25). It is off in this version: x0ne-cvm 0.2.17, the image it pins,
+  does not sign the record it needs. So `stream=True` still gives the whole
+  answer once verified. Tested on a simulated node with TEST keys.
+- x0ne-proxy takes a node that serves several requests in one step, if the
+  node groups them by a secret sealed inside each request (the scope
+  `sealed_caller`) (2026-12-25). x0ne-proxy draws the secret: 32 random bytes
+  for each start of a node, kept in memory, never written or logged. It
+  refused every node that batches; it still refuses any other kind of batch,
+  unless told to take the one below.
+  No node of x0ne's service groups requests by that secret with this version.
+  Tested on a simulated node. See
+  [x0ne-proxy/README.md](x0ne-proxy/README.md#a-node-that-serves-several-requests-at-once).
+- A session config's `batch` can name the scope `across_callers`
+  (2026-12-26): one step may then hold the sealed requests of different
+  callers. It is off by default, and allowed for Qwen3 32B only, 4 callers at
+  a time. The relay asks for it with `--session-batch` and
+  `--across-callers`. Every request must carry a sealed batch secret (a
+  request without one, `/v1` included, gets a 400), and one secret holds a
+  quarter of the lanes at most. A turn's times are computed from lengths and
+  counts alone. Every receipt signs `requests_batched_across_clients: true`
+  and `requests_batched_within_client: true`.
+  x0ne-sdk and x0ne-proxy refuse such a TD unless told to take it
+  (`Policy::across_callers`, a new field; `across_callers` in the C ABI's
+  policy; `--accept-across-callers`), and then refuse an answer whose receipt
+  does not sign both. Between callers the separation is software, not
+  hardware. Tested on simulated TDs, then on 2026-12-26 on an H100 in
+  confidential mode in a TDX VM, with simulated attestation. See
+  [docs/limitations.md](docs/limitations.md#a-step-may-hold-several-callers-requests).
+- `x0ne chat` and `x0ne proxy` start x0ne-proxy, which `install.sh` puts next
+  to `x0ne` (2026-12-24). `x0ne chat` serves a chat page for a browser on this
+  machine, and the API; `x0ne proxy` serves the API alone. When the default
+  key file is missing, `x0ne` asks for your API key on the terminal, does not
+  show it, and saves it in that file, of mode 600. With `--key-file`, it does
+  not ask. The pins come with the release. See
+  [docs/install.md](docs/install.md).
+- The images and the models a service may answer with, as one signed document
+  that its clients can follow from one image to the next, in `x0ne-sdk`
+  (`pins`) and `x0ne-engine-tlog` (`check-service-pins`,
+  `check-signed-service-pins`, `append-service-pins`, `verify-service-pins`)
+  (2026-12-24). The transparency log names each document, so a client knows
+  which one is the last in the log it read. A document is logged only while the signed
+  reference of each of its images is there to be served. x0ne's log names none
+  yet.
+- x0ne proxy follows a service (2026-12-24): with `--follow <service>` in the
+  place of `--pins`, it accepts the images and the models of the service's last
+  document in the log, as of its last reading. It reads the log at its start and each
+  day at least, takes the next document without a restart, forgets the key of
+  a node whose image is withdrawn, and refuses every question once its last
+  reading of the log is of a checkpoint more than three days old. When
+  the gateway answers a reading of the log with HTTP 429 or 503, the next one
+  comes 60 to 90 seconds later. Tested against a gateway double with TEST keys, not against
+  `inference.x0ne.co`. With `--pins`, you still choose the image and the
+  model's digest yourself.
+
+### Changed
+
+- In a session batch, off by default, a short question that has a lane no
+  longer waits until the long documents before it are read (2026-12-23). The
+  prompts are read chunk by chunk, in turn: the one with the fewest chunks
+  left, then the oldest. A question still waits for a free lane. The price: the
+  first text of a long document comes later. Seen on an H100 in a confidential
+  VM, in a bench of concurrent requests with `qwen3:8b`.
+- `gpt-oss:120b` and `gpt-oss:20b`: x0ne Core captures the decode step once, at
+  load, and replays it for each token, in place of 563 launches from the host
+  on the 120b (2026-12-23). The kernels, their order and the results compared
+  are the same.
+- x0ne proxy asks the gateway for the log's consistency proof when the log has
+  grown past the checkpoint it kept, or past the one its pins show
+  (2026-12-24). With `--log-memory-dir`, a new image takes one start on its
+  pins, and a proof refreshed after another image was logged is taken. The
+  proof is asked without the API key and verified by the same verifier; a
+  proof that is absent, false or of another size leaves the refusal and the
+  memory as they were. A log gone back or forked is still refused.
+- x0ne proxy asks the gateway for a log proof when the one its pins show is
+  behind the checkpoint it kept (2026-12-24), as after a run that took a
+  fresher one: with `--log-memory-dir`, the next start on the same pins is not
+  refused for it. The gateway's copy must extend both.
+- x0ne proxy asks the gateway once more, one to three seconds later, for a
+  log proof or a consistency proof when the first answer is HTTP 429 or 503
+  (2026-12-24).
+- x0ne proxy uses a `consistency_file` only where the log has grown past the
+  checkpoint it kept (2026-12-24). Left in the pins, the file refused every
+  question and every start after the one it served. A log that grew is still
+  refused without the proof, or with one that is false or of another size; a
+  log gone back or forked is still refused.
+- Two refusals of x0ne proxy now say what to check (2026-12-24). Log proof too
+  old: check this machine's clock, and whether x0ne-proxy refused a newer proof
+  from the gateway. Node's image not verified: sending the question again is
+  unlikely to help.
+- x0ne proxy no longer says that the node runs another image each time the
+  check of the node's image fails (2026-12-24). The refusal now begins
+  `x0ne-proxy could not verify that the node runs the image your pins name`:
+  a boot log that does not read, or Google's firmware evidence when it is
+  missing, is refused at that step too. `x0ne` quotes the same words.
+- `proxy-pins.py` says `Update each older checkpoint first`, in the place of
+  `Two starts`, when a model is kept at another size than the proof's
+  (2026-12-24), and names each such size.
+- `gpt-oss:20b` and `gpt-oss:120b` are served within 8192 tokens of context, the
+  prompt and the completion together, 2048 before (`core_backend::GPT_OSS_CONTEXT`,
+  2026-12-23). A prompt of 8192 tokens or more is a 413, and
+  `--gpt-oss-prefill-chunk` takes 1 to 8192. Run at that length on an H100 in
+  confidential computing mode on 2026-12-25, with this server's copy of x0ne
+  Core; [docs/models.md](docs/models.md) says what went through HTTP there. The
+  same question at temperature 0 can get another text than 0.2.0-beta.10 gave:
+  the attention of a step is split in more parts for the longer context.
+- `make run-fixtures` refuses a `RUN_DATE` that is not the day on which the
+  run's relay verified the TD, as the run's document says it, and judges the
+  certificate of Google's endorsement at that second (2026-12-24). It took the
+  day it was given.
+- A detached OpenPGP signature is refused when the length of one of its numbers
+  is not that of its value (RFC 9580, section 3.2) (2026-12-24). A few other
+  lengths were read as the same signature, over the same signed bytes.
+
+### Fixed
+
+- SDK: a streamed answer with exactly 64 header fields, the most a head may
+  hold, was refused when a chunk of the stream ended right after the last
+  one (`bhttp::ResponseReader`). It now reads the same wherever the stream
+  is cut; a 65th field is refused as before. Found by the nightly fuzzing.
+- x0ne proxy's README: the example for the openai Python package no longer
+  imports `httpx`, which is missing beside openai 3.26.1
+  (`ModuleNotFoundError`, seen on 2026-12-24). It takes
+  `DefaultHttpxClient` from the openai package itself, and ran that day with
+  openai 3.26.1 against a development build of the proxy and a simulated node.
+- `x0ne-infer` sends an NVIDIA API key over plain http to a loopback address
+  alone, and over https to any other. With
+  `--nras-key-file` and an `--nras-url` that starts with `http://`, the key
+  left in clear; the call is now refused before it leaves, unless the host is a
+  loopback address. The default URL is https, and the image passes no other.
+
 ## 0.2.0-beta.10 — 2026-12-24
 
 In short, before the detail below:

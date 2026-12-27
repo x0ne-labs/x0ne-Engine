@@ -208,9 +208,10 @@ async fn the_binary_says_what_to_do_when_its_log_proof_is_too_old() {
     let last = err.lines().last().unwrap();
     assert!(
         last.starts_with(
-            "x0ne-proxy did not start: the log proof in your pins is too old and the gateway gave \
-             no newer one. Write new pins from the pins.json of x0ne's chat page, then start \
-             x0ne-proxy again. qwen3:8b: release: "
+            "x0ne-proxy did not start: the log proof in your pins is too old, or this machine's \
+             clock is wrong, and x0ne-proxy could take no newer one from the gateway. Check the \
+             clock, write new pins from the pins.json of x0ne's chat page, then start x0ne-proxy \
+             again. qwen3:8b: release: "
         ) && last.contains("checkpoint stale: 0 of its cosignatures are within")
             && last.ends_with("(code 100)"),
         "{err}"
@@ -1184,15 +1185,14 @@ async fn verify_key_judges_the_evidence_at_the_time_read_after_the_fetches() {
     }
 }
 
-/// In the proxy as in the gateway: until a TD batches a request only with those that
-/// hold its caller's sealed secret, a key document whose session config sets `batch`, whatever its
-/// value, is refused at `session`, naming the field, before `verify_key`, which takes `null` for
-/// no batch, refuses Engine's `scope` as a field it does not know, and the shape it reads only
-/// once all the evidence holds. The same document without it is refused by `verify_key` (its quote
-/// is none), not for a batch.
+/// A key document whose session config sets `batch` under another scope than `sealed_caller`,
+/// whatever its value, is refused at `session`, naming the field, before `verify_key`, which takes
+/// `null` for no batch and judges a scope only once all the evidence holds. The same document
+/// without it, or under that scope, is refused by `verify_key` (its quote is none), not for a
+/// batch.
 #[cfg(feature = "dev-node")]
 #[tokio::test]
-async fn a_key_whose_session_config_sets_batch_is_refused_naming_it() {
+async fn a_key_whose_session_config_batches_across_callers_is_refused_naming_it() {
     use axum::routing::get;
     use proxy::{KeyRefusal, KeySource as _};
     let base = json!({
@@ -1214,8 +1214,10 @@ async fn a_key_whose_session_config_sets_batch_is_refused_naming_it() {
         "host_window_ms": 3 });
     let mut scoped = blind.clone();
     scoped["scope"] = "client".into();
-    let to_come = json!({ "scope": "sealed_caller", "lanes": 32, "max_ctx": 16384, "chunk": 512,
+    let sealed = json!({ "scope": "sealed_caller", "lanes": 32, "max_ctx": 16384, "chunk": 512,
         "pages": 0 });
+    let mut to_come = sealed.clone();
+    to_come["scope"] = "across_callers".into();
     let escaped = with(blind.clone()).replace("\"batch\"", "\"b\\u0061tch\"");
     assert!(escaped.contains("b\\u0061tch"), "{escaped}");
     let mut array: Vec<Value> = [
@@ -1274,16 +1276,18 @@ async fn a_key_whose_session_config_sets_batch_is_refused_naming_it() {
             other => panic!("{other:?}"),
         }
     };
-    let (_, detail) = refusal(base.to_string()).await;
-    assert!(
-        detail.starts_with("verify_key: quote: ") && !detail.contains("batch"),
-        "{detail}"
-    );
+    for config in [base.to_string(), with(sealed)] {
+        let (_, detail) = refusal(config).await;
+        assert!(
+            detail.starts_with("verify_key: quote: ") && !detail.contains("batch"),
+            "{detail}"
+        );
+    }
     for (what, config) in [
         ("the blind batch", with(blind)),
         ("Engine's scope client", with(scoped)),
         ("null", with(Value::Null)),
-        ("a shape to come", with(to_come)),
+        ("a scope to come", with(to_come)),
         ("its name escaped", escaped),
         ("an array", Value::from(array).to_string()),
     ] {
@@ -1441,6 +1445,7 @@ mod documents {
                 let said = match got {
                     Err(KeyRefusal::Gateway(r)) => format!("gateway {}", r.status),
                     Err(KeyRefusal::Unreached(said)) => said,
+                    Err(KeyRefusal::Busy) => "a proof put off".into(),
                     // The collateral named: neither the empty key document nor a later check refused it.
                     Err(KeyRefusal::Unverified { why, next, detail }) => {
                         assert_eq!(next, None, "{case}");

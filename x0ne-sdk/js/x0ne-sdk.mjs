@@ -15,12 +15,15 @@
 //   const streamed = await session.chatStream({ stream: true, messages: [...] },
 //     (delta) => show(delta));  // deltas as they come, NOT VERIFIED; the
 //                               // result once the final receipt checked
+//   const billed = await session.chatStream(body, show, { reference }); // through a
+//                               // gateway that bills: `billed.usage`, the TD's signed counts
 //   session.close();                                       // frees the key's slot
 //
 // A result holds `text` and `receipt`, and under `unverified` what the TD
 // said that no receipt signs (`body`; a stream's `finish_reason`, `usage`).
 // An answer with no checked receipt throws: `e.unverified` holds the TD's
-// status and its body or error, unsigned.
+// status and its body or error, unsigned. `usage`, on a stream asked with a
+// reference alone, is checked: the counts of the TD's signed usage record.
 //
 // The page that serves this file and the wasm module can replace both: a
 // browser checks nothing about the code it was handed (see LIMITATIONS).
@@ -33,6 +36,8 @@ const OP_NRAS_REQUEST = 5;
 const OP_SEAL_CHAT_STREAM = 6;
 const OP_STREAM_PUSH = 7;
 const OP_STREAM_FINISH = 8;
+// The content type of a stream asked with a usage reference (src/metered.rs).
+const METERED_STREAM = "application/vnd.x0ne.sealed-stream.v1";
 
 const hex = (bytes) => Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
 
@@ -251,6 +256,7 @@ export async function load(wasmBytes) {
       if (v.code !== undefined) e.code = v.code;
       if (v.step !== undefined) e.step = v.step;
       if (v.unverified !== undefined) e.unverified = v.unverified;
+      if (v.usage !== undefined) e.usage = v.usage;
       throw e;
     }
     return v;
@@ -382,10 +388,10 @@ export async function connect(sdk, baseUrl, policy, options = {}) {
   // successor would take the page's memory back. A store that holds
   // nothing says null (or undefined).
   const keptCollateral = collateralStore.load() ?? null;
-  // The batch secret of this session: 32 bytes drawn here,
-  // once per key, handed to the module that keeps it with the key and seals
-  // it only in requests to a TD whose session config names the scope
-  // `sealed_caller`. This file keeps none: its bytes are overwritten once
+  // The batch secret of this session: 32 bytes drawn here, once per key,
+  // handed to the module that keeps it with the key and seals it only in
+  // requests to a TD whose session config names the scope `sealed_caller` or
+  // `across_callers`. This file keeps none: its bytes are overwritten once
   // their text is handed over.
   const batchSecret = random32();
   let v;
@@ -503,13 +509,25 @@ export async function connect(sdk, baseUrl, policy, options = {}) {
      * relay altered, dropped or reordered throws here, as a stream the TD
      * refused or ended in an error event (`e.unverified`: its status and
      * error), and the deltas shown must be discarded.
+     *
+     * `options.reference` (64 lowercase hex digits, a fresh one for each
+     * request) asks a stream the gateway bills: it is sealed inside the
+     * question and sent as `x0ne-usage-reference`. The result then holds
+     * `usage`: `prompt_tokens`, `completion_tokens`, `zero` and
+     * `record_b64`, from the usage record the TD signed, checked against the
+     * receipt. A stream of another kind, without its record or with one that
+     * does not check throws, and the deltas shown must be discarded; a
+     * stream the TD ended in an error throws with `e.usage`, a checked record
+     * of no tokens.
      */
-    async chatStream(body, onDelta) {
+    async chatStream(body, onDelta, { reference } = {}) {
+      const metered = reference !== undefined;
       const s = sdk.call(OP_SEAL_CHAT_STREAM, {
         key: v.key,
         body,
         ikm_hex: hex(random32()),
         now: nowSeconds(),
+        reference_hex: reference,
       });
       // OP_STREAM_FINISH takes the stream handle; until then a failure
       // leaves it held, so it is closed.
@@ -518,10 +536,19 @@ export async function connect(sdk, baseUrl, policy, options = {}) {
         const request = fromBase64(s.request_b64);
         const resp = await fetch(`${baseUrl}/v2/e2e/chat`, {
           method: "POST",
-          headers: { ...headers, "content-type": "message/ohttp-chunked-req" },
+          headers: {
+            ...headers,
+            "content-type": "message/ohttp-chunked-req",
+            ...(metered ? { accept: METERED_STREAM, "x0ne-usage-reference": reference } : {}),
+          },
           body: request,
         });
         if (!resp.ok) throw new Error(`gateway ${resp.status}: ${await resp.text()}`);
+        // The type is held to what was sealed before a byte is read.
+        if (metered) {
+          const type = resp.headers.get("content-type") ?? "";
+          sdk.call(OP_STREAM_PUSH, { stream: s.stream, bytes_b64: "", media_type: type });
+        }
         const reader = resp.body.getReader();
         let frames = 0;
         let bytes = 0;

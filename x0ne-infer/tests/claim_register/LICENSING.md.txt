@@ -10,3 +10,6 @@ The certificates these files embed (x0ne-infer/tests/.der) are their issuers' pu
 
 -- none key key+log: the code it describes (contributing.md); the pins write only archive_key::RELEASE, transparency::RELEASE, the keyring and the units listed for key or key+log
 External pull requests are accepted once the Contributor License Agreement is signed. It is not published here yet: until it is, no external pull request is merged. Issues are welcome. See CONTRIBUTING.md.
+
+-- key+log: x0ne-sdk/src/lib.rs compiles it by #[path], and its first line is that SPDX line
+x0ne-sdk compiles these files of x0ne-infer as they are (#[path], see x0ne-sdk/src/lib.rs), so that the client and the server check a proof with the same code. They are under Apache-2.0, as x0ne-sdk is: each opens with // SPDX-License-Identifier: Apache-2.0. - x0ne-infer/src/service_pins.rs

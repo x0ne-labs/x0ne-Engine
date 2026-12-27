@@ -171,8 +171,9 @@ mod a_release_build {
             let e = a.check_references().await.unwrap_err();
             let named = image.models.iter().any(|(model, _)| {
                 e.starts_with(&format!(
-                    "x0ne-proxy did not start: the log proof in your pins is too old and the \
-                     gateway gave no newer one. Write new pins from the pins.json of x0ne's chat \
+                    "x0ne-proxy did not start: the log proof in your pins is too old, or this \
+                     machine's clock is wrong, and x0ne-proxy could take no newer one from the \
+                     gateway. Check the clock, write new pins from the pins.json of x0ne's chat \
                      page, then start x0ne-proxy again. {model}: release:"
                 ))
             });
@@ -228,10 +229,10 @@ mod a_log_grown_past_the_memory {
     use serde_json::{json, Map, Value};
     use std::collections::BTreeMap;
     use std::ffi::OsStr;
-    use std::net::TcpListener;
     use std::process::Output;
+    use std::sync::{Arc, Mutex};
     use std::time::SystemTime;
-    use x0ne_proxy::proxy::{KeyRefusal, KeySource as _};
+    use x0ne_proxy::proxy::KeySource as _;
     use x0ne_proxy::release::CONSISTENCY_MAX_BYTES;
 
     const PROOF: &str = "tests/pins/engine-log-consistency-3";
@@ -239,8 +240,6 @@ mod a_log_grown_past_the_memory {
     const REFUSED: &str = "release: log-consistency: consistency with the last checkpoint \
          verified here: the log grew from 3 to 5: a consistency proof from 3 is required, none \
          was given (code 100)";
-    /// The proof shown once the memory is at the log's size.
-    const SPENT: &str = "a proof from size 3, the last checkpoint verified here has size 5";
 
     fn here(path: &str) -> PathBuf {
         Path::new(env!("CARGO_MANIFEST_DIR")).join(path)
@@ -266,23 +265,67 @@ mod a_log_grown_past_the_memory {
         out
     }
 
-    /// The gateway: it takes connections and answers none, so that one asked is seen.
-    struct Gateway(TcpListener);
+    /// The gateway: every request is noted. It gives the log's public files it holds, as the
+    /// service gives them, 503 for any other under `/tlog/` or the proof's route, and answers
+    /// nothing else: a key asked of it is seen, and never comes.
+    struct Gateway {
+        url: String,
+        holds: Arc<Mutex<BTreeMap<String, Vec<u8>>>>,
+        seen: Arc<Mutex<Vec<String>>>,
+    }
 
     impl Gateway {
-        fn new() -> Self {
-            let l = TcpListener::bind("127.0.0.1:0").unwrap();
-            l.set_nonblocking(true).unwrap();
-            Gateway(l)
+        async fn new() -> Self {
+            let holds: Arc<Mutex<BTreeMap<String, Vec<u8>>>> = Arc::default();
+            let seen: Arc<Mutex<Vec<String>>> = Arc::default();
+            let (files, noted) = (holds.clone(), seen.clone());
+            let app = axum::Router::new().fallback(move |uri: axum::http::Uri| {
+                let (files, noted) = (files.clone(), noted.clone());
+                async move {
+                    let asked = uri.to_string();
+                    noted.lock().unwrap().push(asked.clone());
+                    if !asked.starts_with("/tlog/") && uri.path() != "/v2/e2e/tlog-proof" {
+                        std::future::pending::<()>().await;
+                    }
+                    match files.lock().unwrap().get(&asked) {
+                        Some(file) => (axum::http::StatusCode::OK, file.clone()),
+                        None => (axum::http::StatusCode::SERVICE_UNAVAILABLE, Vec::new()),
+                    }
+                }
+            });
+            let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}", l.local_addr().unwrap());
+            tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+            Gateway { url, holds, seen }
         }
 
-        fn url(&self) -> String {
-            format!("http://{}", self.0.local_addr().unwrap())
+        /// What was asked since the last call.
+        fn asked(&self) -> Vec<String> {
+            std::mem::take(&mut *self.seen.lock().unwrap())
         }
 
-        fn asked(&self) -> bool {
-            self.0.accept().is_ok()
+        /// It holds the log proof of each model of 0.2.17, and `consistency` from size 3.
+        fn serves(&self, consistency: Vec<u8>) {
+            let (_, anchors) = proxy::load_pins(&pins(&V0_2_17)).unwrap();
+            let mut holds = self.holds.lock().unwrap();
+            for (model, anchor) in anchors {
+                let proof = anchor.release.tlog_proof.into_bytes();
+                holds.insert(proof_route(&model), proof);
+            }
+            holds.insert(CONSISTENCY_ROUTE.into(), consistency);
         }
+    }
+
+    const CONSISTENCY_ROUTE: &str = "/tlog/engine/consistency/3";
+
+    /// Where the gateway gives the log proof of `model`'s reference of 0.2.17.
+    fn proof_route(model: &str) -> String {
+        use sha2::Digest as _;
+        let (_, anchors) = proxy::load_pins(&pins(&V0_2_17)).unwrap();
+        let sum = sha2::Sha256::digest(&anchors[model].release.json);
+        let hex: String = sum.iter().map(|b| format!("{b:02x}")).collect();
+        let model = model.replace(':', "%3A");
+        format!("/v2/e2e/tlog-proof?model={model}&reference={hex}")
     }
 
     /// A user's directory: the pins.json served for 0.2.17, and the log memory of a proxy that
@@ -296,13 +339,14 @@ mod a_log_grown_past_the_memory {
         async fn new() -> Self {
             let user = User {
                 tmp: tempfile::tempdir().unwrap(),
-                gateway: Gateway::new(),
+                gateway: Gateway::new().await,
             };
             std::fs::create_dir(user.memory()).unwrap();
             std::fs::write(user.at("pins.json"), published(&V0_2_17)).unwrap();
             let before = user.source(&pins(&V0_2_15), V0_2_15.cosigned_unix + 60);
             assert_eq!(before.check_references().await, Ok(()));
             assert_eq!(user.kept().len(), V0_2_15.models.len());
+            assert_eq!(user.gateway.asked(), Vec::<String>::new());
             user
         }
 
@@ -337,11 +381,14 @@ mod a_log_grown_past_the_memory {
 
         /// The key source of a proxy started on `pins` with this memory at `now`.
         fn source(&self, pins: &Path, now: u64) -> Attested {
-            let (_, anchors) = proxy::load_pins(pins).unwrap();
+            self.source_of(proxy::load_pins(pins).unwrap().1, now)
+        }
+
+        fn source_of(&self, anchors: BTreeMap<String, proxy::Anchor>, now: u64) -> Attested {
             let http = proxy::gateway_client().unwrap();
             let memory = Some(self.memory());
             Attested::new(
-                &self.gateway.url(),
+                &self.gateway.url,
                 "x0ne-sk-k1.secret",
                 http,
                 anchors,
@@ -486,11 +533,93 @@ mod a_log_grown_past_the_memory {
             new.contains("gpt-oss:120b: no checkpoint kept: not in pins-once.toml"),
             "{new}"
         );
+        // No model is kept at another size: the two starts are all there is to do.
+        assert!(new.contains("Two starts, in this order"), "{new}");
+        assert!(!new.contains("older checkpoint"), "{new}");
     }
 
-    /// Without the proof the start is refused, whatever number of times. One start on the pins
-    /// that name it, and the ordinary pins are admitted from then on; the memory still refuses a
-    /// log that went back.
+    /// A model kept at another size than the proof's is not moved by that one start: the script
+    /// says to update each such checkpoint first, names the size, and does not say "Two starts".
+    #[tokio::test]
+    async fn a_model_kept_at_another_size_is_told_before_the_starts() {
+        let user = User::new().await;
+        let (path, (note, _)) = user.kept().into_iter().next().unwrap();
+        let note = String::from_utf8(note).unwrap();
+        let (name, rest) = note.split_once('\n').unwrap();
+        let rest = rest.strip_prefix("3\n").expect("kept at size 3");
+        std::fs::write(&path, format!("{name}\n4\n{rest}")).unwrap();
+
+        let done = user.with_proof("new", &here(PROOF));
+        assert!(done.status.success(), "{done:?}");
+        let (new, _) = said(&done);
+        assert!(
+            new.contains(": kept at size 4: not in pins-once.toml"),
+            "{new}"
+        );
+        let first = "Update each older checkpoint first. Stop at READY after each update. Then \
+             start with pins.toml.";
+        let at = |line: &str| new.find(line).unwrap_or_else(|| panic!("{line}: {new}"));
+        assert!(at(first) < at("For size 4: "), "{new}");
+        assert!(at("For size 4: ") < at("1. x0ne-proxy --pins "), "{new}");
+        assert!(!new.contains("Two starts"), "{new}");
+    }
+
+    /// The pins of 0.2.17 alone, on a gateway that serves the log's files: the start asks it for
+    /// the proof from the size kept, for each model that ran before and no other, and keeps the
+    /// log's new size. The starts after ask nothing, and an older log is refused.
+    #[tokio::test]
+    async fn a_start_on_the_new_pins_takes_the_proof_from_the_gateway() {
+        let user = User::new().await;
+        user.gateway.serves(std::fs::read(here(PROOF)).unwrap());
+        let new = pins(&V0_2_17);
+        assert_eq!(user.today(&new).check_references().await, Ok(()));
+        assert_eq!(user.sizes(), ["5"; 5]);
+        let mut asked: Vec<String> = Vec::new();
+        for (model, _) in V0_2_15.models {
+            asked.extend([proof_route(model), CONSISTENCY_ROUTE.into()]);
+        }
+        assert_eq!(user.gateway.asked(), asked);
+        for start in 1..=2 {
+            let a = user.today(&new);
+            assert_eq!(a.check_references().await, Ok(()), "start {start}");
+            assert_eq!(a.admitted().len(), V0_2_17.models.len(), "start {start}");
+        }
+        assert_eq!(user.gateway.asked(), Vec::<String>::new());
+        let back = user.source(&pins(&V0_2_15), V0_2_15.cosigned_unix + 60);
+        let e = back.check_references().await.unwrap_err();
+        assert!(e.contains("log-rollback: the log went back"), "{e}");
+        assert_eq!(user.sizes(), ["5"; 5]);
+    }
+
+    /// The same with one byte of the gateway's proof changed, in a hash, in the size or in the
+    /// root: refused in the words of a start without it, and the memory stays where it was.
+    #[tokio::test]
+    async fn a_proof_the_gateway_changed_is_refused_and_the_memory_stays() {
+        let user = User::new().await;
+        let proof = std::fs::read(here(PROOF)).unwrap();
+        let text = std::str::from_utf8(&proof).unwrap();
+        let line_at = |n: usize| text.lines().take(n).map(|l| l.len() + 1).sum::<usize>();
+        let before = user.kept();
+        for line in [0, 1, 2, 3, 4, 7, 8] {
+            let mut changed = proof.clone();
+            // Line 0 is `old 3`: its digit is the last byte.
+            let at = line_at(line) + if line == 0 { 4 } else { 0 };
+            changed[at] = if changed[at] == b'4' { b'5' } else { b'4' };
+            user.gateway.serves(changed);
+            let e = user.today(&pins(&V0_2_17)).check_references().await;
+            assert_eq!(e, Err(format!("ministral3:14b: {REFUSED}")), "line {line}");
+            let asked = [proof_route("ministral3:14b"), CONSISTENCY_ROUTE.into()];
+            assert_eq!(user.gateway.asked(), asked, "line {line}");
+            // gpt-oss:120b, which had no memory, is admitted before and gets one: a first run.
+            let mut kept = user.kept();
+            kept.retain(|file, _| before.contains_key(file));
+            assert_eq!(kept, before, "line {line}");
+        }
+    }
+
+    /// Without the proof, the gateway giving none, the start is refused, whatever number of
+    /// times. One start on the pins that name it, and the ordinary pins are admitted from then
+    /// on; the memory still refuses a log that went back.
     #[tokio::test]
     async fn one_start_on_the_proof_and_the_new_pins_are_admitted_from_then_on() {
         let user = User::new().await;
@@ -522,37 +651,53 @@ mod a_log_grown_past_the_memory {
         assert_eq!(user.sizes(), ["5"; 5]);
     }
 
-    /// A proxy left on the pins of that one start is READY and answers nothing: every question
-    /// is refused before the gateway is asked for a key, so nothing is sealed and nothing sent,
-    /// and its next start is refused. On the ordinary pins a question goes to the gateway.
+    /// One pins file for every start: the proof is named for each model, for gpt-oss:120b too,
+    /// which has no memory, or one at the log's size after a start refused for want of the proof.
+    /// The start is admitted, every question goes on to the gateway, and so for the starts after.
+    /// The proof still named lets no older log in.
     #[tokio::test]
-    async fn left_on_the_pins_of_one_start_every_question_is_refused_and_nothing_is_sent() {
-        let user = User::new().await;
-        let done = user.with_proof("new", &here(PROOF));
-        assert!(done.status.success(), "{done:?}");
-        let once = user.at("new/pins-once.toml");
-        let a = user.today(&once);
-        assert_eq!(a.check_references().await, Ok(()));
-        for (model, _) in V0_2_15.models {
-            for ask in [a.key(model), a.key_if_up(model).unwrap()] {
-                match ask.await.map(drop) {
-                    Err(KeyRefusal::Unverified { why, detail, .. }) => {
-                        assert_eq!(why, "the reference your pins name was refused");
-                        assert!(detail.contains(SPENT), "{model}: {detail}");
-                    }
-                    other => panic!("{model}: {other:?}"),
+    async fn a_proof_left_in_the_pins_serves_one_start_and_refuses_nothing_after() {
+        for refused_first in [false, true] {
+            let user = User::new().await;
+            assert!(user.script("new", &[]).status.success());
+            let new = user.at("new/pins.toml");
+            if refused_first {
+                let a = user.today(&new);
+                let e = a.check_references().await.unwrap_err();
+                assert!(e.contains(REFUSED), "{e}");
+                user.gateway.asked();
+            }
+            std::fs::copy(here(PROOF), user.at("new/log-consistency-3")).unwrap();
+            let machine = "machine_type = \"a3-highgpu-1g\"\n";
+            let named = format!("{machine}consistency_file = \"log-consistency-3\"\n");
+            let text = std::fs::read_to_string(&new).unwrap();
+            assert_eq!(text.matches(machine).count(), V0_2_17.models.len());
+            std::fs::write(&new, text.replace(machine, &named)).unwrap();
+            for start in 1..=2 {
+                let a = user.today(&new);
+                assert_eq!(a.check_references().await, Ok(()), "start {start}");
+                assert_eq!(user.sizes(), ["5"; 5]);
+                assert_eq!(user.gateway.asked(), Vec::<String>::new(), "start {start}");
+                for model in ["gpt-oss:120b", "qwen3:8b"] {
+                    let wait = std::time::Duration::from_millis(200);
+                    let asked = tokio::time::timeout(wait, a.key(model)).await;
+                    assert!(asked.is_err(), "{model}, start {start}: refused here");
+                    let asked = user.gateway.asked();
+                    assert!(
+                        !asked.is_empty() && asked.iter().all(|a| a.starts_with("/v2/e2e/")),
+                        "{model}, start {start}: {asked:?}"
+                    );
                 }
             }
+            let (_, mut older) = proxy::load_pins(&pins(&V0_2_15)).unwrap();
+            for a in older.values_mut() {
+                a.release.consistency = Some(std::fs::read_to_string(here(PROOF)).unwrap());
+            }
+            let back = user.source_of(older, V0_2_15.cosigned_unix + 60);
+            let e = back.check_references().await.unwrap_err();
+            assert!(e.contains("log-rollback"), "{e}");
+            assert_eq!(user.sizes(), ["5"; 5]);
         }
-        assert!(!user.gateway.asked(), "something was sent");
-        let e = user.today(&once).check_references().await.unwrap_err();
-        assert!(e.contains(SPENT) && e.ends_with("(code 100)"), "{e}");
-        // The control: the same question on the pins of every other start.
-        let a = user.today(&user.at("new/pins.toml"));
-        assert_eq!(a.check_references().await, Ok(()));
-        let asked = tokio::time::timeout(std::time::Duration::from_millis(300), a.key("qwen3:8b"));
-        assert!(asked.await.is_err(), "the gateway answers nothing");
-        assert!(user.gateway.asked());
     }
 
     /// One byte changed in a hash, in the checkpoint's size or in its root: the start on it is

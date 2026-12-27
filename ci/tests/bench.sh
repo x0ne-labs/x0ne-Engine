@@ -205,22 +205,22 @@ check "no reference yet: each measured run says so, nothing is held" \
 check "the GPU is the runner's nvidia-smi, from the guest image" \
   'grep -qF -- "-o $RL/probe -g /usr/bin/nvidia-smi --query-gpu=name,driver_version,memory.total --format=csv,noheader" "$FAKE_RUNNER_LOG"' "$(cat "$FAKE_RUNNER_LOG")"
 check "core: core-bench on the model and the prompts, read-only, with the lengths, decode and repetitions" \
-  'called core-qwen3-0.6b | grep -qF -- "-m 16384 -T 3600 -o $RL/core-qwen3-0.6b -f $T/m06:/data/model -f $T/prompts:/data/prompts -w /tmp/x0ne-bench $BT/core/release/examples/core-bench /data/model --prompts /data/prompts --lengths short,1k,4k,8k,16k,max --decode 256 --reps 5"' \
+  'grep -qF -- "-m 16384 -T 3600 -o $RL/core-qwen3-0.6b -f $T/m06:/data/model -f $T/prompts:/data/prompts -w /tmp/x0ne-bench $BT/core/release/examples/core-bench /data/model --prompts /data/prompts --lengths short,1k,4k,8k,16k,max --decode 256 --reps 5" <<<"$(called core-qwen3-0.6b)"' \
   "$(cat "$FAKE_RUNNER_LOG")"
 SETTINGS="-e X0NE_BENCH_MODEL=/data/model -e X0NE_BENCH_PROMPTS=/data/prompts -e X0NE_BENCH_REPS=5 -e X0NE_BENCH_DECODE=256"
 check "engine: the test binary's engine case, the model and prompts bound, its settings passed" \
-  'called engine-qwen3-0.6b | grep -qF -- "-o $RL/engine-qwen3-0.6b -f $T/m06:/data/model -f $T/prompts:/data/prompts $SETTINGS -e X0NE_BENCH_ENGINE_PROMPTS=short,4k,8k,16k -e X0NE_BENCH_TICKS=production,short -w /tmp/x0ne-bench $BT/release/deps/x0ne_infer-0000 bench_tests::gpu::engine --exact --include-ignored --test-threads=1 --nocapture"' \
+  'grep -qF -- "-o $RL/engine-qwen3-0.6b -f $T/m06:/data/model -f $T/prompts:/data/prompts $SETTINGS -e X0NE_BENCH_ENGINE_PROMPTS=short,4k,8k,16k -e X0NE_BENCH_TICKS=production,short -w /tmp/x0ne-bench $BT/release/deps/x0ne_infer-0000 bench_tests::gpu::engine --exact --include-ignored --test-threads=1 --nocapture" <<<"$(called engine-qwen3-0.6b)"' \
   "$(cat "$FAKE_RUNNER_LOG")"
 check "load: the clients, the seconds per level, the prompt and the queue" \
-  'called load-qwen3-0.6b | grep -qF -- "-e X0NE_BENCH_CLIENTS=1,2,4,8,16,32 -e X0NE_BENCH_LEVEL_SECS=30 -e X0NE_BENCH_LOAD_PROMPT=short -e X0NE_BENCH_LOAD_TOKENS=256 -e X0NE_BENCH_MAX_QUEUE=8 -w /tmp/x0ne-bench $BT/release/deps/x0ne_infer-0000 bench_tests::gpu::load --exact"' \
+  'grep -qF -- "-e X0NE_BENCH_CLIENTS=1,2,4,8,16,32 -e X0NE_BENCH_LEVEL_SECS=30 -e X0NE_BENCH_LOAD_PROMPT=short -e X0NE_BENCH_LOAD_TOKENS=256 -e X0NE_BENCH_MAX_QUEUE=8 -w /tmp/x0ne-bench $BT/release/deps/x0ne_infer-0000 bench_tests::gpu::load --exact" <<<"$(called load-qwen3-0.6b)"' \
   "$(cat "$FAKE_RUNNER_LOG")"
 check "soak: ten minutes by default, the runner given the soak and half an hour more" \
-  'called soak-qwen3-0.6b | grep -qF -- "-T 2400 -o $RL/soak-qwen3-0.6b" && called soak-qwen3-0.6b | grep -qF -- "-e X0NE_BENCH_SOAK_SECS=600 -e X0NE_BENCH_SOAK_CLIENTS=4 -e X0NE_BENCH_SOAK_WINDOW_SECS=60"' \
+  'grep -qF -- "-T 2400 -o $RL/soak-qwen3-0.6b" <<<"$(called soak-qwen3-0.6b)" && grep -qF -- "-e X0NE_BENCH_SOAK_SECS=600 -e X0NE_BENCH_SOAK_CLIENTS=4 -e X0NE_BENCH_SOAK_WINDOW_SECS=60" <<<"$(called soak-qwen3-0.6b)"' \
   "$(cat "$FAKE_RUNNER_LOG")"
 check "the runner was called five times (probe, core, engine, load, soak), and for nothing else" '[ "$(wc -l < "$FAKE_RUNNER_LOG")" = 5 ]' "$(cat "$FAKE_RUNNER_LOG")"
 check "no cargo runs in the guest; the binaries were found by cargo in a container" \
   '! grep -q cargo "$FAKE_RUNNER_LOG" && grep -q "x0ne-bench-bin-" "$FAKE_LOG" && ! grep -q -- "--device" "$FAKE_LOG"' "$(cat "$FAKE_LOG")"
-check "the last line says partial and names what was skipped" 'tail -n 1 <<<"$OUT" | grep -q "bench: partial .*skipped: core/qwen3-8b"' "$(tail -n 1 <<<"$OUT")"
+check "the last line says partial and names what was skipped" 'grep -q "bench: partial .*skipped: core/qwen3-8b" <<<"$(tail -n 1 <<<"$OUT")"' "$(tail -n 1 <<<"$OUT")"
 check "latest.json points at the verdict" '[ "$(readlink "$REPO/out/bench/latest.json")" = "$SHA.json" ]'
 
 # ---- the Markdown report: generated from the verdict, beside it.
@@ -277,7 +277,7 @@ results
 # ---- MoE and extra models: Core's tier with its own lengths, the server's tiers say why not.
 bench BENCH_EXTRA_MODELS="$T/moe" BENCH_STEPS="build core engine"
 check "an extra model is named by its directory and measured by core with the MoE lengths" \
-  '[ "$(run core moe)" = "ok|" ] && called core-moe | grep -qF -- "-f $T/moe:/data/model" && called core-moe | grep -qF -- "--lengths short,1k,4k "' "$(cat "$FAKE_RUNNER_LOG")"
+  '[ "$(run core moe)" = "ok|" ] && grep -qF -- "-f $T/moe:/data/model" <<<"$(called core-moe)" && grep -qF -- "--lengths short,1k,4k " <<<"$(called core-moe)"' "$(cat "$FAKE_RUNNER_LOG")"
 check "the verdict records what the model is: MoE, its layers, its truncation note" \
   '[ "$(jq -c ".tiers[] | select(.name == \"core\") | .runs[] | select(.model == \"moe\") | .about" "$V")" = "{\"model_type\":\"qwen3_moe\",\"layers\":4,\"experts\":128,\"truncated\":\"first 4 layers\"}" ]' \
   "$(jq -c '.tiers[] | select(.name == "core") | .runs[] | select(.model == "moe") | .about' "$V")"
@@ -291,7 +291,7 @@ check "a model variable naming no model directory fails, with the reason" '[ "$R
 # ---- the baseline, given a llama-server and a GGUF.
 bench BENCH_STEPS="build core baseline" BENCH_LLAMA_SERVER="$T/llama/bin/llama-server" BENCH_GGUF_QWEN3_0_6B="$T/q.gguf"
 check "baseline: llama-server, its libraries, the GGUF and the model's config bound, the core lengths" \
-  '[ "$(run baseline qwen3-0.6b)" = "ok|" ] && called baseline-qwen3-0.6b | grep -qF -- "-f $T/llama:/data/llama -f $T/q.gguf:/data/model.gguf -f $T/m06/config.json:/data/model/config.json -f $T/prompts:/data/prompts" && called baseline-qwen3-0.6b | grep -qF -- "-e X0NE_BENCH_LLAMA_SERVER=/data/llama/bin/llama-server -e X0NE_BENCH_LLAMA_LIB=/data/llama/lib -e X0NE_BENCH_GGUF=/data/model.gguf -e X0NE_BENCH_LENGTHS=short,1k,4k,8k,16k,max" && called baseline-qwen3-0.6b | grep -qF -- "bench_tests::baseline_llama --exact --include-ignored"' \
+  '[ "$(run baseline qwen3-0.6b)" = "ok|" ] && grep -qF -- "-f $T/llama:/data/llama -f $T/q.gguf:/data/model.gguf -f $T/m06/config.json:/data/model/config.json -f $T/prompts:/data/prompts" <<<"$(called baseline-qwen3-0.6b)" && grep -qF -- "-e X0NE_BENCH_LLAMA_SERVER=/data/llama/bin/llama-server -e X0NE_BENCH_LLAMA_LIB=/data/llama/lib -e X0NE_BENCH_GGUF=/data/model.gguf -e X0NE_BENCH_LENGTHS=short,1k,4k,8k,16k,max" <<<"$(called baseline-qwen3-0.6b)" && grep -qF -- "bench_tests::baseline_llama --exact --include-ignored" <<<"$(called baseline-qwen3-0.6b)"' \
   "$(run baseline qwen3-0.6b) $(cat "$FAKE_RUNNER_LOG")"
 check "baseline: the GGUF's digest is recorded; same weights not established without its source" \
   '[ "$(jq -r ".tiers[] | select(.name == \"baseline\") | .runs[0] | [.gguf.sha256 == \"$(sha256sum < "$T/q.gguf" | cut -c1-64)\", .comparable, .not_comparable_because[0]] | @tsv" "$V")" = "$(printf "true\tfalse\tthe GGUF'"'"'s source is not given (BENCH_GGUF_QWEN3_0_6B_FROM)")" ]' \
@@ -333,7 +333,7 @@ check "the build is recorded apart from the tiers" '[ "$(jq -r "[.build.status, 
 # ---- the soak's length and the runner's limits.
 bench BENCH_STEPS="build soak" BENCH_SOAK_MIN=60 BENCH_RUNNER_MEM=12288 BENCH_RUNNER_ARGS="-c 8"
 check "an hour of soak: the runner gets 3600 s and half an hour more, the memory and options given" \
-  'called soak-qwen3-0.6b | grep -qF -- "-m 12288 -T 5400 -c 8 -o $RL/soak-qwen3-0.6b" && called soak-qwen3-0.6b | grep -qF -- "X0NE_BENCH_SOAK_SECS=3600"' "$(cat "$FAKE_RUNNER_LOG")"
+  'grep -qF -- "-m 12288 -T 5400 -c 8 -o $RL/soak-qwen3-0.6b" <<<"$(called soak-qwen3-0.6b)" && grep -qF -- "X0NE_BENCH_SOAK_SECS=3600" <<<"$(called soak-qwen3-0.6b)"' "$(cat "$FAKE_RUNNER_LOG")"
 
 # ---- without a runner: containers, the GPU flag only where a GPU is.
 RC=0; : > "$FAKE_LOG"
@@ -345,7 +345,7 @@ RC=0; : > "$FAKE_LOG"
 OUT=$("${CLEAN[@]}" PATH="$BIN:$PATH" FAKE_GPU=1 BENCH_IMAGE=fake-image BENCH_VENDOR="$T/vendor" BENCH_TARGET="$T/build" \
   BENCH_QWEN3_0_6B="$T/m06" BENCH_PROMPTS="$T/prompts" BENCH_STEPS="build core" bash "$REPO/scripts/bench.sh" 2>&1) || RC=$?
 check "a GPU in the image: core-bench runs in a container with the device, the model read-only" \
-  '[ "$(run core qwen3-0.6b)" = "ok|" ] && grep "x0ne-bench-core-qwen3-0.6b-" "$FAKE_LOG" | grep -q -- "--device nvidia.com/gpu=all .*-v $T/m06:/data/model:ro .*/target/core/release/examples/core-bench /data/model"' \
+  '[ "$(run core qwen3-0.6b)" = "ok|" ] && grep -q -- "--device nvidia.com/gpu=all .*-v $T/m06:/data/model:ro .*/target/core/release/examples/core-bench /data/model" <<<"$(grep "x0ne-bench-core-qwen3-0.6b-" "$FAKE_LOG")"' \
   "$(grep x0ne-bench-core "$FAKE_LOG")"
 
 # ---- a tree that is not its commit's.

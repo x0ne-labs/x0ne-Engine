@@ -214,6 +214,8 @@ struct Asked {
     /// `clear`: the refusal's JSON came unsealed (the relay's, or the TD's
     /// before it opened anything); `sealed`: the TD sealed it to the caller.
     said: Option<&'static str>,
+    /// When it was sent, from the start of its wave.
+    sent_after_s: f64,
     headers_s: Option<f64>,
     first_frame_s: Option<f64>,
     first_chunk_s: Option<f64>,
@@ -252,6 +254,7 @@ impl Asked {
             "caller": self.caller, "secret": self.secret, "sealed_bytes": self.sealed_bytes,
             "status": self.status, "td_status": self.td_status, "code": self.code,
             "message": self.message, "retry_after": self.retry_after, "said": self.said,
+            "sent_after_s": self.sent_after_s,
             "headers_s": self.headers_s, "first_frame_s": self.first_frame_s,
             "first_chunk_s": self.first_chunk_s, "last_chunk_s": self.last_chunk_s,
             "end_s": self.end_s, "latency_s": self.end_s, "chunks": self.chunks,
@@ -463,6 +466,20 @@ fn cells_not_compared(alone: &[(u64, u64)], waves: &[Value]) -> Vec<(u64, u64)> 
     alone.iter().filter(|c| !compared(c)).copied().collect()
 }
 
+/// How long after its wave's start each request is sent: the wave's
+/// `after_ms`, one number a body, or none for a wave sent at once. A mixed
+/// wave sends its short questions once its documents are being read.
+fn delays_of(wave: &Value) -> Vec<Duration> {
+    let bodies = wave["bodies"].as_array().expect("bodies").len();
+    let Some(after) = wave.get("after_ms") else {
+        return vec![Duration::ZERO; bodies];
+    };
+    let after = after.as_array().expect("after_ms, a list");
+    assert_eq!(after.len(), bodies, "after_ms: one number a body");
+    let ms = |v: &Value| v.as_u64().expect("after_ms: whole milliseconds");
+    after.iter().map(|v| Duration::from_millis(ms(v))).collect()
+}
+
 /// The bodies of a wave as they are sealed: bench-engine.py's, their
 /// `model` dropped (the TD serves under its digest).
 fn bodies_of(wave: &Value) -> Vec<Value> {
@@ -572,17 +589,29 @@ async fn records_so_far(history: &Path, bound: Duration) -> Vec<Record> {
     }
 }
 
-/// The requests `bodies` sent at once, request `i` by caller `i mod
-/// callers`; with `only`, by that caller alone.
-async fn send_wave(up: &Up, bodies: &[Value], only: Option<usize>) -> Vec<Asked> {
-    let sent = Instant::now();
+/// The requests `bodies`, each sent `after` its own delay, request `i` by
+/// caller `i mod callers`; with `only`, by that caller alone. The instants of
+/// an answer count from its own send.
+async fn send_wave(
+    up: &Up,
+    bodies: &[Value],
+    after: &[Duration],
+    only: Option<usize>,
+) -> Vec<Asked> {
+    let began = Instant::now();
     let tasks: Vec<_> = bodies
         .iter()
         .enumerate()
         .map(|(i, body)| {
             let caller = up.callers[only.unwrap_or(i) % up.callers.len()].clone();
             let (desk, body) = (up.desk.clone(), body.clone());
-            tokio::spawn(async move { ask(&desk, &caller, &body, sent).await })
+            let sent = began + after[i];
+            tokio::spawn(async move {
+                tokio::time::sleep_until(sent.into()).await;
+                let mut asked = ask(&desk, &caller, &body, sent).await;
+                asked.sent_after_s = sent.duration_since(began).as_secs_f64();
+                asked
+            })
         })
         .collect();
     let mut got = Vec::with_capacity(tasks.len());
@@ -759,7 +788,8 @@ async fn waves(b: &Bench) -> Measured {
     // sends it in its wave, one after the other.
     for wave in waves_named(&b.plan, &b.alone) {
         for (i, body) in bodies_of(wave).iter().enumerate() {
-            let got = send_wave(&up, std::slice::from_ref(body), Some(i)).await;
+            let one = std::slice::from_ref(body);
+            let got = send_wave(&up, one, &[Duration::ZERO], Some(i)).await;
             let r = &got[0];
             assert!(
                 r.answered(),
@@ -800,7 +830,8 @@ async fn waves(b: &Bench) -> Measured {
         let bodies = bodies_of(wave);
         let before = up.counts();
         let sent_s = t0.elapsed().as_secs_f64();
-        let got = send_wave(&up, &bodies, None).await;
+        let after_start = delays_of(wave);
+        let got = send_wave(&up, &bodies, &after_start, None).await;
         let after = up.counts();
         let (mut compared, mut differ) = (0, 0);
         for (i, (r, body)) in got.iter().zip(&bodies).enumerate() {
@@ -826,7 +857,7 @@ async fn waves(b: &Bench) -> Measured {
         let last = |f: fn(&Asked) -> Option<f64>| {
             answered
                 .iter()
-                .filter_map(|r| f(r))
+                .filter_map(|r| f(r).map(|s| r.sent_after_s + s))
                 .fold(None, |m: Option<f64>, x| Some(m.map_or(x, |m| m.max(x))))
         };
         let steps = match &b.history {
@@ -1125,6 +1156,38 @@ fn a_cell_with_no_answer_compared_is_named_whatever_the_others_did() {
     assert_eq!(cells_not_compared(&asked, &[]), asked);
     assert!(cells_not_compared(&asked[..2], &waves).is_empty());
     assert!(cells_not_compared(&[], &waves).is_empty());
+}
+
+/// A wave's `after_ms` holds each of its requests back by its own delay, and
+/// the wave's walls count from its start. A failure is a mixed wave whose
+/// short questions leave with its documents.
+#[test]
+fn a_wave_sends_each_request_after_its_own_delay() {
+    let mut plan = plan_of(&[(2, 6, "full", 8), (1, 6, "full", 8)]);
+    plan["waves"][0]["after_ms"] = json!([0, 400]);
+    let measured = on_a_model_that_drifts(plan, vec![]);
+    all_answered(&measured, "a delayed wave");
+    let after: Vec<f64> = measured
+        .requests
+        .iter()
+        .map(|r| r["sent_after_s"].as_f64().unwrap())
+        .collect();
+    assert_eq!(after, [0.0, 0.4, 0.0]);
+    let end = |i: usize| after[i] + measured.requests[i]["end_s"].as_f64().unwrap();
+    let wall = measured.waves[0]["wall_end_s"].as_f64().unwrap();
+    assert_eq!(
+        wall,
+        end(0).max(end(1)),
+        "a wall counts from its wave's start"
+    );
+}
+
+#[test]
+#[should_panic(expected = "after_ms: one number a body")]
+fn a_wave_with_a_delay_missing_is_refused() {
+    let mut plan = plan_of(&[(2, 6, "full", 8)]);
+    plan["waves"][0]["after_ms"] = json!([0]);
+    delays_of(&plan["waves"][0]);
 }
 
 /// SECURITY, the gate of the outputs: two questions of one body share their

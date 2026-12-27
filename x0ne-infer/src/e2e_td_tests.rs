@@ -43,8 +43,14 @@ use x0ne_sdk::attest::{self, Collateral, KeyDocument, Policy};
 use x0ne_sdk::e2e::{Client, Gateway, Pending};
 use x0ne_sdk::ohttp;
 
+/// When the first byte, the first text and the end come, ignored.
+mod measure_first_text;
 /// Measures of what caps the sealed path, ignored.
 mod measure_sealed_rate;
+/// The sealed stream a carrier meters.
+mod metered;
+/// The same stream, read by x0ne-sdk: Rust, C ABI, wasm.
+mod metered_client;
 
 const MODEL: &str = "qwen3:0.6b";
 /// The machine type the image reference names and Google's vendored
@@ -500,7 +506,11 @@ type Send1 = hyper::client::conn::http1::SendRequest<axum::body::Body>;
 
 /// One mutual-TLS connection to `endpoint` under the client key `tls`.
 async fn mtls(endpoint: &str, tls: &TlsIdentity) -> Send1 {
-    let tcp = tokio::net::TcpStream::connect(endpoint).await.unwrap();
+    mtls_on(tokio::net::TcpStream::connect(endpoint).await.unwrap(), tls).await
+}
+
+/// [`mtls`] on a connection already open.
+async fn mtls_on(tcp: tokio::net::TcpStream, tls: &TlsIdentity) -> Send1 {
     let cfg = crate::tls::client_config(tls, crate::tls::ServerPin::new()).unwrap();
     let name = rustls::pki_types::ServerName::try_from("127.0.0.1").unwrap();
     let tls = tokio_rustls::TlsConnector::from(Arc::new(cfg))
@@ -538,12 +548,27 @@ async fn request(
     ctype: Option<&str>,
     body: Vec<u8>,
 ) -> Reply {
+    referenced_request(send, method, path, ctype, None, body).await
+}
+
+/// [`request`] with a carrier's usage reference, when it has one.
+async fn referenced_request(
+    send: &mut Send1,
+    method: &str,
+    path: &str,
+    ctype: Option<&str>,
+    reference: Option<&str>,
+    body: Vec<u8>,
+) -> Reply {
     let mut req = axum::http::Request::builder()
         .method(method)
         .uri(path)
         .header(header::HOST, "td");
     if let Some(ct) = ctype {
         req = req.header(header::CONTENT_TYPE, ct);
+    }
+    if let Some(reference) = reference {
+        req = req.header(x0ne_sdk::usage::REFERENCE_HEADER, reference);
     }
     let req = req.body(axum::body::Body::from(body)).unwrap();
     send.ready().await.unwrap();
@@ -613,6 +638,8 @@ enum Tamper {
     /// The GPU evidence dropped from the key document, NRAS's verdict on it
     /// with it: a CPU document as far as its fields go.
     DropGpu,
+    /// The usage reference of a sealed request, kept from the TD.
+    DropReference,
 }
 
 /// One recorded byte stream: a direction of a TCP connection, or one
@@ -750,6 +777,18 @@ async fn forward(
     ctype: Option<&str>,
     body: Vec<u8>,
 ) -> Reply {
+    forward_referenced(c, method, uri, ctype, None, body).await
+}
+
+/// [`forward`] with the caller's usage reference, when it gave one.
+async fn forward_referenced(
+    c: &CarrierState,
+    method: &str,
+    uri: &str,
+    ctype: Option<&str>,
+    reference: Option<&str>,
+    body: Vec<u8>,
+) -> Reply {
     let sent = stream(&c.seen, format!("carrier->td clear {method} {uri}"));
     {
         let mut s = sent.lock().unwrap();
@@ -759,7 +798,7 @@ async fn forward(
         s.extend_from_slice(&body);
     }
     let mut send = mtls(&c.td, &c.tls).await;
-    let reply = request(&mut send, method, uri, ctype, body).await;
+    let reply = referenced_request(&mut send, method, uri, ctype, reference, body).await;
     let got = stream(&c.seen, format!("td->carrier clear {method} {uri}"));
     {
         let mut g = got.lock().unwrap();
@@ -952,13 +991,18 @@ async fn carried_chat(
         .and_then(|v| v.to_str().ok())
         .map(str::to_string);
     let tamper = *c.tamper.lock().unwrap();
+    let reference = headers
+        .get(x0ne_sdk::usage::REFERENCE_HEADER)
+        .and_then(|v| v.to_str().ok())
+        .filter(|_| tamper != Tamper::DropReference);
     let mut body = body.to_vec();
     if tamper == Tamper::FlipRequest && body.len() > 32 {
         // Inside the AEAD ciphertext, past the header and the encapsulated key.
         let i = body.len() - 32;
         body[i] ^= 0x01;
     }
-    let reply = forward(&c, "POST", "/v2/e2e/chat", ctype.as_deref(), body).await;
+    let ctype = ctype.as_deref();
+    let reply = forward_referenced(&c, "POST", "/v2/e2e/chat", ctype, reference, body).await;
     let mut out = reply.body.clone();
     if tamper == Tamper::FlipResponse && reply.status == 200 {
         let i = out.len() / 2;
@@ -2379,7 +2423,9 @@ async fn wasm_through_the_carrier(gpu: bool) {
     let carrier = Carrier::start(&lab, &td).await;
     let policy = abi_policy(&lab, gpu);
     let asked = lab.nras_answers.load(SeqCst);
-    let smoke = |streamed: bool| {
+    let reference = hex(&[0x3c; 32]);
+    let smoke = |streamed: bool, reference: Option<&str>| {
+        let reference = reference.unwrap_or_default().to_string();
         let (node, wasm, url, policy) = (
             node.clone(),
             wasm.clone(),
@@ -2398,6 +2444,7 @@ async fn wasm_through_the_carrier(gpu: bool) {
                     .arg(policy)
                     .arg(QUESTION)
                     .env("X0NE_SMOKE_STREAM", if streamed { "1" } else { "0" })
+                    .env("X0NE_SMOKE_REFERENCE", reference)
                     .output()
                     .expect("node runs")
             })
@@ -2407,7 +2454,7 @@ async fn wasm_through_the_carrier(gpu: bool) {
             let v: Value = serde_json::from_str(stdout.trim()).unwrap_or_else(|e| {
                 panic!("{e}: {stdout} {}", String::from_utf8_lossy(&out.stderr))
             });
-            assert!(out.status.success(), "{v}");
+            assert_eq!(out.status.success(), v["error"].is_null(), "{v}");
             v
         }
     };
@@ -2415,7 +2462,7 @@ async fn wasm_through_the_carrier(gpu: bool) {
     // the deltas shown unverified, the receipt checked at the end. This
     // carrier's HTTP route answers the TD's body whole, so Node may read it
     // in one frame; the frame-by-frame reading is the relay's test.
-    let v = smoke(true).await;
+    let v = smoke(true, None).await;
     assert_eq!(v["status"], 200, "{v}");
     assert_eq!(v["receipt"]["checked"], true, "{v}");
     assert_eq!(v["text"], ANSWER, "{v}");
@@ -2423,7 +2470,32 @@ async fn wasm_through_the_carrier(gpu: bool) {
     assert!(v["streamed"]["frames"].as_u64().unwrap() >= 1, "{v}");
     assert!(v["streamed"]["deltas"].as_u64().unwrap() >= 1, "{v}");
     assert_eq!(v["streamed"]["unverified_matches"], true, "{v}");
-    let v = smoke(false).await;
+    assert!(v.get("usage").is_none(), "{v}");
+    // Asked with a usage reference: the same stream in frames, its counts
+    // those the receipt signs.
+    let v = smoke(true, Some(&reference)).await;
+    assert_eq!(v["text"], ANSWER, "{v}");
+    assert_eq!(v["chunks"], 16, "{v}");
+    assert_eq!(v["streamed"]["unverified_matches"], true, "{v}");
+    assert_eq!(v["usage"]["zero"], false, "{v}");
+    for count in ["prompt_tokens", "completion_tokens"] {
+        assert!(v["usage"][count].as_u64().unwrap() > 0, "{v}");
+        assert_eq!(v["usage"][count], v["receipt"]["signed"][count], "{v}");
+    }
+    // It says so to a gateway, which serves this stream to no other caller.
+    let accept = format!("accept: {}", x0ne_sdk::metered::MEDIA_TYPE_METERED);
+    let heads = recorded(&carrier.seen);
+    let asking = heads.iter().filter(|(_, b)| contains(b, accept.as_bytes()));
+    assert_eq!(asking.count(), 1, "one request, the metered one");
+    // A carrier that keeps the reference from the TD: the stream it brings
+    // is not the one asked, refused before a delta is shown.
+    carrier.tamper(Tamper::DropReference);
+    let v = smoke(true, Some(&reference)).await;
+    let e = v["error"].as_str().unwrap();
+    assert!(e.contains(x0ne_sdk::metered::MEDIA_TYPE_METERED), "{e}");
+    assert!(e.contains(ohttp::MEDIA_TYPE_CHUNKED_RESPONSE), "{e}");
+    carrier.tamper(Tamper::None);
+    let v = smoke(false, None).await;
     assert_eq!(v["status"], 200, "{v}");
     assert_eq!(v["receipt"]["checked"], true, "{v}");
     assert_eq!(v["text"], ANSWER, "{v}");
@@ -2765,12 +2837,21 @@ async fn lab_serving(model: Maker) -> (Lab, Td, Carrier, Client) {
 
 /// [`lab_serving`] of a session of the catalog's model `name`.
 async fn lab_serving_as(name: &str, model: Maker) -> (Lab, Td, Carrier, Client) {
+    lab_serving_up_to(name, model, 64).await
+}
+
+/// [`lab_serving_as`], under a ceiling of `max_completion_tokens` per answer.
+async fn lab_serving_up_to(
+    name: &str,
+    model: Maker,
+    max_completion_tokens: usize,
+) -> (Lab, Td, Carrier, Client) {
     let lab = Lab::new().await;
     let spec = Spec {
         td: lab.honest(),
         gpu: false,
         model,
-        max_completion_tokens: 64,
+        max_completion_tokens,
         quote_limits: cloud_serve::QuoteLimits::default(),
     };
     let td = start_td_of(name, &lab, spec, Arc::new(test_random), 86_400).await;
@@ -2989,6 +3070,54 @@ async fn a_sealed_gpt_oss_answer_crosses_the_carrier_and_both_channels_check() {
     );
 }
 
+/// SECURITY: the served context, 8192 tokens, through the sealed path: `/v2/ready` names it; an
+/// answer that fills it opens and its receipt checks; a prompt that fills it is a sealed 413 and
+/// opens no session. The carrier reads neither. A failure: a long question or answer the
+/// sealed path cannot carry, or one the carrier reads.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_whole_gpt_oss_context_crosses_the_sealed_path() {
+    let opened: Arc<Mutex<Vec<Vec<u32>>>> = Arc::default();
+    let sessions = opened.clone();
+    let model: Maker = Arc::new(move |_| {
+        let long = format!(
+            "<|channel|> final <|message|> {}",
+            vec!["Paris"; 9000].join(" ")
+        );
+        let mut model = crate::harmony::scripted::Model::new(&long);
+        model.digest = digest_of(GPT_OSS);
+        model.opened = sessions.clone();
+        Ok(Box::new(model) as Box<dyn LoadedModel>)
+    });
+    let (_lab, td, carrier, client) = lab_serving_up_to(GPT_OSS, model, 16_384).await;
+    let ready = call(&td, "GET", "/v2/ready", None, vec![]).await;
+    let ready: Value = serde_json::from_slice(&ready.body).unwrap();
+    assert_eq!(ready["context_tokens"], 8192, "{ready}");
+    let caller = Caller::of(&carrier);
+    for (words, want, sessions) in [(1, 200, 1), (4000, 200, 2), (8192, 413, 2)] {
+        let text = format!("{QUESTION}{}", " Grenoble".repeat(words));
+        let body = serde_json::to_vec(&json!({
+            "messages": [{"role": "user", "content": text}],
+            "max_completion_tokens": 16_384}))
+        .unwrap();
+        let (request, pending) = client.seal_chat(&body, &test_random(), now()).unwrap();
+        let (_, response, _) = caller.send(request, ohttp::MEDIA_TYPE_REQUEST).await;
+        let (answer, checked) = pending
+            .open_verified(&response, &digest_of(GPT_OSS), now())
+            .expect("the answer opens");
+        assert_eq!(answer.status, want, "{words}");
+        assert_eq!(opened.lock().unwrap().len(), sessions, "{words}");
+        if want == 200 {
+            let checked = checked.expect("a 200 carries a receipt");
+            let count = |field: &str| checked.signed[field].as_u64().unwrap();
+            assert_eq!(count("prompt_tokens") + count("completion_tokens"), 8192);
+            // `<|channel|> final <|message|>` before the text.
+            let written = usize::try_from(count("completion_tokens")).unwrap() - 3;
+            assert_eq!(checked.text, vec!["Paris"; written].join(" "));
+        }
+    }
+    assert_carried_blind(&carrier.seen, &[QUESTION_NEEDLE, b"Grenoble", b"Paris"]);
+}
+
 /// SECURITY: no log line, no error and no `/v2/ready` of a TD that serves
 /// gpt-oss holds a word of the question, of its reasoning or of its answer.
 /// A child process serves the sealed path with the scripted gpt-oss: a whole
@@ -3092,6 +3221,90 @@ fn the_path_a_schema_error_gives_back_is_in_no_log_and_no_ready() {
     }
 }
 
+/// SECURITY: a caller's tools, a call and its result cross the sealed path,
+/// whole and streamed. The caller writes the prompt again from its own request
+/// and opens the signed commitment on it; one tool's name changed, it does not
+/// open. No word of theirs is in what the carrier moved, `/v2/ready`, a refusal
+/// or what the TD writes. A failure: tools the caller cannot check, or told.
+#[test]
+fn the_callers_tools_are_in_the_receipt_and_told_to_nobody_else() {
+    const NAME: &str = "the_callers_tools_are_in_the_receipt_and_told_to_nobody_else";
+    const WITNESS: &str = "Xw1tnessX";
+    let served = || async {
+        let (_lab, td, carrier, client, runs) = stream_lab().await;
+        let ran = runs.load(SeqCst);
+        let asked = |stream: bool, choice: &str| {
+            json!({"stream": stream, "tool_choice": choice,
+                "tools": [{"type": "function", "function": {"name": WITNESS,
+                    "description": WITNESS, "parameters": {"type": "object",
+                        "properties": {WITNESS: {"type": "string"}}}}}],
+                "messages": [{"role": "user", "content": QUESTION},
+                    {"role": "assistant", "content": null, "tool_calls": [{"id": WITNESS,
+                        "type": "function", "function": {"name": WITNESS,
+                            "arguments": format!("{{\"{WITNESS}\": \"a\"}}")}}]},
+                    {"role": "tool", "tool_call_id": WITNESS, "content": WITNESS}]})
+        };
+        let bytes = |body: &Value| serde_json::to_vec(body).unwrap();
+        let send = |body: Vec<u8>| {
+            let (request, pending) = client.seal_chat(&body, &test_random(), now()).unwrap();
+            let caller = Caller::of(&carrier);
+            async move {
+                let (_, response, _) = caller.send(request, ohttp::MEDIA_TYPE_REQUEST).await;
+                pending
+                    .open_verified(&response, &catalog_digest(), now())
+                    .expect("the answer opens and its receipt checks")
+            }
+        };
+        let mine = asked(false, "auto");
+        let (answer, checked) = send(bytes(&mine)).await;
+        assert_eq!(answer.status, 200);
+        let checked = checked.expect("a 200 carries a receipt");
+        let shown: Value = serde_json::from_slice(&answer.body).unwrap();
+        let opening = serde_json::from_value(shown["x0ne"]["opening"].clone()).unwrap();
+        let committed = checked.signed["prompt_commitment_hex"].as_str().unwrap();
+        let opens = |tools: &Value| {
+            let asked =
+                crate::tools::Conversation::read(&mine["messages"], Some(tools), None).unwrap();
+            crate::receipt::verify_commitment(
+                crate::receipt::CommitmentKind::Prompt,
+                committed,
+                &opening,
+                asked.prompt().as_str(),
+            )
+        };
+        assert!(opens(&mine["tools"]), "the caller's own tools");
+        let mut other = mine["tools"].clone();
+        other[0]["function"]["name"] = json!("other");
+        assert!(!opens(&other) && !opens(&json!([])));
+
+        let (_, streamed, checked) =
+            stream_through(&client, &carrier, &bytes(&asked(true, "auto"))).await;
+        assert_eq!((streamed.status, streamed.text.as_str()), (200, ANSWER));
+        assert!(checked.is_some());
+        assert_eq!(runs.load(SeqCst), ran + 2);
+
+        let (answer, _) = send(bytes(&asked(false, "required"))).await;
+        assert_eq!(answer.status, 400);
+        assert!(contains(&answer.body, b"tool_choice"));
+        assert!(!contains(&answer.body, WITNESS.as_bytes()), "in the 400");
+        let (_, refused, _) =
+            stream_through(&client, &carrier, &bytes(&asked(true, WITNESS))).await;
+        let error = refused
+            .error
+            .expect("refused inside the stream")
+            .to_string();
+        assert!(refused.status == 400 && !error.contains(WITNESS), "{error}");
+        assert_eq!(runs.load(SeqCst), ran + 2, "the model did not run");
+
+        assert_carried_blind(&carrier.seen, &[WITNESS.as_bytes(), QUESTION_NEEDLE]);
+        let ready = call(&td, "GET", "/v2/ready", None, vec![]).await;
+        assert!(!contains(&ready.body, WITNESS.as_bytes()), "in /v2/ready");
+    };
+    if let Some(journal) = journal_of_a_child(NAME, served) {
+        assert!(!journal.contains(WITNESS), "written: {journal}");
+    }
+}
+
 /// Words of [`QUESTION`], and of the scripted gpt-oss's reasoning and answers.
 const GPT_OSS_NEEDLES: [&str; 5] = ["Perrache", "Grenoble", "user asks", "Paris", "capital."];
 
@@ -3118,7 +3331,7 @@ async fn gpt_oss_asked_and_refused() {
         let whole = asked(json!({}));
         let cut = whole[..whole.len() - 40].to_vec();
         assert!(contains(&cut, QUESTION_NEEDLE));
-        let long = format!("{QUESTION}{}", " Paris".repeat(5000));
+        let long = format!("{QUESTION}{}", " Paris".repeat(9000));
         let schema = json!({"type": "object", "properties": {"Paris": {"pattern": "Paris"}}});
         // Asked after each request: a later one may write over what an earlier one left there.
         let ready = || async {
@@ -3686,6 +3899,7 @@ async fn measure_admission_of_the_largest_question_against_a_20_ms_tick() {
             now(),
             asked,
             terms,
+            None,
         )
         .await;
         took.push(start.elapsed());

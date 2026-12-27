@@ -557,8 +557,9 @@ fn no_text_says_nothing_is_published_while_the_installer_names_a_release() {
 }
 
 /// Open WebUI 0.12.3, in its default Native function calling, sends `tools`
-/// with a plain chat; the relay applies the server's rule and answers 400.
-/// docs/api.md names the Legacy setting exactly while that refusal stands.
+/// with a plain chat; the relay applies the server's rule and answers 400 for
+/// a model that reads none. docs/api.md names the Legacy setting exactly while
+/// that refusal stands.
 #[test]
 fn the_api_doc_names_the_open_webui_setting_while_tools_are_refused() {
     let body = serde_json::json!({
@@ -576,7 +577,8 @@ fn the_api_doc_names_the_open_webui_setting_while_tools_are_refused() {
     };
     let relay = read("x0ne-infer/src/local_api.rs");
     assert!(
-        relay.contains("crate::server::parse_chat_request(decoded)"),
+        relay.contains("Reads::of_session(model_digest_hex)")
+            && relay.contains("openai::request::parse_chat_request_for("),
         "the relay no longer applies the server's rule to a chat: update docs/api.md and this test"
     );
     let api = read("docs/api.md");

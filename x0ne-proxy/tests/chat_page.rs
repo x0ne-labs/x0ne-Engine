@@ -904,9 +904,10 @@ async fn a_node_of_another_image_than_the_pinned_one_is_told_so_and_gets_no_ques
         assert_eq!(
             v["error"]["message"],
             format!(
-                "the node does not run the image your pins name; the question was not sent. \
-                 Sending it again will not help. If x0ne has announced a new image, write its \
-                 pins and restart x0ne-proxy. If not, stop here and tell x0ne \
+                "x0ne-proxy could not verify that the node runs the image your pins name; the \
+                 question was not sent. Sending it again is unlikely to help. If x0ne has \
+                 announced a new image, write its pins and restart x0ne-proxy. If not, stop here \
+                 and tell x0ne \
                  (verify_key: measurement: {OTHER_IMAGE} (code 65))"
             ),
             "{text}"
@@ -1263,6 +1264,23 @@ fn the_page_sends_a_call_again_as_it_was_and_shows_as_verified_only_what_is() {
     let send = function_of("async function send() {");
     assert!(send.contains("deliver(slot, el.model.value, ["), "{send}");
     assert_eq!(js.matches("deliver(").count(), 3);
+    // An answer is shown once read to the proxy's last words, which follow its last check,
+    // whether its header says it verified or checked at the end. An `error` event ends it
+    // unshown, in the proxy's words.
+    let at_the_end = format!("const AT_THE_END = '{}';", x0ne_proxy::live::AT_THE_END);
+    assert!(js.contains(&at_the_end), "chat.js: {at_the_end}");
+    assert!(
+        deliver.contains("if (![VERIFIED, AT_THE_END].includes(r.headers.get('x0ne-proxy'))) {")
+    );
+    assert_eq!(js.matches("AT_THE_END").count(), 2);
+    let read = function_of("async function read(r) {");
+    assert!(read.contains("if (!whole || !answer.proxy) throw new Error('cut short');"));
+    let refused = read
+        .find("if (chunk.error) {")
+        .expect("read: an error event");
+    assert!(refused < read.find("answer.text +=").unwrap(), "{read}");
+    let thrown = deliver.find("if (answer.refused) throw new Error(answer.refused);");
+    assert!(thrown.expect("deliver: refused") < deliver.find("messages = [").unwrap());
     // The gateway's word on itself is listed apart, under a name that says nothing signs it.
     let foot = function_of("function foot(answer) {");
     assert!(foot.contains("const { gateway_says: unsigned, ...checked } = answer.proxy || {};"));
@@ -1893,4 +1911,98 @@ async fn the_gateways_refusal_of_a_nonce_is_already_sent_for_a_named_call_alone(
         assert_eq!(retry, Some(HeaderValue::from_static("false")));
     }
     assert_eq!(up.td.sealed_requests(), 6);
+}
+
+const CALL: &str =
+    "\n<tool_call>\n{\"name\": \"weather\", \"arguments\": {\"city\": \"Paris\"}}\n</tool_call>";
+
+/// A question that offers the tool `weather`; the stand-in answers it with its own words.
+fn with_a_tool(question: &str, stream: bool) -> Value {
+    json!({ "model": MODEL, "stream": stream, "stream_options": { "include_usage": true },
+        "messages": [{ "role": "user", "content": question }],
+        "tools": [{ "type": "function", "function": { "name": "weather",
+            "parameters": { "type": "object", "properties": { "city": { "type": "string" } } } } }] })
+}
+
+/// The calls a model writes in a verified answer come as OpenAI's `tool_calls`, whole or
+/// streamed, with the text the receipt signs beside them.
+#[tokio::test]
+async fn a_call_in_a_verified_answer_is_given_as_openais_tool_calls() {
+    let up = up(None).await;
+    let ask = |body: Value| {
+        let to = format!("{}/v1/chat/completions", up.origin);
+        reqwest::Client::new().post(to).json(&body).send()
+    };
+    let question = format!("I look.{CALL}");
+    let call = json!({ "id": "call_test00", "type": "function",
+        "function": { "name": "weather", "arguments": "{\"city\": \"Paris\"}" } });
+
+    let r = ask(with_a_tool(&question, false)).await.unwrap();
+    assert_eq!(r.status(), 200);
+    assert_eq!(r.headers()["x0ne-proxy"], "sealed; verified");
+    let v: Value = r.json().await.unwrap();
+    assert_eq!(
+        v["choices"][0],
+        json!({ "index": 0, "finish_reason": "tool_calls",
+            "message": { "role": "assistant", "content": "echo: I look.", "tool_calls": [call] } })
+    );
+    assert_eq!(v["x0ne_proxy"]["signed_text"], format!("echo: {question}"));
+
+    let r = ask(with_a_tool(&question, true)).await.unwrap();
+    assert_eq!(r.status(), 200);
+    let body = r.text().await.unwrap();
+    let (text, said, _, whole) = read_stream(&body);
+    assert!(whole, "the stream ends with [DONE]");
+    assert_eq!(text, "echo: I look.");
+    assert_eq!(said["signed_text"], format!("echo: {question}"));
+    let chunks = body.lines().filter_map(|l| l.strip_prefix("data: {"));
+    let chunks = chunks.map(|c| serde_json::from_str::<Value>(&format!("{{{c}")).unwrap());
+    let choices: Vec<Value> = chunks.map(|c| c["choices"][0].clone()).collect();
+    let mut streamed = call.clone();
+    streamed["index"] = 0.into();
+    let deltas: Vec<&Value> = choices
+        .iter()
+        .map(|c| &c["delta"]["tool_calls"])
+        .filter(|c| !c.is_null())
+        .collect();
+    assert_eq!(deltas, [&json!([streamed])]);
+    let ends: Vec<&str> = choices
+        .iter()
+        .filter_map(|c| c["finish_reason"].as_str())
+        .collect();
+    assert_eq!(ends, ["tool_calls"]);
+}
+
+/// SECURITY: a call is read only in an answer that verified, and only for a tool this question
+/// offers.
+#[tokio::test]
+async fn no_call_comes_of_an_answer_refused_nor_of_a_tool_not_offered() {
+    let up = up(None).await;
+    let ask = |body: Value| {
+        let to = format!("{}/v1/chat/completions", up.origin);
+        reqwest::Client::new().post(to).json(&body).send()
+    };
+    let r = ask(with_a_tool(&format!("{FORGE}{CALL}"), false))
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 502);
+    let text = r.text().await.unwrap();
+    assert!(!text.contains("Paris"), "{text}");
+    assert!(!text.contains("tool_calls"), "{text}");
+
+    let mut none = with_a_tool(CALL, false);
+    none["tool_choice"] = "none".into();
+    let mut no_tool = with_a_tool(CALL, false);
+    no_tool.as_object_mut().unwrap().remove("tools");
+    let mut other = with_a_tool(CALL, false);
+    other["tools"][0]["function"]["name"] = "clock".into();
+    for body in [none, no_tool, other] {
+        let v: Value = ask(body).await.unwrap().json().await.unwrap();
+        assert_eq!(
+            v["choices"][0],
+            json!({ "index": 0, "finish_reason": "stop",
+                "message": { "role": "assistant", "content": format!("echo: {CALL}") } })
+        );
+        assert!(v["x0ne_proxy"].get("signed_text").is_none());
+    }
 }

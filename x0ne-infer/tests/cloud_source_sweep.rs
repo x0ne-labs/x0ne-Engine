@@ -1679,6 +1679,162 @@ fn a_session_config_names_a_batch_only_when_its_relay_is_asked_for_one() {
     }
 }
 
+/// SECURITY: the scope `across_callers` is written at one place, by the relay
+/// under `--across-callers`, off by default; the flag is read in the relay's
+/// binary alone, and the lifecycle never passes it. The engine that serves
+/// it is built at one place, for a config that names it. Each line of shipped
+/// code that names the scope, or a function that sets it, is listed here,
+/// however it is written. A failure is another way for different callers'
+/// requests to share a step.
+#[test]
+fn the_scope_across_callers_is_written_under_its_own_flag_alone() {
+    let flat = |text: &str| -> String { text.chars().filter(|c| !c.is_whitespace()).collect() };
+    assert!(flat(&shipped("relay.rs"))
+        .contains("ifargs.across_callers{config=config.batching_across_callers()"));
+    let proxy = shipped("bin/proxy.rs");
+    assert!(proxy.contains("let mut across_callers = false;"));
+    assert!(proxy.contains("\"--across-callers\" => across_callers = true,"));
+    assert!(shipped("main.rs")
+        .contains("batch => open_batch(artifacts, &device, batch.timed(&loaded.config))?,"));
+    assert!(flat(&shipped("core_backend.rs")).contains(
+        "Box::new(load_session(&self.artifacts,weights,&self.device,shape)?.across_callers(turn)?,)"
+    ));
+    let crate_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let root = crate_dir.parent().unwrap();
+    let mut files = Vec::new();
+    rust_files(&crate_dir.join("src"), root, &mut files);
+    rust_files(&root.join("x0ne-engine-cloud/src"), root, &mut files);
+    let (mut named, mut flagged) = (Vec::new(), Vec::new());
+    for (rel, text) in files.iter().filter(|(rel, _)| !test_module(rel)) {
+        let of = rel.strip_prefix("x0ne-infer/src/").unwrap_or(rel);
+        let lines = names_across_callers(text);
+        named.extend(lines.into_iter().map(|line| (of, line)));
+        // The scope as a config or a flag writes it, in a string.
+        let quoted = text.matches("\"--across-callers\"").count();
+        let written = text.replace('\\', "").matches("\"across_callers\"").count();
+        if quoted + written > 0 {
+            flagged.push((of, quoted, written));
+        }
+    }
+    assert_eq!(flagged, [("bin/proxy.rs", 1, 0)]);
+    named.sort();
+    let listed = [
+        // Read, and written once.
+        (
+            "cloud_config.rs",
+            "Some(ScopedBatch::SealedCaller(_) | ScopedBatch::AcrossCallers(_))",
+        ),
+        (
+            "cloud_config.rs",
+            "let Some(ScopedBatch::AcrossCallers(s)) = self.batch else {",
+        ),
+        (
+            "cloud_config.rs",
+            "pub fn batching_across_callers(mut self) -> Result<Self, String> {",
+        ),
+        (
+            "cloud_config.rs",
+            "self.batch = Some(ScopedBatch::AcrossCallers(shape));",
+        ),
+        // The types a config is read into.
+        ("cloud_config_types.rs", "AcrossCallers(SessionBatch),"),
+        ("cloud_config_types.rs", "AcrossCallers,"),
+        (
+            "cloud_config_types.rs",
+            "Self::AcrossCallers(_) => BatchScope::AcrossCallers,",
+        ),
+        (
+            "cloud_config_types.rs",
+            "Self::AcrossCallers(s) if s.lanes < 4 => Err(format!(",
+        ),
+        (
+            "cloud_config_types.rs",
+            "Self::SealedCaller(s) | Self::AcrossCallers(s) => s.check(),",
+        ),
+        // The engine, for a config that names the scope.
+        ("core_backend.rs", ".across_callers(turn)?,"),
+        (
+            "core_backend.rs",
+            "Some(crate::cloud_config::ScopedBatch::AcrossCallers(s)) => {",
+        ),
+        ("relay.rs", ".batching_across_callers()"),
+        // The step thread is told, by the model alone.
+        (
+            "session_batch.rs",
+            ".send(In::AcrossCallers(Across { turn, late }))",
+        ),
+        ("session_batch.rs", "AcrossCallers(Across),"),
+        (
+            "session_batch.rs",
+            "In::AcrossCallers(across) => self.across = Some(across),",
+        ),
+        (
+            "session_batch.rs",
+            "pub fn across_callers(mut self, turn: TurnTime) -> anyhow::Result<Self> {",
+        ),
+    ];
+    let named: Vec<_> = named
+        .iter()
+        .map(|(of, line)| (*of, line.as_str()))
+        .collect();
+    assert_eq!(named, listed);
+}
+
+/// The lines of `text`, comments and strings left out, that name the scope
+/// `across_callers` as a value (`AcrossCallers`, whatever its path) or a
+/// function that sets it.
+fn names_across_callers(text: &str) -> Vec<String> {
+    let word = |c: char| c.is_alphanumeric() || c == '_';
+    let names = |line: &str| {
+        ["AcrossCallers", "batching_across_callers", "across_callers"]
+            .iter()
+            .any(|name| {
+                line.match_indices(name).any(|(at, _)| {
+                    let (before, after) = (&line[..at], &line[at + name.len()..]);
+                    // `across_callers` alone is a flag's field too: its calls
+                    // and its paths are the function's.
+                    let whole = !before.ends_with(word) && !after.starts_with(word);
+                    whole
+                        && (*name != "across_callers"
+                            || after.trim_start().starts_with('(')
+                            || before.ends_with("::"))
+                })
+            })
+    };
+    let code = code_only(text);
+    let lines = code.lines().filter(|line| names(line));
+    lines.map(|line| line.trim().to_string()).collect()
+}
+
+/// [`names_across_callers`] knows the scope however a source writes it, and
+/// takes a comment, a string, a flag's field or a longer name for nothing.
+#[test]
+fn the_scope_across_callers_is_known_in_every_writing() {
+    for line in [
+        "self.batch = Some(ScopedBatch::AcrossCallers(shape));",
+        "config.with_batch(ScopedBatch::AcrossCallers(s))",
+        "let batch = crate::cloud_config::ScopedBatch::AcrossCallers(shape).into();",
+        "let scope: fn(SessionBatch) -> ScopedBatch = ScopedBatch::AcrossCallers;",
+        "use crate::cloud_config::ScopedBatch::{AcrossCallers as Shared, Client};",
+        "AcrossCallers(s)",
+        "config.batching_across_callers()",
+        "let config = CloudConfig::batching_across_callers(config)?;",
+        "model.across_callers(turn)?",
+        "let shared = SessionBatchModel::across_callers;",
+    ] {
+        assert_eq!(names_across_callers(line), [line]);
+    }
+    for line in [
+        "/// [`SessionBatchModel::across_callers`]",
+        "return Err(\"ScopedBatch::AcrossCallers(s)\".into());",
+        "if args.across_callers {",
+        "models: &'static [AcrossCallersModel],",
+        "key.batches_across_callers()",
+    ] {
+        assert!(names_across_callers(line).is_empty(), "{line}");
+    }
+}
+
 fn manifest_section(manifest: &str, name: &str) -> String {
     let start = manifest
         .find(&format!("\n[{name}]\n"))
@@ -2287,4 +2443,184 @@ fn the_padding_tick_is_the_constant_outside_cfg_test() {
             assert!(!body.contains(read), "{file} reads {read}");
         }
     }
+}
+
+/// The public functions of the crate's shipped code in the shape of a server's
+/// entry, `(file, name, withholds)`: at any depth, `async` or not, a signature
+/// that names a router, a listener or the rest of a middleware, or gives a
+/// response back. `withholds`: its first statement is the call of
+/// `server::withhold_at_entry`. Comments, strings and test items are out.
+fn server_entries(files: &[(String, String)]) -> Vec<(String, String, bool)> {
+    const SHAPES: [&str; 5] = [
+        "Router",
+        "TcpListener",
+        "UnixListener",
+        "middleware::Next",
+        "-> Response",
+    ];
+    let mut found = Vec::new();
+    for (file, text) in files {
+        let code = code_only(text);
+        for (at, _) in code.match_indices("pub ") {
+            let item = &code[at + 4..];
+            let item = item.strip_prefix("async ").unwrap_or(item);
+            let Some(item) = item.strip_prefix("fn ") else {
+                continue;
+            };
+            let open = item.find("{\n").expect("a body");
+            let (signature, body) = item.split_at(open);
+            if SHAPES.iter().any(|s| signature.contains(s)) {
+                let name = signature.split(['(', '<']).next().unwrap();
+                let first = body[2..].trim_start().split_inclusive(';').next();
+                let call = first.map(|s| s.strip_prefix("crate::server::").unwrap_or(s));
+                found.push((
+                    file.clone(),
+                    name.to_string(),
+                    call == Some("withhold_at_entry();"),
+                ));
+            }
+        }
+    }
+    found
+}
+
+/// SECURITY: every public function shaped as a server's entry, in any file of
+/// the crate, withholds a panic's payload in its first statement, or is named
+/// here with why not. The unit test `every_public_way_into_a_server_withholds_first`
+/// reads four files, their `pub async fn` and `pub fn router`: this one sees a
+/// router under another name, a method and another file. A failure is a new way
+/// into a server that prints the prompt of whoever's request panics.
+#[test]
+fn every_function_shaped_as_a_server_s_entry_withholds_first() {
+    const OPEN: [(&str, &str); 6] = [
+        // The making of an answer: no request read, no model run.
+        ("e2e_gateway.rs", "refused"),
+        ("e2e_gateway.rs", "refusal"),
+        ("openai/error.rs", "response_with"),
+        // It binds, and serves nothing.
+        ("gate.rs", "bind"),
+        // The egress proxy, outside the attested channel: no request of a
+        // client's crosses it; `x0ne-infer` withholds in `main` before it.
+        ("egress.rs", "router"),
+        ("egress.rs", "serve"),
+    ];
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut files = Vec::new();
+    rust_files(&root, &root, &mut files);
+    files.retain(|(rel, _)| !test_module(rel));
+    let entries = server_entries(&files);
+    let mut open: Vec<_> = entries
+        .iter()
+        .filter(|(_, _, withholds)| !withholds)
+        .map(|(file, name, _)| (file.as_str(), name.as_str()))
+        .collect();
+    let held = entries.len() - open.len();
+    open.sort_unstable();
+    let mut named = OPEN;
+    named.sort_unstable();
+    assert_eq!(open, named);
+    assert!(held >= 14, "the sweep finds {held} entries that withhold");
+}
+
+/// The sweep above sees an entry whatever its name, its depth and its colour,
+/// and takes neither a comment nor a string for the call.
+#[test]
+fn the_sweep_of_server_entries_sees_each_shape_and_no_commented_call() {
+    let source = r#"
+pub fn app_of(state: S) -> Router {
+    // crate::server::withhold_at_entry();
+    Router::new()
+}
+impl S {
+    pub async fn run(self, l: tokio::net::TcpListener) {
+        "withhold_at_entry();";
+    }
+    pub fn unrelated(&self) -> u32 {
+        0
+    }
+}
+pub async fn held(req: Request, next: axum::middleware::Next) -> Response {
+    crate::server::withhold_at_entry();
+}
+"#;
+    let found = server_entries(&[("f.rs".into(), source.into())]);
+    let seen: Vec<_> = found
+        .iter()
+        .map(|(_, name, w)| (name.as_str(), *w))
+        .collect();
+    assert_eq!(seen, [("app_of", false), ("run", false), ("held", true)]);
+}
+
+/// The name of every library opened at run time ends itself: the literal
+/// carries its NUL. A binary packs its strings, and a digit laid out next reads
+/// as part of the version to whoever lists the names it opens: the check of the
+/// image stopped on `libnvidia-ml.so.163` (2026-12-23).
+#[test]
+fn a_library_opened_at_run_time_is_named_with_its_nul() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut files = Vec::new();
+    rust_files(&root, &root, &mut files);
+    let mut opened = Vec::new();
+    for (file, text) in &files {
+        for (at, call) in text.match_indices("Library::new(") {
+            let argument = text[at + call.len()..].split(')').next().unwrap();
+            assert!(
+                argument.ends_with("\\0\""),
+                "{file}: opened under {argument}, which does not end itself"
+            );
+            opened.push(file.as_str());
+        }
+    }
+    assert_eq!(opened, ["nvml.rs"], "the libraries opened at run time");
+}
+
+/// SECURITY: a harmony answer is what `harmony::generate` made, whole: no
+/// field of it is public, not one. The `compile_fail` example of
+/// `harmony::Answer` builds one from nothing, which a single private field
+/// refuses: with `channels` public, an adapter puts channels of its own under
+/// the counts of a loop that never wrote them, and they are signed.
+#[test]
+fn no_field_of_a_harmony_answer_is_public() {
+    let harmony = shipped("harmony.rs");
+    let answer = &harmony[harmony.find("\npub struct Answer {").expect("the struct")..];
+    let answer = code_only(&answer[..answer.find("\n}\n").unwrap()]);
+    let fields: Vec<_> = answer
+        .lines()
+        .skip(2)
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+    assert_eq!(
+        fields,
+        [
+            "channels: Channels,",
+            "prompt_tokens: u32,",
+            "completion_tokens: u32,"
+        ]
+    );
+    let gives_one_away = inherent_impl(&harmony, "Answer");
+    assert!(!gives_one_away.contains("&mut"), "{gives_one_away}");
+}
+
+/// The cloud TD says the whole diagnostic of weights that are public, which no
+/// engine opens with a key, and leaves the sealed weights' to
+/// `backend::disclosed`. A failure is a load nobody can diagnose, or a sealed
+/// file's key in `/v2/ready`.
+#[test]
+fn the_cloud_td_vouches_for_the_load_of_public_weights_alone() {
+    let main = shipped("main.rs");
+    let flat: String = main.split_whitespace().collect();
+    assert_eq!(
+        main.matches("Disclosed(").count(),
+        1,
+        "one text vouched for"
+    );
+    assert!(
+        flat.contains(
+            "Weights::Public(served)=>backend.load_files(&served.weight_files(),key)\
+             .map_err(|e|x0ne_infer::backend::Disclosed(format!(\"{e:#}\")).into()),\
+             Weights::Sealed(bytes)=>backend.load(bytes,key),"
+        ),
+        "the loader of run_cloud changed what it says of a failure"
+    );
 }

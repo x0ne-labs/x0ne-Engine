@@ -30,12 +30,14 @@ const ENGINE_COMMANDS: [&str; 8] = [
     "pull", "list", "ls", "catalog", "verify", "rm", "path", "cloud",
 ];
 /// The siblings, in the order `x0ne --version` lists them.
-const SIBLINGS: [&str; 3] = ["x0ne-engine", "x0ne-run", "x0ne-code"];
-/// One command line per sibling.
-const CASES: [(&str, [&str; 2]); 3] = [
+const SIBLINGS: [&str; 4] = ["x0ne-engine", "x0ne-run", "x0ne-code", "x0ne-proxy"];
+/// One command line per sibling. x0ne-proxy's is the one `proxy` hands on as it is: with any
+/// other, x0ne adds what x0ne-proxy needs (the tests at the end of this file).
+const CASES: [(&str, [&str; 2]); 4] = [
     ("x0ne-engine", ["pull", "m"]),
     ("x0ne-run", ["run", "m"]),
     ("x0ne-code", ["code", "m"]),
+    ("x0ne-proxy", ["proxy", "--version"]),
 ];
 /// What every fake prints after its name, on stdout.
 const FAKE_VERSION: &str = "9.9.9-test";
@@ -52,6 +54,9 @@ const SIGUSR1: i32 = 10;
 const SIGUSR2: i32 = 12;
 const SIGPIPE: i32 = 13;
 const SIGCHLD: i32 = 17;
+const SIGCONT: i32 = 18;
+const SIGSTOP: i32 = 19;
+const SIGTSTP: i32 = 20;
 /// The signal state of x0ne's caller where a test sets one: SIGHUP, which x0ne catches while
 /// it probes, and SIGUSR1 ignored; SIGINT, which it catches too, and SIGUSR2 blocked.
 const IGNORED: [i32; 2] = [SIGHUP, SIGUSR1];
@@ -784,7 +789,12 @@ fn a_sibling_earlier_in_path_is_never_run() {
     }
     assert_eq!(
         i.ran(),
-        set(["real.x0ne-engine", "real.x0ne-run", "real.x0ne-code"])
+        set([
+            "real.x0ne-engine",
+            "real.x0ne-run",
+            "real.x0ne-code",
+            "real.x0ne-proxy"
+        ])
     );
 }
 
@@ -807,7 +817,12 @@ fn a_symbolic_link_to_x0ne_runs_the_siblings_of_its_real_directory() {
     }
     assert_eq!(
         i.ran(),
-        set(["real.x0ne-engine", "real.x0ne-run", "real.x0ne-code"])
+        set([
+            "real.x0ne-engine",
+            "real.x0ne-run",
+            "real.x0ne-code",
+            "real.x0ne-proxy"
+        ])
     );
 }
 
@@ -866,10 +881,15 @@ fn x0ne_code_of_the_users_bin_runs_when_x0ne_s_directory_has_none() {
 fn no_other_sibling_is_looked_for_in_the_users_bin() {
     let (i, bin) = user_install();
     fs::remove_file(i.dir.join("x0ne-engine")).unwrap();
-    for name in ["x0ne-engine", "x0ne-run"] {
+    for name in ["x0ne-engine", "x0ne-run", "x0ne-proxy"] {
         i.fake(&bin, name, "bin");
     }
-    for (name, args) in [("x0ne-engine", ["pull", "m"]), ("x0ne-run", ["run", "m"])] {
+    for (name, args) in [
+        ("x0ne-engine", ["pull", "m"]),
+        ("x0ne-run", ["run", "m"]),
+        ("x0ne-proxy", ["proxy", "--version"]),
+        ("x0ne-proxy", ["chat", "--version"]),
+    ] {
         let own = q(&i.dir.join(name));
         assert_refused(&i.run(&args), 127, &[&own], name);
     }
@@ -1022,14 +1042,17 @@ fn a_sibling_or_a_directory_of_another_account_is_refused() {
     assert_ok(&out, "--version");
     let text = stdout(&out);
     let lines: Vec<&str> = text.lines().collect();
-    assert_eq!(lines.len(), 4, "{lines:?}");
+    assert_eq!(lines.len(), 1 + SIBLINGS.len(), "{lines:?}");
     assert_eq!(lines[1], format!("x0ne-engine {FAKE_VERSION}"));
     assert!(
         lines[2].starts_with(&format!("x0ne-run: refused (it {other};")),
         "{lines:?}"
     );
     assert_eq!(lines[3], format!("x0ne-code {FAKE_VERSION}"));
-    assert_eq!(i.ran(), set(["real.x0ne-engine", "real.x0ne-code"]));
+    assert_eq!(
+        i.ran(),
+        set(["real.x0ne-engine", "real.x0ne-code", "real.x0ne-proxy"])
+    );
 
     // x0ne in a directory of the system: the directory of its siblings is another account's.
     let program = system_program();
@@ -1043,7 +1066,7 @@ fn a_sibling_or_a_directory_of_another_account_is_refused() {
     assert_ok(&out, &what);
     let text = stdout(&out);
     let lines: Vec<&str> = text.lines().collect();
-    assert_eq!(lines.len(), 4, "{what}: {lines:?}");
+    assert_eq!(lines.len(), 1 + SIBLINGS.len(), "{what}: {lines:?}");
     for (n, line) in SIBLINGS.iter().zip(&lines[1..]) {
         assert!(
             line.starts_with(&format!("{n}: refused ({owner};")),
@@ -1101,7 +1124,7 @@ fn a_sibling_that_is_not_an_elf_program_is_refused_and_never_run() {
             assert!(!ran.exists(), "{what}: it ran");
         }
         let lines = version_lines(&i);
-        assert_eq!(lines.len(), 4, "{kind}: {lines:?}");
+        assert_eq!(lines.len(), 1 + SIBLINGS.len(), "{kind}: {lines:?}");
         for (n, line) in SIBLINGS.iter().zip(&lines[1..]) {
             assert!(
                 line.starts_with(&format!("{n}: refused (")) && line.contains("not an ELF program"),
@@ -1154,6 +1177,7 @@ fn an_unknown_command_or_none_exits_2_and_runs_nothing() {
     for cmd in [
         "foo",
         "--foo",
+        "start",
         "serve",
         "version",
         "-V",
@@ -1167,6 +1191,7 @@ fn an_unknown_command_or_none_exits_2_and_runs_nothing() {
         "x0ne-engine",
         "x0ne-run",
         "x0ne-code",
+        "x0ne-proxy",
         "../x0ne-run",
         "/bin/sh",
     ] {
@@ -1232,15 +1257,18 @@ fn an_unknown_command_is_named_only_if_it_is_a_flag() {
     assert!(i.ran().is_empty(), "{:?}", i.ran());
 }
 
-// 10. --help and -h: 0, the 10 commands listed, one per line.
+// 10. --help and -h: 0, the 12 commands listed, one per line.
 #[test]
-fn help_lists_the_ten_commands() {
+fn help_lists_the_twelve_commands() {
     let i = Install::new();
     for flag in ["--help", "-h"] {
         let out = i.run(&[flag]);
         assert_ok(&out, flag);
         let text = stdout(&out);
-        for cmd in ENGINE_COMMANDS.iter().chain(&["run", "code"]) {
+        for cmd in ENGINE_COMMANDS
+            .iter()
+            .chain(&["run", "code", "chat", "proxy"])
+        {
             assert!(
                 text.lines()
                     .any(|l| l.split_whitespace().next() == Some(*cmd)),
@@ -1273,11 +1301,12 @@ fn version_names_x0ne_then_each_sibling() {
     let i = Install::new();
     fs::remove_file(i.dir.join("x0ne-code")).unwrap();
     let lines = version_lines(&i);
-    assert_eq!(lines.len(), 4, "{lines:?}");
+    assert_eq!(lines.len(), 1 + SIBLINGS.len(), "{lines:?}");
     assert_x0ne_line(&lines[0]);
     assert_eq!(lines[1], format!("x0ne-engine {FAKE_VERSION}"));
     assert_eq!(lines[2], format!("x0ne-run {FAKE_VERSION}"));
     assert_eq!(lines[3], "x0ne-code: not installed");
+    assert_eq!(lines[4], format!("x0ne-proxy {FAKE_VERSION}"));
 }
 
 // 11 and 8. --version of x0ne alone: each sibling `not installed`, and none of the fakes
@@ -1337,7 +1366,7 @@ fn version_never_runs_a_sibling_it_would_refuse() {
     fs::remove_file(i.dir.join("x0ne-code")).unwrap();
     symlink(&target, i.dir.join("x0ne-code")).unwrap();
     let lines = version_lines(&i);
-    assert_eq!(lines.len(), 4, "{lines:?}");
+    assert_eq!(lines.len(), 1 + SIBLINGS.len(), "{lines:?}");
     assert_eq!(lines[1], format!("x0ne-engine {FAKE_VERSION}"));
     let run_path = i.dir.join("x0ne-run").display().to_string();
     assert!(
@@ -1349,7 +1378,8 @@ fn version_never_runs_a_sibling_it_would_refuse() {
         lines[3].starts_with("x0ne-code: refused (") && lines[3].contains("symbolic link"),
         "{lines:?}"
     );
-    assert_eq!(i.ran(), set(["real.x0ne-engine"]));
+    assert_eq!(lines[4], format!("x0ne-proxy {FAKE_VERSION}"));
+    assert_eq!(i.ran(), set(["real.x0ne-engine", "real.x0ne-proxy"]));
 
     // A directory that group or others can write: every sibling refused, none run.
     let i = Install::new();
@@ -1383,13 +1413,18 @@ fn version_probes_the_files_it_checked_even_if_their_directory_is_swapped() {
     assert_ok(&out, "--version");
     let text = stdout(&out);
     let lines: Vec<&str> = text.lines().collect();
-    assert_eq!(lines.len(), 4, "{lines:?}");
+    assert_eq!(lines.len(), 1 + SIBLINGS.len(), "{lines:?}");
     for (n, line) in SIBLINGS.iter().zip(&lines[1..]) {
         assert_eq!(*line, format!("{n} {FAKE_VERSION}"));
     }
     assert_eq!(
         i.ran(),
-        set(["real.x0ne-engine", "real.x0ne-run", "real.x0ne-code"])
+        set([
+            "real.x0ne-engine",
+            "real.x0ne-run",
+            "real.x0ne-code",
+            "real.x0ne-proxy"
+        ])
     );
 }
 
@@ -1400,7 +1435,7 @@ fn version_names_a_sibling_that_gives_no_version() {
     i.fake_acting(&i.dir, "x0ne-engine", "real", "print:3:");
     i.fake_acting(&i.dir, "x0ne-run", "real", "print:1:x0ne-run 1.0");
     let lines = version_lines(&i);
-    assert_eq!(lines.len(), 4, "{lines:?}");
+    assert_eq!(lines.len(), 1 + SIBLINGS.len(), "{lines:?}");
     assert!(
         lines[1].starts_with("x0ne-engine: no version ("),
         "{lines:?}"
@@ -1443,7 +1478,7 @@ fn version_takes_only_a_line_that_starts_with_the_siblings_name() {
         i.fakes();
         i.fake_acting(&i.dir, name, "real", &format!("print:0:{line}"));
         let lines = version_lines(&i);
-        assert_eq!(lines.len(), 4, "{line:?}: {lines:?}");
+        assert_eq!(lines.len(), 1 + SIBLINGS.len(), "{line:?}: {lines:?}");
         let k = 1 + SIBLINGS.iter().position(|n| *n == name).unwrap();
         assert_eq!(
             lines[k],
@@ -1527,7 +1562,7 @@ fn version_does_not_recurse_into_a_copy_of_x0ne() {
     let lines = version_lines(&i);
     let took = t0.elapsed();
     assert!(took < Duration::from_secs(10), "took {took:?}");
-    assert_eq!(lines.len(), 4, "{lines:?}");
+    assert_eq!(lines.len(), 1 + SIBLINGS.len(), "{lines:?}");
     assert_x0ne_line(&lines[0]);
     assert_eq!(lines[1], format!("x0ne-engine {FAKE_VERSION}"));
     assert_eq!(lines[2], format!("x0ne-run {FAKE_VERSION}"));
@@ -1551,7 +1586,7 @@ fn version_kills_a_sibling_that_does_not_answer_within_5_s() {
         (Duration::from_secs(5)..Duration::from_secs(20)).contains(&took),
         "took {took:?}"
     );
-    assert_eq!(lines.len(), 4, "{lines:?}");
+    assert_eq!(lines.len(), 1 + SIBLINGS.len(), "{lines:?}");
     assert_eq!(lines[1], format!("x0ne-engine {FAKE_VERSION}"));
     assert_eq!(lines[2], "x0ne-run: no answer to --version within 5 s");
     assert_eq!(lines[3], format!("x0ne-code {FAKE_VERSION}"));
@@ -1599,7 +1634,7 @@ fn an_x0ne_deleted_while_it_runs_is_refused_and_runs_nothing() {
     assert_ok(&out, "--version");
     let text = stdout(&out);
     let lines: Vec<&str> = text.lines().collect();
-    assert_eq!(lines.len(), 4, "{lines:?}");
+    assert_eq!(lines.len(), 1 + SIBLINGS.len(), "{lines:?}");
     assert_x0ne_line(lines[0]);
     for (n, line) in SIBLINGS.iter().zip(&lines[1..]) {
         assert!(
@@ -1663,7 +1698,9 @@ fn an_argument_that_is_not_utf8_passes_byte_for_byte() {
         OsStr::new("ok"),
     ];
     let i = Install::new();
-    for (name, [cmd, _]) in CASES {
+    // Not x0ne-proxy's commands, to which x0ne adds arguments: their own test is
+    // `chat_and_proxy_hand_on_the_users_arguments_byte_for_byte`.
+    for (name, [cmd, _]) in CASES.into_iter().filter(|(n, _)| *n != "x0ne-proxy") {
         let mut args: Vec<&OsStr> = vec![OsStr::new(cmd)];
         args.extend(odd);
         let out = i.run(&args);
@@ -1697,7 +1734,7 @@ fn a_sibling_the_kernel_will_not_run_never_reaches_a_shell() {
         assert!(!marker.exists(), "{name}: a shell ran it");
     }
     let lines = version_lines(&i);
-    assert_eq!(lines.len(), 4, "{lines:?}");
+    assert_eq!(lines.len(), 1 + SIBLINGS.len(), "{lines:?}");
     for (n, line) in SIBLINGS.iter().zip(&lines[1..]) {
         assert!(
             line.starts_with(&format!("{n}: cannot run it ("))
@@ -1748,7 +1785,7 @@ fn an_elf_object_file_as_a_sibling_is_refused() {
             );
         }
         let lines = version_lines(&i);
-        assert_eq!(lines.len(), 4, "{kind}: {lines:?}");
+        assert_eq!(lines.len(), 1 + SIBLINGS.len(), "{kind}: {lines:?}");
         for (n, line) in SIBLINGS.iter().zip(&lines[1..]) {
             assert!(
                 line.starts_with(&format!("{n}: refused ("))
@@ -1785,7 +1822,7 @@ fn a_sibling_built_for_another_processor_is_refused() {
             );
         }
         let lines = version_lines(&i);
-        assert_eq!(lines.len(), 4, "{kind}: {lines:?}");
+        assert_eq!(lines.len(), 1 + SIBLINGS.len(), "{kind}: {lines:?}");
         assert_eq!(
             lines[1..],
             SIBLINGS.map(|n| format!("{n}: refused (built for another processor)")),
@@ -1804,7 +1841,7 @@ fn version_kills_a_probe_that_left_its_group() {
     let lines = version_lines(&i);
     let took = t0.elapsed();
     assert!(took < Duration::from_secs(20), "took {took:?}");
-    assert_eq!(lines.len(), 4, "{lines:?}");
+    assert_eq!(lines.len(), 1 + SIBLINGS.len(), "{lines:?}");
     assert_eq!(lines[2], "x0ne-run: no answer to --version within 5 s");
     let pid = i.record("real", "x0ne-run").pid.to_string();
     assert!(!still_runs(&pid, "x0ne-run"), "the probe {pid} still runs");
@@ -1867,7 +1904,7 @@ fn a_signal_the_caller_ignores_stays_ignored_during_version() {
     assert_ok(&out, "--version");
     let text = stdout(&out);
     let lines: Vec<&str> = text.lines().collect();
-    assert_eq!(lines.len(), 4, "{lines:?}");
+    assert_eq!(lines.len(), 1 + SIBLINGS.len(), "{lines:?}");
     assert_eq!(lines[1], format!("x0ne-engine {FAKE_VERSION}"));
 }
 
@@ -1928,7 +1965,7 @@ fn version_answers_when_x0ne_starts_with_sigchld_ignored() {
     assert_ok(&out, "--version");
     let text = stdout(&out);
     let lines: Vec<&str> = text.lines().collect();
-    assert_eq!(lines.len(), 4, "{lines:?}");
+    assert_eq!(lines.len(), 1 + SIBLINGS.len(), "{lines:?}");
     assert_eq!(
         lines[1..],
         SIBLINGS.map(|n| format!("{n} {FAKE_VERSION}")),
@@ -2027,7 +2064,7 @@ fn a_sibling_x0ne_cannot_read_is_refused_with_the_gesture() {
         let lines = version_lines(&i);
         chmod(&path, 0o755);
         assert_refused(&out, 126, &[&q(&path), "cannot read it", &gesture], name);
-        assert_eq!(lines.len(), 4, "{lines:?}");
+        assert_eq!(lines.len(), 1 + SIBLINGS.len(), "{lines:?}");
         assert!(
             lines
                 .iter()
@@ -2101,4 +2138,1027 @@ fn a_path_with_an_invisible_character_gets_the_advice_in_words() {
         );
         assert!(i.ran().is_empty(), "{what}: {:?}", i.ran());
     }
+}
+
+// ── x0ne chat and x0ne proxy ─────────────────────────────────────────────────────────────
+// x0ne-proxy, the fourth sibling, with what it needs and the user did not give: the gateway,
+// the key file, the pins installed next to x0ne and the directory of the log memory. A
+// failure below means that x0ne gave x0ne-proxy another argument than these, showed or lost
+// the API key, took pins another account could change, or asked or wrote something for a
+// program it then refused.
+
+use std::os::fd::FromRawFd;
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+use std::sync::Arc;
+
+/// The gateway x0ne names when the user names none.
+const GATEWAY: &str = "https://inference.x0ne.co";
+/// A key of the shape x0ne-proxy reads (`x0ne-sk-<id>.<secret>`); no key of any account.
+const TEST_KEY: &str = "x0ne-sk-test0001.notasecretnotasecretnotasecret00";
+/// What the question for the key ends with.
+const ASKED: &str = "(it is not shown): ";
+const O_RDWR: i32 = 2;
+const O_NOCTTY: i32 = 0o400;
+const O_CLOEXEC: i32 = 0o2_000_000;
+
+// A pseudo-terminal, which std does not offer.
+unsafe extern "C" {
+    safe fn posix_openpt(flags: i32) -> i32;
+    safe fn grantpt(fd: i32) -> i32;
+    safe fn unlockpt(fd: i32) -> i32;
+    fn ptsname_r(fd: i32, name: *mut std::ffi::c_char, len: usize) -> i32;
+    safe fn setsid() -> i32;
+}
+
+/// An install as install.sh lays it out under a HOME: x0ne, x0ne-engine and x0ne-proxy in
+/// `home/.local/lib/x0ne/v9`, the pins of two images in `proxy/pins` there. HOME holds no key
+/// and no directory for one yet. The fake x0ne-proxy reads the pins it is given.
+struct Proxied {
+    i: Install,
+    /// The user's home directory.
+    users: PathBuf,
+    /// `proxy/pins` in the install directory.
+    pins: PathBuf,
+}
+
+fn proxied() -> Proxied {
+    let (i, _bin) = user_install();
+    i.fake_acting(&i.dir, "x0ne-proxy", "real", "read-pins");
+    let users = i.root.join("home");
+    let pins = mkdir(&mkdir(&i.dir.join("proxy")).join("pins"));
+    for image in ["x0ne-cvm-0.2.9", "x0ne-cvm-0.2.17"] {
+        pins_of(&pins, image);
+    }
+    Proxied { i, users, pins }
+}
+
+/// `text` as the file `path`, mode 0644.
+fn write_file(path: &Path, text: &str) {
+    fs::write(path, text).unwrap();
+    chmod(path, 0o644);
+}
+
+/// The pins of `image` in `pins`, as a release packs them: pins.toml, and the reference of
+/// one model in a directory of its own.
+fn pins_of(pins: &Path, image: &str) -> PathBuf {
+    let dir = mkdir(&pins.join(image));
+    write_file(&dir.join("pins.toml"), &format!("# pins of {image}\n"));
+    let model = mkdir(&dir.join("m"));
+    write_file(
+        &model.join("reference.json"),
+        &format!("reference of {image}\n"),
+    );
+    dir
+}
+
+impl Proxied {
+    /// `x0ne args`, HOME set, stdin on /dev/null.
+    fn command<S: AsRef<OsStr>>(&self, args: &[S]) -> Command {
+        let mut c = self.i.command(&self.i.x0ne(), args);
+        c.env("HOME", &self.users);
+        c
+    }
+
+    fn run<S: AsRef<OsStr>>(&self, args: &[S]) -> Output {
+        run(self.command(args))
+    }
+
+    fn config(&self) -> PathBuf {
+        self.users.join(".config")
+    }
+
+    fn key(&self) -> PathBuf {
+        self.config().join("x0ne").join("key")
+    }
+
+    fn state(&self) -> PathBuf {
+        self.users.join(".local").join("state")
+    }
+
+    fn memory(&self) -> PathBuf {
+        self.state().join("x0ne").join("log-memory")
+    }
+
+    /// The key file as a first launch leaves it.
+    fn save_key(&self) {
+        let dir = self.config().join("x0ne");
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&dir)
+            .unwrap();
+        fs::write(self.key(), format!("{TEST_KEY}\n")).unwrap();
+        chmod(&self.key(), 0o600);
+    }
+
+    /// What the fake x0ne-proxy was given; it must have run.
+    fn given(&self) -> Vec<OsString> {
+        self.i.record("real", "x0ne-proxy").args
+    }
+
+    /// What the fake x0ne-proxy read through its `--pins` argument: the pins file, and the
+    /// reference next to it.
+    fn read(&self) -> (String, String) {
+        let of = |ext: &str| {
+            let p = self.i.records.join(format!("real.x0ne-proxy.{ext}"));
+            fs::read_to_string(&p).unwrap_or_else(|e| panic!("{}: {e}", p.display()))
+        };
+        (of("pins"), of("pinned"))
+    }
+
+    /// The arguments x0ne adds when the user gives none of the four, `--chat` first for
+    /// `chat`; the value of `--pins`, a path through a descriptor x0ne holds, as `pins`.
+    fn defaults(&self, chat: bool, pins: &OsStr) -> Vec<OsString> {
+        let mut want = Vec::new();
+        if chat {
+            want.push(OsString::from("--chat"));
+        }
+        want.extend(os(&["--gateway", GATEWAY, "--key-file"]));
+        want.push(self.key().into_os_string());
+        want.push(OsString::from("--pins"));
+        want.push(pins.to_os_string());
+        want.push(OsString::from("--log-memory-dir"));
+        want.push(self.memory().into_os_string());
+        want
+    }
+}
+
+/// The value after `flag` in `args`.
+fn value_of<'a>(args: &'a [OsString], flag: &str) -> &'a OsStr {
+    let at = args
+        .iter()
+        .position(|a| a == flag)
+        .unwrap_or_else(|| panic!("no {flag} in {args:?}"));
+    &args[at + 1]
+}
+
+fn mode_of(path: &Path) -> u32 {
+    fs::symlink_metadata(path)
+        .unwrap_or_else(|e| panic!("{}: {e}", path.display()))
+        .permissions()
+        .mode()
+        & 0o7777
+}
+
+/// A terminal for one x0ne: what x0ne and its sibling write there is read from the other
+/// end and kept, and what is written at that end is what a person types.
+struct Terminal {
+    master: fs::File,
+    slave: fs::File,
+    seen: Arc<Mutex<Vec<u8>>>,
+}
+
+impl Terminal {
+    /// None where no pseudo-terminal can be made, said on stderr.
+    fn open(test: &str) -> Option<Terminal> {
+        let fd = posix_openpt(O_RDWR | O_NOCTTY | O_CLOEXEC);
+        if fd < 0 || grantpt(fd) != 0 || unlockpt(fd) != 0 {
+            let _ = writeln!(
+                std::io::stderr(),
+                "{test}: skipped: no pseudo-terminal here (posix_openpt)"
+            );
+            return None;
+        }
+        // SAFETY: `fd` is a descriptor posix_openpt just returned, owned by nothing else.
+        let master = unsafe { fs::File::from_raw_fd(fd) };
+        let mut name: [std::ffi::c_char; 128] = [0; 128];
+        // SAFETY: `name` is a buffer of the length given, which outlives the call.
+        assert_eq!(unsafe { ptsname_r(fd, name.as_mut_ptr(), name.len()) }, 0);
+        // SAFETY: ptsname_r wrote a NUL-terminated string into `name`.
+        let name = unsafe { std::ffi::CStr::from_ptr(name.as_ptr()) };
+        let slave = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .custom_flags(O_NOCTTY)
+            .open(OsStr::from_bytes(name.to_bytes()))
+            .unwrap();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let (mut from, to) = (master.try_clone().unwrap(), seen.clone());
+        std::thread::spawn(move || {
+            let mut buf = [0; 4096];
+            while let Ok(n) = from.read(&mut buf) {
+                if n == 0 {
+                    break;
+                }
+                to.lock().unwrap().extend_from_slice(&buf[..n]);
+            }
+        });
+        Some(Terminal {
+            master,
+            slave,
+            seen,
+        })
+    }
+
+    /// `c` with this terminal as its stdin, stdout and stderr, started.
+    fn spawn(&self, mut c: Command) -> Child {
+        let end = || Stdio::from(self.slave.try_clone().unwrap());
+        c.stdin(end()).stdout(end()).stderr(end());
+        spawn(&mut c)
+    }
+
+    fn seen(&self) -> String {
+        String::from_utf8_lossy(&self.seen.lock().unwrap()).into_owned()
+    }
+
+    /// Whether `text` shows on the terminal, looked at 500 times, 10 ms apart.
+    fn shows(&self, text: &str) -> bool {
+        for _ in 0..500 {
+            if self.seen().contains(text) {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        false
+    }
+
+    /// Whether the question for the key shows `times` times, looked at as `shows` does.
+    fn asked(&self, times: usize) -> bool {
+        (0..500).any(|_| {
+            let all = self.seen().matches(ASKED).count() == times;
+            if !all {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            all
+        })
+    }
+
+    /// Puts the echo of the terminal on, as a shell does before it continues a job.
+    fn echo_on(&self) {
+        let mut c = Command::new("stty");
+        c.arg("echo").stdin(self.slave.try_clone().unwrap());
+        assert!(spawn(&mut c).wait().unwrap().success(), "stty echo");
+    }
+
+    /// `line`, typed, then Enter.
+    fn types(&self, line: &str) {
+        (&self.master)
+            .write_all(format!("{line}\n").as_bytes())
+            .unwrap();
+    }
+
+    /// Whether the terminal shows what is typed: a word typed now comes back.
+    fn echoes(&self) -> bool {
+        self.types("zq-typed-after");
+        self.shows("zq-typed-after")
+    }
+}
+
+/// The status `child` ended with, looked at 1000 times, 10 ms apart, then killed.
+fn ended(mut child: Child) -> std::process::ExitStatus {
+    for _ in 0..1000 {
+        if let Some(status) = child.try_wait().unwrap() {
+            return status;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let _ = child.kill();
+    panic!("still running after 1000 looks, 10 ms apart");
+}
+
+// `chat` and `proxy` replace x0ne with x0ne-proxy, given the gateway, the key file, the pins
+// of the newest image installed next to x0ne and the directory of the log memory, made 0700;
+// `chat` adds `--chat` first. x0ne says which pins it took, in one line, and nothing else.
+#[test]
+fn chat_and_proxy_run_x0ne_proxy_with_what_it_needs() {
+    let p = proxied();
+    p.save_key();
+    for (cmd, chat) in [("chat", true), ("proxy", false)] {
+        p.i.clear();
+        let mut c = p.command(&[cmd]);
+        c.stdout(Stdio::piped()).stderr(Stdio::piped());
+        let child = spawn(&mut c);
+        let pid = child.id();
+        let out = child.wait_with_output().unwrap();
+        assert_eq!(code(&out), 0, "{cmd}: {}", stderr(&out));
+        assert_eq!(
+            stdout(&out),
+            format!("x0ne-proxy {FAKE_VERSION}\n"),
+            "{cmd}"
+        );
+        let err = stderr(&out);
+        assert_eq!(err.lines().count(), 1, "{cmd}: {err}");
+        assert!(
+            err.starts_with("x0ne: pins of image x0ne-cvm 0.2.17, installed with this x0ne."),
+            "{cmd}: {err}"
+        );
+        assert_eq!(p.i.ran(), set(["real.x0ne-proxy"]), "{cmd}");
+        assert_eq!(p.i.record("real", "x0ne-proxy").pid, pid, "{cmd}: an exec");
+        let given = p.given();
+        let pins = value_of(&given, "--pins").to_os_string();
+        assert_eq!(given, p.defaults(chat, &pins), "{cmd}");
+        // The pins are given by a descriptor x0ne holds on the directory it checked.
+        let pins = pins.to_str().unwrap();
+        assert!(
+            pins.starts_with("/proc/self/fd/") && pins.ends_with("/pins.toml"),
+            "{cmd}: {pins}"
+        );
+        assert_eq!(
+            p.read(),
+            (
+                "# pins of x0ne-cvm-0.2.17\n".to_string(),
+                "reference of x0ne-cvm-0.2.17\n".to_string()
+            ),
+            "{cmd}"
+        );
+        assert_eq!(mode_of(&p.memory()), 0o700, "{cmd}");
+        assert_eq!(mode_of(&p.state()), 0o700, "{cmd}");
+    }
+    assert_eq!(
+        fs::read_to_string(p.key()).unwrap(),
+        format!("{TEST_KEY}\n")
+    );
+}
+
+// An option the user gives is not given a second time, and its value is not looked at. With
+// the four given, x0ne adds nothing but `--chat`, says nothing, and needs no HOME.
+#[test]
+fn an_option_the_user_gives_is_never_added() {
+    let p = proxied();
+    p.save_key();
+    // A fake that reads no pins: the user's are a name here.
+    p.i.fake(&p.i.dir, "x0ne-proxy", "real");
+    let all = ["--gateway", "--key-file", "--pins", "--log-memory-dir"];
+    for flag in all {
+        p.i.clear();
+        let user = [flag, "./theirs", "--listen", "127.0.0.1:1"];
+        let out = p.run(&[&["proxy"][..], &user[..]].concat());
+        assert_eq!(code(&out), 0, "{flag}: {}", stderr(&out));
+        let given = p.given();
+        assert_eq!(given[given.len() - 4..], os(&user), "{flag}");
+        assert_eq!(
+            given.iter().filter(|a| *a == flag).count(),
+            1,
+            "{flag}: {given:?}"
+        );
+        for other in all.iter().filter(|o| **o != flag) {
+            assert_eq!(
+                given.iter().filter(|a| a == other).count(),
+                1,
+                "{flag}: {given:?}"
+            );
+        }
+    }
+    let user = [
+        "--gateway",
+        "http://127.0.0.1:9",
+        "--key-file",
+        "k",
+        "--pins",
+        "p",
+        "--log-memory-dir",
+        "d",
+    ];
+    for (cmd, first) in [("chat", &["--chat"][..]), ("proxy", &[][..])] {
+        p.i.clear();
+        let mut c = p.i.command(&p.i.x0ne(), &[&[cmd][..], &user[..]].concat());
+        c.env_remove("HOME");
+        let out = run(c);
+        assert_ok(&out, cmd);
+        assert_eq!(p.given(), os(&[first, &user[..]].concat()), "{cmd}");
+    }
+    assert!(!p.i.root.join("d").exists() && !p.i.root.join("k").exists());
+}
+
+// `--follow` takes the place of `--pins`, and x0ne-proxy refuses the two together: with it, x0ne
+// adds no pins and names none, installed or not. The other three are added as ever.
+#[test]
+fn a_service_followed_is_given_no_pins() {
+    let p = proxied();
+    p.save_key();
+    // A fake that reads no pins.
+    p.i.fake(&p.i.dir, "x0ne-proxy", "real");
+    let user = ["--follow", "x0ne.co/service/inference"];
+    for (cmd, chat) in [("chat", true), ("proxy", false)] {
+        for installed in [true, false] {
+            if !installed && p.pins.exists() {
+                fs::rename(&p.pins, p.i.root.join("pins-away")).unwrap();
+            }
+            p.i.clear();
+            let out = p.run(&[&[cmd][..], &user[..]].concat());
+            assert_ok(&out, cmd);
+            assert_eq!(stderr(&out), "", "{cmd}: no pins to name");
+            let mut want = p.defaults(chat, OsStr::new("theirs"));
+            let at = want.iter().position(|a| a == "--pins").unwrap();
+            want.drain(at..at + 2);
+            want.extend(os(&user));
+            assert_eq!(p.given(), want, "{cmd}, pins installed: {installed}");
+        }
+        if !p.pins.exists() {
+            fs::rename(p.i.root.join("pins-away"), &p.pins).unwrap();
+        }
+    }
+}
+
+// What the user gives after the command reaches x0ne-proxy byte for byte, after what x0ne adds.
+#[test]
+fn chat_and_proxy_hand_on_the_users_arguments_byte_for_byte() {
+    let p = proxied();
+    p.save_key();
+    let odd: [&OsStr; 4] = [
+        OsStr::from_bytes(b"caf\xe9"),
+        OsStr::from_bytes(b"\xff\xfe-\x01"),
+        OsStr::new(""),
+        OsStr::new("--chat"),
+    ];
+    for cmd in ["chat", "proxy"] {
+        p.i.clear();
+        let mut args: Vec<&OsStr> = vec![OsStr::new(cmd)];
+        args.extend(odd);
+        let out = p.run(&args);
+        assert_eq!(code(&out), 0, "{cmd}: {}", stderr(&out));
+        let given = p.given();
+        let want: Vec<OsString> = odd.iter().map(|a| a.to_os_string()).collect();
+        assert_eq!(given[given.len() - odd.len()..], want, "{cmd}");
+    }
+}
+
+// `--help` and `--version` first: x0ne-proxy gets the arguments as they are, and answers
+// itself. Before its help, x0ne says on stdout what it adds; before its version, nothing.
+// Neither needs a key, pins or a HOME.
+#[test]
+fn help_and_version_of_chat_and_proxy_are_x0ne_proxys() {
+    let p = proxied();
+    p.i.fake(&p.i.dir, "x0ne-proxy", "real");
+    fs::remove_dir_all(p.i.dir.join("proxy")).unwrap();
+    for cmd in ["chat", "proxy"] {
+        for flag in ["--help", "-h"] {
+            p.i.clear();
+            let mut c = p.i.command(&p.i.x0ne(), &[cmd, flag, "more"]);
+            c.env_remove("HOME");
+            let out = run(c);
+            assert_ok(&out, cmd);
+            assert_eq!(p.given(), os(&[flag, "more"]), "{cmd} {flag}");
+            let text = stdout(&out);
+            for word in [
+                "--gateway https://inference.x0ne.co",
+                "--key-file",
+                "--pins",
+                "--log-memory-dir",
+                "without showing it",
+            ] {
+                assert!(text.contains(word), "{cmd} {flag}: no {word:?} in:\n{text}");
+            }
+            assert!(
+                text.ends_with(&format!("x0ne-proxy {FAKE_VERSION}\n")),
+                "{cmd} {flag}: x0ne-proxy's own words come last:\n{text}"
+            );
+        }
+        for flag in ["--version", "-V"] {
+            p.i.clear();
+            let mut c = p.i.command(&p.i.x0ne(), &[cmd, flag]);
+            c.env_remove("HOME");
+            let out = run(c);
+            assert_ok(&out, cmd);
+            assert_eq!(p.given(), os(&[flag]), "{cmd} {flag}");
+            assert_eq!(stdout(&out), format!("x0ne-proxy {FAKE_VERSION}\n"));
+        }
+    }
+}
+
+// The first launch, on a terminal: x0ne asks for the key once, shows none of it, and saves it
+// where x0ne-proxy reads it, in a file of mode 600 in a directory of mode 700, whatever the
+// file mode mask. The terminal shows what is typed again afterwards. The next launch asks
+// nothing.
+#[test]
+fn the_first_launch_asks_for_the_key_without_showing_it() {
+    let test = "the_first_launch_asks_for_the_key_without_showing_it";
+    let Some(term) = Terminal::open(test) else {
+        return;
+    };
+    let p = proxied();
+    let mut c = Command::new(fake_program());
+    c.arg0(LAUNCH)
+        .args(["umask=0", "--"])
+        .arg(p.i.x0ne())
+        .arg("chat")
+        .current_dir(&p.i.root)
+        .env_clear()
+        .env("PATH", PATH)
+        .env("HOME", &p.users);
+    if let Some(profile) = profile_file() {
+        c.env("LLVM_PROFILE_FILE", profile);
+    }
+    let child = term.spawn(c);
+    assert!(term.shows(ASKED), "no question: {:?}", term.seen());
+    assert!(!p.key().exists(), "a key file before any key");
+    assert!(p.i.ran().is_empty(), "x0ne-proxy before the key");
+    term.types(TEST_KEY);
+    let status = ended(child);
+    assert_eq!(status.code(), Some(0), "{:?}", term.seen());
+    assert!(term.shows(&format!("x0ne-proxy {FAKE_VERSION}")));
+    let seen = term.seen();
+    assert!(!seen.contains(TEST_KEY), "the key was shown: {seen:?}");
+    assert!(!seen.contains("notasecret"), "part of the key: {seen:?}");
+    assert!(
+        seen.contains(&q(&p.key())),
+        "the file is not named: {seen:?}"
+    );
+    assert_eq!(
+        fs::read_to_string(p.key()).unwrap(),
+        format!("{TEST_KEY}\n")
+    );
+    assert_eq!(mode_of(&p.key()), 0o600);
+    assert_eq!(mode_of(&p.config().join("x0ne")), 0o700);
+    assert_eq!(mode_of(&p.config()), 0o700);
+    let left: Vec<_> = fs::read_dir(p.config().join("x0ne"))
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .collect();
+    assert_eq!(left, [OsString::from("key")], "only the key file is left");
+    let given = p.given();
+    assert_eq!(value_of(&given, "--key-file"), p.key().as_os_str());
+    assert!(given.iter().all(|a| a != TEST_KEY), "{given:?}");
+    let environ = p.i.record("real", "x0ne-proxy").environ;
+    assert!(
+        !environ
+            .iter()
+            .any(|e| e.windows(8).any(|w| w == b"x0ne-sk-")),
+        "the key is in x0ne-proxy's environment"
+    );
+    assert!(term.echoes(), "the terminal no longer shows what is typed");
+
+    // The next launch: the key is there, nothing is asked, with or without a terminal.
+    p.i.clear();
+    let out = p.run(&["chat"]);
+    assert_eq!(code(&out), 0, "{}", stderr(&out));
+    assert!(!stderr(&out).contains("API key"), "{}", stderr(&out));
+    assert_eq!(value_of(&p.given(), "--key-file"), p.key().as_os_str());
+}
+
+// A signal that ends x0ne while it waits for the key: the terminal shows what is typed
+// again, x0ne ends by that signal, no key file is left and x0ne-proxy does not run.
+#[test]
+fn a_signal_during_the_question_gives_the_terminal_back() {
+    let test = "a_signal_during_the_question_gives_the_terminal_back";
+    for sig in [SIGINT, SIGTERM, SIGHUP, SIGQUIT] {
+        let Some(term) = Terminal::open(test) else {
+            return;
+        };
+        let p = proxied();
+        let child = term.spawn(p.command(&["proxy"]));
+        assert!(term.shows(ASKED), "{sig}: no question: {:?}", term.seen());
+        kill(i32::try_from(child.id()).unwrap(), sig);
+        let status = ended(child);
+        assert_eq!(status.signal(), Some(sig), "{sig}: {status:?}");
+        assert!(term.echoes(), "{sig}: the terminal stayed silent");
+        assert!(!p.key().exists(), "{sig}");
+        assert!(p.i.ran().is_empty(), "{sig}: {:?}", p.i.ran());
+    }
+}
+
+/// Waits until process `pid` is stopped, or runs again (`stopped` false): the state letter
+/// of /proc/<pid>/stat, looked at 500 times, 10 ms apart.
+fn is_stopped(pid: u32, stopped: bool) -> bool {
+    (0..500).any(|_| {
+        let stat = fs::read_to_string(format!("/proc/{pid}/stat")).unwrap_or_default();
+        let state = stat
+            .rsplit(')')
+            .next()
+            .and_then(|s| s.trim().chars().next());
+        let seen = (state == Some('T')) == stopped;
+        if !seen {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        seen
+    })
+}
+
+// x0ne stopped while it waits for the key, by Ctrl-Z or by SIGSTOP, twice, then continued
+// by a shell that put the echo back, as bash does: the terminal shows what is typed while
+// x0ne is stopped by Ctrl-Z, then x0ne hides it and asks again. The key never shows.
+#[test]
+fn a_stop_during_the_question_never_shows_the_key() {
+    let test = "a_stop_during_the_question_never_shows_the_key";
+    for sig in [SIGTSTP, SIGSTOP] {
+        let Some(term) = Terminal::open(test) else {
+            return;
+        };
+        let p = proxied();
+        let mut c = p.command(&["chat"]);
+        // A group of its own, as a shell gives a job: only such a group stops on SIGTSTP.
+        c.process_group(0);
+        let child = term.spawn(c);
+        let pid = i32::try_from(child.id()).unwrap();
+        for asked in 1..3 {
+            assert!(term.asked(asked), "{sig}: {asked}: {:?}", term.seen());
+            kill(pid, sig);
+            assert!(is_stopped(child.id(), true), "{sig}: not stopped");
+            if sig == SIGTSTP {
+                assert!(term.echoes(), "{sig}: silent while x0ne is stopped");
+            }
+            term.echo_on();
+            kill(pid, SIGCONT);
+        }
+        assert!(term.asked(3), "{sig}: not asked again: {:?}", term.seen());
+        term.types(TEST_KEY);
+        let status = ended(child);
+        let seen = term.seen();
+        assert_eq!(status.code(), Some(0), "{sig}: {seen:?}");
+        assert!(!seen.contains("notasecret"), "{sig}: the key: {seen:?}");
+        let saved = fs::read_to_string(p.key()).unwrap();
+        assert_eq!(saved, format!("{TEST_KEY}\n"), "{sig}");
+        assert!(term.echoes(), "{sig}: the terminal stayed silent");
+    }
+}
+
+// Ctrl-Z where nothing can continue x0ne (its group has no parent in its session, the first
+// program of a terminal for one): the kernel does not stop it. The key does not show either.
+#[test]
+fn a_stop_that_does_not_stop_never_shows_the_key() {
+    let test = "a_stop_that_does_not_stop_never_shows_the_key";
+    let Some(term) = Terminal::open(test) else {
+        return;
+    };
+    let p = proxied();
+    let mut c = p.command(&["chat"]);
+    // SAFETY: setsid is async-signal-safe and touches no memory.
+    unsafe {
+        c.pre_exec(|| match setsid() {
+            -1 => Err(std::io::Error::last_os_error()),
+            _ => Ok(()),
+        })
+    };
+    let child = term.spawn(c);
+    assert!(term.asked(1), "no question: {:?}", term.seen());
+    kill(i32::try_from(child.id()).unwrap(), SIGTSTP);
+    assert!(term.asked(2), "not asked again: {:?}", term.seen());
+    term.types(TEST_KEY);
+    let status = ended(child);
+    let seen = term.seen();
+    assert_eq!(status.code(), Some(0), "{seen:?}");
+    assert!(!seen.contains("notasecret"), "the key: {seen:?}");
+}
+
+// --help after other options is an answer too: x0ne's help, then x0ne-proxy's, and no key
+// asked for or needed.
+#[test]
+fn help_after_other_options_asks_for_no_key() {
+    let p = proxied();
+    p.i.fake(&p.i.dir, "x0ne-proxy", "real");
+    for flag in ["--help", "-h"] {
+        p.i.clear();
+        let out = p.run(&["chat", "--listen", "127.0.0.1:8627", flag]);
+        assert_eq!(code(&out), 0, "{flag}: {}", stderr(&out));
+        assert!(
+            stdout(&out).contains("--key-file"),
+            "{flag}: {}",
+            stdout(&out)
+        );
+        assert_eq!(p.given(), [OsString::from("--help")], "{flag}");
+        assert!(!p.config().exists(), "{flag}: made {:?}", p.config());
+    }
+}
+
+// A signal that ends x0ne while it saves the key: the file it writes first, which holds the
+// key under another name, is not left behind.
+#[test]
+fn a_signal_while_the_key_is_saved_leaves_no_second_file() {
+    let test = "a_signal_while_the_key_is_saved_leaves_no_second_file";
+    let names = |dir: &Path| -> Vec<OsString> {
+        let all = fs::read_dir(dir).into_iter().flatten();
+        all.filter_map(|e| Some(e.ok()?.file_name())).collect()
+    };
+    for round in 0..100 {
+        let Some(term) = Terminal::open(test) else {
+            return;
+        };
+        let p = proxied();
+        let dir = p.config().join("x0ne");
+        let child = term.spawn(p.command(&["chat"]));
+        assert!(term.shows(ASKED), "no question: {:?}", term.seen());
+        term.types(TEST_KEY);
+        // Looked at without a pause: the file written first is renamed at once.
+        let written = (0..2_000_000).any(|_| !names(&dir).is_empty());
+        assert!(written, "round {round}: nothing was written");
+        kill(i32::try_from(child.id()).unwrap(), SIGTERM);
+        ended(child);
+        let left = names(&dir);
+        assert_eq!(left, [OsString::from("key")], "round {round}");
+    }
+}
+
+// What is typed and is no key (another word, two words, nothing, a line too long) is not
+// saved, not shown and not repeated: exit 2, one sentence, x0ne-proxy not run.
+#[test]
+fn what_is_typed_and_is_no_key_is_neither_saved_nor_shown() {
+    let test = "what_is_typed_and_is_no_key_is_neither_saved_nor_shown";
+    // Longer than a key is, shorter than a line of a terminal (4095 characters).
+    let long = format!("x0ne-sk-a.{}", "b".repeat(2000));
+    for typed in [
+        "hunter2-my-password",
+        "x0ne-sk-test0001 notasecret.x",
+        "x0ne-sk-nodotinthisone",
+        "",
+        &long,
+    ] {
+        let Some(term) = Terminal::open(test) else {
+            return;
+        };
+        let p = proxied();
+        let child = term.spawn(p.command(&["chat"]));
+        assert!(term.shows(ASKED), "no question: {:?}", term.seen());
+        term.types(typed);
+        let status = ended(child);
+        assert_eq!(status.code(), Some(2), "{typed:?}: {:?}", term.seen());
+        assert!(term.shows("nothing was saved"), "{:?}", term.seen());
+        let seen = term.seen();
+        if !typed.is_empty() {
+            assert!(!seen.contains(typed), "{typed:?} was shown: {seen:?}");
+        }
+        assert!(!p.key().exists(), "{typed:?}");
+        assert!(p.i.ran().is_empty(), "{typed:?}: {:?}", p.i.ran());
+        assert!(term.echoes(), "{typed:?}: the terminal stayed silent");
+    }
+}
+
+// No key yet and no terminal: nothing is read from stdin, nothing is written under HOME,
+// x0ne-proxy does not run; exit 2, one sentence that names the file.
+#[test]
+fn without_a_terminal_a_missing_key_is_refused_in_one_sentence() {
+    let p = proxied();
+    for cmd in ["chat", "proxy"] {
+        let mut c = p.command(&[cmd]);
+        c.stdin(Stdio::piped());
+        c.stdout(Stdio::piped()).stderr(Stdio::piped());
+        let mut child = spawn(&mut c);
+        // A key on a pipe is not taken.
+        let _ = writeln!(child.stdin.take().unwrap(), "{TEST_KEY}");
+        let out = child.wait_with_output().unwrap();
+        let named = q(&p.key());
+        assert_refused(&out, 2, &[&named, "no terminal", "mode 600"], cmd);
+        assert!(!p.config().exists(), "{cmd}: made {:?}", p.config());
+        assert!(p.i.ran().is_empty(), "{cmd}: {:?}", p.i.ran());
+    }
+    // A terminal to type on, and the question sent elsewhere (2>file): not asked either.
+    let test = "without_a_terminal_a_missing_key_is_refused_in_one_sentence";
+    let Some(term) = Terminal::open(test) else {
+        return;
+    };
+    let mut c = p.command(&["chat"]);
+    c.stdin(Stdio::from(term.slave.try_clone().unwrap()));
+    let out = run_within(c, Duration::from_secs(5))
+        .unwrap_or_else(|o| panic!("waits for a key nobody is asked for: {:?}", stderr(&o)));
+    assert_refused(&out, 2, &[&q(&p.key()), "no terminal"], "stderr elsewhere");
+    assert!(!p.config().exists() && p.i.ran().is_empty());
+    assert!(term.echoes(), "the terminal no longer shows what is typed");
+}
+
+// A key file that is there is x0ne-proxy's to read and to refuse: x0ne does not ask, and
+// changes neither the file nor its mode.
+#[test]
+fn a_key_file_that_is_there_is_left_as_it_is() {
+    let p = proxied();
+    p.save_key();
+    chmod(&p.key(), 0o644);
+    let out = p.run(&["proxy"]);
+    assert_eq!(code(&out), 0, "{}", stderr(&out));
+    assert_eq!(value_of(&p.given(), "--key-file"), p.key().as_os_str());
+    assert_eq!(mode_of(&p.key()), 0o644);
+    // A link there too: x0ne-proxy opens no link, and says so itself.
+    fs::remove_file(p.key()).unwrap();
+    symlink("/nowhere", p.key()).unwrap();
+    p.i.clear();
+    let out = p.run(&["proxy"]);
+    assert_eq!(code(&out), 0, "{}", stderr(&out));
+    assert_eq!(value_of(&p.given(), "--key-file"), p.key().as_os_str());
+    assert!(fs::symlink_metadata(p.key()).unwrap().is_symlink());
+}
+
+// The directory of the key, or of the log memory, that another account can write: no key is
+// asked for or saved there, x0ne-proxy does not run; 126, the chmod named.
+#[test]
+fn a_directory_of_the_users_that_others_can_write_is_refused() {
+    let p = proxied();
+    let dir = p.config().join("x0ne");
+    fs::create_dir_all(&dir).unwrap();
+    chmod(&dir, 0o777);
+    let fix = format!("chmod go-w '{}'", dir.display());
+    assert_refused(&p.run(&["chat"]), 126, &[&q(&dir), &fix], "the key's");
+    assert!(!p.key().exists());
+
+    let p = proxied();
+    p.save_key();
+    fs::create_dir_all(p.memory()).unwrap();
+    chmod(&p.memory(), 0o775);
+    let fix = format!("chmod go-w '{}'", p.memory().display());
+    let named = q(&p.memory());
+    assert_refused(&p.run(&["chat"]), 126, &[&named, &fix], "the log memory's");
+    assert!(p.i.ran().is_empty(), "{:?}", p.i.ran());
+}
+
+// XDG_CONFIG_HOME and XDG_STATE_HOME, when absolute, take the place of ~/.config and
+// ~/.local/state, as for x0ne-run; a relative one is not read. Without them and without an
+// absolute HOME, the two paths have no place: exit 2, the two options named.
+#[test]
+fn the_key_and_the_log_memory_go_where_xdg_says_or_under_home() {
+    let p = proxied();
+    let (config, state) = (p.i.root.join("xc"), p.i.root.join("xs"));
+    fs::create_dir_all(config.join("x0ne")).unwrap();
+    chmod(&config.join("x0ne"), 0o700);
+    fs::write(config.join("x0ne/key"), format!("{TEST_KEY}\n")).unwrap();
+    chmod(&config.join("x0ne/key"), 0o600);
+    let mut c = p.command(&["proxy"]);
+    c.env("XDG_CONFIG_HOME", &config)
+        .env("XDG_STATE_HOME", &state);
+    let out = run(c);
+    assert_eq!(code(&out), 0, "{}", stderr(&out));
+    let given = p.given();
+    assert_eq!(value_of(&given, "--key-file"), config.join("x0ne/key"));
+    assert_eq!(
+        value_of(&given, "--log-memory-dir"),
+        state.join("x0ne/log-memory")
+    );
+    assert!(!p.config().exists() && !p.state().exists());
+
+    p.i.clear();
+    p.save_key();
+    let mut c = p.command(&["proxy"]);
+    c.env("XDG_CONFIG_HOME", "xc").env("XDG_STATE_HOME", "xs");
+    let out = run(c);
+    assert_eq!(code(&out), 0, "{}", stderr(&out));
+    assert_eq!(value_of(&p.given(), "--key-file"), p.key().as_os_str());
+    assert_eq!(
+        value_of(&p.given(), "--log-memory-dir"),
+        p.memory().as_os_str()
+    );
+
+    for home in [None, Some(""), Some("home")] {
+        p.i.clear();
+        let mut c = p.i.command(&p.i.x0ne(), &["chat"]);
+        match home {
+            Some(h) => c.env("HOME", h),
+            None => c.env_remove("HOME"),
+        };
+        let out = run(c);
+        assert_refused(&out, 2, &["HOME", "--key-file"], &format!("{home:?}"));
+        assert!(p.i.ran().is_empty(), "{home:?}: {:?}", p.i.ran());
+    }
+}
+
+// The pins x0ne takes are those of the newest image installed: the directory
+// x0ne-cvm-<n>.<n>.<n> of proxy/pins with the highest three numbers, read as numbers. A name
+// of another form is not an image's, and is not looked at.
+#[test]
+fn the_pins_are_those_of_the_newest_image_installed() {
+    let p = proxied();
+    p.save_key();
+    pins_of(&p.pins, "x0ne-cvm-0.10.0");
+    for other in [
+        "x0ne-cvm-0.10.1-rc1",
+        "x0ne-cvm-9",
+        "x0ne-cvm-9.9",
+        "x0ne-cvm-9.9.9.9",
+        "x0ne-cvm-9.9.x",
+        "x0ne-cvm-+9.9.9",
+        "other-9.9.9",
+        "notes",
+    ] {
+        let dir = pins_of(&p.pins, other);
+        // Not looked at: one that x0ne would refuse changes nothing.
+        chmod(&dir, 0o777);
+    }
+    write_file(&p.pins.join("README"), "a file among the images\n");
+    let out = p.run(&["proxy"]);
+    assert_eq!(code(&out), 0, "{}", stderr(&out));
+    assert!(
+        stderr(&out).starts_with("x0ne: pins of image x0ne-cvm 0.10.0, installed with this x0ne."),
+        "{}",
+        stderr(&out)
+    );
+    assert_eq!(p.read().0, "# pins of x0ne-cvm-0.10.0\n");
+    assert_eq!(p.read().1, "reference of x0ne-cvm-0.10.0\n");
+}
+
+// Pins that another account could change are refused, each directory from x0ne's own down
+// to the files: 126, one sentence that names what is wrong, and x0ne-proxy does not run. A
+// link is never followed.
+#[test]
+fn pins_that_another_account_could_change_are_refused() {
+    let image = "x0ne-cvm-0.2.17";
+    let cases: [(&str, u32, &str); 6] = [
+        ("proxy", 0o775, "chmod go-w"),
+        ("proxy/pins", 0o757, "chmod go-w"),
+        ("proxy/pins/x0ne-cvm-0.2.17", 0o775, "chmod go-w"),
+        ("proxy/pins/x0ne-cvm-0.2.17/pins.toml", 0o664, "chmod go-w"),
+        ("proxy/pins/x0ne-cvm-0.2.17/m", 0o777, "chmod go-w"),
+        (
+            "proxy/pins/x0ne-cvm-0.2.17/m/reference.json",
+            0o646,
+            "chmod go-w",
+        ),
+    ];
+    for (below, mode, fix) in cases {
+        let p = proxied();
+        p.save_key();
+        let path = p.i.dir.join(below);
+        chmod(&path, mode);
+        let out = p.run(&["chat"]);
+        assert_refused(&out, 126, &[&q(&path), "group or others", fix], below);
+        assert!(p.i.ran().is_empty(), "{below}: {:?}", p.i.ran());
+    }
+    // A link where a directory or a file of the pins goes, even to pins that would pass.
+    for below in [
+        "proxy",
+        "proxy/pins",
+        image,
+        "pins.toml",
+        "m",
+        "m/reference.json",
+    ] {
+        let p = proxied();
+        p.save_key();
+        let path = match below {
+            "proxy" | "proxy/pins" => p.i.dir.join(below),
+            _ if below == image => p.pins.join(image),
+            _ => p.pins.join(image).join(below),
+        };
+        let kept = p.i.root.join("kept");
+        fs::rename(&path, &kept).unwrap();
+        symlink(&kept, &path).unwrap();
+        let out = p.run(&["chat"]);
+        assert_refused(&out, 126, &[&q(&path), "symbolic link"], below);
+        assert!(p.i.ran().is_empty(), "{below}: {:?}", p.i.ran());
+    }
+    // A directory deeper than a model's, and a file that is no regular file.
+    let p = proxied();
+    p.save_key();
+    let deep = mkdir(&p.pins.join(image).join("m").join("deeper"));
+    assert_refused(
+        &p.run(&["chat"]),
+        126,
+        &[&q(&deep), "a directory"],
+        "deeper",
+    );
+    fs::remove_dir(&deep).unwrap();
+    let fifo = p.pins.join(image).join("m").join("pipe");
+    assert!(Command::new("mkfifo")
+        .arg(&fifo)
+        .status()
+        .unwrap()
+        .success());
+    let out = run_within(p.command(&["chat"]), Duration::from_secs(5))
+        .unwrap_or_else(|o| panic!("held by a pipe: {:?}", stderr(&o)));
+    assert_refused(&out, 126, &[&q(&fifo), "not a regular file"], "a pipe");
+    assert!(p.i.ran().is_empty(), "{:?}", p.i.ran());
+}
+
+// No pins next to x0ne (an install without x0ne-proxy's files, or pins of no image): 127,
+// one sentence that names the directory and `--pins`; nothing asked, nothing made under HOME.
+#[test]
+fn no_pins_installed_is_said_in_one_sentence() {
+    for gone in ["proxy", "proxy/pins", "images", "pins.toml"] {
+        let p = proxied();
+        match gone {
+            "images" => {
+                for image in ["x0ne-cvm-0.2.9", "x0ne-cvm-0.2.17"] {
+                    fs::remove_dir_all(p.pins.join(image)).unwrap();
+                }
+            }
+            "pins.toml" => fs::remove_file(p.pins.join("x0ne-cvm-0.2.17/pins.toml")).unwrap(),
+            _ => fs::remove_dir_all(p.i.dir.join(gone)).unwrap(),
+        }
+        let out = p.run(&["chat"]);
+        assert_refused(&out, 127, &[&q(&p.pins), "--pins"], gone);
+        assert!(!p.config().exists() && !p.state().exists(), "{gone}");
+        assert!(p.i.ran().is_empty(), "{gone}: {:?}", p.i.ran());
+    }
+}
+
+// x0ne-proxy is checked before anything else: one that is missing or refused is said first,
+// and nothing is asked, read or made for it.
+#[test]
+fn x0ne_proxy_is_checked_before_anything_is_asked_or_made() {
+    let p = proxied();
+    let program = p.i.dir.join("x0ne-proxy");
+    chmod(&program, 0o775);
+    for cmd in ["chat", "proxy"] {
+        let out = p.run(&[cmd]);
+        assert_refused(&out, 126, &[&q(&program), "chmod go-w"], cmd);
+    }
+    fs::remove_file(&program).unwrap();
+    for cmd in ["chat", "proxy"] {
+        let out = p.run(&[cmd]);
+        assert_refused(&out, 127, &[&q(&program), "is not installed"], cmd);
+        let out = p.run(&[cmd, "--help"]);
+        assert_refused(&out, 127, &[&q(&program)], cmd);
+    }
+    assert!(!p.config().exists() && !p.state().exists());
+    assert!(p.i.ran().is_empty(), "{:?}", p.i.ran());
+}
+
+// A copy of x0ne under x0ne-proxy's name is given an option first, never a command: it
+// answers and ends, and never runs itself again.
+#[test]
+fn a_copy_of_x0ne_as_x0ne_proxy_ends() {
+    let p = proxied();
+    p.save_key();
+    copy_exe(&p.i.x0ne(), &p.i.dir.join("x0ne-proxy"));
+    for args in [&["chat"][..], &["proxy"], &["proxy", "--version"]] {
+        let out = run_within(p.command(args), Duration::from_secs(5))
+            .unwrap_or_else(|o| panic!("{args:?}: still running: {:?}", stderr(&o)));
+        assert!(matches!(code(&out), 0 | 2), "{args:?}: {}", stderr(&out));
+    }
+    let left = running_from(&p.i.dir);
+    assert!(left.is_empty(), "still running from the install: {left:?}");
 }

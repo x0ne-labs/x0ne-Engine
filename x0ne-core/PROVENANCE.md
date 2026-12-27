@@ -163,6 +163,12 @@ and before any plan, and a plan or a slice over another's. Client regions and
 staging are zeroed at load, before the refusal of an engine a failed step left
 poisoned, and twice in the drop before an arena is kept rather than freed. Its
 tests' gates refuse a NaN on either side.
+2026-12-23: gpt-oss's decode step is captured once, at load, into a CUDA graph
+that each token replays: one submission from the host instead of 563 on the
+120b, the same kernels on the same addresses (`runtime/src/gpt_oss_engine.rs`).
+The host's launches stay behind `DecodeMode::Eager`, and a refused replay is a
+fault the tests can arm (`runtime/src/gpu.rs`). The prefill's passes are still
+launched from the host.
 The copy is named by its content, not by a commit: the
 fingerprint below, whose first 12 digits
 `x0ne-infer` prints when it loads a model (`core: copy ...`). Nothing in them is changed here: a change is made in
@@ -172,7 +178,7 @@ that a reader cannot check.
 
 Copied (`crates/<path>` there, `<path>` here). Run from `crates/` there or
 from this directory here, `sha256sum <these files, in this order> | sha256sum`
-prints `7b33bc0e19fa9d953032573e33a41333d6084b2c9de26355213aef258726b85b`.
+prints `cdfdb656feab3c630c7818807837aef4bdf01e0f8c941802728c140733aefdf4`.
 
 - `kernels/Cargo.toml`
 - `kernels/build.rs`
