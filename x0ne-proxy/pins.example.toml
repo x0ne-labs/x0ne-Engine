@@ -17,6 +17,7 @@ reference_file = "reference.json"
 signature_file = "reference.json.sig"
 tlog_proof_file = "reference.json.tlog-proof"
 machine_type = "a3-highgpu-1g"
-# For one start only, when the transparency log grew past the proxy's memory of it: left here,
-# it refuses every question after that start (README.md, "The pins"):
+# Only for a start without the gateway, when the transparency log grew past the proxy's memory of
+# it: otherwise the proxy asks the gateway for this proof (README.md, "The pins"). Once used, it
+# may stay here:
 # consistency_file = "reference.json.consistency"

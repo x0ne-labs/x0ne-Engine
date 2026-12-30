@@ -29,18 +29,20 @@ it carries. It is not `x0ne-engine-proxy`, the relay that `x0ne cloud` runs.
 - It is built from this repository's tree, with the `x0ne-sdk` crate next to
   it: the code that verifies a node is the SDK's, not a copy. Its tests run in
   x0ne Engine's CI (`make ci`), with and without `dev-node`.
-- **The log held 5 entries on 2026-12-23** (tree size 5). Entry 4 records
-  the SHA-256 of the reference of image x0ne-cvm 0.2.17, signed by the subkey
+- **The log held 6 entries on 2026-12-29** (tree size 6). Entry 5 records
+  the SHA-256 of the reference of image x0ne-cvm 0.2.19, signed by the subkey
   `1054FEC1C2E322CA3F4B6D6930C53031996C1A89` of that key. A release build of
-  this tree admits it from its pins, `pins/x0ne-cvm-0.2.17/`, with no network,
+  this tree admits it from its pins, `pins/x0ne-cvm-0.2.19/`, with no network,
   on a clock set inside the 7 days of its log proof (`tests/release_pins.rs`).
-  That proof ends on 2026-12-30 at 12:29 UTC: past its end the proxy needs a
+  That proof ends on 2027-01-06 at 03:17 UTC: past its end the proxy needs a
   fresher proof from the gateway, or refuses to start ("The pins").
-- **One request has been served by a release build of this tree**, on
+- **One request is on record from a release build of x0ne proxy**, on
   2026-12-23: the binary of sha256 `a127fe0f...f9f6c` sealed one question to
   `qwen3:8b` on a real node of image x0ne-cvm 0.2.17, a TD on Intel TDX with
   one NVIDIA H100, and verified the answer: 28 tokens in, 49 out. It is one
-  request, of one model, and shows no more than that.
+  request, of one model, and shows no more than that. This version starts and
+  stops in another way than that binary: none is on record from it, nor on image
+  x0ne-cvm 0.2.19.
 - The transparency log's two witnesses are run by x0ne, until independent
   witnesses cosign it and a later release pins them. They do not protect
   against x0ne itself.
@@ -126,7 +128,7 @@ proxy:
 ```bash
 mkdir -p -m 700 ~/.x0ne-proxy
 ./x0ne-proxy --gateway https://inference.x0ne.co --key-file x0ne.key \
-  --pins pins/x0ne-cvm-0.2.17/pins.toml --log-memory-dir ~/.x0ne-proxy
+  --pins pins/x0ne-cvm-0.2.19/pins.toml --log-memory-dir ~/.x0ne-proxy
 ```
 
 `install` puts a new, empty file of mode 600 in the place of `x0ne.key`. If it
@@ -139,7 +141,7 @@ then prints `x0ne-proxy: READY http://127.0.0.1:8627/v1`. If a reference is
 refused it exits before it listens.
 
 ```
-x0ne-proxy: gpt-oss:120b: reference admitted as a release: signed by 4ABAB3DA15976EB6054D030B2467A45BD3127429 (subkey 1054FEC1C2E322CA3F4B6D6930C53031996C1A89), shown in the log x0ne.co/tlog/engine, entry 4 of 5
+x0ne-proxy: gpt-oss:120b: reference admitted as a release: signed by 4ABAB3DA15976EB6054D030B2467A45BD3127429 (subkey 1054FEC1C2E322CA3F4B6D6930C53031996C1A89), shown in the log x0ne.co/tlog/engine, entry 5 of 6
 ```
 
 A line that begins with `WARNING:` and says `REHEARSAL release` instead means
@@ -184,44 +186,54 @@ node.
 
 ### The pins
 
-`pins/x0ne-cvm-0.2.17/pins.toml` pins `gpt-oss:120b`, `ministral3:14b`,
-`qwen3:14b`, `qwen3:32b` and `qwen3:8b` on image x0ne-cvm 0.2.17 and machine
+`pins/x0ne-cvm-0.2.19/pins.toml` pins `gpt-oss:120b`, `ministral3:14b`,
+`qwen3:14b`, `qwen3:32b` and `qwen3:8b` on image x0ne-cvm 0.2.19 and machine
 type `a3-highgpu-1g`: the reference, its signature and its log proof as x0ne's
-chat page served them on 2026-12-23
-(`https://inference.x0ne.co/chat/seal/pins.json`, sha256 `8776d207...573a`).
+chat page served them on 2026-12-30
+(`https://x0ne.ai/chat/seal/pins.json`, sha256 `af624be5...acd3`).
+READY does not say that the service runs that image:
+https://x0ne.co/inference/docs/verify#current-image names the one in service.
 For another image, write the same files from the `pins.json` served at that
 address, with `proxy-pins.py`. It is beside this file in the release archive,
 and in `x0ne-proxy/scripts/` in the repository; it needs Python 3.6 or later
 and nothing else:
 
 ```bash
-curl -fsS -o pins.json https://inference.x0ne.co/chat/seal/pins.json
+curl -fsS -o pins.json https://x0ne.ai/chat/seal/pins.json
 python3 -I proxy-pins.py pins.json my-pins     # a new directory
 ```
 
-With `--log-memory-dir`, a new image takes one more step. The proxy remembers
-the last state of the log it verified. When the log has grown, it starts only
-with a proof that the earlier entries did not change. Until then it refuses,
-say with `the log grew from 5 to 6: a consistency proof from 5 is required, none
-was given`. Take the proof from the first number of that sentence, 5 here,
-and write the pins with it:
+Then start the proxy on them, with the same `--log-memory-dir`. In that
+directory the proxy remembers the last state of the log it verified. When the
+log has grown, the start asks the gateway for the proof that the earlier
+entries did not change, verifies it here, and keeps the new state. One start is
+enough, and there is nothing to download by hand.
 
-```bash
-curl -fsS -o log-from-5 https://inference.x0ne.co/tlog/engine/consistency/5
-python3 -I proxy-pins.py pins.json new-pins \
-  --consistency log-from-5 --log-memory-dir ~/.x0ne-proxy
-```
+Before you start this version, stop every x0ne-proxy 0.2.0-beta.10 that uses
+the directory: it could write an older state over the new one.
 
-Then start the proxy twice, in this order, with your other options. If
-`proxy-pins.py` says that some models are kept at another, older size, repeat
-the first start for each older size with its own proof, then do the second.
+Each start writes the directory, even when nothing is new, and refuses one that
+it cannot write. It locks `log-memory.lock` there, waits at most 100 s for
+another start, and refuses on a file system without locks. Two proxies may then
+run on the same directory.
 
-1. With `--pins new-pins/pins-once.toml`, for one start only. At READY the
-   proxy has kept the log's new checkpoint: stop it. Left on these pins it
-   refuses every question, and sends nothing.
-2. With `--pins new-pins/pins.toml`, this time and from then on.
+In the last day of its log proof, a proxy that verifies a key asks for a newer
+one. If the log grew meanwhile, it says `the log grew: restart x0ne-proxy before
+<time>`. Restart it before that time, even if your image did not change: after
+it, your questions are refused.
 
-Emptying the directory would work too, but the proxy would then not notice a
+When a start says `try again in a few minutes`, the log proof and the proof of
+its growth are not at the same state of the log yet. Nothing was written.
+
+To start without the gateway, give the proof in a file: `proxy-pins.py` writes
+the pins that name it, with `--consistency` and `--log-memory-dir`. Its first
+lines say how.
+
+Before READY, SIGTERM or Ctrl-C stops the proxy at once. After READY, the first
+closes the port and lets open answers finish, with no time limit of its own; a
+second one ends them.
+
+Do not empty the directory: the proxy would then not notice a
 log that went back behind the checkpoint you erased.
 
 For any pins:
@@ -234,7 +246,7 @@ For any pins:
   wrote the files. The model's digest and the choice of the image are not
   signed: they are what you pin ("What it does not do", "The pins are yours").
 - A log proof is taken for 7 days after its witnesses cosigned it: the one of
-  `pins/x0ne-cvm-0.2.17/` was cosigned on 2026-12-23 at 12:29 UTC. From a day
+  `pins/x0ne-cvm-0.2.19/` was cosigned on 2026-12-30 at 03:17 UTC. From a day
   before its end the proxy asks the gateway for a fresher proof of the same
   reference and verifies it as it does the pinned one. Past that end and
   without one, it refuses to start or, when it runs, refuses the question,
@@ -631,7 +643,7 @@ out of a line before it is written, in the gateway's and the node's words
 too (`src/say.rs`, `tests/secrets_stay_in.rs`): a secret this process does
 not hold, or one written in another form, is not recognised.
 Nothing is written to disk except the log memory, when `--log-memory-dir` is
-given (a file made with mode 600).
+given: one file per model and `log-memory.lock`, made with mode 600.
 
 ## What is in the binary
 

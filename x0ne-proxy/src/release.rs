@@ -152,6 +152,8 @@ pub struct NotAdmitted {
     /// True when the proof's checkpoint alone was refused, for the age or the number of its
     /// cosignatures (`LACKS_FRESH_QUORUM`): where x0ne Engine's online check reads the log.
     pub lacks_fresh_quorum: bool,
+    /// Only a log refusal can change with another proof of the same signed reference.
+    pub(crate) log_step: Option<&'static str>,
 }
 
 impl NotAdmitted {
@@ -160,6 +162,7 @@ impl NotAdmitted {
         NotAdmitted {
             detail: detail.into(),
             lacks_fresh_quorum: false,
+            log_step: None,
         }
     }
 
@@ -168,6 +171,7 @@ impl NotAdmitted {
         NotAdmitted {
             detail: format!("{keys}: {r} (code {})", r.code),
             lacks_fresh_quorum: r.reason.ends_with(LACKS_FRESH_QUORUM),
+            log_step: (r.code == 100).then_some(r.step),
         }
     }
 }
@@ -212,12 +216,30 @@ pub fn policy_under(
     memory: &mut LogMemory,
     now: u64,
 ) -> Result<Policy, NotAdmitted> {
+    policy_with(
+        signed,
+        tlog_proof,
+        dev,
+        memory,
+        signed.consistency.as_deref(),
+        now,
+    )
+}
+
+/// A consistency body belongs to a particular step from the caller's memory.
+pub(crate) fn policy_with(
+    signed: &Signed,
+    tlog_proof: &str,
+    dev: Option<&DevAnchors>,
+    memory: &mut LogMemory,
+    consistency: Option<&str>,
+    now: u64,
+) -> Result<Policy, NotAdmitted> {
     let reference = attest::SignedReference {
         json: &signed.json,
         signature: &signed.signature,
         tlog_proof,
     };
-    let consistency = signed.consistency.as_deref();
     match dev {
         None if DEV_BUILD => Err(NotAdmitted::by_the_build(
             "release: this build carries the TEST release key (feature dev-node): \

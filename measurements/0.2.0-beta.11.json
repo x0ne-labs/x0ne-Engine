@@ -1,0 +1,17 @@
+{
+  "algorithm": "sha384",
+  "format": 1,
+  "image": {
+    "name": "x0ne-cvm 0.2.19 (tar 2ec23b8b, run 2026-12-29)"
+  },
+  "provenance": {
+    "reference_signed_by": "1054FEC1C2E322CA3F4B6D6930C53031996C1A89",
+    "release": true
+  },
+  "registers": {
+    "rtmr1": "36179aaa7a1a9070eb89474b04d31056221b0a3d0c8c3bf7c8430f0a1ad827e099c20ce6f6ecc34e57d972b0b7a7d1f7",
+    "rtmr2": "88d8e580355fc1c85d200d2144b4c8150d7364f052c9428fe568cc9a9de86c339079e8a8f28fe26634ff2eaece94ba86"
+  },
+  "signature": null,
+  "version": "0.2.0-beta.11"
+}

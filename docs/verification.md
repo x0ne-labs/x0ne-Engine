@@ -18,10 +18,12 @@ the VM image, which the release archive does not ship: it embeds the file
 of its version and pins it by default outside cloud mode, or the registers
 named with its own `--expect-measurement`, and a release build of it with
 nothing to pin refuses to serve (exit 87); in cloud mode it refuses those
-pins (95), the client's reference being the pin. The file of 0.2.0-beta.10
-names the RTMR1 and RTMR2 that x0ne-cvm 0.2.17 (disk tar `2966a355…`) quoted on
-GCE on 2026-12-23, in a run whose reference x0ne's archive key signed: its
-`provenance` says `"release": true`. The files of 0.2.0-beta.7, 0.2.0-beta.8
+pins (95), the client's reference being the pin. The file of 0.2.0-beta.11
+names the RTMR1 and RTMR2 that x0ne-cvm 0.2.19 (disk tar `2ec23b8b…`) quoted on
+GCE on 2026-12-29, and the file of 0.2.0-beta.10 those that x0ne-cvm 0.2.17
+(disk tar `2966a355…`) quoted there on 2026-12-23. x0ne's archive key signed
+the reference of each run: each file's `provenance` says `"release": true`. The
+files of 0.2.0-beta.7, 0.2.0-beta.8
 and 0.2.0-beta.9 name the RTMR1 and RTMR2
 that x0ne-cvm 0.2.4 (disk tar `03d53a41…`) quoted on GCE on 2026-10-25. That
 run's reference was signed by the TEST archive key, so each file's

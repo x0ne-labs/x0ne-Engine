@@ -17,7 +17,7 @@ Verify the installer against the release key, then run it:
 ```sh
 (
   set -eu
-  tag=v0.2.0-beta.10
+  tag=v0.2.0-beta.11
   url=https://github.com/x0ne-labs/x0ne-Engine/releases/download/$tag
   dir=$(mktemp -d /tmp/x0ne.XXXXXXXXXX)
   cd "$dir"
@@ -78,7 +78,7 @@ downloads, it verifies against the key written in it, which says nothing of
 the script itself. Use it where that trust is enough:
 
 ```sh
-f=$(mktemp /tmp/x0ne-install.XXXXXXXXXX) && chmod 0600 "$f" && rc=$({ { curl -q --proto '=https' --proto-redir '=https' --tlsv1.2 -fsSL --max-filesize 1048576 --max-time 120 https://github.com/x0ne-labs/x0ne-Engine/releases/download/v0.2.0-beta.10/install.sh; echo "$?" >&3; } | head -c 1048576 > "$f"; } 3>&1) && [ "$rc" = 0 ] && [ "$(wc -c < "$f")" -lt 1048576 ] && l=$(head -n 1 "$f") && [ "$l" = '#!/bin/sh' ] && sh "$f"
+f=$(mktemp /tmp/x0ne-install.XXXXXXXXXX) && chmod 0600 "$f" && rc=$({ { curl -q --proto '=https' --proto-redir '=https' --tlsv1.2 -fsSL --max-filesize 1048576 --max-time 120 https://github.com/x0ne-labs/x0ne-Engine/releases/download/v0.2.0-beta.11/install.sh; echo "$?" >&3; } | head -c 1048576 > "$f"; } 3>&1) && [ "$rc" = 0 ] && [ "$(wc -c < "$f")" -lt 1048576 ] && l=$(head -n 1 "$f") && [ "$l" = '#!/bin/sh' ] && sh "$f"
 ```
 
 The script comes from the release itself, under the tag: the file the
@@ -120,7 +120,7 @@ fails or cannot write, and a script of the size or past it.
 127.0.0.1, as an ordinary user without network, in Debian 13, Ubuntu 24.04,
 Fedora 43 and Alpine 3 containers. What the script does, and nothing else:
 
-- installs the release named on its `VERSION` line (0.2.0-beta.10);
+- installs the release named on its `VERSION` line (0.2.0-beta.11);
   `--version <v>` or `X0NE_ENGINE_VERSION` picks another (the block
   above, ending `sh install.sh --version <v>`, or the one-line command,
   ending `sh "$f" --version <v>`), by the name of a release:
@@ -527,7 +527,7 @@ a container, which often has no `sudo`: drop `sudo` from its last line.
 ```sh
 (
   set -eu
-  tag=v0.2.0-beta.10
+  tag=v0.2.0-beta.11
   url=https://github.com/x0ne-labs/x0ne-Engine/releases/download/$tag
   dir=$(mktemp -d /tmp/x0ne.XXXXXXXXXX)
   cd "$dir"
@@ -561,7 +561,7 @@ verify, and held to 128 MiB and an hour.
 ```sh
 (
   set -eu
-  tag=v0.2.0-beta.10
+  tag=v0.2.0-beta.11
   asset=x0ne-engine-x86_64-unknown-linux-gnu.tar.gz
   url=https://github.com/x0ne-labs/x0ne-Engine/releases/download/$tag
   dir=$(mktemp -d /tmp/x0ne.XXXXXXXXXX)

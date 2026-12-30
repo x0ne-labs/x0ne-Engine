@@ -544,6 +544,11 @@ fn costs_about_its_bytes(alone: bool) {
                 part,
                 announced,
             };
+            // What the stopped server's other threads still free is not taken off this count:
+            // 2 runs of 40 read some 900 or 1,700 bytes less than the body (2026-12-29).
+            if alone {
+                Held(0).settled(0).await;
+            }
             let (process, here) = (Held::since(), Here::since());
             if let Some(aside) = &aside {
                 aside.moves();

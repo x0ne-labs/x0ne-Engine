@@ -3,7 +3,6 @@
 # (--together) and runs them alone, one at a time (--alone). Those only a build with dev-node has are
 # in ci/host-clock-tests-proxy-dev.txt.
 proxy::tests::host_clock::a_secret_file_replaced_between_its_check_and_its_read_never_gives_another_files_words
-proxy::tests::host_clock::the_proxys_log_memory_is_read_and_kept_off_the_worker
 release::tests::host_clock::a_refused_keep_gives_its_refusal_back_before_its_removal
 connection::host_clock::the_connection_is_kept_with_nothing_of_a_client_and_only_for_a_while_after_a_request
 lead::host_clock::in_steady_use_the_key_is_verified_ahead_of_its_end_and_no_request_waits_for_it

@@ -2,7 +2,7 @@ Section: misc
 Priority: optional
 Standards-Version: 4.7.0
 Package: x0ne-engine
-Version: 0.2.0~beta.10
+Version: 0.2.0~beta.11
 Maintainer: x0ne <dev@x0ne.co>
 Architecture: amd64
 Depends: libc6 (>= 2.36), libstdc++6, libgcc-s1, ca-certificates

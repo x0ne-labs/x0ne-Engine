@@ -250,9 +250,11 @@ documentation that can drift. It does not carry all of the list below. Today:
 - **The published measurements (`measurements/*.json`) are measured once
   and not signed** — see
   [Pinning an image](pinning.md). The published file is the default pin and a release
-  refuses without one (exit 87). `measurements/0.2.0-beta.10.json` names the
-  RTMR1 and RTMR2 of one GCE boot of x0ne-cvm 0.2.17 (2026-12-23), checked against
-  the reference x0ne's archive key signed for that image. `measurements/0.2.0-beta.7.json`,
+  refuses without one (exit 87). `measurements/0.2.0-beta.11.json` names
+  the RTMR1 and RTMR2 of one GCE boot of x0ne-cvm 0.2.19 (2026-12-29), and
+  `measurements/0.2.0-beta.10.json` those of one of x0ne-cvm 0.2.17
+  (2026-12-23), each checked against the reference x0ne's archive key signed
+  for that image. `measurements/0.2.0-beta.7.json`,
   `measurements/0.2.0-beta.8.json` and `measurements/0.2.0-beta.9.json` name the
   RTMR1 and RTMR2 of one GCE boot of x0ne-cvm 0.2.4 (2026-10-25), equal to
   what the same predictor computed for that image, with TEST provenance: a
@@ -894,7 +896,7 @@ and shown in the log it pins, and no image is published yet.
   by the image reference since 2026-10-31 (`rtmr0.policy` `gce-endorsed`,
   the only policy the relay and the SDK admit; a `report` reference is
   refused, 104), to the events of one boot, not audited; the reference of
-  x0ne-cvm 0.2.17, published in x0ne proxy's pins, pins it; the
+  x0ne-cvm 0.2.19, published in x0ne proxy's pins, pins it; the
   revocation of NVIDIA's signing chain is judged from the OCSP responses the
   TD staples, and no TD staples them yet, so every verdict says so; a
   revocation of the archive key reaches you only with a new release.

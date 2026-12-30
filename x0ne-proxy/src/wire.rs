@@ -324,6 +324,8 @@ fn write_in_turn(path: &Path, bytes: &[u8], keep: bool) -> Result<Written, Unwri
         }
         return Err(Unwritten { why, left: keep });
     }
+    #[cfg(test)]
+    hold::here(path, "renamed");
     Ok(match sync_parent(path) {
         Ok(()) => Written::Durable,
         Err(e) => Written::NotDurable(format!("{}: its directory: {e}", path.display())),

@@ -132,16 +132,20 @@ async fn a_key_that_does_not_verify_sends_neither_the_question_nor_the_api_key()
     assert!(seen.is_empty(), "requests reached the gateway: {seen:?}");
 }
 
-/// This build's x0ne-proxy. One still running after 20 s is killed: the test fails.
-async fn run_bin(args: &[&str]) -> (Option<i32>, String) {
-    let child = tokio::process::Command::new(env!("CARGO_BIN_EXE_x0ne-proxy"))
+fn spawn_bin(args: &[&str]) -> tokio::process::Child {
+    tokio::process::Command::new(env!("CARGO_BIN_EXE_x0ne-proxy"))
         .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
         .kill_on_drop(true)
         .spawn()
-        .unwrap();
+        .unwrap()
+}
+
+/// This build's x0ne-proxy. One still running after 20 s is killed: the test fails.
+async fn run_bin(args: &[&str]) -> (Option<i32>, String) {
+    let child = spawn_bin(args);
     let out = tokio::time::timeout(Duration::from_secs(20), child.wait_with_output())
         .await
         .expect("x0ne-proxy exits by itself")
@@ -209,7 +213,7 @@ async fn the_binary_says_what_to_do_when_its_log_proof_is_too_old() {
     assert!(
         last.starts_with(
             "x0ne-proxy did not start: the log proof in your pins is too old and the gateway gave \
-             no newer one. Write new pins from the pins.json of x0ne's chat page, then start \
+             none it can use. Write new pins from the pins.json of x0ne's chat page, then start \
              x0ne-proxy again. qwen3:8b: release: "
         ) && last.contains("checkpoint stale: 0 of its cosignatures are within")
             && last.ends_with("(code 100)"),
@@ -625,7 +629,7 @@ async fn a_base_url_with_a_fragment_or_a_query_sends_nothing_to_the_path_before_
 fn the_proxy_has_no_call_to_the_gateways_plain_route() {
     let src = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("src/proxy.rs"))
         .unwrap();
-    let code = src.split("#[cfg(test)]").next().unwrap();
+    let (code, _) = src.split_once("#[cfg(test)]\nmod tests {").unwrap();
     let posts: Vec<&str> = code
         .match_indices(".post(")
         .map(|(i, _)| &code[i..i + 120])
@@ -848,6 +852,107 @@ fn admitted_anchor() -> Anchor {
             root_der: vec![1],
             gce_root_der: vec![2],
         }),
+    }
+}
+
+#[cfg(feature = "dev-node")]
+#[tokio::test]
+async fn the_first_signal_closes_the_port_and_the_second_ends_an_open_answer() {
+    use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
+    use tokio::time::timeout;
+    const LIMIT: Duration = Duration::from_secs(10);
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let key = write(dir, "key", &api_key(), 0o600);
+    let signed = admitted_anchor().release;
+    std::fs::write(dir.join("r"), signed.json).unwrap();
+    std::fs::write(dir.join("s"), signed.signature).unwrap();
+    write(dir, "proof", &signed.tlog_proof, 0o600);
+    let pins = write(
+        dir,
+        "pins",
+        &format!(
+            "[models.m]\ndigest_hex = '{}'\nreference_file = 'r'\nsignature_file = 's'\n\
+         tlog_proof_file = 'proof'\nmachine_type = 'a3-highgpu-1g'\n\
+         dev_root_file = 'r'\ndev_gce_root_file = 'r'\n",
+            "ab".repeat(32)
+        ),
+        0o600,
+    );
+    let gateway = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", gateway.local_addr().unwrap());
+    let signal = |pid: u32, kind: &str| {
+        assert!(std::process::Command::new("sh")
+            .args(["-c", &format!("kill {kind} {pid}")])
+            .status()
+            .unwrap()
+            .success());
+    };
+    for finish in [true, false] {
+        let mut child = spawn_bin(&[
+            "--gateway",
+            &url,
+            "--pins",
+            &pins,
+            "--key-file",
+            &key,
+            "--listen",
+            "127.0.0.1:0",
+            "--log-memory-dir",
+            dir.to_str().unwrap(),
+            "--key-max-age-secs",
+            "0",
+        ]);
+        let mut lines = BufReader::new(child.stderr.take().unwrap()).lines();
+        let addr = timeout(LIMIT, async {
+            loop {
+                let line = lines.next_line().await.unwrap().unwrap();
+                if let Some((_, url)) = line.split_once("READY http://") {
+                    break url.trim_end_matches("/v1").to_owned();
+                }
+            }
+        })
+        .await
+        .unwrap();
+        std::fs::File::open(dir.join("log-memory.lock"))
+            .unwrap()
+            .try_lock()
+            .unwrap();
+        let client = proxy::gateway_client().unwrap();
+        let answer = tokio::spawn(client.get(format!("http://{addr}/v1/usage")).send());
+        let (mut socket, _) = timeout(LIMIT, gateway.accept()).await.unwrap().unwrap();
+        let mut request = String::new();
+        BufReader::new(&mut socket)
+            .read_line(&mut request)
+            .await
+            .unwrap();
+        assert!(request.starts_with("GET /v1/usage"));
+        let pid = child.id().unwrap();
+        signal(pid, "-TERM");
+        timeout(LIMIT, async {
+            while tokio::net::TcpStream::connect(&addr).await.is_ok() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        let _new = tokio::net::TcpListener::bind(&addr).await.unwrap();
+        assert!(child.try_wait().unwrap().is_none());
+        if finish {
+            socket
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}")
+                .await
+                .unwrap();
+            let response = timeout(LIMIT, answer).await.unwrap().unwrap().unwrap();
+            assert_eq!(response.status(), 200);
+        } else {
+            signal(pid, "-INT");
+        }
+        assert!(timeout(LIMIT, child.wait())
+            .await
+            .unwrap()
+            .unwrap()
+            .success());
     }
 }
 
@@ -1304,7 +1409,7 @@ async fn a_key_whose_session_config_sets_batch_is_refused_naming_it() {
 fn the_local_token_is_compared_as_two_digests_of_one_length() {
     let src = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("src/proxy.rs"))
         .unwrap();
-    let code = src.split("#[cfg(test)]").next().unwrap();
+    let (code, _) = src.split_once("#[cfg(test)]\nmod tests {").unwrap();
     let from = |head: &str, end: &str| {
         let at = code.find(head).unwrap_or_else(|| panic!("no {head}"));
         &code[at..at + code[at..].find(end).unwrap()]

@@ -5,6 +5,50 @@ the first non-beta tag will freeze the receipt protocol below.
 
 ## Unreleased
 
+## 0.2.0-beta.11 — 2026-12-30
+
+In short, before the detail below:
+
+- x0ne proxy ships the pins of x0ne-cvm 0.2.19, the image in service since
+  2026-12-29; those of 0.2.0-beta.10 name x0ne-cvm 0.2.17, which the service no
+  longer runs.
+- Before you start this version, stop every x0ne-proxy 0.2.0-beta.10 that uses
+  the same `--log-memory-dir`. Then one start is enough: the proxy asks the
+  gateway for the proof that the log only grew, and verifies it. Keep the
+  directory: emptied, it no longer shows a log that went back.
+- When a running proxy says `the log grew: restart x0ne-proxy before <time>`,
+  restart it before that time, even if your image did not change. It asks for a
+  newer log proof only in the last day of the one it holds.
+- The log proof of these pins ends on 2027-01-06 at 03:17 UTC. Past it, if the
+  proxy refuses with `(code 100)`, write new pins the same way, from
+  https://x0ne.ai/chat/seal/pins.json with `proxy-pins.py`. Do so too when
+  https://x0ne.co/inference/docs/verify#current-image names a new image, and
+  check that `proxy-pins.py` prints the sha256 and the model digests given
+  there. If it does not, stop there and tell x0ne.
+
+### Changed
+
+- x0ne proxy settles the log state it relies on before READY, under a lock of
+  the directory (`log-memory.lock`), and never changes it nor writes the
+  directory while it runs. A start that is refused before its writes leaves the
+  directory's notes as they were. New refusals at the start: a directory
+  that cannot be written, even when nothing is new in it, a file system without
+  locks, a lock still held after 100 s, a start longer than 180 s.
+- A running x0ne proxy takes a fresher log proof only at the same state of the
+  log. In 0.2.0-beta.10 a `consistency_file` written by hand let it take a larger
+  log without a restart.
+- A `consistency_file` that was used, or that does not read, no longer refuses
+  the start by itself: the proxy asks the gateway.
+- Before READY, SIGTERM or SIGINT stops x0ne proxy at once. After it, a second
+  signal ends the answers still open; the first closes the port and lets them
+  finish, with no time limit of its own.
+- x0ne proxy's pins are those of image x0ne-cvm 0.2.19
+  (`x0ne-proxy/pins/x0ne-cvm-0.2.19/`), as x0ne's chat page served them on
+  2026-12-30: `gpt-oss:120b`, `ministral3:14b`, `qwen3:14b`, `qwen3:32b` and
+  `qwen3:8b`, the same model digests as before.
+- `measurements/0.2.0-beta.11.json` names the RTMR1 and RTMR2 of x0ne-cvm 0.2.19
+  (2026-12-29), its reference signed by x0ne's archive key.
+
 ## 0.2.0-beta.10 — 2026-12-24
 
 In short, before the detail below:

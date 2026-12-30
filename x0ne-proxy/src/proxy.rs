@@ -20,7 +20,7 @@
 // A refusal is the response to hand back to the local client.
 #![allow(clippy::result_large_err)]
 
-use crate::release::{DevAnchors, Signed};
+use crate::release::{grown, same_checkpoint, DevAnchors, NotAdmitted, Signed};
 use crate::wire::{capped, capped_json, error};
 use crate::wire::{ERROR_BODY_MAX, MAX_PROOF_BYTES, SEALED_MAX, USAGE_MAX};
 use axum::extract::{DefaultBodyLimit, Query, State as AxState};
@@ -39,6 +39,7 @@ use std::pin::Pin;
 use std::sync::{Arc, PoisonError};
 use std::time::Duration;
 use subtle::ConstantTimeEq as _;
+use x0ne_sdk::attest::LogMemory;
 use x0ne_sdk::e2e::Answer;
 use x0ne_sdk::ohttp::{MEDIA_TYPE_REQUEST, MEDIA_TYPE_RESPONSE};
 use x0ne_sdk::receipt::Checked;
@@ -93,8 +94,7 @@ pub trait TdKey: Send + Sync {
     /// that evidence itself.
     fn evidence(&self) -> Evidence;
     /// When its evidence was judged, on this machine's monotonic clock: its windows are counted
-    /// from there, before whatever the verification waited for after it (the log's memory kept
-    /// on disk). `None`: from when the key is handed over.
+    /// from there. `None`: from when the key is handed over.
     fn judged_on(&self) -> Option<std::time::Instant> {
         None
     }
@@ -546,8 +546,8 @@ pub struct Ahead {
 /// The verified keys this proxy reuses, one per model, each while it holds
 /// ([`valid_until`], [`Verified::reusable_at`]). A request for a model whose key holds gets it
 /// under a lock held for a map's lookup, never across the network. Without one, the requests
-/// there at once share one verification: one key document, one collateral, one check, one note
-/// of the log's memory. The window is checked when a key is handed out and again when a
+/// there at once share one verification: one key document, one collateral, one check.
+/// The window is checked when a key is handed out and again when a
 /// question is sealed to it ([`Self::seal`]). A key in use is verified again ahead of its end,
 /// off the requests' path, when a request comes in the lead of its window ([`Self::key_ahead`]),
 /// or without one where [`Self::warm_keys`] is set. One verification per model runs at a time,
@@ -802,7 +802,7 @@ impl Reuse {
                 "a verification ahead of the key's end, asked without a request, was not served \
                  ({}); the key in use holds until {until}, no further, and a request in the \
                  lead of its window begins its own",
-                ahead_not_served(&refusal)
+                not_served(&refusal)
             )
         };
         say!(
@@ -876,7 +876,7 @@ impl Reuse {
             Err(KeyRefusal::Gateway(r)) => format!(
                 "no key is held ahead of the first request ({}); the first request verifies on \
                  its path",
-                ahead_not_served(&r)
+                not_served(&r)
             ),
             Err(KeyRefusal::Unreached(said)) => format!(
                 "no key is held ahead of the first request ({said}); the first request verifies \
@@ -1059,7 +1059,7 @@ impl Reuse {
             .await
             .clone()?;
         // The evidence may have run out while it was fetched and verified (a deadline that
-        // passed during a slow collateral, or while the log's memory was kept): such a key is
+        // passed during a slow collateral): such a key is
         // handed to nobody. The waiters get a refusal, not a verification of their own: a
         // gateway that held the documents back until the evidence ran out could do so again,
         // and the waiters would wait in a loop. Refused at once, each request is answered, and
@@ -1203,7 +1203,7 @@ const PROOF_TOO_OLD: &str = "The log proof in your pins is too old and x0ne-prox
 
 /// The same at the start, said before the model and the verifier's detail.
 const NOT_STARTED: &str = "x0ne-proxy did not start: the log proof in your pins is too old and \
-     the gateway gave no newer one. Write new pins from the pins.json of x0ne's chat page, then \
+     the gateway gave none it can use. Write new pins from the pins.json of x0ne's chat page, then \
      start x0ne-proxy again.";
 
 impl From<crate::release::Refused> for KeyRefusal {
@@ -1271,23 +1271,6 @@ fn own(status: u16, code: &str, message: &str) -> Relayed {
 fn unanswered(within: Duration) -> Relayed {
     let message = format!("no answer within {} ms", within.as_millis());
     own(504, "no_answer_in_time", &message)
-}
-
-/// An ask ahead of a question that stopped where the log memory's file was due
-/// ([`Attested::unless_left`]): this proxy's own word, handed to no client. Its status is no
-/// HTTP status: no answer of the gateway is taken for it ([`ahead_not_served`]).
-fn left_to_a_request() -> Relayed {
-    let message = "the log memory's file is read and written by a request's verification only";
-    own(0, "log_memory_left_to_a_request", message)
-}
-
-/// [`not_served`] of an ask ahead of a question: its stop at the log memory's file is said as
-/// this proxy's own, where the gateway refused nothing.
-fn ahead_not_served(r: &Relayed) -> String {
-    match r.status {
-        0 => "left to a request: no ask ahead reads or writes the log memory's file".into(),
-        _ => not_served(r),
-    }
 }
 
 /// True for the gateway's `503 node_not_up`: no node of the model serves now, and the ask that
@@ -2828,6 +2811,18 @@ pub struct Anchor {
     pub dev: Option<DevAnchors>,
 }
 
+impl Anchor {
+    fn policy(
+        &self,
+        proof: &str,
+        memory: &mut LogMemory,
+        body: Option<&str>,
+        now: u64,
+    ) -> Result<x0ne_sdk::attest::Policy, NotAdmitted> {
+        crate::release::policy_with(&self.release, proof, self.dev.as_ref(), memory, body, now)
+    }
+}
+
 /// Verifies a TD's key as `x0ne-service ask` does, once per call, over a
 /// fresh nonce: `x0ne_sdk::attest::verify_key` against the model's anchor.
 pub struct Attested {
@@ -2837,9 +2832,8 @@ pub struct Attested {
     anchors: BTreeMap<String, Anchor>,
     /// Where the memory of the transparency log is kept between runs.
     memory_dir: Option<PathBuf>,
-    /// The log's last checkpoint note per model, read and kept under this mutex, which is never
-    /// held across the network (`KeySource::key`).
-    memory: tokio::sync::Mutex<BTreeMap<String, Option<String>>>,
+    /// Chosen once, before the first key. Admissions work on copies of these notes.
+    memory: tokio::sync::OnceCell<BTreeMap<String, LogMemory>>,
     /// The clock the reference and the evidence are judged by, read once a key document and its
     /// collateral have arrived: this machine's, or a test's ([`Attested::with_clock`]).
     clock: Arc<dyn Fn() -> u64 + Send + Sync>,
@@ -2860,6 +2854,8 @@ struct Refreshed {
     proof: Option<String>,
     /// When the gateway was last asked, by the source's clock.
     asked_unix: Option<u64>,
+    /// After verified growth the same warning goes to each question past this proof's end.
+    restart: Option<u64>,
 }
 
 /// What a look at a model's log proof came to ([`Attested::refresh`]).
@@ -2919,6 +2915,82 @@ fn memory_file(dir: &Path, model: &str) -> PathBuf {
     dir.join(format!("log-memory-{slug}-{tag}.note"))
 }
 
+async fn lock_memory(dir: Option<&Path>) -> Result<Option<std::fs::File>, String> {
+    use std::fs::TryLockError;
+    use std::os::unix::fs::OpenOptionsExt as _;
+    use tokio::time::Instant;
+
+    let Some(dir) = dir else {
+        return Ok(None);
+    };
+    let path = dir.join("log-memory.lock");
+    let fail = |e| format!("--log-memory-dir: log-memory.lock: {e}");
+    let file = match std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&path)
+    {
+        Ok(file) => {
+            file.set_permissions(std::fs::Permissions::from_mode(0o600))
+                .map_err(fail)?;
+            file
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            crate::wire::open_regular_with(std::fs::OpenOptions::new().write(true), &path)
+                .map_err(fail)?
+        }
+        Err(e) => return Err(fail(e)),
+    };
+    let until = Instant::now() + Duration::from_secs(100);
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Ok(Some(file)),
+            Err(TryLockError::Error(e)) => return Err(fail(e)),
+            Err(TryLockError::WouldBlock) => {
+                #[cfg(test)]
+                crate::wire::hold::here(&path, "waiting");
+                let poll = Instant::now() + Duration::from_millis(100);
+                tokio::time::sleep_until(until.min(poll)).await;
+                if Instant::now() >= until {
+                    return Err(
+                        "--log-memory-dir: log-memory.lock: still locked after 100 s".into(),
+                    );
+                }
+            }
+        }
+    }
+}
+
+fn start_refusal(model: &str, e: &NotAdmitted) -> String {
+    let said = format!("{model}: {}", e.detail);
+    if e.lacks_fresh_quorum {
+        format!("{NOT_STARTED} {said}")
+    } else {
+        said
+    }
+}
+
+fn restart(end: u64) -> String {
+    format!(
+        "the log grew: restart x0ne-proxy before {}",
+        crate::time::rfc3339(end)
+    )
+}
+
+async fn ask_until(
+    until: tokio::time::Instant,
+    ask: impl Future<Output = Result<String, String>>,
+) -> Result<String, String> {
+    let late = "the 60 s for asks at start have passed";
+    if tokio::time::Instant::now() >= until {
+        return Err(late.into());
+    }
+    tokio::time::timeout_at(until, ask)
+        .await
+        .map_err(|_| late)?
+}
+
 impl Attested {
     pub fn new(
         gateway: &str,
@@ -2933,7 +3005,7 @@ impl Attested {
             http,
             anchors,
             memory_dir,
-            memory: tokio::sync::Mutex::default(),
+            memory: tokio::sync::OnceCell::new(),
             clock: Arc::new(crate::time::now_unix),
             proofs: std::sync::Mutex::default(),
             tcb: x0ne_sdk::TcbMode::Transparent,
@@ -2964,38 +3036,190 @@ impl Attested {
         }
     }
 
-    /// Every reference admitted once, before the proxy listens: a reference
-    /// this build refuses fails the start, not every request.
+    /// Admit all references and settle their notes before the first key.
     pub async fn check_references(&self) -> Result<(), String> {
-        for (model, anchor) in &self.anchors {
-            // As for a key: the memory's mutex is not held while the gateway is asked.
-            let mut memory = {
-                let notes = self.memory.lock().await;
-                self.load(&notes, model)
-                    .map_err(|e| format!("{model}: {e}"))?
-            };
-            let looked = (self.clock)();
-            let proof = self.fresh_proof(model, anchor, &memory, looked).await;
-            let policy = crate::release::policy_under(
-                &anchor.release,
-                &proof,
-                anchor.dev.as_ref(),
-                &mut memory,
-                (self.clock)(),
-            )
-            .map_err(|e| {
-                let said = format!("{model}: {}", e.detail);
-                if e.lacks_fresh_quorum {
-                    format!("{NOT_STARTED} {said}")
-                } else {
-                    said
+        if self.memory.get().is_none() {
+            let lock = lock_memory(self.memory_dir.as_deref()).await?;
+            self.settle_memory(lock).await?;
+        }
+        self.check_chosen()
+    }
+
+    /// The lock covers the first read through the last directory sync, never the listener.
+    async fn settle_memory(&self, lock: Option<std::fs::File>) -> Result<(), String> {
+        self.memory
+            .get_or_try_init(|| async {
+                let until = tokio::time::Instant::now() + Duration::from_secs(60);
+                let mut notes = BTreeMap::new();
+                let mut proofs = BTreeMap::new();
+                for (model, anchor) in &self.anchors {
+                    let base = match &self.memory_dir {
+                        Some(dir) => crate::release::load_memory(&memory_file(dir, model))
+                            .map_err(|e| format!("{model}: {e}"))?,
+                        None => LogMemory::new(),
+                    };
+                    let (note, proof) = self.choose(model, anchor, &base, until).await?;
+                    notes.insert(model.clone(), note);
+                    proofs.insert(model.clone(), proof);
                 }
-            })?;
+                if let Some(dir) = &self.memory_dir {
+                    // Even an equal note may be the rename of a start killed before its sync.
+                    for (model, note) in &notes {
+                        crate::release::keep_memory(&memory_file(dir, model), note)?;
+                    }
+                }
+                *self.proofs.lock().unwrap_or_else(PoisonError::into_inner) = proofs;
+                Ok::<_, String>(notes)
+            })
+            .await?;
+        drop(lock);
+        Ok(())
+    }
+
+    /// All the proofs must still hold together, including through the writes and the bind.
+    fn check_chosen(&self) -> Result<(), String> {
+        let now = (self.clock)();
+        let notes = self.memory.get().expect("the log memory was settled");
+        for (model, anchor) in &self.anchors {
+            let proof = self.proof_in_use(model, anchor);
+            let policy = anchor
+                .policy(&proof, &mut notes[model].clone(), None, now)
+                .map_err(|e| start_refusal(model, &e))?;
             self.admit(model, &policy);
-            let mut notes = self.memory.lock().await;
-            self.keep(&mut notes, model, &memory)?;
         }
         Ok(())
+    }
+
+    async fn choose(
+        &self,
+        model: &str,
+        anchor: &Anchor,
+        base: &LogMemory,
+        until: tokio::time::Instant,
+    ) -> Result<(LogMemory, Refreshed), String> {
+        let now = (self.clock)();
+        let ahead = now.saturating_add(PROOF_MARGIN_SECS);
+        let pins = &anchor.release;
+        let mut bodies = BTreeMap::new();
+        let pinned = self
+            .step(anchor, base, &pins.tlog_proof, now, until, &mut bodies)
+            .await;
+        match &pinned {
+            Ok(note)
+                if anchor
+                    .policy(&pins.tlog_proof, &mut note.clone(), None, ahead)
+                    .is_ok() =>
+            {
+                return Ok((note.clone(), Refreshed::default()));
+            }
+            Err(e) if e.log_step.is_none() => return Err(start_refusal(model, e)),
+            _ => {}
+        }
+        let mut chosen = Refreshed {
+            asked_unix: (tokio::time::Instant::now() < until).then_some(now),
+            ..Refreshed::default()
+        };
+        let gateway = async {
+            let proof = ask_until(until, self.gateway_proof(model, &pins.json))
+                .await
+                .map_err(|why| (why, false))?;
+            let refused = |e: NotAdmitted| (e.detail, true);
+            let shown = pins
+                .tlog_proof
+                .split_once("\n\n")
+                .map_or("", |(_, note)| note);
+            let checkpoint = LogMemory::from_note(shown);
+            let note = self
+                .step(anchor, base, &proof, now, until, &mut bodies)
+                .await
+                .map_err(refused)?;
+            self.step(anchor, &checkpoint, &proof, now, until, &mut bodies)
+                .await
+                .map_err(refused)?;
+            if pinned.is_ok() {
+                anchor
+                    .policy(&proof, &mut note.clone(), None, ahead)
+                    .map_err(refused)?;
+            }
+            Ok::<_, (String, bool)>((note, proof))
+        }
+        .await;
+        let (note, refresh) = match gateway {
+            Ok((note, proof)) => {
+                chosen.proof = Some(proof);
+                (Ok(note), Refresh::Taken)
+            }
+            Err((why, judged)) => {
+                let note = pinned.map_err(|e| {
+                    let said = start_refusal(model, &e);
+                    if judged && why != e.detail {
+                        format!("{said}. Gateway proof: {why}")
+                    } else {
+                        said
+                    }
+                });
+                (note, Refresh::NotTaken(why))
+            }
+        };
+        if let Some(line) = refresh.said(model) {
+            say!("{} {line}", crate::time::rfc3339(now));
+        }
+        Ok((note?, chosen))
+    }
+
+    /// A route names only the old size. Its answer for the pins may fit the gateway instead.
+    async fn step(
+        &self,
+        anchor: &Anchor,
+        base: &LogMemory,
+        proof: &str,
+        now: u64,
+        until: tokio::time::Instant,
+        bodies: &mut BTreeMap<u64, Result<String, String>>,
+    ) -> Result<LogMemory, NotAdmitted> {
+        let judge = |body: Option<&str>| -> Result<LogMemory, NotAdmitted> {
+            let mut note = base.clone();
+            anchor.policy(proof, &mut note, body, now)?;
+            Ok(note)
+        };
+        let Some((old, size)) = grown(base, proof) else {
+            return judge(None);
+        };
+        let local = anchor.release.consistency.as_deref();
+        let mut refusal = match judge(local) {
+            Err(e) if e.log_step == Some("log-consistency") => e,
+            other => return other,
+        };
+        let body = match bodies.entry(old) {
+            std::collections::btree_map::Entry::Occupied(e) => e.into_mut(),
+            std::collections::btree_map::Entry::Vacant(e) => {
+                let route = format!("/tlog/engine/consistency/{old}");
+                let max = usize::try_from(crate::release::CONSISTENCY_MAX_BYTES).unwrap();
+                e.insert(ask_until(until, self.gateway_text(&route, max)).await)
+            }
+        };
+        match body {
+            Ok(text) => match judge(Some(text)) {
+                Ok(note) => return Ok(note),
+                Err(e) => refusal = e,
+            },
+            Err(why) => refusal.detail = format!("{} ({why})", refusal.detail),
+        }
+        for text in body.as_deref().ok().into_iter().chain(local) {
+            let Some((_, end)) = text.split_once("\n\n") else {
+                continue;
+            };
+            let checkpoint = LogMemory::from_note(end).checkpoint();
+            if let Some((other, _)) = checkpoint.filter(|c| c.0 != size) {
+                refusal.detail = format!(
+                    "{}. The body ends at {other}, the proof at {size}: try again in a few minutes; \
+                     if it says so again, write new pins",
+                    refusal.detail
+                );
+                break;
+            }
+        }
+        Err(refusal)
     }
 
     /// Keeps the provenance `model`'s reference was admitted with under `policy`.
@@ -3034,6 +3258,23 @@ impl Attested {
         self.proof_in_use(model, anchor)
     }
 
+    fn refusal(&self, model: &str, e: NotAdmitted, now: u64) -> KeyRefusal {
+        if e.lacks_fresh_quorum {
+            let proofs = self.proofs.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some(end) = proofs
+                .get(model)
+                .and_then(|r| r.restart)
+                .filter(|&t| now > t)
+            {
+                return KeyRefusal::unverified(
+                    "the reference your pins name was refused",
+                    format!("{}. {}", restart(end), e.detail),
+                );
+            }
+        }
+        KeyRefusal::of_the_reference(e)
+    }
+
     /// Asks the gateway for `model`'s log proof when the checkpoint in use lacks a fresh quorum
     /// at `now` (the caller's reading of the clock) or within [`PROOF_MARGIN_SECS`]; takes it
     /// only if the same verifier admits it there, against `memory` and the checkpoint in use.
@@ -3044,14 +3285,12 @@ impl Attested {
         memory: &x0ne_sdk::attest::LogMemory,
         now: u64,
     ) -> Refresh {
-        use x0ne_sdk::attest::LogMemory;
         let admits = |memory: &LogMemory, proof: &str, at: u64| {
-            let (pins, dev) = (&anchor.release, anchor.dev.as_ref());
-            crate::release::policy_under(pins, proof, dev, &mut memory.clone(), at).map(drop)
+            anchor
+                .policy(proof, &mut memory.clone(), None, at)
+                .map(|p| p.reference.log_proof_expires_at())
         };
-        let lacks = |r: &Result<(), crate::release::NotAdmitted>| {
-            r.as_ref().is_err_and(|r| r.lacks_fresh_quorum)
-        };
+        let lacks = |r: &Result<u64, NotAdmitted>| r.as_ref().is_err_and(|r| r.lacks_fresh_quorum);
         // Where the proof in use lacks its quorum, now or, admitted now, a margin ahead, and
         // how long since the last ask before the next. Any other refusal is one no proof of
         // the gateway's lifts: nothing is asked.
@@ -3078,21 +3317,47 @@ impl Attested {
             Ok(proof) => proof,
             Err(e) => return Refresh::NotTaken(e),
         };
-        // Admitted where the one in use is not, against this proxy's memory of the log: it
-        // verifies, and it outlasts it. An older proof or the same one fails here.
+        let same = same_checkpoint(&in_use, &theirs);
+        if !same && grown(memory, &theirs).is_some() {
+            if let Err(r) = admits(&LogMemory::new(), &theirs, now) {
+                return Refresh::NotTaken(r.detail);
+            }
+            let end = today.ok().or_else(|| {
+                let admitted = self.admitted.lock().unwrap_or_else(PoisonError::into_inner);
+                admitted.get(model)?["log"]["admitted_until_unix"]
+                    .as_u64()?
+                    .checked_sub(1)
+            });
+            if let Some(end) = end {
+                let mut proofs = self.proofs.lock().unwrap_or_else(PoisonError::into_inner);
+                proofs.entry(model.to_string()).or_default().restart = Some(end);
+                return Refresh::NotTaken(restart(end));
+            }
+        }
         if let Err(r) = admits(memory, &theirs, lacking_at) {
             return Refresh::NotTaken(r.detail);
         }
-        // And now, against the checkpoint the proof in use shows, kept as a memory would be:
-        // the same log, not gone back, grown only by the consistency proof the pins name. A
-        // stale proof was never admitted here, so `memory` alone may hold nothing of its log.
-        let shown = in_use.split_once("\n\n").map_or("", |(_, note)| note);
-        if let Err(r) = admits(&LogMemory::from_note(shown), &theirs, now) {
-            let held = "now, against the checkpoint of the proof in use";
-            return Refresh::NotTaken(format!("{held}: {}", r.detail));
+        // Before a first admission the pins' note is the only checkpoint available.
+        let mut base = if memory.note().is_some() {
+            memory.clone()
+        } else {
+            LogMemory::from_note(in_use.split_once("\n\n").map_or("", |(_, note)| note))
+        };
+        let policy = match anchor.policy(&theirs, &mut base, None, now) {
+            Ok(policy) => policy,
+            Err(r) => {
+                let held = "now, against the checkpoint of the proof in use";
+                return Refresh::NotTaken(format!("{held}: {}", r.detail));
+            }
+        };
+        if !same {
+            return Refresh::NotTaken("another checkpoint than the one in use".into());
         }
+        self.admit(model, &policy);
         let mut proofs = self.proofs.lock().unwrap_or_else(PoisonError::into_inner);
-        proofs.entry(model.to_string()).or_default().proof = Some(theirs);
+        let of = proofs.entry(model.to_string()).or_default();
+        of.proof = Some(theirs);
+        of.restart = None;
         Refresh::Taken
     }
 
@@ -3106,14 +3371,18 @@ impl Attested {
             urlencode(model),
             crate::hex(&Sha256::digest(reference)[..])
         );
-        let url = gateway_at(&self.gateway, &route)?;
+        self.gateway_text(&route, crate::wire::TLOG_PROOF_MAX).await
+    }
+
+    async fn gateway_text(&self, route: &str, max: usize) -> Result<String, String> {
+        let url = gateway_at(&self.gateway, route)?;
         let read = async {
             let r = self.http.get(url).send().await;
             let r = r.map_err(|e| format!("the gateway is unreachable: {}", e.without_url()))?;
             if r.status() != reqwest::StatusCode::OK {
                 return Err(format!("the gateway answered HTTP {}", r.status().as_u16()));
             }
-            let bytes = capped(r, crate::wire::TLOG_PROOF_MAX).await?;
+            let bytes = capped(r, max).await?;
             String::from_utf8(bytes.into()).map_err(|_| "not UTF-8 text".to_string())
         };
         let whole = tokio::time::timeout(PROOF_TIMEOUT, read).await;
@@ -3122,100 +3391,6 @@ impl Attested {
                 "no whole answer within {} s",
                 PROOF_TIMEOUT.as_secs()
             ))
-        })
-    }
-
-    fn load(
-        &self,
-        notes: &BTreeMap<String, Option<String>>,
-        model: &str,
-    ) -> Result<x0ne_sdk::attest::LogMemory, String> {
-        match notes.get(model) {
-            Some(Some(note)) => Ok(x0ne_sdk::attest::LogMemory::from_note(note.clone())),
-            Some(None) => Ok(x0ne_sdk::attest::LogMemory::new()),
-            // Read and kept off tokio's worker: in place, a slow disk held it, under the memory's
-            // mutex, with every key behind it (review of 2026-11-22).
-            None => match &self.memory_dir {
-                Some(dir) => {
-                    crate::off_worker(|| crate::release::load_memory(&memory_file(dir, model)))
-                }
-                None => Ok(x0ne_sdk::attest::LogMemory::new()),
-            },
-        }
-    }
-
-    fn keep(
-        &self,
-        notes: &mut BTreeMap<String, Option<String>>,
-        model: &str,
-        memory: &x0ne_sdk::attest::LogMemory,
-    ) -> Result<(), String> {
-        let note = memory.note().map(str::to_string);
-        if notes.get(model) == Some(&note) {
-            return Ok(());
-        }
-        if let Some(dir) = &self.memory_dir {
-            crate::off_worker(|| crate::release::keep_memory(&memory_file(dir, model), memory))?;
-        }
-        notes.insert(model.to_string(), note);
-        Ok(())
-    }
-
-    /// True when the file of `model`'s log memory is due: to be read (`kept` None: no note of
-    /// it is in memory) or written (`kept`: the memory to keep, not the one kept).
-    fn file_due(
-        &self,
-        notes: &BTreeMap<String, Option<String>>,
-        model: &str,
-        kept: Option<&x0ne_sdk::attest::LogMemory>,
-    ) -> bool {
-        let due = match kept {
-            None => !notes.contains_key(model),
-            Some(memory) => notes.get(model) != Some(&memory.note().map(str::to_string)),
-        };
-        due && self.memory_dir.is_some()
-    }
-
-    /// An ask ahead of a question (`start` false) stops where that file is due (2026-12-04):
-    /// read or written in place under the memory's mutex, a file that hung held the ask past
-    /// its bound, with every key behind it. A request's verification reads and keeps it.
-    fn unless_left(
-        &self,
-        notes: &BTreeMap<String, Option<String>>,
-        model: &str,
-        start: bool,
-        kept: Option<&x0ne_sdk::attest::LogMemory>,
-    ) -> Result<(), KeyRefusal> {
-        if !start && self.file_due(notes, model, kept) {
-            Err(KeyRefusal::Gateway(left_to_a_request()))
-        } else {
-            Ok(())
-        }
-    }
-
-    /// The log memory a verification of `model` begins with, read under the memory's mutex.
-    async fn memory_of(
-        &self,
-        model: &str,
-        start: bool,
-    ) -> Result<x0ne_sdk::attest::LogMemory, KeyRefusal> {
-        let notes = self.memory.lock().await;
-        self.unless_left(&notes, model, start, None)?;
-        self.load(&notes, model)
-            .map_err(|e| KeyRefusal::unverified("the log memory this proxy keeps does not read", e))
-    }
-
-    /// Keeps the log memory a verification of `model` ends with, under the memory's mutex.
-    async fn kept(
-        &self,
-        model: &str,
-        memory: &x0ne_sdk::attest::LogMemory,
-        start: bool,
-    ) -> Result<(), KeyRefusal> {
-        let mut notes = self.memory.lock().await;
-        self.unless_left(&notes, model, start, Some(memory))?;
-        self.keep(&mut notes, model, memory).map_err(|e| {
-            KeyRefusal::unverified("the log memory could not be kept (--log-memory-dir)", e)
         })
     }
 
@@ -3294,13 +3469,16 @@ impl Attested {
                     "no anchor for that model",
                 )
             })?;
-            // The log's memory is read under its mutex, and kept under it, never held across the
-            // network: a model whose node is slow to answer holds up no other model's key. The
-            // note stays consistent: each model has its own (its entry, its file), and `Reuse`
-            // runs one verification per model at a time, so the one verification that read a
-            // model's note is the one that keeps it; two models' verifications at once touch
-            // two entries, the mutex only ordering their reads and writes of the map.
-            let mut memory = self.memory_of(model, start).await?;
+            let mut memory = match self.memory.get().and_then(|notes| notes.get(model)) {
+                Some(note) => note.clone(),
+                None if self.memory_dir.is_none() => LogMemory::new(),
+                None => {
+                    return Err(KeyRefusal::unverified(
+                        "the log memory this proxy keeps does not read",
+                        "the start did not admit this model",
+                    ))
+                }
+            };
             // A log proof near its end is asked of the gateway first, without the API key, and
             // taken only if it verifies as the pins' own (`refresh`). One reading of the clock
             // for that look and for the admission below.
@@ -3309,20 +3487,9 @@ impl Attested {
             // A reference refused now is refused before the node's key is asked of the gateway.
             // This admission is on a copy of the memory and decides nothing else: the one that
             // counts is the one after the fetches.
-            let mut admitted = memory.clone();
-            crate::release::policy_under(
-                &anchor.release,
-                &proof,
-                anchor.dev.as_ref(),
-                &mut admitted,
-                looked,
-            )
-            .map_err(KeyRefusal::of_the_reference)?;
-            // Asked ahead, a memory to be written is left to a request before the node is asked.
-            if !start {
-                let notes = self.memory.lock().await;
-                self.unless_left(&notes, model, start, Some(&admitted))?;
-            }
+            anchor
+                .policy(&proof, &mut memory.clone(), None, looked)
+                .map_err(|e| self.refusal(model, e, looked))?;
             let nonce: [u8; 32] = crate::random_bytes();
             let m = urlencode(model);
             // Both documents are asked for at once: the collateral does not depend on the
@@ -3342,14 +3509,9 @@ impl Attested {
             // cosignature's age, a certificate's window) is past for both.
             let now = (self.clock)();
             let judged_on = std::time::Instant::now();
-            let policy = crate::release::policy_under(
-                &anchor.release,
-                &proof,
-                anchor.dev.as_ref(),
-                &mut memory,
-                now,
-            )
-            .map_err(KeyRefusal::of_the_reference)?;
+            let policy = anchor
+                .policy(&proof, &mut memory, None, now)
+                .map_err(|e| self.refusal(model, e, now))?;
             self.admit(model, &policy);
             let policy = crate::tcb::under(policy, self.tcb);
             let key = crate::release::verify(&doc, &collateral, &policy, &nonce, now)?;
@@ -3378,7 +3540,6 @@ impl Attested {
                     }
                 );
             }
-            self.kept(model, &memory, start).await?;
             if key.session_config.model != model {
                 return Err(KeyRefusal::unverified(
                     "the node serves another model than the one asked",
@@ -3424,7 +3585,7 @@ impl Attested {
 struct SdkKey {
     nonce_hex: String,
     evidence: Evidence,
-    /// When `verify_key` judged its evidence, before the log's memory was kept.
+    /// When `verify_key` judged its evidence.
     judged_on: std::time::Instant,
     client: x0ne_sdk::e2e::Client,
 }
@@ -3680,7 +3841,12 @@ pub fn pinned_key_max_age(path: &Path) -> Result<Option<u64>, String> {
 /// The pins file: per model, its digest and the signed image reference its
 /// node is verified against. Relative paths are the file's directory's.
 pub fn load_pins(path: &Path) -> Result<Pins, String> {
-    pins_of(path, read_pins(path)?, &read_named)
+    pins_of(
+        path,
+        read_pins(path)?,
+        &read_named,
+        &crate::release::consistency_file,
+    )
 }
 
 /// [`load_pins`] and [`pinned_key_max_age`] from `text`, the pins file at `path` as its caller
@@ -3693,7 +3859,15 @@ pub fn pins_from(
 ) -> Result<(Pins, Option<u64>), String> {
     let file = parse_pins(path, text)?;
     let age = file.key_max_age_secs;
-    Ok((pins_of(path, file, read)?, age))
+    let body = |p: &Path| {
+        let bytes = read(p)?;
+        let max = crate::release::CONSISTENCY_MAX_BYTES;
+        if bytes.len() as u64 > max {
+            return Err(format!("{}: over {max} bytes", p.display()));
+        }
+        String::from_utf8(bytes).map_err(|_| format!("{}: not UTF-8", p.display()))
+    };
+    Ok((pins_of(path, file, read, &body)?, age))
 }
 
 /// [`load_pins`], on the file `path` read once, the files it names read by `read`.
@@ -3701,6 +3875,7 @@ fn pins_of(
     path: &Path,
     file: PinsFile,
     read: &dyn Fn(&Path) -> Result<Vec<u8>, String>,
+    body: &dyn Fn(&Path) -> Result<String, String>,
 ) -> Result<Pins, String> {
     let dir = path.parent().unwrap_or(Path::new("."));
     let at = |p: &Path| dir.join(p);
@@ -3731,6 +3906,7 @@ fn pins_of(
             ));
         }
     }
+    let mut bodies = BTreeMap::new();
     for (model, e) in file.models {
         crate::unhex_n::<32>(&e.digest_hex)
             .map_err(|why| format!("{}: {model}: digest_hex: {why}", path.display()))?;
@@ -3755,11 +3931,18 @@ fn pins_of(
             signature: read(&at(&e.signature_file))?,
             tlog_proof: text(&at(&e.tlog_proof_file))?,
             machine_type: e.machine_type.clone(),
-            consistency: e
-                .consistency_file
-                .as_deref()
-                .map(|c| text(&at(c)))
-                .transpose()?,
+            consistency: e.consistency_file.and_then(|c| {
+                bodies
+                    .entry(at(&c))
+                    .or_insert_with_key(|file| match body(file) {
+                        Ok(text) => Some(text),
+                        Err(why) => {
+                            say!("WARNING: {model}: consistency_file not taken: {why}");
+                            None
+                        }
+                    })
+                    .clone()
+            }),
         };
         pins.insert(model.clone(), e.digest_hex.to_ascii_lowercase());
         anchors.insert(model, Anchor { release, dev });
@@ -3878,7 +4061,48 @@ pub fn admitted_line(model: &str, provenance: &Value) -> String {
     }
 }
 
+/// The first task can stop even a start blocked in a synchronous file operation.
+fn signals() -> Result<(tokio::sync::oneshot::Sender<()>, impl Future<Output = ()>), String> {
+    use tokio::signal::unix::{signal, SignalKind};
+    use tokio::sync::oneshot;
+    let until = tokio::time::Instant::now() + Duration::from_secs(180);
+    let mut term = signal(SignalKind::terminate()).map_err(|e| format!("SIGTERM: {e}"))?;
+    let mut int = signal(SignalKind::interrupt()).map_err(|e| format!("SIGINT: {e}"))?;
+    let (ready, started) = oneshot::channel();
+    let (stop, shutdown) = oneshot::channel();
+    tokio::spawn(async move {
+        tokio::select! {
+            biased;
+            () = tokio::time::sleep_until(until) => {
+                say!("x0ne-proxy did not start within 180 s");
+                std::process::exit(1);
+            }
+            result = started => if result.is_err() { return; },
+            _ = term.recv() => std::process::exit(0),
+            _ = int.recv() => std::process::exit(0),
+        }
+        tokio::select! {
+            _ = term.recv() => {}
+            _ = int.recv() => {}
+        }
+        if stop.send(()).is_err() {
+            return;
+        }
+        tokio::select! {
+            _ = term.recv() => {}
+            _ = int.recv() => {}
+        }
+        std::process::exit(0);
+    });
+    Ok((ready, async move {
+        shutdown.await.expect("the signal task stopped");
+    }))
+}
+
 pub async fn run(c: Cli<'_>) -> Result<(), String> {
+    let (ready, shutdown) = signals()?;
+    #[cfg(test)]
+    crate::wire::hold::here(c.pins_file, "files");
     if !c.retry_guard {
         say!("x0ne-proxy: {RETRY_GUARD_OFF_WARNING}");
     }
@@ -3888,6 +4112,7 @@ pub async fn run(c: Cli<'_>) -> Result<(), String> {
     if let Some(dir) = c.log_memory_dir {
         std::fs::read_dir(dir).map_err(|e| format!("--log-memory-dir: {e}"))?;
     }
+    let lock = lock_memory(c.log_memory_dir).await?;
     // A secret is named to `say` as soon as it is read: no line after that holds it. A
     // refusal names the option and the cause, never the option's value.
     let local_token = c
@@ -3910,7 +4135,12 @@ pub async fn run(c: Cli<'_>) -> Result<(), String> {
     let reuse = Reuse::new(key_max_age(c.key_max_age_secs, file.key_max_age_secs)?)
         .keep_warm(WARM_EVERY, WARM_FOR)
         .warm_keys(KEYS_EVERY, WARM_KEY_TIMEOUT);
-    let (pins, anchors) = pins_of(c.pins_file, file, &read_named)?;
+    let (pins, anchors) = pins_of(
+        c.pins_file,
+        file,
+        &read_named,
+        &crate::release::consistency_file,
+    )?;
     let dev = anchors.values().any(|a| a.dev.is_some());
     let http = gateway_client()?;
     let keys = Attested::new(
@@ -3921,17 +4151,22 @@ pub async fn run(c: Cli<'_>) -> Result<(), String> {
         c.log_memory_dir.map(Path::to_path_buf),
     )
     .with_tcb(c.tcb);
-    keys.check_references().await?;
+    keys.settle_memory(lock).await?;
+    #[cfg(test)]
+    crate::wire::hold::here(c.pins_file, "bind");
+    let listener = tokio::net::TcpListener::bind(addr)
+        .await
+        .map_err(|e| format!("{addr}: {e}"))?;
+    let addr = listener.local_addr().map_err(|e| e.to_string())?;
+    #[cfg(test)]
+    crate::wire::hold::here(c.pins_file, "bound");
+    keys.check_chosen()?;
     for (model, provenance) in keys.admitted() {
         say!("{}", admitted_line(&model, &provenance));
     }
     if dev {
         say!("WARNING: {DEV_WARNING}");
     }
-    let listener = tokio::net::TcpListener::bind(addr)
-        .await
-        .map_err(|e| format!("{addr}: {e}"))?;
-    let addr = listener.local_addr().map_err(|e| e.to_string())?;
     let models = pins.keys().cloned().collect::<Vec<_>>().join(", ");
     let proxy = Arc::new(Proxy {
         gateway: gateway.clone(),
@@ -3972,15 +4207,8 @@ pub async fn run(c: Cli<'_>) -> Result<(), String> {
         say!("x0ne-proxy: chat in your browser at http://{addr}/ (the page is in this binary)");
     }
     say!("x0ne-proxy: READY http://{addr}/v1");
+    ready.send(()).map_err(|()| "the signal task stopped")?;
     proxy.warm_keys();
-    let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-        .map_err(|e| format!("SIGTERM: {e}"))?;
-    let shutdown = async move {
-        tokio::select! {
-            _ = tokio::signal::ctrl_c() => {}
-            _ = term.recv() => {}
-        }
-    };
     let app = if c.chat {
         router_with_chat(proxy)
     } else {
@@ -4512,6 +4740,34 @@ mod tests {
     }
 
     #[test]
+    fn one_consistency_file_is_read_once_for_two_models() {
+        let model = |id| {
+            format!(
+                "[models.{id}]\ndigest_hex = '{}'\nmachine_type = 'a3-highgpu-1g'\n\
+             reference_file = 'r'\nsignature_file = 's'\ntlog_proof_file = 'p'\n\
+             consistency_file = 'body'\n",
+                "ab".repeat(32)
+            )
+        };
+        let reads = std::cell::Cell::new(0);
+        let read = |file: &Path| {
+            if file.ends_with("body") {
+                reads.set(reads.get() + 1);
+            }
+            Ok(b"same bytes".to_vec())
+        };
+        let text = model("m") + &model("n");
+        let ((_, anchors), _) = pins_from(Path::new("pins"), &text, &read).unwrap();
+        assert_eq!(reads.get(), 1);
+        for id in ["m", "n"] {
+            assert_eq!(
+                anchors[id].release.consistency.as_deref(),
+                Some("same bytes")
+            );
+        }
+    }
+
+    #[test]
     fn a_key_file_given_as_the_pins_file_is_refused_without_being_quoted() {
         let dir = tempfile::tempdir().unwrap();
         let f = dir.path().join("x0ne.key");
@@ -4544,6 +4800,17 @@ mod tests {
                 format!("not served by the gateway: {code}")
             );
         }
+        let late = unanswered(Duration::from_secs(10));
+        assert_eq!(
+            not_served(&late),
+            "not served by the gateway: no_answer_in_time"
+        );
+        let forged = own(503, "log_memory_left_to_a_request", "");
+        assert_eq!(
+            not_served(&forged),
+            "not served by the gateway: log_memory_left_to_a_request"
+        );
+        assert!(!node_not_up(&forged));
         // No code, or one that would write a line of its own: the status alone tells.
         for body in [
             String::new(),
@@ -5139,10 +5406,11 @@ mod tests {
             BTreeMap::from([("m".to_string(), anchor)]),
             Some(tmp.path().to_path_buf()),
         );
-        let notes = BTreeMap::new();
-        assert_eq!(a.load(&notes, "m").map(|m| m.note().is_none()), Ok(true));
-        std::fs::create_dir(memory_file(tmp.path(), "m")).unwrap();
-        let e = a.load(&notes, "m").map(drop).unwrap_err();
+        let file = memory_file(tmp.path(), "m");
+        let read = || crate::release::load_memory(&file);
+        assert_eq!(read().map(|m| m.note().is_none()), Ok(true));
+        std::fs::create_dir(&file).unwrap();
+        let e = read().map(drop).unwrap_err();
         assert!(e.contains("not a regular file"), "{e}");
         match a.key("m").await.map(drop) {
             Err(KeyRefusal::Unverified {
@@ -5151,7 +5419,7 @@ mod tests {
                 detail,
             }) => {
                 assert_eq!(why, "the log memory this proxy keeps does not read");
-                assert!(detail.contains("not a regular file"), "{detail}");
+                assert_eq!(detail, "the start did not admit this model");
             }
             other => panic!("{other:?}"),
         }
@@ -5221,12 +5489,30 @@ mod tests {
 
     impl ProofGateway {
         async fn answering(code: u16, body: impl Into<Vec<u8>>) -> Self {
+            Self::with_bodies(code, body, &[]).await
+        }
+
+        async fn with_bodies(
+            code: u16,
+            body: impl Into<Vec<u8>>,
+            bodies: &[(u64, String)],
+        ) -> Self {
+            let bodies: BTreeMap<_, _> = bodies
+                .iter()
+                .map(|(old, s)| {
+                    (
+                        format!("/tlog/engine/consistency/{old}"),
+                        Bytes::from(s.clone()),
+                    )
+                })
+                .collect();
             let answer = Arc::new(std::sync::Mutex::new((code, body.into())));
             let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
             let app = Router::new().fallback({
                 let (answer, seen) = (answer.clone(), seen.clone());
                 move |method: axum::http::Method, uri: axum::http::Uri, headers: HeaderMap| {
                     let (answer, seen) = (answer.clone(), seen.clone());
+                    let body = bodies.get(uri.path()).cloned();
                     async move {
                         let key = if headers.contains_key(header::AUTHORIZATION) {
                             " +key"
@@ -5234,6 +5520,11 @@ mod tests {
                             ""
                         };
                         seen.lock().unwrap().push(format!("{method} {uri}{key}"));
+                        if uri.path().starts_with("/tlog/engine/consistency/") {
+                            return body.map_or((StatusCode::NOT_FOUND, Bytes::new()), |b| {
+                                (StatusCode::OK, b)
+                            });
+                        }
                         if uri.path() != "/v2/e2e/tlog-proof" {
                             return (StatusCode::OK, Bytes::from_static(b"{}"));
                         }
@@ -5410,27 +5701,6 @@ mod tests {
         assert_eq!(g.seen(), Vec::<String>::new());
     }
 
-    /// An ask ahead left to a request is said as this proxy's own stop, by a status no answer
-    /// of the gateway has: its words under a real status are the gateway's, said as such. It
-    /// is no `503 node_not_up`: the key in use is not ended by it.
-    #[test]
-    fn an_ask_ahead_left_to_a_request_is_said_as_the_proxys_own_stop() {
-        let left = left_to_a_request();
-        let own = "left to a request: no ask ahead reads or writes the log memory's file";
-        assert_eq!(ahead_not_served(&left), own);
-        assert!(!node_not_up(&left));
-        let forged = Relayed {
-            status: 503,
-            ..left
-        };
-        let theirs = "not served by the gateway: log_memory_left_to_a_request";
-        assert_eq!(ahead_not_served(&forged), theirs);
-        assert!(!node_not_up(&forged));
-        let late = unanswered(Duration::from_secs(10));
-        let in_time = "not served by the gateway: no_answer_in_time";
-        assert_eq!(ahead_not_served(&late), in_time);
-    }
-
     /// What the proxy does of the gateway's log proof, under the TEST keys and the TEST log,
     /// whose cosignatures hold ten years where the release log's hold a week.
     #[cfg(feature = "dev-node")]
@@ -5448,6 +5718,11 @@ mod tests {
         /// When the reference was signed: before every instant a test judges it at (a signature
         /// made after the verifier's clock is refused).
         const SIGNED: u64 = NOW - 30 * DAY;
+
+        mod process {
+            use super::*;
+            include!("../tests/support/log_memory.rs");
+        }
 
         /// An image reference of schema v2, made up, and another of the same image's next version.
         fn reference_of(version: &str) -> Vec<u8> {
@@ -5537,12 +5812,10 @@ mod tests {
             source_of(gateway, anchor(proof, None))
         }
 
-        /// One look at the gateway's proof, as a start and a key take one.
+        /// One look at the gateway's proof, as a key takes one.
         async fn look(a: &Attested) -> Refresh {
-            let memory = {
-                let notes = a.memory.lock().await;
-                a.load(&notes, "m").unwrap()
-            };
+            let memory = a.memory.get().and_then(|notes| notes.get("m"));
+            let memory = memory.cloned().unwrap_or_default();
             a.refresh("m", &a.anchors["m"], &memory, (a.clock)()).await
         }
 
@@ -5580,12 +5853,630 @@ mod tests {
         /// What a start says before the model and the verifier's detail, where the proof alone
         /// is too old.
         const NOT_STARTED: &str = "x0ne-proxy did not start: the log proof in your pins is too \
-             old and the gateway gave no newer one. Write new pins from the pins.json of x0ne's \
+             old and the gateway gave none it can use. Write new pins from the pins.json of x0ne's \
              chat page, then start x0ne-proxy again. ";
         /// What a question's refusal says there, between its first clause and the detail.
         const PROOF_TOO_OLD: &str = ". The log proof in your pins is too old and x0ne-proxy got \
              no newer one. Wait a minute and send again. If it is refused again, write new pins \
              and restart x0ne-proxy";
+
+        fn tree(size: u8) -> TestLog {
+            let mut log = log_of(&[&reference()]);
+            for i in 1..size {
+                log.append(&[i]);
+            }
+            log
+        }
+
+        fn at_five(dir: &Path) -> PathBuf {
+            let file = memory_file(dir, "m");
+            std::fs::write(&file, tree(5).checkpoint_note(NOW)).unwrap();
+            file
+        }
+
+        fn pinned(dir: &Path, gateway: &str, proof: &str, body: Option<String>) -> Attested {
+            let (mut a, _) = source_of(gateway, anchor(proof, body));
+            a.memory_dir = Some(dir.to_path_buf());
+            a
+        }
+
+        fn ask_body(old: u64) -> String {
+            format!("GET /tlog/engine/consistency/{old}")
+        }
+
+        #[tokio::test]
+        async fn one_start_5_to_6() {
+            let dir = tempfile::tempdir().unwrap();
+            let (six, proof) = (tree(6), tree(6).proof(0, NOW));
+            let mut fork = tree(5);
+            fork.append(b"fork");
+            for (body, passes) in [
+                (None, false),
+                (Some(fork.consistency(5, NOW)), false),
+                (Some(tree(7).consistency(5, NOW)), false),
+                (Some(six.consistency(5, NOW - 60)), true),
+            ] {
+                let file = at_five(dir.path());
+                let before = std::fs::read(&file).unwrap();
+                let bodies: Vec<_> = body.map(|b| (5, b)).into_iter().collect();
+                let g = ProofGateway::with_bodies(404, "", &bodies).await;
+                let a = pinned(dir.path(), &g.url, &proof, None);
+                let result = a.check_references().await;
+                if passes {
+                    assert_eq!(result, Ok(()));
+                    assert_eq!(g.seen(), [ask_body(5)]);
+                    assert_eq!(
+                        std::fs::read_to_string(file).unwrap(),
+                        six.checkpoint_note(NOW)
+                    );
+                } else {
+                    assert!(result.unwrap_err().contains("log-consistency"));
+                    assert_eq!(std::fs::read(file).unwrap(), before);
+                    assert_eq!(g.seen(), [ask_body(5), request()]);
+                }
+            }
+        }
+
+        #[tokio::test]
+        async fn body_ahead_of_proof() {
+            let dir = tempfile::tempdir().unwrap();
+            let file = at_five(dir.path());
+            let before = std::fs::read(&file).unwrap();
+            let proof = tree(6).proof(0, NOW);
+            for size in [7, 6] {
+                let g = ProofGateway::with_bodies(
+                    200,
+                    proof.clone(),
+                    &[(5, tree(size).consistency(5, NOW))],
+                )
+                .await;
+                let a = pinned(dir.path(), &g.url, &proof, None);
+                let result = a.check_references().await;
+                if size == 7 {
+                    let why = result.unwrap_err();
+                    assert!(
+                        why.contains("body ends at 7, the proof at 6")
+                            && why.contains("try again in a few minutes"),
+                        "{why}"
+                    );
+                    assert_eq!(std::fs::read(&file).unwrap(), before);
+                    assert_eq!(g.seen(), [ask_body(5), request()]);
+                } else {
+                    assert_eq!(result, Ok(()));
+                    assert_eq!(
+                        std::fs::read_to_string(&file).unwrap(),
+                        tree(6).checkpoint_note(NOW)
+                    );
+                    assert_eq!(g.seen(), [ask_body(5)]);
+                }
+            }
+        }
+
+        #[tokio::test]
+        async fn gateway_ahead() {
+            let dir = tempfile::tempdir().unwrap();
+            let seven = tree(7);
+            for missing in [0, 5, 6] {
+                let file = at_five(dir.path());
+                let before = std::fs::read(&file).unwrap();
+                let mut bodies = vec![
+                    (5, seven.consistency(5, NOW - 1)),
+                    (6, seven.consistency(6, NOW - 1)),
+                ];
+                bodies.retain(|(old, _)| *old != missing);
+                let g = ProofGateway::with_bodies(200, seven.proof(0, NOW), &bodies).await;
+                let a = pinned(dir.path(), &g.url, &tree(6).proof(0, NOW), None);
+                let result = a.check_references().await;
+                if missing == 0 {
+                    assert_eq!(result, Ok(()));
+                    assert_eq!(
+                        std::fs::read_to_string(file).unwrap(),
+                        seven.checkpoint_note(NOW)
+                    );
+                    assert_eq!(g.seen(), [ask_body(5), request(), ask_body(6)]);
+                } else {
+                    assert!(result.is_err(), "without {missing} to 7");
+                    assert_eq!(std::fs::read(file).unwrap(), before);
+                }
+            }
+        }
+
+        #[tokio::test]
+        async fn pins_behind() {
+            let dir = tempfile::tempdir().unwrap();
+            let file = memory_file(dir.path(), "m");
+            let seven = tree(7);
+            let note = seven.checkpoint_note(NOW);
+            std::fs::write(&file, &note).unwrap();
+            for extend in [false, true] {
+                let bodies = [(6, seven.consistency(6, NOW))];
+                let g = ProofGateway::with_bodies(
+                    200,
+                    seven.proof(0, NOW),
+                    if extend { &bodies } else { &[] },
+                )
+                .await;
+                let a = pinned(dir.path(), &g.url, &tree(6).proof(0, NOW), None);
+                assert_eq!(a.check_references().await.is_ok(), extend);
+                assert_eq!(g.seen(), [request(), ask_body(6)]);
+                assert_eq!(std::fs::read_to_string(&file).unwrap(), note);
+            }
+        }
+
+        #[tokio::test]
+        async fn spent_file() {
+            let dir = tempfile::tempdir().unwrap();
+            let file = at_five(dir.path());
+            let g = ProofGateway::answering(404, "").await;
+            let six = tree(6);
+            for _ in 0..2 {
+                let body = six.consistency(5, NOW);
+                let a = pinned(dir.path(), &g.url, &six.proof(0, NOW), Some(body));
+                assert_eq!(a.check_references().await, Ok(()));
+                assert_eq!(
+                    std::fs::read_to_string(&file).unwrap(),
+                    six.checkpoint_note(NOW)
+                );
+                assert_eq!(key_refusal(&a).await.0, ADMITTED);
+            }
+            assert_eq!(g.asked(), 0);
+            assert_eq!(g.seen().len(), 4);
+        }
+
+        #[tokio::test]
+        async fn first_use_stale_pins() {
+            let dir = tempfile::tempdir().unwrap();
+            let six = tree(6);
+            let stale = tree(5).proof(0, NOW - HOLDS - 1);
+            let g =
+                ProofGateway::with_bodies(200, six.proof(0, NOW), &[(5, six.consistency(5, NOW))])
+                    .await;
+            let a = pinned(dir.path(), &g.url, &stale, None);
+            assert_eq!(a.check_references().await, Ok(()));
+            assert_eq!(g.seen(), [request(), ask_body(5)]);
+            assert_eq!(in_use(&a), six.proof(0, NOW));
+            assert_eq!(key_refusal(&a).await.0, ADMITTED);
+        }
+
+        #[tokio::test]
+        async fn older_gateway_proof_keeps_the_pins() {
+            let proof = proof_at(NOW - HOLDS + 20 * 3600);
+            for left in [3600, 5] {
+                let g = ProofGateway::answering(200, proof_at(NOW - HOLDS + left)).await;
+                let (a, clock) = source(&g.url, &proof);
+                assert_eq!(a.check_references().await, Ok(()));
+                assert_eq!(g.seen(), [request()]);
+                assert_eq!(in_use(&a), proof);
+                clock.store(NOW + left + 1, Ordering::SeqCst);
+                assert_eq!(key_refusal(&a).await.0, ADMITTED);
+                assert_eq!(in_use(&a), proof);
+            }
+        }
+
+        #[tokio::test]
+        async fn equal_note_is_written_again() {
+            use std::os::unix::fs::MetadataExt as _;
+            let dir = tempfile::tempdir().unwrap();
+            let file = at_five(dir.path());
+            let old = std::fs::File::open(&file).unwrap();
+            let a = pinned(
+                dir.path(),
+                "http://127.0.0.1:9",
+                &tree(5).proof(0, NOW),
+                None,
+            );
+            assert_eq!(a.check_references().await, Ok(()));
+            assert_ne!(
+                old.metadata().unwrap().ino(),
+                file.metadata().unwrap().ino()
+            );
+            assert_eq!(
+                std::fs::read_to_string(file).unwrap(),
+                tree(5).checkpoint_note(NOW)
+            );
+            let lock = std::fs::File::open(dir.path().join("log-memory.lock")).unwrap();
+            assert_eq!(lock.metadata().unwrap().mode() & 0o777, 0o600);
+            lock.try_lock().unwrap();
+        }
+
+        fn chmod(dir: &Path, mode: u32) {
+            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(mode)).unwrap();
+        }
+
+        #[tokio::test]
+        async fn not_durable_refuses() {
+            let dir = tempfile::tempdir().unwrap();
+            let file = at_five(dir.path());
+            let six = tree(6);
+            let a = pinned(
+                dir.path(),
+                "http://127.0.0.1:9",
+                &six.proof(0, NOW),
+                Some(six.consistency(5, NOW)),
+            );
+            chmod(dir.path(), 0o300);
+            let result = a.check_references().await;
+            chmod(dir.path(), 0o700);
+            let why = result.unwrap_err();
+            assert!(why.contains("a power cut"), "{why}");
+            assert_eq!(
+                std::fs::read_to_string(file).unwrap(),
+                six.checkpoint_note(NOW)
+            );
+        }
+
+        #[tokio::test]
+        async fn second_write_fails() {
+            let tmp = tempfile::tempdir().unwrap();
+            let dir = tmp.path();
+            let file = at_five(dir);
+            let six = tree(6);
+            let other = memory_file(dir, "n");
+            let blocked = dir.join(format!(
+                "{}.tmp-{}-held",
+                other.file_name().unwrap().to_str().unwrap(),
+                std::process::id()
+            ));
+            std::fs::create_dir(&blocked).unwrap();
+            for fails in [true, false] {
+                let (mut a, _) = source_in("http://127.0.0.1:9", NOW, dir);
+                let keys = Arc::get_mut(&mut a).unwrap();
+                let pins = anchor(&six.proof(0, NOW), Some(six.consistency(5, NOW)));
+                keys.anchors.insert("m".into(), pins);
+                let result = keys.check_references().await;
+                assert_eq!(
+                    std::fs::read_to_string(&file).unwrap(),
+                    six.checkpoint_note(NOW)
+                );
+                if fails {
+                    assert!(result.unwrap_err().contains("held"));
+                    assert!(!other.try_exists().unwrap());
+                    std::fs::remove_dir(&blocked).unwrap();
+                } else {
+                    assert_eq!(result, Ok(()));
+                    assert_eq!(
+                        std::fs::read_to_string(&other).unwrap(),
+                        tree(1).checkpoint_note(NOW)
+                    );
+                }
+            }
+        }
+
+        #[tokio::test]
+        async fn one_refused_writes_none() {
+            let dir = tempfile::tempdir().unwrap();
+            let file = at_five(dir.path());
+            let before = std::fs::read(&file).unwrap();
+            let (mut a, _) = source_in("http://127.0.0.1:9", NOW, dir.path());
+            let keys = Arc::get_mut(&mut a).unwrap();
+            let six = tree(6);
+            let pins = anchor(&six.proof(0, NOW), Some(six.consistency(5, NOW)));
+            keys.anchors.insert("m".into(), pins);
+            keys.anchors.get_mut("n").unwrap().release.signature.clear();
+            assert!(keys.check_references().await.is_err());
+            assert_eq!(std::fs::read(&file).unwrap(), before);
+            assert!(!memory_file(dir.path(), "n").try_exists().unwrap());
+        }
+
+        #[tokio::test]
+        async fn same_size_other_root() {
+            let dir = tempfile::tempdir().unwrap();
+            let file = at_five(dir.path());
+            let before = std::fs::read(&file).unwrap();
+            let mut fork = tree(4);
+            fork.append(b"fork");
+            let other = fork.proof(0, NOW);
+            let g = ProofGateway::answering(200, other.clone()).await;
+            for proof in [&other, &tree(5).proof(0, NOW - HOLDS - 1)] {
+                let a = pinned(dir.path(), &g.url, proof, None);
+                assert!(a.check_references().await.is_err());
+                assert_eq!(std::fs::read(&file).unwrap(), before);
+            }
+            let proof = tree(5).proof(0, NOW - HOLDS + 2 * DAY);
+            let (mut a, clock) = source(&g.url, &proof);
+            a.memory_dir = Some(dir.path().to_path_buf());
+            assert_eq!(a.check_references().await, Ok(()));
+            clock.store(NOW + 2 * DAY + 1, Ordering::SeqCst);
+            assert!(not_taken(look(&a).await).contains("log-fork"));
+            assert_eq!(in_use(&a), proof);
+            assert_eq!(key_refusal(&a).await.0, REFUSED);
+            a.anchors.get_mut("m").unwrap().release.tlog_proof = other;
+            assert!(key_refusal(&a).await.1.contains("log-fork"));
+        }
+
+        #[tokio::test]
+        async fn no_directory() {
+            let dir = tempfile::tempdir().unwrap();
+            process::pins(dir.path(), 6, None);
+            let before = contents(dir.path());
+            let g = ProofGateway::answering(404, "").await;
+            let (_, anchors) = load_pins(&dir.path().join("pins")).unwrap();
+            let a = Attested::new(
+                &g.url,
+                "x0ne-sk-k1.secret",
+                gateway_client().unwrap(),
+                anchors,
+                None,
+            );
+            assert_eq!(a.check_references().await, Ok(()));
+            assert_eq!(g.seen(), Vec::<String>::new());
+            assert_eq!(key_refusal(&a).await.0, ADMITTED);
+            assert_eq!(contents(dir.path()), before);
+        }
+
+        #[tokio::test]
+        async fn offline_start() {
+            let dir = tempfile::tempdir().unwrap();
+            let file = at_five(dir.path());
+            let offline = "http://127.0.0.1:9";
+            let a = pinned(dir.path(), offline, &tree(5).proof(0, NOW), None);
+            assert_eq!(a.check_references().await, Ok(()));
+            let a = pinned(dir.path(), offline, &tree(4).proof(0, NOW), None);
+            assert!(a
+                .check_references()
+                .await
+                .unwrap_err()
+                .contains("log-rollback"));
+            assert_eq!(
+                std::fs::read_to_string(file).unwrap(),
+                tree(5).checkpoint_note(NOW)
+            );
+        }
+
+        fn contents(dir: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
+            std::fs::read_dir(dir)
+                .unwrap()
+                .map(|f| {
+                    let file = f.unwrap().path();
+                    let bytes = std::fs::read(&file).unwrap();
+                    (file, bytes)
+                })
+                .collect()
+        }
+
+        async fn running(answer: String, taken: bool) -> (Refresh, String) {
+            let dir = tempfile::tempdir().unwrap();
+            let proof = tree(5).proof(0, NOW - HOLDS + 2 * DAY);
+            let g = ProofGateway::answering(200, answer.clone()).await;
+            let (mut a, clock) = source(&g.url, &proof);
+            a.memory_dir = Some(dir.path().to_path_buf());
+            assert_eq!(a.check_references().await, Ok(()));
+            let before = contents(dir.path());
+            chmod(dir.path(), 0o500);
+            clock.store(NOW + 2 * DAY - 1, Ordering::SeqCst);
+            let refresh = look(&a).await;
+            assert_eq!(in_use(&a), if taken { answer } else { proof });
+            assert_eq!(ahead_of_a_question(&a).await, ADMITTED);
+            clock.store(NOW + 2 * DAY + 1, Ordering::SeqCst);
+            let why = key_refusal(&a).await;
+            assert_eq!(why.0, if taken { ADMITTED } else { REFUSED });
+            let said = told(a).await;
+            assert_eq!(g.asked(), 1);
+            assert_eq!(contents(dir.path()), before);
+            chmod(dir.path(), 0o700);
+            (refresh, said)
+        }
+
+        #[tokio::test]
+        async fn running_same_tree_is_taken() {
+            let (refresh, _) = running(tree(5).proof(0, NOW), true).await;
+            assert_eq!(refresh, Refresh::Taken);
+        }
+
+        #[tokio::test]
+        async fn running_growth_is_not_taken() {
+            let (refresh, said) = running(tree(6).proof(0, NOW), false).await;
+            let end = crate::time::rfc3339(NOW + 2 * DAY);
+            let warning = format!("the log grew: restart x0ne-proxy before {end}");
+            assert_eq!(refresh.said("m").unwrap().matches(&warning).count(), 1);
+            assert!(not_taken(refresh).contains(&warning));
+            assert!(said.contains(&warning), "{said}");
+        }
+
+        #[tokio::test]
+        async fn garbage_says_no_restart() {
+            let mut six = tree(5);
+            six.append(b"another reference");
+            for answer in [six.proof(5, NOW), "garbage".to_string()] {
+                let (refresh, said) = running(answer, false).await;
+                let why = not_taken(refresh);
+                assert!(
+                    why.ends_with("(code 100)") && !why.contains("restart"),
+                    "{why}"
+                );
+                assert!(!said.contains("the log grew"), "{said}");
+            }
+        }
+
+        #[tokio::test]
+        async fn asks_are_counted() {
+            let dir = tempfile::tempdir().unwrap();
+            at_five(dir.path());
+            let seven = tree(7);
+            let g = ProofGateway::with_bodies(
+                200,
+                seven.proof(0, NOW),
+                &[
+                    (5, seven.consistency(5, NOW)),
+                    (6, seven.consistency(6, NOW)),
+                ],
+            )
+            .await;
+            let a = pinned(
+                dir.path(),
+                &g.url,
+                &tree(6).proof(0, NOW),
+                Some("bad".into()),
+            );
+            assert_eq!(a.check_references().await, Ok(()));
+            assert_eq!(g.seen(), [ask_body(5), request(), ask_body(6)]);
+
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}", listener.local_addr().unwrap());
+            let (asked, mut seen) = tokio::sync::mpsc::unbounded_channel();
+            let app = Router::new().fallback(move || {
+                asked.send(()).unwrap();
+                std::future::pending::<()>()
+            });
+            tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+            let mut anchors = BTreeMap::new();
+            for i in 0..8 {
+                anchors.insert(i.to_string(), anchor(&proof_at(NOW - HOLDS + 3600), None));
+            }
+            let a = Attested::new(&url, "", gateway_client().unwrap(), anchors, None)
+                .with_clock(|| NOW);
+            let start = tokio::time::Instant::now();
+            let run = tokio::spawn(async move { a.check_references().await });
+            tokio::time::timeout(PROOF_TIMEOUT, seen.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            for _ in 1..6 {
+                tokio::time::pause();
+                tokio::time::advance(PROOF_TIMEOUT).await;
+                tokio::time::resume();
+                tokio::time::timeout(PROOF_TIMEOUT, seen.recv())
+                    .await
+                    .unwrap()
+                    .unwrap();
+            }
+            tokio::time::pause();
+            assert_eq!(run.await.unwrap(), Ok(()));
+            let took = start.elapsed();
+            assert!(
+                took >= 6 * PROOF_TIMEOUT && took < 7 * PROOF_TIMEOUT,
+                "{took:?}"
+            );
+            assert!(seen.try_recv().is_err());
+        }
+
+        #[tokio::test]
+        async fn two_starts_at_once() {
+            let dir = tempfile::tempdir().unwrap();
+            let file = at_five(dir.path());
+            let six = tree(6);
+            let mut fork = tree(5);
+            fork.append(b"fork");
+            let g = ProofGateway::answering(404, "").await;
+            let start = |log: &TestLog| {
+                pinned(
+                    dir.path(),
+                    &g.url,
+                    &log.proof(0, NOW),
+                    Some(log.consistency(5, NOW)),
+                )
+            };
+            let (a, b) = (start(&six), start(&fork));
+            let lock = std::fs::File::create(dir.path().join("log-memory.lock")).unwrap();
+            chmod(&dir.path().join("log-memory.lock"), 0o600);
+            lock.try_lock().unwrap();
+            let both = async { tokio::join!(a.check_references(), b.check_references()) };
+            tokio::pin!(both);
+            assert!(tokio::time::timeout(Duration::from_millis(100), &mut both)
+                .await
+                .is_err());
+            drop(lock);
+            let (first, second) = both.await;
+            assert_ne!(first.is_ok(), second.is_ok());
+            let won = if first.is_ok() { six } else { fork };
+            assert_eq!(
+                std::fs::read_to_string(file).unwrap(),
+                won.checkpoint_note(NOW)
+            );
+        }
+
+        #[tokio::test]
+        async fn two_run_side_by_side() {
+            let dir = tempfile::tempdir().unwrap();
+            let file = at_five(dir.path());
+            let (six, seven) = (tree(6), tree(7));
+            let g = ProofGateway::answering(404, "").await;
+            let a = pinned(
+                dir.path(),
+                &g.url,
+                &six.proof(0, NOW),
+                Some(six.consistency(5, NOW)),
+            );
+            let body = seven.consistency(6, NOW);
+            let b = pinned(dir.path(), &g.url, &seven.proof(0, NOW), Some(body));
+            assert_eq!(a.check_references().await, Ok(()));
+            assert_eq!(
+                std::fs::read_to_string(&file).unwrap(),
+                six.checkpoint_note(NOW)
+            );
+            assert_eq!(b.check_references().await, Ok(()));
+            let before = contents(dir.path());
+            for (keys, size) in [(&a, 6), (&b, 7), (&a, 6)] {
+                assert_eq!(key_refusal(keys).await.0, ADMITTED);
+                assert_eq!(keys.admitted()["m"]["log"]["size"], size);
+                assert_eq!(contents(dir.path()), before);
+            }
+            assert_eq!(
+                std::fs::read_to_string(file).unwrap(),
+                seven.checkpoint_note(NOW)
+            );
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn the_lock_is_waited_for_one_hundred_seconds() {
+            let dir = tempfile::tempdir().unwrap();
+            let file = at_five(dir.path());
+            let lock = std::fs::File::create(dir.path().join("log-memory.lock")).unwrap();
+            chmod(&dir.path().join("log-memory.lock"), 0o600);
+            lock.try_lock().unwrap();
+            let a = pinned(
+                dir.path(),
+                "http://127.0.0.1:9",
+                &tree(5).proof(0, NOW),
+                None,
+            );
+            let began = tokio::time::Instant::now();
+            let why = a.check_references().await.unwrap_err();
+            assert!(
+                why.contains("log-memory.lock") && why.contains("100 s"),
+                "{why}"
+            );
+            assert_eq!(began.elapsed(), Duration::from_secs(100));
+            assert_eq!(
+                std::fs::read_to_string(file).unwrap(),
+                tree(5).checkpoint_note(NOW)
+            );
+        }
+
+        #[tokio::test]
+        async fn a_body_that_cannot_be_read_leaves_the_gateway_to_try() {
+            let dir = tempfile::tempdir().unwrap();
+            let six = tree(6);
+            let valid = six.consistency(5, crate::time::now_unix());
+            let g = ProofGateway::with_bodies(404, "", &[(5, valid)]).await;
+            let p = dir.path().join("pins");
+            let body = dir.path().join("body");
+            process::pins(dir.path(), 6, None);
+            for bytes in [
+                vec![0xff],
+                vec![0; crate::wire::TLOG_PROOF_MAX + 1],
+                Vec::new(),
+            ] {
+                at_five(dir.path());
+                if bytes.is_empty() {
+                    std::fs::remove_file(&body).unwrap();
+                    std::fs::create_dir(&body).unwrap();
+                } else {
+                    std::fs::write(&body, bytes).unwrap();
+                }
+                let (_, anchors) = load_pins(&p).unwrap();
+                assert!(anchors["m"].release.consistency.is_none());
+                let keys = Attested::new(
+                    &g.url,
+                    "",
+                    gateway_client().unwrap(),
+                    anchors,
+                    Some(dir.path().to_path_buf()),
+                );
+                assert_eq!(keys.check_references().await, Ok(()));
+            }
+            assert_eq!(g.seen(), [ask_body(5), ask_body(5), ask_body(5)]);
+        }
 
         /// A question refused for its reference is told what to do where a newer proof would
         /// lift the refusal, before the node is asked and after its documents came; a reference
@@ -5667,11 +6558,18 @@ mod tests {
             // The pins are as they were read, and nothing but the log's memory is written.
             assert_eq!(a.anchors["m"].release.tlog_proof, stale);
             let kept = log_of(&[&reference()]).checkpoint_note(NOW - 60);
-            let files: Vec<_> = std::fs::read_dir(tmp.path())
+            let mut files: Vec<_> = std::fs::read_dir(tmp.path())
                 .unwrap()
                 .map(|f| f.unwrap().path())
                 .collect();
-            assert_eq!(files, [memory_file(tmp.path(), "m")]);
+            files.sort();
+            assert_eq!(
+                files,
+                [
+                    memory_file(tmp.path(), "m"),
+                    tmp.path().join("log-memory.lock")
+                ]
+            );
             assert_eq!(std::fs::read_to_string(&files[0]).unwrap(), kept);
         }
 
@@ -5772,7 +6670,7 @@ mod tests {
             assert_eq!(look(&a).await, Refresh::Taken);
             assert_eq!(in_use(&a), fresh);
             // A look verifies on copies of the log's memory: only an admission keeps a checkpoint.
-            assert_eq!(a.memory.lock().await.get("m"), None);
+            assert_eq!(a.memory.get(), None);
         }
 
         /// What the verifier says of a gateway's answer quotes it: all of a line it refuses,
@@ -5886,7 +6784,7 @@ mod tests {
 
         /// The gateway's proof is held to the log's memory as the pins' own is: a fork of the
         /// log remembered, a log gone back, and a log grown without its consistency proof are
-        /// refused. Grown with the consistency proof the pins name, it is taken.
+        /// refused. Growth with a consistency proof is taken at the next start.
         #[tokio::test]
         async fn a_proof_that_contradicts_the_logs_memory_is_not_taken() {
             let (r, other, third) = (reference(), reference_of("1.0.1"), reference_of("1.0.2"));
@@ -5934,31 +6832,41 @@ mod tests {
             for (what, remembered, pinned, answered, consistency, why) in cases {
                 let pinned = pinned.proof(0, NOW - HOLDS - 1);
                 let g = ProofGateway::answering(200, answered.proof(0, NOW)).await;
-                let (a, _) = source_of(&g.url, anchor(&pinned, consistency));
                 let note = remembered.checkpoint_note(NOW - HOLDS - 1);
-                a.memory.lock().await.insert("m".into(), Some(note.clone()));
-                let kept = || async { a.memory.lock().await.get("m").cloned().flatten() };
-                match why {
-                    Some(why) => {
-                        let said = not_taken(look(&a).await);
-                        assert!(
-                            said.contains(why) && said.ends_with("(code 100)"),
-                            "{what}: {said}"
-                        );
+                let (a, _) = source_of(&g.url, anchor(&pinned, consistency.clone()));
+                let memory = LogMemory::from_note(note.clone());
+                a.memory
+                    .set(BTreeMap::from([("m".into(), memory.clone())]))
+                    .unwrap();
+                let dir = tempfile::tempdir().unwrap();
+                let file = memory_file(dir.path(), "m");
+                std::fs::write(&file, &note).unwrap();
+                let start = self::pinned(dir.path(), &g.url, &pinned, consistency);
+                if let Some(why) = why {
+                    let said = not_taken(look(&a).await);
+                    assert!(
+                        said.contains(why) && said.ends_with("(code 100)"),
+                        "{what}: {said}"
+                    );
+                    assert_eq!(in_use(&a), pinned, "{what}");
+                    assert_eq!(key_refusal(&a).await.0, REFUSED, "{what}");
+                    assert!(start.check_references().await.is_err(), "{what}");
+                    assert_eq!(std::fs::read_to_string(&file).unwrap(), note, "{what}");
+                } else {
+                    if same_checkpoint(&pinned, &answered.proof(0, NOW)) {
+                        assert_eq!(look(&a).await, Refresh::Taken, "{what}");
+                        assert_eq!(key_refusal(&a).await.0, ADMITTED, "{what}");
+                    } else {
+                        assert!(not_taken(look(&a).await).contains("log-consistency"));
                         assert_eq!(in_use(&a), pinned, "{what}");
                         assert_eq!(key_refusal(&a).await.0, REFUSED, "{what}");
-                        assert!(a.check_references().await.is_err(), "{what}");
-                        assert_eq!(kept().await, Some(note), "{what}");
                     }
-                    None => {
-                        assert_eq!(look(&a).await, Refresh::Taken, "{what}");
-                        // A look keeps nothing: the memory moves at an admission only.
-                        assert_eq!(kept().await, Some(note), "{what}");
-                        assert_eq!(key_refusal(&a).await.0, ADMITTED, "{what}");
-                        assert_eq!(a.check_references().await, Ok(()), "{what}");
-                        assert_eq!(kept().await, Some(answered.checkpoint_note(NOW)), "{what}");
-                    }
+                    assert_eq!(start.check_references().await, Ok(()), "{what}");
+                    assert_eq!(key_refusal(&start).await.0, ADMITTED, "{what}");
+                    let saved = std::fs::read_to_string(&file).unwrap();
+                    assert_eq!(saved, answered.checkpoint_note(NOW), "{what}");
                 }
+                assert_eq!(a.memory.get().unwrap()["m"], memory, "{what}");
             }
         }
 
@@ -6004,7 +6912,7 @@ mod tests {
                     );
                     assert_eq!(in_use(&a), pinned, "{what}");
                     assert_eq!(g.asked(), 1, "{what}");
-                    assert_eq!(a.memory.lock().await.get("m"), None, "{what}");
+                    assert_eq!(a.memory.get(), None, "{what}");
                 }
                 // The control: the same log, cosigned anew.
                 let g = ProofGateway::answering(200, two.proof(0, NOW)).await;
@@ -6012,22 +6920,22 @@ mod tests {
                 assert_eq!(look(&a).await, Refresh::Taken);
                 assert_eq!(in_use(&a), two.proof(0, NOW));
             }
-            // From no memory the verifier takes no consistency proof: a grown log is not taken
-            // with the one the pins name either. It takes new pins, whose proof shows it.
+            // A running proxy never takes growth, even with a body in the pins.
             let g = ProofGateway::answering(200, two.proof(0, NOW)).await;
             let pinned = one.proof(0, NOW - HOLDS - 1);
             let (a, _) = source_of(&g.url, anchor(&pinned, Some(two.consistency(1, NOW))));
             let said = not_taken(look(&a).await);
             assert!(
-                said.starts_with("release") && said.ends_with("(code 100)"),
+                said.starts_with("now, against the checkpoint of the proof in use: release")
+                    && said.contains("log-consistency")
+                    && said.ends_with("(code 100)"),
                 "{said}"
             );
             assert_eq!(in_use(&a), pinned);
         }
 
-        /// The gateway is asked only where the verifier says the proof lacks a fresh quorum, as
-        /// x0ne Engine's online check reads the log there alone. Another entry, no proof, or a
-        /// memory that contradicts it: the refusal of before, nothing sent, no file mended.
+        /// Once running, only a lack of fresh cosignatures asks for another proof.
+        /// Another entry, no proof or a memory that contradicts it sends nothing.
         #[tokio::test]
         async fn a_proof_refused_for_more_than_its_age_asks_nothing_of_the_gateway() {
             let (r, other, third) = (reference(), reference_of("1.0.1"), reference_of("1.0.2"));
@@ -6073,25 +6981,45 @@ mod tests {
                     "the log grew from 1 to 2",
                 ),
             ];
-            // What the gateway holds would be taken in place of a stale proof.
+            // A running check never asks. A separate start can ask for proof of this entry.
             let g = ProofGateway::answering(200, two.proof(0, NOW)).await;
+            let gateway = ProofGateway::answering(200, two.proof(0, NOW)).await;
             for (what, pinned, remembered, why) in cases {
                 let (a, _) = source(&g.url, &pinned);
-                if let Some(note) = &remembered {
-                    a.memory.lock().await.insert("m".into(), Some(note.clone()));
-                }
+                let memory = remembered
+                    .clone()
+                    .map_or_else(LogMemory::new, LogMemory::from_note);
+                a.memory
+                    .set(BTreeMap::from([("m".into(), memory)]))
+                    .unwrap();
                 assert_eq!(look(&a).await, Refresh::NotDue, "{what}");
-                let e = a.check_references().await.unwrap_err();
+                let e = a.check_chosen().unwrap_err();
                 assert!(e.contains(why) && e.ends_with("(code 100)"), "{what}: {e}");
                 let (said, detail) = key_refusal(&a).await;
                 assert_eq!((said, format!("m: {detail}")), (REFUSED, e), "{what}");
                 assert_eq!(in_use(&a), pinned, "{what}");
-                assert_eq!(
-                    a.memory.lock().await.get("m").cloned().flatten(),
-                    remembered
-                );
+                assert_eq!(a.memory.get().unwrap()["m"].note(), remembered.as_deref());
+
+                let dir = tempfile::tempdir().unwrap();
+                let file = memory_file(dir.path(), "m");
+                if let Some(note) = &remembered {
+                    std::fs::write(&file, note).unwrap();
+                }
+                let start = self::pinned(dir.path(), &gateway.url, &pinned, None);
+                let result = start.check_references().await;
+                if pinned == two.proof(1, NOW) {
+                    assert_eq!(result, Ok(()));
+                    assert_eq!(in_use(&start), two.proof(0, NOW));
+                } else {
+                    assert!(result.unwrap_err().contains(why), "{what}");
+                    assert_eq!(file.try_exists().unwrap(), remembered.is_some(), "{what}");
+                    if let Some(note) = remembered {
+                        assert_eq!(std::fs::read_to_string(file).unwrap(), note, "{what}");
+                    }
+                }
             }
             assert_eq!(g.seen(), Vec::<String>::new());
+            assert_eq!(gateway.asked(), 7);
         }
 
         /// A proof whose checkpoint lacks a witness's cosignature is short of its quorum as a
@@ -6276,13 +7204,6 @@ mod tests {
             assert_eq!(g.seen(), Vec::<String>::new());
         }
 
-        /// A wait bounded as an ask ahead of a question is ([`WARM_KEY_TIMEOUT`]), short here.
-        const BOUND: Duration = Duration::from_millis(300);
-        /// How long a file a test holds stays held at most: a test that fails still ends.
-        const HELD: Duration = Duration::from_secs(3);
-        /// The code of the refusal an ask ahead ends with where the log memory's file is due.
-        const LEFT: &str = "log_memory_left_to_a_request";
-
         /// The key source of models `m` and `n`, each pinned as [`source`] pins `m` with the
         /// proof cosigned at `cosigned`, their log memory kept in `dir`; and its clock.
         fn source_in(
@@ -6300,20 +7221,6 @@ mod tests {
             (Arc::new(a), clock)
         }
 
-        type Held = (std::sync::mpsc::Receiver<()>, std::sync::mpsc::Sender<()>);
-
-        /// The next pass at `point` of the file of `m`'s log memory in `dir` waits: told on the
-        /// receiver, let go by a word on the sender, or after [`HELD`].
-        fn held_at(dir: &std::path::Path, point: &'static str) -> Held {
-            let (reached, go) = crate::wire::hold::arm(&memory_file(dir, "m"), point);
-            let at_last = go.clone();
-            std::thread::spawn(move || {
-                std::thread::sleep(HELD);
-                let _ = at_last.send(());
-            });
-            (reached, go)
-        }
-
         /// What an ask ahead of a question of `m` came to: its refusal's code, or its `why`.
         async fn ahead_of_a_question(a: &Attested) -> String {
             match a.key_if_up("m").expect("asked ahead").await.map(drop) {
@@ -6325,187 +7232,6 @@ mod tests {
                 Err(KeyRefusal::Unreached(said)) => said,
                 Ok(()) => "a key".to_string(),
             }
-        }
-
-        fn malformed(r: &Result<(), KeyRefusal>) -> bool {
-            matches!(r, Err(KeyRefusal::Unverified { why, .. }) if *why == ADMITTED)
-        }
-
-        /// An ask ahead of `m`'s question through `source`, bounded at [`BOUND`], while a file
-        /// of `m`'s log memory hangs (`held`); `n`'s key meanwhile; then a question of `m`,
-        /// whose outcome comes back. The ask ahead and what waits on it are judged here.
-        async fn around_an_ask_ahead(
-            source: Arc<dyn KeySource>,
-            a: &Attested,
-            (reached, go): Held,
-        ) -> Result<(), KeyRefusal> {
-            let reuse = Arc::new(Reuse::new(300));
-            let began = std::time::Instant::now();
-            let mut ahead = {
-                let (source, reuse) = (source.clone(), reuse.clone());
-                tokio::spawn(async move { reuse.verify_at_start(&*source, "m", BOUND).await })
-            };
-            // The ask ahead ends within its bound, the file never reached.
-            let ended = tokio::time::timeout(2 * BOUND, &mut ahead).await.is_ok();
-            let (took, at_the_file) = (began.elapsed(), reached.try_recv().is_ok());
-            // Another model's key is verified meanwhile, as far as its node's documents.
-            let other = std::time::Instant::now();
-            let n = tokio::time::timeout(2 * BOUND, a.key("n")).await;
-            let n = (n.map(|key| key.map(drop)), other.elapsed());
-            // A question of `m` waits on no ask ahead: its own verification is at the file at
-            // once, in place as a request's has been.
-            let asked = std::time::Instant::now();
-            let question = tokio::spawn(async move { reuse.key(&*source, "m").await.map(drop) });
-            let own = reached.recv_timeout(2 * BOUND).is_ok();
-            let waited = asked.elapsed();
-            let _ = go.send(());
-            let answered = question.await.unwrap();
-            if !ended {
-                ahead.await.unwrap();
-            }
-            assert!(
-                ended && !at_the_file && own,
-                "the ask ahead, bounded at {BOUND:?}: ended {ended} after {took:?}, at the \
-                 file {at_the_file}; the question behind it: its own verification at the file \
-                 {own} after {waited:?}; another model's key: {n:?}"
-            );
-            assert!(matches!(&n.0, Ok(r) if malformed(r)), "{n:?}");
-            answered
-        }
-
-        /// Review of 2026-12-04: an ask ahead of a question read and kept the log memory's file
-        /// in place, under the memory's mutex, where no timeout ends it. A read that hung held
-        /// the ask past its bound, the question behind it and every other model's key.
-        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-        async fn an_ask_ahead_of_a_question_waits_on_no_read_of_the_log_memory() {
-            let g = ProofGateway::answering(200, proof_at(NOW)).await;
-            let tmp = tempfile::tempdir().unwrap();
-            let (a, _) = source_in(&g.url, NOW, tmp.path());
-            // No note of `m` is in memory, and the read of its file hangs.
-            let held = held_at(tmp.path(), crate::wire::hold::READING);
-            let answered = around_an_ask_ahead(a.clone(), &a, held).await;
-            assert!(malformed(&answered), "{answered:?}");
-        }
-
-        /// What [`Keeps`] ends with once it kept: it has no document to verify.
-        const KEPT: &str = "kept, and no document to verify";
-
-        /// A key source that runs of a verification its last step alone, the keep of the log's
-        /// memory, as [`Attested::verify`] runs it: no test here has documents that verify.
-        struct Keeps(Arc<Attested>, x0ne_sdk::attest::LogMemory);
-
-        impl Keeps {
-            async fn keep(&self, model: &str, start: bool) -> Result<Box<dyn TdKey>, KeyRefusal> {
-                self.0.kept(model, &self.1, start).await?;
-                Err(KeyRefusal::unverified(KEPT, ""))
-            }
-        }
-
-        impl KeySource for Keeps {
-            fn key<'a>(&'a self, model: &'a str) -> Fut<'a, Result<Box<dyn TdKey>, KeyRefusal>> {
-                Box::pin(self.keep(model, true))
-            }
-
-            fn key_if_up<'a>(
-                &'a self,
-                model: &'a str,
-            ) -> Option<Fut<'a, Result<Box<dyn TdKey>, KeyRefusal>>> {
-                Some(Box::pin(self.keep(model, false)))
-            }
-        }
-
-        /// The same of a save that hangs, by the step that keeps the memory at the end of a
-        /// verification ([`Keeps`]): asked ahead it writes nothing, and the question behind it
-        /// keeps the memory itself, in place as a request's verification has.
-        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-        async fn an_ask_ahead_of_a_question_waits_on_no_save_of_the_log_memory() {
-            let g = ProofGateway::answering(200, proof_at(NOW)).await;
-            let tmp = tempfile::tempdir().unwrap();
-            let (a, _) = source_in(&g.url, NOW, tmp.path());
-            assert_eq!(a.check_references().await, Ok(()));
-            let file = memory_file(tmp.path(), "m");
-            // A fresher checkpoint of the same log is to be kept, and the write of its file
-            // hangs once its temporary file is made.
-            let fresher = log_of(&[&reference()]).checkpoint_note(NOW + DAY);
-            assert_ne!(std::fs::read_to_string(&file).unwrap(), fresher);
-            let memory = x0ne_sdk::attest::LogMemory::from_note(fresher.clone());
-            let keeps = Arc::new(Keeps(a.clone(), memory));
-            let held = held_at(tmp.path(), crate::wire::hold::MADE);
-            let answered = around_an_ask_ahead(keeps, &a, held).await;
-            assert!(
-                matches!(&answered, Err(KeyRefusal::Unverified { why, .. }) if *why == KEPT),
-                "{answered:?}"
-            );
-            // The question's verification kept it.
-            assert_eq!(std::fs::read_to_string(&file).unwrap(), fresher);
-            assert_eq!(a.memory.lock().await.get("m"), Some(&Some(fresher)));
-        }
-
-        /// The other way round: a question of `m` is at its file's read, in place under the
-        /// memory's mutex as a request's has been, and the read hangs. An ask ahead of `n`'s
-        /// question waits for that mutex, where a timeout ends it: dropped at its bound.
-        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-        async fn an_ask_ahead_of_a_question_is_dropped_at_its_bound_behind_a_requests_read() {
-            let g = ProofGateway::answering(200, proof_at(NOW)).await;
-            let tmp = tempfile::tempdir().unwrap();
-            let (a, _) = source_in(&g.url, NOW, tmp.path());
-            let (reached, go) = held_at(tmp.path(), crate::wire::hold::READING);
-            let question = {
-                let a = a.clone();
-                tokio::spawn(async move { a.key("m").await.map(drop) })
-            };
-            assert!(
-                reached.recv_timeout(HELD / 2).is_ok(),
-                "the question is not at its file"
-            );
-            let reuse = Reuse::new(300);
-            let began = std::time::Instant::now();
-            let ahead = reuse.verify_at_start(&*a, "n", BOUND);
-            let ended = tokio::time::timeout(HELD / 2, ahead).await.is_ok();
-            let took = began.elapsed();
-            let asked_for_n = g.seen().iter().filter(|s| s.contains("model=n")).count();
-            let _ = go.send(());
-            let answered = question.await.unwrap();
-            assert!(
-                ended && took >= BOUND && asked_for_n == 0,
-                "bounded at {BOUND:?}: ended {ended} after {took:?}, {asked_for_n} asks for `n`"
-            );
-            assert!(malformed(&answered), "{answered:?}");
-        }
-
-        /// The same of its save: a fresher proof taken, the note to keep is no longer the one
-        /// kept, and its file is to be written. The ask ahead stops there, the node asked
-        /// nothing and nothing written (2026-12-04): a request's verification keeps it.
-        #[tokio::test]
-        async fn an_ask_ahead_of_a_question_whose_log_memory_is_to_be_written_asks_no_node() {
-            let pinned = NOW - HOLDS + 2 * DAY;
-            let g = ProofGateway::answering(200, proof_at(NOW + DAY)).await;
-            let tmp = tempfile::tempdir().unwrap();
-            let (a, clock) = source_in(&g.url, pinned, tmp.path());
-            assert_eq!(a.check_references().await, Ok(()));
-            let file = memory_file(tmp.path(), "m");
-            let kept = log_of(&[&reference()]).checkpoint_note(pinned);
-            let on_disk = || std::fs::read_to_string(&file).unwrap();
-            assert_eq!((on_disk(), g.seen()), (kept.clone(), Vec::new()));
-            // The control, its file not due: the ask ahead goes as far as the node's documents.
-            assert_eq!(ahead_of_a_question(&a).await, ADMITTED);
-            let up = |seen: &[String]| {
-                let ahead = |s: &&String| s.starts_with("GET /v2/e2e/up/");
-                seen.iter().filter(ahead).count()
-            };
-            assert_eq!((g.seen().len(), up(&g.seen())), (2, 2), "{:?}", g.seen());
-            // A day and an hour on the pinned proof nears its end, and the gateway's is taken.
-            clock.store(NOW + DAY + 3600, Ordering::SeqCst);
-            let ahead = ahead_of_a_question(&a).await;
-            let seen = g.seen();
-            assert_eq!((ahead.as_str(), &seen[2..]), (LEFT, &[request()][..]));
-            assert_eq!(in_use(&a), proof_at(NOW + DAY));
-            assert_eq!(a.memory.lock().await.get("m"), Some(&Some(kept.clone())));
-            assert_eq!(on_disk(), kept);
-            // A question's ask goes on to the node, as before.
-            assert_eq!(key_refusal(&a).await.0, ADMITTED);
-            let seen = g.seen();
-            assert_eq!((seen.len(), up(&seen)), (5, 2), "{seen:?}");
         }
     }
 
@@ -6563,54 +7289,6 @@ mod tests {
                 kept > 0,
                 "the owner's file was never read: nothing was tried"
             );
-        }
-
-        /// Review of 2026-11-22: the proxy read and kept its log memory in a key's future, a write and
-        /// its syncs included, on tokio's worker, under the memory's mutex. With one worker and the
-        /// keep, then the read, held 3 s, a task of the runtime runs at once.
-        #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
-        async fn the_proxys_log_memory_is_read_and_kept_off_the_worker() {
-            use crate::wire::hold;
-            let tmp = tempfile::tempdir().unwrap();
-            let a = Arc::new(Attested::new(
-                "http://127.0.0.1:9",
-                "x0ne-sk-k1.secret",
-                reqwest::Client::new(),
-                BTreeMap::new(),
-                Some(tmp.path().to_path_buf()),
-            ));
-            let file = memory_file(tmp.path(), "m");
-            for point in [hold::MADE, hold::READING] {
-                let (reached, go) = hold::arm(&file, point);
-                // Let go 3 s later whatever: held in place, the one worker never drives the timer
-                // again, and the test hangs instead of failing (2026-11-22).
-                std::thread::spawn(move || {
-                    std::thread::sleep(Duration::from_secs(3));
-                    drop(go);
-                });
-                let held = {
-                    let a = a.clone();
-                    tokio::spawn(async move {
-                        match point {
-                            hold::MADE => {
-                                let memory = x0ne_sdk::attest::LogMemory::from_note("first");
-                                a.keep(&mut BTreeMap::new(), "m", &memory)
-                            }
-                            _ => a.load(&BTreeMap::new(), "m").map(drop),
-                        }
-                    })
-                };
-                reached
-                    .recv_timeout(Duration::from_secs(10))
-                    .unwrap_or_else(|e| panic!("{point}: {e}"));
-                let t = std::time::Instant::now();
-                let other =
-                    tokio::time::timeout(Duration::from_secs(10), tokio::spawn(async {})).await;
-                let took = t.elapsed();
-                assert!(matches!(other, Ok(Ok(()))), "{point}: {other:?}");
-                assert!(took < Duration::from_secs(1), "{point}: {took:?}");
-                assert_eq!(held.await.unwrap(), Ok(()), "{point}");
-            }
         }
     }
 }

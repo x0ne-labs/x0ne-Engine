@@ -7,7 +7,7 @@
   <a href="docs/limitations.md#what-is-left-in-full"><img src="https://img.shields.io/badge/status-beta-yellow" alt="Status: beta"></a>
 </p>
 <p align="center">
-  <a href="https://x0ne.co/engine">Website</a> · <a href="https://x0ne.co/inference">Hosted API (by the month)</a> · <a href="https://inference.x0ne.co/chat/">Chat</a> ·
+  <a href="https://x0ne.co/engine">Website</a> · <a href="https://x0ne.co/inference">Hosted API (by the month)</a> · <a href="https://x0ne.ai/chat">Chat</a> ·
   <a href="docs/README.md">Documentation</a> · <a href="SECURITY.md">Security</a> · <a href="CHANGELOG.md">Changelog</a>
 </p>
 
@@ -15,6 +15,12 @@ x0ne Engine is an open-source LLM inference server for confidential computing, w
 an OpenAI-compatible API and its own GPU engine, x0ne Core. It runs in an Intel TDX virtual machine
 with one NVIDIA H100, in your own Google Cloud project. Your machine checks a hardware proof of what
 runs there before the session key or any question leaves it.
+
+**Try it now.** [x0ne private chat](https://x0ne.ai/chat) is end-to-end encrypted. With
+[x0ne proxy](x0ne-proxy/README.md), x0ne API is end-to-end encrypted. Both use x0ne Engine. In beta.
+
+x0ne also serves the chat page and the code that checks the node, and your browser does not check
+that code: a page changed by whoever serves it could leak your messages.
 
 > [!IMPORTANT]
 > **Beta.** x0ne Engine is not end-to-end confidential yet, and `x0ne cloud`
@@ -51,7 +57,7 @@ it in `~/.local/lib/x0ne`, the commands in `~/.local/bin` (elsewhere: the Debian
 ```sh
 (
   set -eu
-  tag=v0.2.0-beta.10
+  tag=v0.2.0-beta.11
   url=https://github.com/x0ne-labs/x0ne-Engine/releases/download/$tag
   dir=$(mktemp -d /tmp/x0ne.XXXXXXXXXX)
   cd "$dir"

@@ -14,7 +14,9 @@ The two options go together, for a proxy whose --log-memory-dir holds a checkpoi
 grown past. The file is the log's consistency proof from the size kept there. It is copied beside
 the pins, and pins-once.toml names it, for the models kept at that size alone: x0ne-proxy starts
 on those pins once, which moves its memory to the log's size, then on pins.toml, the same as
-without the options. That memory is read here, never written.
+without the options. Since 0.2.0-beta.11 x0ne-proxy asks the gateway for that proof itself: the
+options are for a start without the gateway, and for the versions before. That memory is read
+here, never written.
 
 Refused, with nothing written: a directory that exists, development pins, a field missing, unknown
 or of another shape, an attestation other than "cpu+gpu" (x0ne-proxy's pins name no other), a
@@ -173,7 +175,7 @@ def toml(source, models, proof=None):
     ]
     if proof:
         lines += [
-            "# For one start only: x0ne-proxy refuses every question on these pins. Stop it at READY,",
+            "# For one start only: x0ne-proxy before 0.2.0-beta.11 refuses every question here. Stop it at READY,",
             "# then start it on pins.toml.",
         ]
     for model, p in models.items():
@@ -268,7 +270,7 @@ def main(argv):
         first, then = (shlex.quote(os.path.join(out, f)) for f in ("pins-once.toml", "pins.toml"))
         print("Two starts, in this order, each with your other options:")
         print(f"1. x0ne-proxy --pins {first} --log-memory-dir {shlex.quote(memory)}  # one start only: stop it at "
-              "READY, it refuses every question")
+              "READY")
         print(f"2. x0ne-proxy --pins {then} --log-memory-dir {shlex.quote(memory)}  # this start and every one after")
     return 0
 

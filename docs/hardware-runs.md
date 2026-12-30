@@ -549,6 +549,15 @@ item says without naming a file rests on this account alone:
   (`x0ne-infer/tests/ccel/*2026-12-23*`), its reference
   (`x0ne-infer/tests/reference/x0ne-cvm-0.2.17.json`) and its RTMR1/RTMR2
   (`measurements/0.2.0-beta.10.json`). Estimated cost 0.23 USD; the VM deleted.
+- 2026-12-29, GCP `a3-highgpu-1g` spot, TDX and an H100 in CC mode, a boot to
+  keep its evidence: image x0ne-cvm 0.2.19 (disk tar `2ec23b8b…`), its reference
+  signed by the x0ne archive key and its SHA-256 recorded in
+  `x0ne.co/tlog/engine`, `qwen3:8b`: verdict VERIFIED under the transparent TCB policy, RTMR1 and
+  RTMR2 as the reference pins them and RTMR0 pinned to Google's endorsed
+  firmware; no question was answered. Kept here: its event log and TD report
+  (`x0ne-infer/tests/ccel/*2026-12-29*`), its reference
+  (`x0ne-infer/tests/reference/x0ne-cvm-0.2.19.json`) and its RTMR1/RTMR2
+  (`measurements/0.2.0-beta.11.json`). Estimated cost 0.25 USD; the VM deleted.
 - The DCAP and collateral verifiers against a genuine TD Quote v4 and
   in x0ne-sdk's build too, offline, on the quote of the 2026-10-18 run
   (`x0ne-sdk/tests/real_quote_2026_10_18.rs`). That quote binds the relay's

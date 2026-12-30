@@ -84,7 +84,7 @@ set -euf
 REPO="x0ne-labs/x0ne-Engine"
 # The release this file ships with; the release workflow refuses a tag that differs.
 # GitHub's releases/latest skips pre-releases, and Engine releases are 0.2.0-beta.N.
-VERSION="0.2.0-beta.10"
+VERSION="0.2.0-beta.11"
 RELEASES_URL="${X0NE_ENGINE_RELEASES_URL:-https://github.com/${REPO}/releases}"
 TOP="x0ne-engine-x86_64-unknown-linux-gnu"
 ASSET="${TOP}.tar.gz"

@@ -936,7 +936,7 @@ order = 2
 title_en = "Signed binaries and a published image"
 sentence_en = "Planned: signed binaries and a published VM image you can pin. The archive key is pinned since 2026-12-02."
 proof = "docs/limitations.md (What is left, in full); CHANGELOG (the archive key pinned on 2026-12-02); docs/cloud.md, The image reference (the key, and scripts/pin-archive-key.sh, which pinned it); x0ne-infer/tests/pin_archive_key.rs (the pin, on keys the test makes)"
-limit = "No VM image is published yet. The signed reference of x0ne-cvm 0.2.17 is in x0ne proxy's pins, and the measurements file of 0.2.0-beta.10 is the first with release provenance."
+limit = "No VM image is published yet. The signed reference of x0ne-cvm 0.2.19 is in x0ne proxy's pins, and the measurements file of 0.2.0-beta.10 is the first with release provenance."
 
 [[feature]]
 id = "public-transparency-log"

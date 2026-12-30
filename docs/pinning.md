@@ -36,7 +36,7 @@ version it is built as:
 ```json
 {
   "format": 1,
-  "version": "0.2.0-beta.10",
+  "version": "0.2.0-beta.11",
   "algorithm": "sha384",
   "image": { "name": "…", "built": "YYYY-MM-DD", "source": "…" },
   "provenance": { "reference_signed_by": "…", "release": true },
@@ -64,7 +64,7 @@ mode the client pins the signed image reference:
 # Server: the published file, or another file for this version, or explicit
 # registers (overrides the file). Protects an honest operator.
 x0ne-infer …
-x0ne-infer --measurements /path/to/0.2.0-beta.10.json …
+x0ne-infer --measurements /path/to/0.2.0-beta.11.json …
 x0ne-infer --expect-measurement rtmr1=<96 hex> --expect-measurement rtmr2=<96 hex> …
 
 # Client: `x0ne cloud` pins the image by its signed reference instead
@@ -138,7 +138,9 @@ shipped with that build (`measurements-predicted.json`, same predictor;
 compared 2026-10-18). `measurements/0.2.0-beta.10.json` holds those of the
 2026-12-23 run's quote, x0ne-cvm 0.2.17 (disk tar `2966a355…`). It is the first
 of these files with release provenance (`"release": true`): x0ne's archive key
-signed the reference of that run. None of these files is signed. Image reproducibility was
+signed the reference of that run. `measurements/0.2.0-beta.11.json` holds those
+of the 2026-12-29 run's quote, x0ne-cvm 0.2.19 (disk tar `2ec23b8b…`), its
+reference signed by the same key. None of these files is signed. Image reproducibility was
 measured on one machine, in two environments. On 2026-10-17, two x0ne-OS builds of 0.2
 (`make test-cvm`, the second with the first's package cache and the same
 `x0ne-infer` .deb) gave the same dm-verity root hash, UKI and disk tar. On
@@ -204,7 +206,9 @@ and a local instance serving it over HTTP, plus a log written by Tessera
 reference against the TEST log on disk next to it (index 0 of a log of size
 1). The run of 2026-12-07 checked a proof of
 x0ne's own log, `x0ne.co/tlog/engine`. No public log has been read over the
-network in a recorded run.
+network in a recorded run. x0ne proxy takes the log's proofs from x0ne's
+gateway, and was tried there outside those runs (`x0ne-proxy/README.md`, "The
+pins").
 
 ### RTMR0 and Google's firmware
 
@@ -291,7 +295,7 @@ What remains:
 - the reference decides which events are pinned. The client's own
   reference sets them, never the TD.
 
-**The reference in x0ne proxy's pins, x0ne-cvm 0.2.17's, uses
+**The reference in x0ne proxy's pins, x0ne-cvm 0.2.19's, uses
 `gce-endorsed`.** The references of x0ne-cvm 0.2 to 0.2.4 are `report`, which
 the relay and the SDK refuse since 2026-10-31 (104). The first `gce-endorsed` reference, x0ne-cvm
 0.2.8's, is signed by the TEST key and not published; under it the relay
