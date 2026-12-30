@@ -125,7 +125,7 @@ working. The 2026-10-14 run measured its test image
 (`measurements/0.2.0-beta.2.json`, RTMR1 and RTMR2, matched by the pinned
 probe on that VM). `measurements/0.2.0-beta.5.json` holds the RTMR1 and RTMR2
 of the 2026-10-17 run's quote, x0ne-cvm 0.2 (disk tar sha256 `48180d78…`);
-they equal what x0ne OS (not public yet) `cvm/predict_measurements.py`
+they equal what x0ne OS `cvm/predict_measurements.py`
 computes for that image from the 2026-10-14 log of attempt 9 (kept in
 x0ne-OS; measured 2026-10-17). The prediction shipped with the image on the
 day of the run had another RTMR1 (`2bf03587…`). `measurements/0.2.0-beta.7.json`

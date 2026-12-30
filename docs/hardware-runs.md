@@ -115,7 +115,7 @@ item says without naming a file rests on this account alone:
   relay was built `--release`
   with debug assertions and `test-archive-key`: it pinned the TEST archive
   key, which signed that reference. RTMR1 and RTMR2
-  equal what x0ne OS (not public yet) `cvm/predict_measurements.py` computed for
+  equal what x0ne OS `cvm/predict_measurements.py` computed for
   that image. Kept here: its event log and TD report
   (`x0ne-infer/tests/ccel/*2026-10-18*`), its reference
   (`x0ne-infer/tests/reference/x0ne-cvm-0.2.3.json`), its whole quote and
@@ -133,7 +133,7 @@ item says without naming a file rests on this account alone:
   0.66 USD for a VM that lived 339 s from creation to deletion. The relay
   was built `--release` with debug assertions and `test-archive-key`: it
   pinned the TEST archive key, which signed that reference, and predates
-  the transparency-log check. RTMR1 and RTMR2 equal what x0ne OS (not public yet)
+  the transparency-log check. RTMR1 and RTMR2 equal what x0ne OS
   `cvm/predict_measurements.py` computed for that image.
   Observed in the run: 49 requests, 41 non-streamed and
   8 streamed, each with a receipt the relay verified that names `cuda:0`,
@@ -214,7 +214,7 @@ item says without naming a file rests on this account alone:
   relay was built `--release` with
   debug assertions and `test-archive-key`: it pinned the TEST archive key,
   which signed that reference, and the TEST transparency log, which recorded
-  its SHA-256 at index 0 of a log of size 1. RTMR1 and RTMR2 equal what x0ne OS (not public yet)
+  its SHA-256 at index 0 of a log of size 1. RTMR1 and RTMR2 equal what x0ne OS
   `cvm/predict_measurements.py` computed for that image. RTMR0 was reported,
   not pinned; the OCSP of NVIDIA's chain was not checked. No file
   of this run is in this repository, and its RTMR1/RTMR2 are not in
@@ -224,7 +224,7 @@ item says without naming a file rests on this account alone:
   sources of the same day, image x0ne-cvm 0.2.5.3 (disk tar `55ff982a…`),
   `ministral3:14b`: the relay's verdict VERIFIED under `transparent`, on the
   same TCB line as above (RTMR1 and RTMR2 matched the reference and equal
-  what x0ne OS (not public yet) `cvm/predict_measurements.py` computed for that image, RTMR3
+  what x0ne OS `cvm/predict_measurements.py` computed for that image, RTMR3
   empty; one GPU in CC mode; model digest `ba565c1c…`). Then the
   application's side, on the operator's machine: x0ne-sdk built for wasm32
   with `test-anchor`, run in Node, fetched the TD's key document and the
@@ -256,7 +256,7 @@ item says without naming a file rests on this account alone:
   collateral of evaluation 20, fetched live; the VERIFIED line named the
   platform's level of 2026-02-11 OutOfDate under Intel's evaluation 22, and
   INTEL-DOC-10003, INTEL-SA-01439 and INTEL-SA-01442 as not fixed; RTMR1 and
-  RTMR2 matched the reference and equal what x0ne OS (not public yet)
+  RTMR2 matched the reference and equal what x0ne OS
   `cvm/predict_measurements.py` computed for that image, RTMR3 empty; one
   GPU in CC mode; model digest `ba565c1c…`); the session served 187 s after
   `up` started. Then the application's side, on the operator's machine:
@@ -321,8 +321,7 @@ item says without naming a file rests on this account alone:
   characters, control characters still replaced.
 - 2026-10-31, a second VM of the same type, zone, image, client and TD
   (07:33 to 07:47 UTC): the same verdict VERIFIED under `transparent`, on
-  the same TCB line, with RTMR0 pinned (RTMR1 and RTMR2 equal what x0ne OS
-  (not public yet) predicted for that image before the run; model digest `ba565c1c…`); the
+  the same TCB line, with RTMR0 pinned (RTMR1 and RTMR2 equal what x0ne OS predicted for that image before the run; model digest `ba565c1c…`); the
   session served 176 s after `up` started. The TD's serial console
   reported `efi_options=var:absent manager_env:set
   default_standard_output:journal`, `Secure boot disabled` and

@@ -12,9 +12,10 @@
 </p>
 
 x0ne Engine is an open-source LLM inference server for confidential computing, written in Rust, with
-an OpenAI-compatible API and its own GPU engine, x0ne Core. It runs in an Intel TDX virtual machine
-with one NVIDIA H100, in your own Google Cloud project. Your machine checks a hardware proof of what
-runs there before the session key or any question leaves it.
+an OpenAI-compatible API and its own GPU engine, x0ne Core. It runs on confidential GPUs
+([supported hardware](docs/limitations.md#out-of-scope)), in a virtual machine of your own Google
+Cloud project. Your machine checks a hardware proof of what runs there before the session key or any
+question leaves it.
 
 **Try it now.** [x0ne private chat](https://x0ne.ai/chat) is end-to-end encrypted. With
 [x0ne proxy](x0ne-proxy/README.md), x0ne API is end-to-end encrypted. Both use x0ne Engine. In beta.
@@ -90,7 +91,8 @@ GitHub's HTTPS and not the release key, so whoever can replace the release's fil
 script run as you. It says too how to uninstall, and what happens when another program's `x0ne` is
 already in `~/.local/bin`.
 
-Other platforms [build from source](docs/running.md#built-from-source).
+Other Linux systems on x86_64 [build from source](docs/running.md#built-from-source). The source
+also accepts aarch64, but no build on it is on record. macOS and Windows are not supported.
 
 ## Quick start
 
@@ -99,6 +101,10 @@ x0ne pull qwen3:0.6b       # download, and check the SHA-256 of every file
 x0ne list                  # the installed models
 x0ne verify qwen3:0.6b     # hash the installed files again
 ```
+
+These commands download a model and check its files. No program of this release runs a model on
+your own machine. To get answers today, use [x0ne proxy](x0ne-proxy/README.md): it is a separate
+download, which the installer above does not install, and it needs an x0ne API key.
 
 `x0ne cloud run <model>` creates the VM, checks its proof and opens a chat; ending the chat
 deletes the VM. No session starts from this source tree yet: [docs/cloud.md](docs/cloud.md) says why.

@@ -82,7 +82,7 @@ workflow does. The release profile keeps symbols and line tables:
 37 MB as built, 5.9, 10.3 and 5.6 MB once `ci/strip-release.sh <debug dir>
 <binary>...` has moved them to debug files, as the packages do (measured on
 2026-11-03, [ci-local.md](ci-local.md#built-from-source)). `make deb` packages them locally, given an x0ne OS checkout
-(`X0NE_OS`, not public yet); `make deb` publishes nothing ([ci-local.md](ci-local.md)).
+(`X0NE_OS`, with its `scripts/build.sh`, which the public repository does not hold); `make deb` publishes nothing ([ci-local.md](ci-local.md)).
 
 ## Usage
 

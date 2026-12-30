@@ -503,7 +503,8 @@ otherwise was replaced since, is not that install's, and stays.
 
 ## Debian and Ubuntu package
 
-The release also carries `x0ne-engine_amd64.deb`: the same binaries in
+The release also carries `x0ne-engine_amd64.deb`. It does not hold
+`x0ne-proxy`, which is a separate download. It holds the same binaries, in
 `/usr/bin`, byte for byte (the release workflow checks it), three in
 v0.2.0-beta.7, and `x0ne` with them from v0.2.0-beta.8. It installs
 with `dpkg -i`, runs and removes in Debian 13 and Ubuntu 24.04 containers
@@ -587,8 +588,9 @@ verify, and held to 128 MiB and an hour.
 ```
 
 With gh 2.102.0 or later, logged in (`gh auth login`), the build provenance
-too, in that directory: the release workflow attests every file
-`SHA256SUMS` lists.
+too: the release workflow attests every file `SHA256SUMS` lists. The block
+above leaves your shell where it was. Its `verified:` line prints the path of
+the downloaded file: first `cd` into the directory that holds this file.
 
 ```sh
 gh attestation verify x0ne-engine-x86_64-unknown-linux-gnu.tar.gz --repo x0ne-labs/x0ne-Engine \
@@ -613,5 +615,7 @@ exits 0. On a terminal it prints `Verification succeeded!` and the build
 workflow, `.github/workflows/release.yml@refs/tags/v0.2.0-beta.7`; piped,
 it prints nothing, and the exit code is the verdict.
 
-Other platforms build from source:
-[docs/running.md](running.md#built-from-source).
+Other Linux systems build from source:
+[docs/running.md](running.md#built-from-source). The source accepts x86_64
+and aarch64, but no build on aarch64 is on record. The `x0ne` command and
+x0ne proxy do not compile for macOS, Windows or another architecture.

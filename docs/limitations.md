@@ -1005,6 +1005,9 @@ caller-sealed path are TDX only. Azure's paravisor stays refused.
 
 ## Out of scope
 
+A session of `x0ne cloud` runs in an Intel TDX virtual machine with one
+NVIDIA H100, and on no other hardware in this version.
+
 Not in this version: an AMD SEV-SNP guest that has run on hardware (the
 prototype is above), more than one GPU, NVSwitch and Blackwell attestation, an
 attested transport outside cloud mode (the plain HTTP server, see the

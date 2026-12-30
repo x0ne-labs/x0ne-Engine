@@ -9,7 +9,7 @@ Seven crates in the workspace, and x0ne Core in a workspace of its own.
 | [`x0ne-infer`](../x0ne-infer) | The server, which refuses by construction to serve outside a cryptographically verified trusted execution environment; also the `x0ne-engine` program and its relay, `x0ne-engine-proxy` ([running.md](running.md)) |
 | [`x0ne-confidential`](../x0ne-confidential) | The attestation vocabulary the other crates share: evidence, verdict, policy, key release, receipts |
 | [`x0ne-engine-cloud`](../x0ne-engine-cloud) | `x0ne cloud`: quotes, creates, watches and deletes the one confidential GPU VM of a session; it holds the cloud token, never a question ([cloud.md](cloud.md)) |
-| [`x0ne-cli`](../x0ne-cli) | The `x0ne` command, which replaces itself with `x0ne-engine`, `x0ne-run` or `x0ne-code` from its own directory ([pull-run.md](pull-run.md)) |
+| [`x0ne-cli`](../x0ne-cli) | The `x0ne` command, which replaces itself with `x0ne-engine`, or with `x0ne-run` or `x0ne-code`, two programs that this repository does not hold ([pull-run.md](pull-run.md)) |
 | [`x0ne-sdk`](../x0ne-sdk) | The caller's side, a prototype: checks a TD's attested key and seals a question to it, on the TD's `/v2/e2e/*` routes ([sdk-e2e.md](sdk-e2e.md)) |
 | [`x0ne-proxy`](../x0ne-proxy) | x0ne proxy, a preview, on the caller's machine: an OpenAI-compatible API over the sealed path, built on `x0ne-sdk` ([its README](../x0ne-proxy/README.md)) |
 | [`x0ne-ohttp`](../x0ne-ohttp) | A prototype of an Oblivious HTTP layer that no x0ne binary uses ([its README](../x0ne-ohttp/README.md)) |

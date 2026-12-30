@@ -36,7 +36,8 @@ wrong arithmetic answers fluent nonsense, not an error. Refused
   and of its projector are named, allowed and never read; any other tensor
   outside the text model is refused.
 
-Testable with `make core-gpu` (`scripts/core-gpu.sh`) on an NVIDIA GPU: a
+Testable with `make core-gpu` (`scripts/core-gpu.sh`) on an NVIDIA GPU, with
+podman, jq and the images and files that the script's header names: a
 conformance suite on Qwen3-0.6B and Qwen3-8B, the server's answers equal to
 x0ne Core's own greedy decoding on five prompts, compute-sanitizer over
 the Qwen3-0.6B suite, the kernels of the engine of one answer at a time and
@@ -232,7 +233,8 @@ FP8 weights, a format x0ne Core does not load. What is served, and what is not:
   - a `developer` message is a user's turn; the release's template reads it
     as `system`, and what it refuses with one is refused all the same.
   - no tool: a `tool` message the template takes (after an assistant's) is
-    a user's turn, and the template's tool markers are never written.
+    a user's turn, and the template's tool markers are never written. The HTTP
+    API refuses such a message before the template (400).
 - **The release's tokenizer.json alone.** Its SHA-256 (`d5f60467…`, the
   catalog's) is checked at load, before the file is parsed
   (`core_backend::core_tokenizer_check`): no message can type a marker of

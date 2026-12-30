@@ -5,7 +5,8 @@ own machine. Your client talks to `http://127.0.0.1:8627/v1`. The proxy checks
 the hardware proof of x0ne's server, encrypts your question for that server,
 and checks the answer before you see it.
 
-You need Linux x86-64 and an x0ne API key. This is a preview.
+You need Linux and an x0ne API key. The download is for x86-64. The source also
+accepts aarch64, but no build on it is on record. This is a preview.
 The service is not end-to-end confidential yet ("What it does not do").
 
 With `--chat`, the same address serves a chat page from the binary, for a
@@ -61,7 +62,7 @@ it carries. It is not `x0ne-engine-proxy`, the relay that `x0ne cloud` runs.
 - x0ne Engine's README says "not end-to-end confidential yet". Nothing here
   changes that. Read "What it does not do" before you rely on anything.
 
-Linux x86-64 only: one static binary, with no runtime dependency.
+The download is for Linux x86-64 only: one static binary, with no runtime dependency.
 
 ## Verify the download
 
@@ -160,8 +161,10 @@ curl --noproxy '*' http://127.0.0.1:8627/v1/chat/completions -H 'Content-Type: a
 The answer's `x0ne_proxy` field says what was verified. If the request is
 refused, the error says why ("When a request is refused").
 
-READY says that the pinned references verified, on this machine. It checks
-neither your API key nor the gateway. Right after it the proxy asks the
+READY says that the pinned references verified, on this machine. Before it,
+the proxy checks that your key file holds a key of x0ne's form, not that the
+key is accepted. It may ask the gateway for a newer log proof, but READY does
+not say that the gateway will answer your questions. Right after it the proxy asks the
 gateway for the key of each pinned model's node, by a request it is to answer
 without starting a node or billing anything (its rule: no test here holds it
 to that), and verifies it: where the gateway gives it (a
@@ -171,6 +174,9 @@ Otherwise, and whenever that fails, the key is verified at the first request
 as before, and a refusal comes back as that request's error. With
 `--key-max-age-secs 0` nothing is asked ahead: every request verifies its
 node.
+
+An option and its value are two words: `--key-file x0ne.key`, not
+`--key-file=x0ne.key`.
 
 | Option | |
 |---|---|
@@ -355,7 +361,9 @@ curl --noproxy '*' http://127.0.0.1:8627/v1/chat/completions -H 'Content-Type: a
 ```
 
 `stream=True` works, but it is not incremental: the proxy waits for the whole
-answer, verifies it, then sends it as one chunk of text. No token of an answer
+answer, verifies it, then sends it as one chunk of text. That chunk holds the
+answer without the model's reasoning: use `stream=False` to read
+`reasoning_content`. No token of an answer
 is sent to the client before the answer verified. An error is not an answer:
 it may carry the gateway's own words, which nothing verifies ("When a request
 is refused").
@@ -579,7 +587,8 @@ client may retry it.
   record before the proxy opens the answer.
 - **Three routes.** Chat completions, the list of pinned models, and your
   usage as the gateway gives it. No embeddings, no Responses API, no files,
-  no audio. Tool calls are not tested. The chat page sends text only.
+  no audio. Tool calls are not supported: the server refuses a request with
+  `tools` (400), so turn tools off in your client. The chat page sends text only.
 - **Intel's latest verdict can be withheld.** By default (`--tcb transparent`)
   a node is accepted on Intel's `standard` collateral. The gateway relays
   Intel's latest (`early`) collateral too, and whoever relays it can withhold
@@ -697,6 +706,10 @@ transparency log, without `dev-node`:
 ```bash
 cargo build --release --locked -p x0ne-proxy
 ```
+
+From the top of the clone, the binary is `target/release/x0ne-proxy`, the pins
+are in `x0ne-proxy/pins/` and the script is `x0ne-proxy/scripts/proxy-pins.py`:
+use these paths in the commands above.
 
 It is not the static binary of a release, and it proves only what its tests
 prove.

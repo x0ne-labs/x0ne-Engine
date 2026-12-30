@@ -20,8 +20,13 @@ default, or `BLACKWELL`); otherwise exit 74 and nothing goes to NRAS. The
 cloud TD judges its GPUs the same way. Tested against a simulated NVML; what
 a real H100 answers to these two calls is read on the next run on one.
 
+The build with `cuda` needs `nvcc` from CUDA 13, and the server loads
+`libcublas.so.13`. The key is 64 hexadecimal characters. A release build
+refuses to start while `LD_LIBRARY_PATH` is set (exit 73): give the loader
+the CUDA libraries through `ldconfig`.
+
 ```sh
-cargo build --release -p x0ne-infer --features "cuda nvml"  # needs the CUDA toolkit
+cargo build --release -p x0ne-infer --features "cuda nvml"  # needs the CUDA 13 toolkit
 X0NE_INFER_KEY_HEX=<hex> target/release/x0ne-infer \
   --model-dir /path/to/model --listen 127.0.0.1:8477
 ```
@@ -55,10 +60,14 @@ no register or has TEST provenance (`"release": false`;
 evidence); a build that links no engine, as a plain `cargo build` without the
 `cuda` feature, exits 80 before that, and a test build with `step-keys`
 serves nowhere (88). Contributors work against the library tests, which need no hardware
-(`cargo test -p x0ne-infer`); `--help` and `--version` answer anywhere.
+(`cargo test -p x0ne-infer`); `--help` and `--version` answer without a TEE.
+Before them, a release build refuses the loader variables it does not accept,
+`LD_LIBRARY_PATH` among them (exit 73).
 
-No apt repository is published: `make deb` builds the client package
-locally ([ci-local.md](ci-local.md)), and `dpkg -i` installs it:
+No apt repository is published. Each release carries the client package,
+`x0ne-engine_amd64.deb`, and `dpkg -i` installs it ([install.md](install.md)).
+`make deb` builds it locally, but needs `scripts/build.sh`, which the public
+x0ne OS repository does not hold ([ci-local.md](ci-local.md)). The package is
 `x0ne-engine`, with `x0ne`, `x0ne-engine`, `x0ne-engine-cloud` and
 `x0ne-engine-proxy`. This server has no package since 2026-11-04: it serves
 only inside an attested enclave, so it ships in the confidential VM's image
@@ -70,7 +79,9 @@ stands. It is the recipe of the attested run of 2026-08-20 (its header):
 it provisioned a confidential machine on GCP and ran the sequence, one phase
 at a time, about ten minutes of billed VM. It predates x0ne Core and has not
 been run with it: by default it builds without `cuda` and starts the server
-with `--device cpu`, which this version refuses (exit 90). No other recipe
+with `--device cpu`, which this version refuses (exit 90). With
+`X0NE_INFER_CUDA=1` it installs the CUDA 12.6 toolkit, and x0ne Core needs
+CUDA 13. No other recipe
 in this repository brings up a confidential machine outside
 `x0ne cloud`. It downloaded a public model in the clear and generated
 a random key on the VM, so it did not exercise sealed weights. Its phases,
@@ -86,7 +97,8 @@ x0ne-infer/scripts/gcp-cvm.sh delete
 ```
 
 The VM is Ubuntu, not an `x0ne-cvm` image, so the measurements a release
-`x0ne-infer` pins by default are not its own; with none given it exits 87.
+`x0ne-infer` pins by default are not its own: without yours it refuses the VM
+(exit 65).
 `run` and `console` therefore refuse to start (exit 2, before ssh) until
 `X0NE_INFER_EXPECT` names the registers to pin, and pass them as
 `--expect-measurement`. `measure` reads them from a fresh quote of the VM
@@ -102,7 +114,7 @@ what only a real VM does.
 
 ## Built from source
 
-On a platform `install.sh` does not cover, or to build the server. Replayed
+On a Linux system `install.sh` does not cover, or to build the server. Replayed
 on Debian 13 (trixie) in a fresh `debian:trixie-slim` container, as an
 ordinary user: the first block with the network, the second without. The
 image has no `sudo`: as root, drop `sudo` from the first line.

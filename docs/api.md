@@ -1,5 +1,13 @@
 # The OpenAI-compatible API
 
+This page describes the server, `x0ne-infer`, and the relay of a cloud
+session, `x0ne-engine-proxy`. The relay listens on `127.0.0.1:8478` by
+default. It answers to the `Host` names `127.0.0.1`, `localhost` and `[::1]`
+with its own port. It refuses any other, and any request with an `Origin`
+header (403), then one without `Authorization: Bearer <key>` (401). The key
+is in its `local.key` file. x0ne proxy, for x0ne's hosted models, is another
+program with its own rules: [its README](../x0ne-proxy/README.md).
+
 ## What the API honours, and what it refuses
 
 `POST /v1/chat/completions` reads `model` (the id
